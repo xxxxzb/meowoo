@@ -132,8 +132,8 @@ Measurements from 5 interleaved isolated rounds using the `0.5.0` release binari
 | Mode | Resident `meowoo` `phys_footprint` | On-demand `meowoo-window` `phys_footprint` | `meow` core `phys_footprint` | Combined `phys_footprint` | Combined `ps -o rss=` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Menu bar background** (`--background`, native `NSMenu`, no window) | **10.7 MiB** (10.4 to 10.8 MiB) | **0 B** (not running) | **6.2 MiB** (5.9 to 6.6 MiB) | **16.8 MiB** (16.4 to 17.3 MiB) | **46.4 MiB** (46.0 to 46.9 MiB) |
-| **Main window closed** (menu bar only, `meowoo-window` exited) | **12.1 MiB** (11.9 to 12.2 MiB) | **0 B** (exited) | **7.5 MiB** (7.4 to 7.7 MiB) | **19.6 MiB** (19.4 to 19.8 MiB) | **52.7 MiB** (52.5 to 52.7 MiB) |
-| **Main window open** (`1280x820` Retina GPU window) | **12.2 MiB** (11.9 to 12.2 MiB) | **97.4 MiB** (94.8 to 101.9 MiB) | **7.5 MiB** (7.4 to 7.7 MiB) | **117.1 MiB** (114.4 to 121.4 MiB) | **139.6 MiB** (138.1 to 142.7 MiB) |
+| **Main window closed** (menu bar only, `meowoo-window` exited) | **12.1 MiB** (11.8 to 12.2 MiB) | **0 B** (exited) | **7.5 MiB** (7.4 to 7.7 MiB) | **19.6 MiB** (19.4 to 19.8 MiB) | **52.7 MiB** (52.5 to 52.7 MiB) |
+| **Main window open** (`1280x820` Retina GPU window) | **12.2 MiB** (11.9 to 12.2 MiB) | **97.4 MiB** (94.8 to 101.9 MiB) | **7.5 MiB** (7.3 to 7.7 MiB) | **117.1 MiB** (114.4 to 121.4 MiB) | **139.6 MiB** (138.1 to 142.7 MiB) |
 
 Environment, commands, and breakdown:
 
@@ -280,7 +280,7 @@ The workspace is split into **11 crates** with dependency boundaries enforced by
 | :--- | :--- | :--- |
 | [`meowoo`](crates/meowoo) | Resident `Accessory` daemon, Tokio backend actor, `ui.sock` IPC server, and `flock` single-instance lock | Zero direct or transitive `rune` / `meowoo-ui` deps; zero GPU framework linkage |
 | [`meowoo-window`](crates/meowoo-window) | Thin on-demand GPU window binary bridging `meowoo-ui` over `ui.sock` and hosting Rune headless verification | Depends on `meowoo-ui` + `meowoo-ipc`; must not depend on `tokio`, `meowoo-tray`, or core crates |
-| [`meowoo-ui`](crates/meowoo-ui) | All 8 pages, 4 dual-mode color themes (8 palettes), headless menubar preview card, and 72 Rune regression tests | **Only** crate allowed to depend on `rune`; must not depend on `meowoo-tray` / `tray-icon` / `objc2` |
+| [`meowoo-ui`](crates/meowoo-ui) | All 8 pages, 4 dual-mode color themes (8 palettes), headless menubar preview card, and 72 UI unit and headless Rune regression tests | **Only** crate allowed to depend on `rune`; must not depend on `meowoo-tray` / `tray-icon` / `objc2` |
 | [`meowoo-tray`](crates/meowoo-tray) | Pure native macOS `NSStatusItem` template icon, unified `NSMenu` (with dynamic proxy-group submenus), and `Accessory` AppKit loop | Zero `rune` / `meowoo-ui` deps; hosted strictly by resident `meowoo` |
 | [`meowoo-ipc`](crates/meowoo-ipc) | Versioned `ui.sock` protocol, length-prefixed JSON framing, macOS `sun_path` short-hash resolver, and sync client | Pure protocol + std client (zero `rune`, `tokio`, `meowoo-ui`, or `meowoo-tray` deps) |
 | [`meowoo-model`](crates/meowoo-model) | Pure domain types, lenient API schemas, traffic split/usage engine, and `CoreMachine` supervisor state machine | Depends only on `serde` (no I/O, async, or UI) |

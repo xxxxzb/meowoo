@@ -132,8 +132,8 @@ Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色�
 | 使用形态 | 常驻 `meowoo` `phys_footprint` | 按需 `meowoo-window` `phys_footprint` | `meow` 内核 `phys_footprint` | 全部进程合计 `phys_footprint` | 全部进程合计 `ps -o rss=` |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **常驻菜单栏后台**（`--background`，原生 `NSMenu`，无窗口） | **10.7 MiB**（10.4 至 10.8 MiB） | **0 B**（未启动） | **6.2 MiB**（5.9 至 6.6 MiB） | **16.8 MiB**（16.4 至 17.3 MiB） | **46.4 MiB**（46.0 至 46.9 MiB） |
-| **关闭主窗口仅留菜单栏**（`meowoo-window` 退出归零） | **12.1 MiB**（11.9 至 12.2 MiB） | **0 B**（进程已退出） | **7.5 MiB**（7.4 至 7.7 MiB） | **19.6 MiB**（19.4 至 19.8 MiB） | **52.7 MiB**（52.5 至 52.7 MiB） |
-| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **12.2 MiB**（11.9 至 12.2 MiB） | **97.4 MiB**（94.8 至 101.9 MiB） | **7.5 MiB**（7.4 至 7.7 MiB） | **117.1 MiB**（114.4 至 121.4 MiB） | **139.6 MiB**（138.1 至 142.7 MiB） |
+| **关闭主窗口仅留菜单栏**（`meowoo-window` 退出归零） | **12.1 MiB**（11.8 至 12.2 MiB） | **0 B**（进程已退出） | **7.5 MiB**（7.4 至 7.7 MiB） | **19.6 MiB**（19.4 至 19.8 MiB） | **52.7 MiB**（52.5 至 52.7 MiB） |
+| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **12.2 MiB**（11.9 至 12.2 MiB） | **97.4 MiB**（94.8 至 101.9 MiB） | **7.5 MiB**（7.3 至 7.7 MiB） | **117.1 MiB**（114.4 至 121.4 MiB） | **139.6 MiB**（138.1 至 142.7 MiB） |
 
 测量环境、复现命令与剖面拆解：
 
@@ -283,7 +283,7 @@ Meowoo.app/Contents/MacOS/
 | :--- | :--- | :--- |
 | [`meowoo`](crates/meowoo) | 常驻 `Accessory` 守护进程、Tokio 后台 Actor、`ui.sock` IPC 服务端与 `flock` 单实例锁 | **禁止**直接或传递依赖 `rune` / `meowoo-ui`，零 GPU 框架链接 |
 | [`meowoo-window`](crates/meowoo-window) | 按需启动的薄 GPU 窗口二进制，经 `ui.sock` 桥接常驻守护进程，亦承载 Rune 无头场景工具链 | 仅依赖 `meowoo-ui` + `meowoo-ipc`，**禁止**依赖 `tokio` / `meowoo-tray` / 内核托管 crate |
-| [`meowoo-ui`](crates/meowoo-ui) | 全部 8 个主页面、4 套深浅主题（8 配色）、无头菜单栏预览卡片与 72 项 Rune 无头行为回归测试 | **唯一**允许依赖 `rune` 的 crate；**禁止**依赖 `meowoo-tray` / `tray-icon` / `objc2` |
+| [`meowoo-ui`](crates/meowoo-ui) | 全部 8 个主页面、4 套深浅主题（8 配色）、无头菜单栏预览卡片与 72 项 UI 单元及 Rune 无头回归测试 | **唯一**允许依赖 `rune` 的 crate；**禁止**依赖 `meowoo-tray` / `tray-icon` / `objc2` |
 | [`meowoo-tray`](crates/meowoo-tray) | 纯原生 macOS `NSStatusItem` 模板图标、统一 `NSMenu`（含动态策略组子菜单）与 `Accessory` AppKit 主循环 | 零 `rune` / `meowoo-ui` 依赖，仅由常驻 `meowoo` 宿主 |
 | [`meowoo-ipc`](crates/meowoo-ipc) | `meowoo` 与 `meowoo-window` 之间的版本化 IPC 协议、长度前缀帧编解码、短路径解析与同步客户端 | 纯协议 + std 客户端，零 `rune` / `tokio` / `meowoo-ui` / `meowoo-tray` 依赖 |
 | [`meowoo-model`](crates/meowoo-model) | 纯领域类型、宽容 API 模型、流量分流/用量估算引擎与内核监督状态机（`CoreMachine`） | 仅依赖 `serde`，零网络 / I/O / 异步 / UI 依赖 |

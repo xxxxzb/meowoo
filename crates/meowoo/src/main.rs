@@ -809,6 +809,8 @@ mod tests {
             "otool -L",
             "Metal|QuartzCore|AVFoundation|IOSurface",
             "max_footprint_mb=\"20\"",
+            "limit_mb * 1_000_000",
+            "trap cleanup_resident_daemon EXIT INT TERM",
             "proc_pid_rusage",
             "residual_windows",
             "sock_mode",

@@ -366,24 +366,28 @@ JSON
 
   MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" MEOWOO_NO_SYSPROXY=1 MEOWOO_NO_TRAY=1 \
     "$DAEMON_BIN" --background >"$daemon_log" 2>&1 &
-  local daemon_pid=$!
+  LIVE_E2E_DAEMON_PID=$!
 
   cleanup_daemon() {
-    if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-      kill -TERM "$daemon_pid" >/dev/null 2>&1 || true
+    local pid="${LIVE_E2E_DAEMON_PID:-}"
+    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+      kill -TERM "$pid" >/dev/null 2>&1 || true
       for _ in $(seq 1 40); do
-        if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+        if ! kill -0 "$pid" >/dev/null 2>&1; then
           break
         fi
         sleep 0.1
       done
-      if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-        kill -KILL "$daemon_pid" >/dev/null 2>&1 || true
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
       fi
     fi
-    wait "$daemon_pid" >/dev/null 2>&1 || true
+    if [[ -n "$pid" ]]; then
+      wait "$pid" >/dev/null 2>&1 || true
+    fi
+    LIVE_E2E_DAEMON_PID=""
   }
-  trap cleanup_daemon RETURN
+  trap cleanup_daemon EXIT INT TERM
 
   local sock_ready=0
   for _ in $(seq 1 50); do
@@ -391,7 +395,7 @@ JSON
       sock_ready=1
       break
     fi
-    if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+    if ! kill -0 "$LIVE_E2E_DAEMON_PID" >/dev/null 2>&1; then
       echo "[live-e2e] FAIL: resident meowoo exited prematurely (check ${daemon_log})" >&2
       cat "$daemon_log" >&2 || true
       exit 1
@@ -408,7 +412,7 @@ JSON
 
   # Stop resident daemon gracefully and verify complete cleanup of core + IPC artifacts.
   cleanup_daemon
-  trap - RETURN
+  trap - EXIT INT TERM
 
   if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" || -e "${ui_sock}" ]]; then
     echo "[live-e2e] FAIL: stale meow.pid, controller.sock, or ui.sock left in ${data_dir}" >&2
@@ -484,24 +488,28 @@ JSON
 
   MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" MEOWOO_NO_SYSPROXY=1 MEOWOO_NO_TRAY=1 \
     "$daemon_bin" --background >"$daemon_log" 2>&1 &
-  local daemon_pid=$!
+  RESIDENT_AUDIT_DAEMON_PID=$!
 
   cleanup_resident_daemon() {
-    if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-      kill -TERM "$daemon_pid" >/dev/null 2>&1 || true
+    local pid="${RESIDENT_AUDIT_DAEMON_PID:-}"
+    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+      kill -TERM "$pid" >/dev/null 2>&1 || true
       for _ in $(seq 1 40); do
-        if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+        if ! kill -0 "$pid" >/dev/null 2>&1; then
           break
         fi
         sleep 0.1
       done
-      if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-        kill -KILL "$daemon_pid" >/dev/null 2>&1 || true
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
       fi
     fi
-    wait "$daemon_pid" >/dev/null 2>&1 || true
+    if [[ -n "$pid" ]]; then
+      wait "$pid" >/dev/null 2>&1 || true
+    fi
+    RESIDENT_AUDIT_DAEMON_PID=""
   }
-  trap cleanup_resident_daemon RETURN
+  trap cleanup_resident_daemon EXIT INT TERM
 
   local sock_ready=0
   for _ in $(seq 1 50); do
@@ -509,7 +517,7 @@ JSON
       sock_ready=1
       break
     fi
-    if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+    if ! kill -0 "$RESIDENT_AUDIT_DAEMON_PID" >/dev/null 2>&1; then
       echo "[resident-audit] FAIL: resident meowoo exited prematurely (see ${daemon_log})" >&2
       cat "$daemon_log" >&2 || true
       exit 1
@@ -536,24 +544,42 @@ JSON
   # Give the daemon a brief settle window to observe disconnect, downgrade to Hibernate, and reclaim buffers.
   sleep 2
 
-  if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+  if ! kill -0 "$RESIDENT_AUDIT_DAEMON_PID" >/dev/null 2>&1; then
     echo "[resident-audit] FAIL: resident meowoo died after meowoo-window closed (see ${daemon_log})" >&2
     exit 1
   fi
 
   local residual_windows
-  residual_windows="$(pgrep -f "meowoo-window.*${ui_sock}" 2>/dev/null || true)"
+  residual_windows="$(ps -eo pid=,args= | uv run python - "$ui_sock" <<'PY'
+import sys
+
+sock = sys.argv[1]
+matches = []
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        continue
+    pid, args = parts
+    if "meowoo-window" in args and sock in args:
+        matches.append(pid)
+if matches:
+    print(" ".join(matches))
+PY
+)"
   if [[ -n "$residual_windows" ]]; then
     echo "[resident-audit] FAIL: residual meowoo-window process(es) left for ${ui_sock}: ${residual_windows}" >&2
     exit 1
   fi
-  echo "[resident-audit] window close & zero-residual check OK (daemon pid=${daemon_pid} alive, 0 lingering meowoo-window)" | tee -a "$audit_log"
+  echo "[resident-audit] window close & zero-residual check OK (daemon pid=${RESIDENT_AUDIT_DAEMON_PID} alive, 0 lingering meowoo-window)" | tee -a "$audit_log"
 
   echo "=== [3/3] Resident daemon phys_footprint check (<= ${max_footprint_mb} MB) ===" >>"$audit_log"
   if command -v footprint >/dev/null 2>&1; then
-    footprint -p "$daemon_pid" >>"$audit_log" 2>&1 || true
+    footprint -p "$RESIDENT_AUDIT_DAEMON_PID" >>"$audit_log" 2>&1 || true
   fi
-  uv run python - "$daemon_pid" "$max_footprint_mb" >>"$audit_log" 2>&1 <<'PY'
+  if ! uv run python - "$RESIDENT_AUDIT_DAEMON_PID" "$max_footprint_mb" >>"$audit_log" <<'PY'
 import ctypes, sys
 
 pid = int(sys.argv[1])
@@ -609,20 +635,24 @@ if rc != 0:
 fp_bytes = info.ri_phys_footprint
 fp_mib = fp_bytes / (1024 * 1024)
 fp_mb = fp_bytes / 1_000_000
-limit_bytes = int(limit_mb * 1024 * 1024)
-print(f"resident_phys_footprint_bytes={fp_bytes} ({fp_mib:.2f} MiB / {fp_mb:.2f} MB), limit={limit_mb:.1f} MiB")
+limit_bytes = int(limit_mb * 1_000_000)
+print(f"resident_phys_footprint_bytes={fp_bytes} ({fp_mb:.2f} MB / {fp_mib:.2f} MiB), limit={limit_mb:.1f} MB ({limit_bytes} B)")
 if fp_bytes > limit_bytes:
     print(
-        f"[resident-audit] FAIL: resident meowoo phys_footprint {fp_mib:.2f} MiB exceeds limit {limit_mb:.1f} MiB",
+        f"[resident-audit] FAIL: resident meowoo phys_footprint {fp_mb:.2f} MB ({fp_mib:.2f} MiB) exceeds limit {limit_mb:.1f} MB",
         file=sys.stderr,
     )
     sys.exit(1)
 PY
+  then
+    echo "[resident-audit] FAIL: footprint check failed (see ${audit_log})" >&2
+    exit 1
+  fi
   local fp_summary
   fp_summary="$(grep '^resident_phys_footprint_bytes=' "$audit_log" | tail -n 1)"
 
   cleanup_resident_daemon
-  trap - RETURN
+  trap - EXIT INT TERM
 
   if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" || -e "${ui_sock}" ]]; then
     echo "[resident-audit] FAIL: stale meow.pid, controller.sock, or ui.sock left in ${data_dir}" >&2
