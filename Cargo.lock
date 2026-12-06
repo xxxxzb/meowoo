@@ -2132,6 +2132,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "meowoo-ipc"
+version = "0.5.0"
+dependencies = [
+ "hex",
+ "meowoo-model",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "meowoo-model"
 version = "0.5.0"
 dependencies = [
@@ -2161,14 +2174,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "meowoo-ui"
+name = "meowoo-tray"
 version = "0.5.0"
 dependencies = [
  "meowoo-model",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
- "rune",
  "tray-icon",
+]
+
+[[package]]
+name = "meowoo-ui"
+version = "0.5.0"
+dependencies = [
+ "meowoo-model",
+ "meowoo-tray",
+ "rune",
 ]
 
 [[package]]

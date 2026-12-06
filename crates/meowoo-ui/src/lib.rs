@@ -5,14 +5,12 @@
 mod chart;
 mod icons;
 mod menubar;
-mod native_tray;
 #[cfg(test)]
 mod page_regression_tests;
 mod pages;
 mod shell;
 pub mod state;
 mod theme;
-mod tray_logic;
 mod widgets;
 
 use std::collections::BTreeMap;
@@ -27,16 +25,15 @@ use meowoo_model::{
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
     UiCommand,
 };
+use meowoo_tray::{DisplayBounds, NativeTrayEvent, PopoverAction, PopoverToggleGate};
 use rune::{
     AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, MacWindowOptions, RunOptions,
     Tx, Waker, WindowOptions, WindowSpec,
 };
 
 use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
-use crate::native_tray::NativeTrayEvent;
 use crate::state::{DesktopShell, SceneRateTick, hide_and_clear_popover};
 use crate::theme::FLYOUT_WIDTH;
-use crate::tray_logic::{DisplayBounds, PopoverAction, PopoverToggleGate};
 
 pub use state::{UiBridge, UiState};
 
@@ -1092,7 +1089,7 @@ pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mod
         ]
     });
 
-    native_tray::teardown();
+    meowoo_tray::teardown();
 }
 
 fn build_popover_event_handler(
@@ -1153,7 +1150,7 @@ fn install_live_tray(
     popover_handle: AppHandle<PopoverState>,
     toggle_gate: Arc<Mutex<PopoverToggleGate>>,
 ) {
-    native_tray::install(initial_app, move |ev| match ev {
+    meowoo_tray::install(initial_app, move |ev| match ev {
         NativeTrayEvent::LeftClickDown(rect) => {
             main_handle.update(move |s, _| {
                 s.handle_tray_left_click(rect);
@@ -1214,7 +1211,7 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     let backend_changed = s.drain_backend_events();
     if s.pending_quit_for_update {
         s.pending_quit_for_update = false;
-        native_tray::teardown();
+        meowoo_tray::teardown();
         s.dismiss_popover();
         tx.quit();
         return true;
@@ -1258,7 +1255,7 @@ fn on_main_reopen(s: &mut UiState, has_visible_windows: bool, _tx: &mut Tx) -> b
 }
 
 fn on_main_quit(s: &mut UiState, _tx: &mut Tx) {
-    native_tray::teardown();
+    meowoo_tray::teardown();
     s.dispatch(UiCommand::Quit);
     if let Some(bridge) = &s.bridge
         && let Some(cb) = &bridge.on_quit

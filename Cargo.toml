@@ -3,10 +3,12 @@ resolver = "3"
 members = [
     "crates/meowoo-model",
     "crates/meowoo-helper-proto",
+    "crates/meowoo-ipc",
     "crates/meowoo-core-client",
     "crates/meowoo-core-manager",
     "crates/meowoo-platform",
     "crates/meowoo-helper",
+    "crates/meowoo-tray",
     "crates/meowoo-ui",
     "crates/meowoo",
 ]
@@ -43,9 +45,11 @@ uninlined_format_args = "warn"
 # Workspace crates
 meowoo-model = { path = "crates/meowoo-model" }
 meowoo-helper-proto = { path = "crates/meowoo-helper-proto" }
+meowoo-ipc = { path = "crates/meowoo-ipc" }
 meowoo-core-client = { path = "crates/meowoo-core-client" }
 meowoo-core-manager = { path = "crates/meowoo-core-manager" }
 meowoo-platform = { path = "crates/meowoo-platform" }
+meowoo-tray = { path = "crates/meowoo-tray" }
 meowoo-ui = { path = "crates/meowoo-ui" }
 
 # Rune UI (ONLY meowoo-ui may depend on this; pinned to anomalyco/rune dev@3993b5c)

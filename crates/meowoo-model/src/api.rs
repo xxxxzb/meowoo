@@ -372,10 +372,10 @@ pub struct ConnectionEntry {
     #[serde(rename = "rulePayload", deserialize_with = "deserialize_null_default")]
     pub rule_payload: String,
     /// Client-computed instantaneous download rate (bytes/sec) between polls.
-    #[serde(skip)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub down_speed: u64,
     /// Client-computed instantaneous upload rate (bytes/sec) between polls.
-    #[serde(skip)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub up_speed: u64,
 }
 

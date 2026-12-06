@@ -22,8 +22,8 @@ use rune::{
 
 use crate::menubar::{self, PopoverEvent, PopoverState};
 use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT};
-use crate::tray_logic::{StatusBarPresentation, TrayMenuChecks};
 use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
+use meowoo_tray::{StatusBarPresentation, TrayMenuChecks};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);

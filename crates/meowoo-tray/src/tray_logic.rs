@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use meowoo_model::format::format_rate_compact;
 use meowoo_model::{AppState, AppUpdateStatus, HelperServiceState, TunStatus};
 
-use crate::theme::FLYOUT_WIDTH;
+/// Default logical width (in points) of the Meowoo menu bar flyout popover.
+pub const DEFAULT_POPOVER_WIDTH_PT: f32 = 340.0;
 
 /// Default blur-suppression window preventing click-on-status-item flicker when AppKit
 /// resigns popover key focus immediately before delivering `TrayIconEvent::Click`.
@@ -101,14 +102,15 @@ struct LogicalRect {
 }
 
 /// Resolves a raw `tray-icon` physical rect back into global top-down logical points,
-/// centers the 340pt popover beneath the status item, and clamps within the matched display.
+/// centers a popover of `popover_width_pt` beneath the status item, and clamps within the matched display.
 #[must_use]
 pub fn compute_popover_anchor(
     raw: RawTrayRect,
     displays: &[DisplayBounds],
+    popover_width_pt: f32,
     taking_over: bool,
 ) -> AnchorPoint {
-    let popover_w = f64::from(FLYOUT_WIDTH);
+    let popover_w = f64::from(popover_width_pt);
     let est_h = if taking_over {
         ACTIVE_ESTIMATED_HEIGHT_PT
     } else {
@@ -902,9 +904,13 @@ mod tests {
             width: 108.0,
             height: 74.0,
         };
-        let anchor = compute_popover_anchor(raw, &displays, true);
+        let anchor = compute_popover_anchor(raw, &displays, DEFAULT_POPOVER_WIDTH_PT, true);
         assert!((anchor.left_x - (900.0 + 27.0 - 170.0)).abs() < 0.01);
         assert!((anchor.top_y - 43.0).abs() < 0.01);
+
+        // Custom popover width centers and clamps cleanly without coupling to UI theme constants.
+        let wide_anchor = compute_popover_anchor(raw, &displays, 420.0, true);
+        assert!((wide_anchor.left_x - (900.0 + 27.0 - 210.0)).abs() < 0.01);
 
         // Status item near the right screen edge clamps cleanly with 8pt margin.
         let right_edge_raw = RawTrayRect {
@@ -913,7 +919,8 @@ mod tests {
             width: 44.0 * 2.0,
             height: 37.0 * 2.0,
         };
-        let clamped = compute_popover_anchor(right_edge_raw, &displays, true);
+        let clamped =
+            compute_popover_anchor(right_edge_raw, &displays, DEFAULT_POPOVER_WIDTH_PT, true);
         assert!((clamped.left_x - (1512.0 - 340.0 - 8.0)).abs() < 0.01);
     }
 
@@ -946,7 +953,8 @@ mod tests {
             width: 108.0,
             height: 48.0,
         };
-        let left_anchor = compute_popover_anchor(left_raw, &displays, true);
+        let left_anchor =
+            compute_popover_anchor(left_raw, &displays, DEFAULT_POPOVER_WIDTH_PT, true);
         // Logical center = -173 -> raw left = -343, clamped inside [-1504, -348].
         assert!((left_anchor.left_x - (-348.0)).abs() < 0.01);
         assert!((left_anchor.top_y - 30.0).abs() < 0.01);
@@ -978,7 +986,8 @@ mod tests {
             width: 108.0,
             height: 48.0,
         };
-        let resolved = compute_popover_anchor(ambiguous_raw, &right_mix, true);
+        let resolved =
+            compute_popover_anchor(ambiguous_raw, &right_mix, DEFAULT_POPOVER_WIDTH_PT, true);
         // Must resolve onto the 2x primary (logical x=1200, w=54 -> center 1227 -> left 1057),
         // NOT the 1x right monitor!
         assert!((resolved.left_x - (1200.0 + 27.0 - 170.0)).abs() < 0.01);
@@ -1092,7 +1101,7 @@ mod tests {
         ];
 
         for &(label, raw, displays, want_x, want_y) in cases {
-            let got = compute_popover_anchor(raw, displays, true);
+            let got = compute_popover_anchor(raw, displays, DEFAULT_POPOVER_WIDTH_PT, true);
             assert!(
                 (got.left_x - want_x).abs() < 0.01 && (got.top_y - want_y).abs() < 0.01,
                 "{label}: got ({}, {}), want ({want_x}, {want_y})",
@@ -1201,7 +1210,8 @@ mod tests {
             width: 54.0 * 2.0,
             height: 24.0 * 2.0,
         };
-        let clamped = compute_popover_anchor(right_edge_click, &displays, true);
+        let clamped =
+            compute_popover_anchor(right_edge_click, &displays, DEFAULT_POPOVER_WIDTH_PT, true);
         assert!((clamped.left_x - (1512.0 + 2560.0 - 340.0 - 8.0)).abs() < 0.01);
         assert!((clamped.top_y - 30.0).abs() < 0.01);
 
@@ -1212,7 +1222,7 @@ mod tests {
             width: 54.0 * 2.0,
             height: 24.0 * 2.0,
         };
-        let above = compute_popover_anchor(above_click, &displays, true);
+        let above = compute_popover_anchor(above_click, &displays, DEFAULT_POPOVER_WIDTH_PT, true);
         assert!((above.left_x - 857.0).abs() < 0.01);
         assert!((above.top_y - (-1410.0)).abs() < 0.01);
 
