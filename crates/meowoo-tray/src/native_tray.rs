@@ -22,6 +22,7 @@ pub enum NativeTrayEvent {
 mod imp {
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
     use meowoo_model::{AppState, OutboundMode};
@@ -57,6 +58,7 @@ mod imp {
 
     static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
     static PROXY_MENU_ACTIONS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+    static PROXY_MENU_GEN: AtomicU64 = AtomicU64::new(1);
     static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
 
     struct NativeTray {
@@ -164,11 +166,12 @@ mod imp {
             let empty_item = MenuItem::new("暂无可用策略组", false, None);
             let _ = submenu.append(&empty_item);
         } else {
+            let gen_id = PROXY_MENU_GEN.fetch_add(1, Ordering::Relaxed);
             let mut next_idx = 0usize;
             for group in &snapshot.groups {
                 let group_sub = Submenu::new(&group.title, true);
                 for node in &group.nodes {
-                    let menu_id = format!("{MENU_PROXY_PREFIX}{next_idx}");
+                    let menu_id = format!("{MENU_PROXY_PREFIX}{gen_id}.{next_idx}");
                     next_idx += 1;
                     action_map.insert(menu_id.clone(), (group.name.clone(), node.name.clone()));
                     let item =
@@ -364,7 +367,7 @@ mod imp {
             }
 
             let proxy_groups = TrayProxyGroupsSnapshot::from_app(app);
-            if force_checks || native.last_proxy_groups != proxy_groups {
+            if native.last_proxy_groups != proxy_groups {
                 rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
                 native.last_proxy_groups = proxy_groups;
             }

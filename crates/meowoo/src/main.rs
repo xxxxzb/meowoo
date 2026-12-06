@@ -18,7 +18,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 use meowoo::ipc::{
@@ -213,6 +213,7 @@ fn page_cli_name(page: Page) -> &'static str {
 struct WindowProcessManager {
     active_pids: Mutex<HashSet<u32>>,
     notify: tokio::sync::Notify,
+    spawning_disabled: AtomicBool,
 }
 
 impl WindowProcessManager {
@@ -220,7 +221,12 @@ impl WindowProcessManager {
         Self {
             active_pids: Mutex::new(HashSet::new()),
             notify: tokio::sync::Notify::new(),
+            spawning_disabled: AtomicBool::new(false),
         }
+    }
+
+    fn disable_spawning(&self) {
+        self.spawning_disabled.store(true, Ordering::Release);
     }
 
     fn spawn_window(
@@ -230,6 +236,10 @@ impl WindowProcessManager {
         page: Option<Page>,
         ipc_server: &Arc<IpcServerHandle>,
     ) {
+        if self.spawning_disabled.load(Ordering::Acquire) {
+            ipc_server.cancel_pending_open();
+            return;
+        }
         let Some(window_bin) = resolve_window_binary() else {
             warn!("meowoo-window sibling binary not found; cannot open main window");
             ipc_server.cancel_pending_open();
@@ -288,6 +298,10 @@ impl WindowProcessManager {
     async fn wait_all_exited(&self, timeout: Duration) {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            // Register waiter BEFORE checking `active_pids` so a concurrent exit cannot lose the wakeup.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.active_pids_snapshot().is_empty() {
                 return;
             }
@@ -295,16 +309,17 @@ impl WindowProcessManager {
             if now >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(deadline - now, self.notify.notified()).await;
+            let _ = tokio::time::timeout(deadline - now, notified).await;
         }
         // Best-effort SIGTERM fallback if a window process failed to exit after IPC Shutdown.
         for pid in self.active_pids_snapshot() {
-            let _ = std::process::Command::new("/bin/kill")
+            let _ = tokio::process::Command::new("/bin/kill")
                 .args(["-TERM", &pid.to_string()])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
+                .status()
+                .await;
         }
         let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
         while !self.active_pids_snapshot().is_empty()
@@ -438,14 +453,14 @@ fn main() {
             rt.block_on(async move {
                 let window_mgr = Arc::new(WindowProcessManager::new());
                 let rt_handle = tokio::runtime::Handle::current();
-                let ipc_slot: Arc<Mutex<Option<Arc<IpcServerHandle>>>> = Arc::new(Mutex::new(None));
+                let ipc_slot: Arc<Mutex<Weak<IpcServerHandle>>> = Arc::new(Mutex::new(Weak::new()));
 
                 let open_handler: meowoo::ipc::OpenMainWindowHandler = {
                     let window_mgr = Arc::clone(&window_mgr);
                     let rt_handle = rt_handle.clone();
                     let ipc_slot = Arc::clone(&ipc_slot);
                     Arc::new(move |page| {
-                        let server = ipc_slot.lock().ok().and_then(|g| g.clone());
+                        let server = ipc_slot.lock().ok().and_then(|g| g.upgrade());
                         if let Some(server) = server {
                             let sock = server.socket_path().to_path_buf();
                             window_mgr.spawn_window(&rt_handle, &sock, page, &server);
@@ -466,7 +481,16 @@ fn main() {
                     }
                 };
                 if let Ok(mut guard) = ipc_slot.lock() {
-                    *guard = Some(Arc::clone(&ipc_server));
+                    *guard = Arc::downgrade(&ipc_server);
+                }
+                {
+                    let tray_on_disconnect = Arc::clone(&tray_for_backend);
+                    let server_weak = Arc::downgrade(&ipc_server);
+                    ipc_server.set_on_last_ui_disconnected(Arc::new(move || {
+                        if let Some(server) = server_weak.upgrade() {
+                            tray_on_disconnect.schedule(&server, false);
+                        }
+                    }));
                 }
 
                 // Acknowledge self-update readiness only once the single-instance lock AND `ui.sock`
@@ -480,16 +504,18 @@ fn main() {
                 // Pump backend events into the authoritative IPC snapshot & coalesced native tray sync.
                 let pump_server = Arc::clone(&ipc_server);
                 let pump_tray = Arc::clone(&tray_for_backend);
-                let pump_thread = std::thread::Builder::new()
+                let pump_handle = match std::thread::Builder::new()
                     .name("meowoo-ipc-event-pump".into())
                     .spawn(move || {
                         while let Ok(event) = ev_rx.recv() {
                             let is_takeover_prompt =
                                 matches!(event, BackendEvent::SystemProxyTakeoverRequired(_));
-                            let was_taking_over = pump_server.state_snapshot().is_taking_over_traffic();
+                            let was_taking_over =
+                                pump_server.state_snapshot().is_taking_over_traffic();
                             let affects_tray = event_affects_tray(&event, was_taking_over);
                             pump_server.publish_event(event);
-                            let now_taking_over = pump_server.state_snapshot().is_taking_over_traffic();
+                            let now_taking_over =
+                                pump_server.state_snapshot().is_taking_over_traffic();
                             if affects_tray || was_taking_over != now_taking_over {
                                 pump_tray.schedule(&pump_server, false);
                             }
@@ -497,10 +523,13 @@ fn main() {
                                 let _ = pump_server.request_open_main_window(Some(Page::Settings));
                             }
                         }
-                    });
-                if let Err(err) = pump_thread {
-                    warn!(error = %err, "failed to spawn backend event pump thread");
-                }
+                    }) {
+                    Ok(handle) => Some(handle),
+                    Err(err) => {
+                        warn!(error = %err, "failed to spawn backend event pump thread");
+                        None
+                    }
+                };
 
                 // Graceful Unix signal handling (`SIGTERM` / `SIGINT`).
                 let sig_cmd_tx = cmd_tx_backend.clone();
@@ -530,7 +559,10 @@ fn main() {
                                 info!("received SIGINT; initiating graceful Meowoo shutdown");
                             }
                         }
-                        let _ = sig_cmd_tx.try_send(UiCommand::Quit);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = sig_cmd_tx.send(UiCommand::Quit);
+                        })
+                        .await;
                     }
                 });
 
@@ -539,8 +571,8 @@ fn main() {
                     let _ = ipc_server.request_open_main_window(initial_page);
                 }
 
-                // Pre-handoff hook for self-update: send `Shutdown` over `ui.sock` and wait for
-                // active `meowoo-window` processes to exit BEFORE replacing `Meowoo.app`.
+                // Pre-handoff hook for self-update: prevent new window spawns, send `Shutdown`
+                // over `ui.sock`, and wait for active `meowoo-window` processes to exit BEFORE replacing `Meowoo.app`.
                 let before_update_hook: backend::BeforeAppUpdateHandoff = {
                     let server = Arc::clone(&ipc_server);
                     let window_mgr = Arc::clone(&window_mgr);
@@ -548,6 +580,7 @@ fn main() {
                         let server = Arc::clone(&server);
                         let window_mgr = Arc::clone(&window_mgr);
                         Box::pin(async move {
+                            window_mgr.disable_spawning();
                             let notified = server
                                 .shutdown_ui_clients(
                                     "applying app update",
@@ -577,7 +610,14 @@ fn main() {
                 )
                 .await;
 
+                window_mgr.disable_spawning();
                 signal_task.abort();
+                if let Some(handle) = pump_handle {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = handle.join();
+                    })
+                    .await;
+                }
                 let _ = ipc_server
                     .shutdown_ui_clients("meowoo shutting down", Duration::from_secs(1))
                     .await;
@@ -673,7 +713,7 @@ fn main() {
         meowoo_tray::teardown();
     }
 
-    let _ = cmd_tx.try_send(UiCommand::Quit);
+    let _ = cmd_tx.send(UiCommand::Quit);
     let _ = backend_thread.join();
     drop(single_instance_guard);
 }

@@ -148,6 +148,7 @@ struct SharedServer {
     hub: Mutex<HubState>,
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
     on_open_main_window: Option<OpenMainWindowHandler>,
+    on_last_ui_disconnected: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     expected_uid: u32,
     max_frame_bytes: usize,
     handshake_timeout: Duration,
@@ -220,30 +221,44 @@ impl SharedServer {
     /// Returns `Some(cmd)` only when `backend_cmd_tx` was transiently full and needs an async
     /// fallback delivery.
     fn unregister_ui_client(&self, client_id: u64, shutting_down: bool) -> Option<UiCommand> {
-        let Ok(mut hub) = self.hub.lock() else {
-            return None;
+        let (deferred, notify_last_disconnected) = {
+            let Ok(mut hub) = self.hub.lock() else {
+                return None;
+            };
+            hub.ui_clients.remove(&client_id)?;
+            if !hub.ui_clients.is_empty() {
+                return None;
+            }
+            hub.main_visible = false;
+            hub.open_window.last_forwarded = None;
+            hub.state.current_down_bps = 0;
+            hub.state.current_up_bps = 0;
+            hub.state.current_proxy_bps = 0;
+            hub.state.current_direct_bps = 0;
+            if shutting_down {
+                (None, false)
+            } else {
+                let downgrade = UiCommand::SetUiVisibility {
+                    main_visible: false,
+                    popover_visible: hub.popover_visible,
+                };
+                let deferred = match self.backend_cmd_tx.try_send(downgrade) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
+                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
+                };
+                (deferred, true)
+            }
         };
-        hub.ui_clients.remove(&client_id)?;
-        if !hub.ui_clients.is_empty() {
-            return None;
+        if notify_last_disconnected
+            && let Some(cb) = self
+                .on_last_ui_disconnected
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        {
+            cb();
         }
-        hub.main_visible = false;
-        hub.open_window.last_forwarded = None;
-        hub.state.current_down_bps = 0;
-        hub.state.current_up_bps = 0;
-        hub.state.current_proxy_bps = 0;
-        hub.state.current_direct_bps = 0;
-        if shutting_down {
-            return None;
-        }
-        let downgrade = UiCommand::SetUiVisibility {
-            main_visible: false,
-            popover_visible: hub.popover_visible,
-        };
-        match self.backend_cmd_tx.try_send(downgrade) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-            Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
-        }
+        deferred
     }
 
     /// Forwards a `UiCommand` from an authenticated `UiWindow`. Visibility commands are updated
@@ -451,6 +466,14 @@ impl IpcServerHandle {
         self.shared.cancel_pending_open();
     }
 
+    /// Registers a callback invoked whenever the last connected `UiWindow` disconnects and
+    /// transient traffic rates are cleared in the authoritative snapshot.
+    pub fn set_on_last_ui_disconnected(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut guard) = self.shared.on_last_ui_disconnected.lock() {
+            *guard = Some(cb);
+        }
+    }
+
     /// Broadcasts `IpcMessage::Shutdown { reason }` to all currently connected `UiWindow` clients
     /// and waits (bounded by `wait_timeout`) until every window client has disconnected.
     ///
@@ -471,7 +494,7 @@ impl IpcServerHandle {
             reason: Some(reason.to_string()),
         };
         for tx in targets {
-            let _ = tx.send(msg.clone()).await;
+            let _ = tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, tx.send(msg.clone())).await;
         }
         let deadline = tokio::time::Instant::now() + wait_timeout;
         while self.connected_ui_count() > 0 && tokio::time::Instant::now() < deadline {
@@ -542,6 +565,7 @@ pub fn spawn_ipc_server(
         }),
         backend_cmd_tx,
         on_open_main_window,
+        on_last_ui_disconnected: Mutex::new(None),
         expected_uid,
         max_frame_bytes: config.max_frame_bytes,
         handshake_timeout: config.handshake_timeout,

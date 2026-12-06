@@ -3,12 +3,16 @@
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use dispatch2::DispatchQueue;
     use objc2::MainThreadMarker;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
     };
     use objc2_foundation::NSPoint;
+
+    static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     /// Runs the macOS AppKit main event loop in `Accessory` mode (menu bar icon, no Dock icon).
     ///
@@ -23,7 +27,9 @@ mod imp {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         on_started();
-        app.run();
+        if !STOP_REQUESTED.load(Ordering::Acquire) {
+            app.run();
+        }
         true
     }
 
@@ -35,6 +41,7 @@ mod imp {
     /// Stops `[NSApp run]` cleanly from any thread by stopping `NSApplication` on the main queue
     /// and posting a synthetic `ApplicationDefined` event so `[NSApp run]` wakes and returns.
     pub fn stop_accessory_app_loop() {
+        STOP_REQUESTED.store(true, Ordering::Release);
         DispatchQueue::main().exec_async(|| {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;

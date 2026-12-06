@@ -86,10 +86,26 @@ pub fn connect_ui_bridge_with_timeout(
     Ok(adapt_session(session))
 }
 
+type WakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+type SharedWakeSlot = std::sync::Arc<std::sync::Mutex<Option<WakeFn>>>;
+
 fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge {
     let threads = session.take_threads();
     let raw_ctrl_rx = session.control_rx;
     let (ui_ctrl_tx, ui_ctrl_rx) = mpsc::sync_channel::<WindowControl>(WINDOW_CONTROL_CAPACITY);
+
+    let shared_wake: SharedWakeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let forwarder_wake = std::sync::Arc::clone(&shared_wake);
+    let inner_registrar = session.on_waker_ready.take();
+    let wrapped_registrar: meowoo_ipc::WakerRegistrar = Box::new(move |wake| {
+        let wake_arc: WakeFn = std::sync::Arc::from(wake);
+        if let Ok(mut guard) = shared_wake.lock() {
+            *guard = Some(std::sync::Arc::clone(&wake_arc));
+        }
+        if let Some(reg) = inner_registrar {
+            reg(Box::new(move || wake_arc()));
+        }
+    });
 
     let control_forwarder = std::thread::Builder::new()
         .name("meowoo-window-ctrl".into())
@@ -107,7 +123,11 @@ fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge
                     }
                 };
                 let is_shutdown = matches!(translated, WindowControl::ShutdownWindow);
-                if ui_ctrl_tx.send(translated).is_err() || is_shutdown {
+                let sent = ui_ctrl_tx.send(translated).is_ok();
+                if let Some(wake) = forwarder_wake.lock().ok().and_then(|g| g.clone()) {
+                    wake();
+                }
+                if !sent || is_shutdown {
                     break;
                 }
             }
@@ -117,7 +137,7 @@ fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge
     let bridge = UiBridge {
         command_tx: session.command_tx,
         event_rx: session.event_rx,
-        on_waker_ready: session.on_waker_ready,
+        on_waker_ready: Some(wrapped_registrar),
         on_ready: None,
         on_quit: session.on_quit_flush,
     };
