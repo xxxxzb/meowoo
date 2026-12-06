@@ -1,7 +1,8 @@
-//! Synchronous Unix-socket IPC client and [`meowoo_ui::UiBridge`] adapter.
+//! Synchronous Unix-socket IPC client for `ui.sock`.
 //!
 //! Uses `std::os::unix::net::UnixStream` on lightweight background I/O threads so on-demand UI
-//! window processes and ephemeral second-instance launchers do not need a Tokio runtime.
+//! window processes (`meowoo-window`) and ephemeral second-instance launchers (`meowoo`) do not
+//! need a Tokio runtime.
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -9,20 +10,20 @@ use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use meowoo_ipc::{
+use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
+use thiserror::Error;
+use tracing::{debug, warn};
+
+use crate::{
     ClientRole, IpcError, IpcMessage, WindowTarget, into_welcome_state, read_frame,
     validate_welcome, write_frame,
 };
-use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
-use meowoo_platform::helper::current_effective_uid;
-use meowoo_ui::UiBridge;
-use thiserror::Error;
-use tracing::{debug, warn};
 
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -32,6 +33,13 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIT_FLUSH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
 type SharedWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+/// Thread-safe UI waker callback registered by the window runtime.
+pub type WakeCallback = Box<dyn Fn() + Send + Sync>;
+/// One-shot callback registrar connecting the IPC reader thread to the UI waker.
+pub type WakerRegistrar = Box<dyn FnOnce(WakeCallback) + Send>;
+/// Callback invoked when the UI process requests quitting the resident app, flushing `UiCommand::Quit`.
+pub type QuitFlushCallback = Box<dyn Fn() + Send + Sync>;
 
 struct WakerState {
     wake: Option<SharedWakeFn>,
@@ -135,27 +143,39 @@ impl IpcClientHandle {
     }
 }
 
-/// Active IPC UI session ready to be wired straight into [`meowoo_ui::UiState::new`] or
-/// [`meowoo_ui::run_app`] without modifying any UI page code.
-pub struct IpcUiConnection {
+/// Active UI-agnostic IPC session over `ui.sock`.
+///
+/// UI binaries (such as `meowoo-window`) adapt these channels into `meowoo_ui::UiBridge`.
+pub struct IpcUiSession {
     /// Full authoritative [`AppState`] snapshot returned in the `Welcome` handshake frame.
     pub initial_state: AppState,
-    /// Standard [`UiBridge`] forwarding `UiCommand`s over IPC and delivering `BackendEvent`s.
-    pub bridge: UiBridge,
+    /// Outbound command channel forwarded to the resident backend over `ui.sock`.
+    pub command_tx: mpsc::SyncSender<UiCommand>,
+    /// Inbound backend event channel received from the resident backend over `ui.sock`.
+    pub event_rx: mpsc::Receiver<BackendEvent>,
     /// Out-of-band window control notifications (`OpenMainWindow`, `ActivateWindow`, `Shutdown`).
     pub control_rx: mpsc::Receiver<WindowControlMessage>,
+    /// Registrar wiring the UI loop waker so incoming events/control messages wake rendering immediately.
+    pub on_waker_ready: Option<WakerRegistrar>,
+    /// Quit hook waiting briefly for a queued `UiCommand::Quit` frame to flush before disconnecting.
+    pub on_quit_flush: Option<QuitFlushCallback>,
     /// Connection lifecycle handle.
     pub handle: IpcClientHandle,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
 }
 
-impl IpcUiConnection {
-    /// Disconnects the IPC session, drops the bridge channels, and joins both I/O threads.
+/// Join handles for background IPC I/O threads after moving channels into a UI runtime.
+pub struct IpcSessionThreads {
+    handle: IpcClientHandle,
+    reader_thread: Option<JoinHandle<()>>,
+    writer_thread: Option<JoinHandle<()>>,
+}
+
+impl IpcSessionThreads {
+    /// Disconnects the IPC socket immediately and joins both background I/O threads.
     pub fn disconnect_and_join(mut self) {
         self.handle.disconnect();
-        drop(self.bridge);
-        drop(self.control_rx);
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
         }
@@ -165,24 +185,44 @@ impl IpcUiConnection {
     }
 }
 
+impl IpcUiSession {
+    /// Splits out the background thread joiner so the caller can move channels into a UI runtime
+    /// and cleanly join the I/O threads once the runtime exits.
+    #[must_use]
+    pub fn take_threads(&mut self) -> IpcSessionThreads {
+        IpcSessionThreads {
+            handle: self.handle.clone(),
+            reader_thread: self.reader_thread.take(),
+            writer_thread: self.writer_thread.take(),
+        }
+    }
+
+    /// Disconnects the IPC session, drops the channels, and joins both I/O threads.
+    pub fn disconnect_and_join(mut self) {
+        let threads = self.take_threads();
+        drop(self);
+        threads.disconnect_and_join();
+    }
+}
+
 /// Connects to `socket_path` as [`ClientRole::UiWindow`], performs the versioned handshake,
-/// retrieves the initial [`AppState`] snapshot, and returns a [`UiBridge`] adapter.
+/// retrieves the initial [`AppState`] snapshot, and starts background reader/writer threads.
 ///
 /// # Errors
 /// Returns [`IpcClientError`] if the socket path is unsafe or unreachable, the handshake times
 /// out, or the server rejects the protocol version / peer credentials.
-pub fn connect_ui_bridge(socket_path: &Path) -> Result<IpcUiConnection, IpcClientError> {
-    connect_ui_bridge_with_timeout(socket_path, DEFAULT_HANDSHAKE_TIMEOUT)
+pub fn connect_ui_session(socket_path: &Path) -> Result<IpcUiSession, IpcClientError> {
+    connect_ui_session_with_timeout(socket_path, DEFAULT_HANDSHAKE_TIMEOUT)
 }
 
 /// Connects to `socket_path` as [`ClientRole::UiWindow`] using an explicit handshake timeout.
 ///
 /// # Errors
 /// Returns [`IpcClientError`] if connecting or handshaking fails.
-pub fn connect_ui_bridge_with_timeout(
+pub fn connect_ui_session_with_timeout(
     socket_path: &Path,
     handshake_timeout: Duration,
-) -> Result<IpcUiConnection, IpcClientError> {
+) -> Result<IpcUiSession, IpcClientError> {
     verify_owned_socket(socket_path)?;
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(handshake_timeout))?;
@@ -302,9 +342,11 @@ pub fn connect_ui_bridge_with_timeout(
     let reg_waker = Arc::clone(&waker_state);
     let quit_control = Arc::clone(&control);
 
-    let bridge = UiBridge {
+    Ok(IpcUiSession {
+        initial_state,
         command_tx: cmd_tx,
         event_rx: ev_rx,
+        control_rx: ctrl_rx,
         on_waker_ready: Some(Box::new(move |wake| {
             let shared_wake: SharedWakeFn = Arc::from(wake);
             let pending_wake = if let Ok(mut guard) = reg_waker.lock() {
@@ -317,16 +359,9 @@ pub fn connect_ui_bridge_with_timeout(
                 shared_wake();
             }
         })),
-        on_ready: None,
-        on_quit: Some(Box::new(move || {
+        on_quit_flush: Some(Box::new(move || {
             quit_control.disconnect_after_quit_flush();
         })),
-    };
-
-    Ok(IpcUiConnection {
-        initial_state,
-        bridge,
-        control_rx: ctrl_rx,
         handle: IpcClientHandle { control },
         reader_thread: Some(reader_thread),
         writer_thread: Some(writer_thread),
@@ -414,7 +449,25 @@ fn cached_effective_uid() -> Result<u32, IpcClientError> {
     if let Some(&uid) = CACHED_UID.get() {
         return Ok(uid);
     }
-    let uid = current_effective_uid().map_err(|err| io::Error::other(err.to_string()))?;
+    let id_bin = if Path::new("/usr/bin/id").is_file() {
+        "/usr/bin/id"
+    } else {
+        "id"
+    };
+    let out = Command::new(id_bin)
+        .arg("-u")
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(IpcClientError::Io(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        )));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let uid = raw
+        .trim()
+        .parse::<u32>()
+        .map_err(|err| IpcClientError::Io(io::Error::other(format!("invalid uid: {err}"))))?;
     let _ = CACHED_UID.set(uid);
     Ok(uid)
 }

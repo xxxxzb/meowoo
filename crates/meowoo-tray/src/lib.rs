@@ -1,15 +1,19 @@
-//! Native macOS menu bar (`NSStatusItem`) adapter and pure tray presentation/positioning logic.
+//! Native macOS menu bar (`NSStatusItem`) adapter, AppKit `Accessory` main-thread runner,
+//! and pure tray presentation/menu logic.
 //!
-//! This crate has zero `rune` dependencies so it can be hosted directly by either the single-process
-//! app or a future resident backend process without pulling in the GPU UI stack.
+//! This crate has zero `rune` or `meowoo-ui` dependencies so it can be hosted directly by the
+//! resident `meowoo` daemon process without pulling in the GPU UI stack.
 
+pub mod app_loop;
 pub mod native_tray;
 pub mod tray_logic;
 
+pub use app_loop::{dispatch_to_main, run_accessory_app_loop, stop_accessory_app_loop};
 pub use native_tray::{NativeTrayEvent, current_displays, install, sync, teardown};
 pub use tray_logic::{
     AnchorPoint, AppKitScreenFrame, BLUR_SUPPRESS_WINDOW, DEFAULT_POPOVER_WIDTH_PT, DisplayBounds,
     PopoverAction, PopoverPhase, PopoverToggleGate, RawTrayRect, STATUS_ICON_SCALE,
-    StatusBarBitmap, StatusBarPresentation, TrayAppUpdateItem, TrayMenuChecks, TrayTunItem,
+    StatusBarBitmap, StatusBarPresentation, TrayAppUpdateItem, TrayMenuChecks, TrayProxyGroupItem,
+    TrayProxyGroupsSnapshot, TrayProxyNodeItem, TrayStatusLine, TrayTunItem,
     compute_popover_anchor, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
 };

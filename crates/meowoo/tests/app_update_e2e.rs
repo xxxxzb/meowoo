@@ -1734,3 +1734,110 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap() {
+    use meowoo::ipc::{
+        IpcServerConfig, WindowControlMessage, connect_ui_session, spawn_ipc_server,
+    };
+    use meowoo_model::{AppState, UiCommand};
+    use std::sync::mpsc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let apps_dir = tmp.path().join("Applications");
+    let build_dir = tmp.path().join("build");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+
+    let marker_file = tmp.path().join("launch-marker.txt");
+    let target_app = build_fake_app_bundle(
+        &apps_dir,
+        "0.2.0",
+        &FakeBundleBehavior::Healthy {
+            marker_file: marker_file.clone(),
+        },
+    );
+    let unpacked_app = build_fake_app_bundle(
+        &build_dir,
+        "0.3.0",
+        &FakeBundleBehavior::Healthy {
+            marker_file: marker_file.clone(),
+        },
+    );
+
+    // Start a live `ui.sock` IPC server and attach an active UI window client simulating `meowoo-window`.
+    let sock_path = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let ipc_server = spawn_ipc_server(
+        IpcServerConfig::new(sock_path.clone()),
+        AppState::default(),
+        cmd_tx,
+        None,
+    )
+    .expect("spawn ui.sock server");
+
+    let window_conn = connect_ui_session(&sock_path).expect("connect simulated meowoo-window");
+    assert_eq!(ipc_server.connected_ui_count(), 1);
+
+    // Spawn a thread simulating `meowoo-window` exiting immediately on receiving `Shutdown`.
+    let window_handle = window_conn.handle.clone();
+    let window_ctrl = window_conn.control_rx;
+    let window_watcher = std::thread::spawn(move || {
+        let msg = window_ctrl.recv_timeout(Duration::from_secs(3)).ok();
+        window_handle.disconnect();
+        msg
+    });
+
+    // Step 1: Pre-handoff sends `IpcMessage::Shutdown` over `ui.sock` and waits until active window disconnects.
+    let notified = ipc_server
+        .shutdown_ui_clients("applying app update", Duration::from_secs(2))
+        .await;
+    assert_eq!(notified, 1, "active window client must be notified");
+    assert_eq!(
+        ipc_server.connected_ui_count(),
+        0,
+        "active window client must disconnect before bundle swap"
+    );
+    assert_eq!(
+        window_watcher.join().expect("join window watcher"),
+        Some(WindowControlMessage::Shutdown {
+            reason: Some("applying app update".to_string()),
+        })
+    );
+    ipc_server.shutdown().await;
+
+    // Step 2: Now run the real `meowoo --apply-app-update` helper and verify atomic bundle swap succeeds.
+    let mut parent_proc = Command::new("/bin/sleep")
+        .arg("0.1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dummy parent");
+    let parent_pid = parent_proc.id();
+
+    let notice_path = tmp.path().join(ROLLBACK_NOTICE_FILENAME);
+    let mut handoff = prepare_same_volume_handoff(
+        &target_app,
+        &unpacked_app,
+        Path::new(MEOWOO_BIN),
+        "0.3.0",
+        Some(notice_path.clone()),
+        LaunchModeArg::DirectExec,
+    )
+    .expect("prepare same-volume handoff");
+    handoff.args.wait_pid = parent_pid;
+    handoff.args.wait_timeout_ms = 5_000;
+    handoff.args.ready_timeout_ms = 5_000;
+
+    let mut helper = Command::new(&handoff.helper_bin)
+        .args(handoff.args.to_cli_args())
+        .current_dir(&handoff.stage_dir)
+        .spawn()
+        .expect("spawn meowoo --apply-app-update");
+    let _ = parent_proc.wait();
+    let status = helper.wait().expect("wait helper");
+    assert!(status.success(), "helper swap must succeed: {status}");
+    assert_eq!(read_bundle_short_version(&target_app), "0.3.0");
+    assert!(!notice_path.exists());
+}

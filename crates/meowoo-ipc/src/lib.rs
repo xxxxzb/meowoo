@@ -7,6 +7,7 @@
 //! - Unix domain socket path resolution ([`socket_path`]) defaulting to `<data_dir>/ui.sock` with a
 //!   deterministic short-hash fallback that stays under macOS's 104-byte `sockaddr_un.sun_path` limit.
 
+pub mod client;
 pub mod framing;
 pub mod socket_path;
 
@@ -14,6 +15,11 @@ use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use client::{
+    IpcClientError, IpcClientHandle, IpcSessionThreads, IpcUiSession, QuitFlushCallback,
+    WakeCallback, WakerRegistrar, WindowControlMessage, connect_ui_session,
+    connect_ui_session_with_timeout, send_open_main_window,
+};
 pub use framing::{
     DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, FrameDecoder, decode_frame, decode_frame_with_limit,
     encode_frame, encode_frame_with_limit, read_frame, read_frame_with_limit, write_frame,

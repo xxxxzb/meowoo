@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use meowoo::ipc::{
     IpcClientError, IpcServerConfig, IpcServerError, OpenMainWindowDecision, SingleInstanceError,
     SingleInstanceOutcome, WindowControlMessage, acquire_single_instance,
-    acquire_single_instance_with_socket, connect_ui_bridge, connect_ui_bridge_with_timeout,
+    acquire_single_instance_with_socket, connect_ui_session, connect_ui_session_with_timeout,
     send_open_main_window, spawn_ipc_server, spawn_std_event_pump,
 };
 use meowoo_ipc::{
@@ -27,7 +27,6 @@ use meowoo_model::{
     SystemProxyState, TrafficSample, UiCommand,
 };
 use meowoo_platform::helper::current_effective_uid;
-use meowoo_ui::UiState;
 
 fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
@@ -76,7 +75,7 @@ async fn handshake_success_and_version_rejection_both_directions() {
         .expect("spawn ipc server");
 
     // 1. Valid handshake succeeds and returns initial snapshot.
-    let conn = connect_ui_bridge(&sock).expect("valid handshake must succeed");
+    let conn = connect_ui_session(&sock).expect("valid handshake must succeed");
     assert_eq!(conn.initial_state.mode, OutboundMode::Global);
     assert_eq!(
         conn.initial_state.active_port,
@@ -146,7 +145,7 @@ async fn handshake_success_and_version_rejection_both_directions() {
         stream.flush().unwrap();
     });
 
-    let err = connect_ui_bridge_with_timeout(&fake_sock, Duration::from_secs(2))
+    let err = connect_ui_session_with_timeout(&fake_sock, Duration::from_secs(2))
         .err()
         .expect("client must reject server version mismatch");
     assert!(
@@ -216,41 +215,41 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         "event pump must fold backend events into server AppState snapshot"
     );
 
-    // Connect UI client and wire directly into real `meowoo_ui::UiState` without touching UI pages.
-    let mut conn = connect_ui_bridge(&sock).expect("connect ui bridge");
+    // Connect UI client and hydrate AppState snapshot directly over `ui.sock`.
+    let mut conn = connect_ui_session(&sock).expect("connect ui session");
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
     let registrar = conn
-        .bridge
         .on_waker_ready
         .take()
-        .expect("IPC UiBridge must provide on_waker_ready");
+        .expect("IPC session must provide on_waker_ready");
     registrar(Box::new(move || {
         wake_counter.fetch_add(1, Ordering::SeqCst);
     }));
 
-    let mut ui_state = UiState::new(conn.initial_state, Some(conn.bridge));
+    let mut app_state = conn.initial_state.clone();
 
     // Verify full initial snapshot arrived on first frame.
-    assert!(ui_state.app.core_status.is_running());
+    assert!(app_state.core_status.is_running());
+    assert_eq!(app_state.active_port, Some(Port::try_new(19090).unwrap()));
     assert_eq!(
-        ui_state.app.active_port,
-        Some(Port::try_new(19090).unwrap())
-    );
-    assert_eq!(
-        ui_state.app.system_proxy,
+        app_state.system_proxy,
         SystemProxyState::Ours { port: 19090 }
     );
-    assert_eq!(ui_state.app.current_down_bps, 512_000);
-    assert_eq!(ui_state.app.session_down_bytes, 4_000_000);
-    assert!(ui_state.app.proxies.proxies.contains_key("Proxy"));
+    assert_eq!(app_state.current_down_bps, 512_000);
+    assert_eq!(app_state.session_down_bytes, 4_000_000);
+    assert!(app_state.proxies.proxies.contains_key("Proxy"));
 
-    // UI -> Backend command forwarding via real `UiState::dispatch`.
-    ui_state.dispatch(UiCommand::SetMode(OutboundMode::Direct));
-    ui_state.dispatch(UiCommand::SelectProxy {
-        group: "Proxy".to_string(),
-        node: "US-01".to_string(),
-    });
+    // UI -> Backend command forwarding over `ui.sock`.
+    conn.command_tx
+        .send(UiCommand::SetMode(OutboundMode::Direct))
+        .unwrap();
+    conn.command_tx
+        .send(UiCommand::SelectProxy {
+            group: "Proxy".to_string(),
+            node: "US-01".to_string(),
+        })
+        .unwrap();
     assert_eq!(
         recv_cmd_timeout(&cmd_rx, Duration::from_secs(2)),
         UiCommand::SetMode(OutboundMode::Direct)
@@ -263,7 +262,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         }
     );
 
-    // Backend -> UI live event broadcast triggers waker and updates `UiState` via `drain_backend_events`.
+    // Backend -> UI live event broadcast triggers waker and updates `AppState`.
     let wakes_before = wake_count.load(Ordering::SeqCst);
     ev_tx
         .send(BackendEvent::ExitIp {
@@ -282,20 +281,22 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
 
     assert!(
         wait_until(Duration::from_secs(2), || {
-            let _ = ui_state.drain_backend_events();
-            ui_state.app.exit_ip.as_deref() == Some("203.0.113.42")
-                && ui_state.app.current_down_bps == 900_000
+            while let Ok(ev) = conn.event_rx.try_recv() {
+                app_state.apply_event(ev);
+            }
+            app_state.exit_ip.as_deref() == Some("203.0.113.42")
+                && app_state.current_down_bps == 900_000
         }),
-        "live BackendEvents must arrive through IPC UiBridge and update UiState"
+        "live BackendEvents must arrive through IPC session and update AppState"
     );
     assert!(
         wake_count.load(Ordering::SeqCst) > wakes_before,
-        "incoming IPC events must invoke registered Rune UI waker"
+        "incoming IPC events must invoke registered UI waker"
     );
 
-    // Verify `on_quit` flushes `UiCommand::Quit` cleanly before closing the socket.
-    ui_state.dispatch(UiCommand::Quit);
-    if let Some(on_quit) = ui_state.bridge.as_ref().and_then(|b| b.on_quit.as_ref()) {
+    // Verify `on_quit_flush` flushes `UiCommand::Quit` cleanly before closing the socket.
+    conn.command_tx.send(UiCommand::Quit).unwrap();
+    if let Some(on_quit) = conn.on_quit_flush.as_ref() {
         on_quit();
     }
     assert_eq!(
@@ -303,7 +304,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         UiCommand::Quit
     );
 
-    drop(ui_state);
+    conn.disconnect_and_join();
     drop(ev_tx);
     pump_thread.join().unwrap();
     server.shutdown().await;
@@ -331,14 +332,13 @@ async fn disconnect_auto_emits_main_window_hidden_preserving_popover_and_ignorin
     );
 
     // 2. Two UI windows connected: disconnecting the first must NOT downgrade while second lives.
-    let conn1 = connect_ui_bridge(&sock).expect("connect window 1");
-    let conn2 = connect_ui_bridge(&sock).expect("connect window 2");
+    let conn1 = connect_ui_session(&sock).expect("connect window 1");
+    let conn2 = connect_ui_session(&sock).expect("connect window 2");
     assert!(wait_until(Duration::from_secs(2), || {
         server.connected_ui_count() == 2
     }));
 
     conn1
-        .bridge
         .command_tx
         .send(UiCommand::SetUiVisibility {
             main_visible: true,
@@ -423,7 +423,7 @@ async fn enforces_0600_socket_permissions_same_uid_and_refuses_symlinks() {
         "ui.sock permissions must be strictly 0600"
     );
 
-    let err = connect_ui_bridge_with_timeout(&sock, Duration::from_secs(2))
+    let err = connect_ui_session_with_timeout(&sock, Duration::from_secs(2))
         .err()
         .expect("peer with non-matching UID must be rejected");
     assert!(
@@ -496,7 +496,7 @@ async fn concurrent_open_main_window_bursts_are_deduplicated_when_idle_and_conne
     );
 
     // 2. When the spawned window connects, it inherits the pending requested page on first frame.
-    let conn = connect_ui_bridge(&sock).expect("connect spawned window");
+    let conn = connect_ui_session(&sock).expect("connect spawned window");
     assert_eq!(conn.initial_state.page, Page::Settings);
 
     // 3. With a window already connected: 16 concurrent OpenMainWindow bursts must NOT spawn again
@@ -674,7 +674,7 @@ async fn launcher_cannot_inject_backend_commands_and_server_shutdown_notifies_ui
     );
 
     // Connected UI client deterministically observes `Shutdown` when the resident server shuts down.
-    let conn = connect_ui_bridge(&sock).expect("connect ui bridge");
+    let conn = connect_ui_session(&sock).expect("connect ui bridge");
     assert!(conn.handle.is_connected());
 
     // Attach 5 clients that hang mid-handshake to verify server.shutdown() aborts them promptly.
@@ -710,7 +710,7 @@ async fn launcher_cannot_inject_backend_commands_and_server_shutdown_notifies_ui
     let _listener = StdUnixListener::bind(&real_sock).unwrap();
     let sym_sock = tmp.path().join("sym-ui.sock");
     symlink(&real_sock, &sym_sock).unwrap();
-    let err = connect_ui_bridge(&sym_sock)
+    let err = connect_ui_session(&sym_sock)
         .err()
         .expect("client must refuse symlink socket");
     assert!(matches!(err, IpcClientError::UnsafeSocketPath { .. }));
@@ -783,9 +783,8 @@ async fn event_flood_during_disconnect_never_swallows_visibility_downgrade() {
         .expect("spawn ipc server"),
     );
 
-    let conn = connect_ui_bridge(&sock).expect("connect ui bridge");
-    conn.bridge
-        .command_tx
+    let conn = connect_ui_session(&sock).expect("connect ui bridge");
+    conn.command_tx
         .send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: true,
@@ -873,7 +872,7 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
     assert_eq!(spawns.load(Ordering::SeqCst), 3);
 
     // 2. Connecting window inherits `Page::Settings`, while `hub.state.page` remains `Overview`.
-    let conn1 = connect_ui_bridge(&sock).expect("connect window 1");
+    let conn1 = connect_ui_session(&sock).expect("connect window 1");
     assert_eq!(conn1.initial_state.page, Page::Settings);
     assert_eq!(server.state_snapshot().page, Page::Overview);
 
@@ -918,7 +917,7 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
         server.request_open_main_window(None),
         OpenMainWindowDecision::Spawned
     );
-    let mut conn2 = connect_ui_bridge(&sock).expect("connect window 2");
+    let mut conn2 = connect_ui_session(&sock).expect("connect window 2");
     assert_eq!(conn2.initial_state.page, Page::Overview);
 
     // 5. Event arriving BEFORE `on_waker_ready` triggers an immediate wake upon registration (no lost wakeup).
@@ -928,13 +927,13 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
     });
     assert!(
         wait_until(Duration::from_secs(2), || {
-            conn2.bridge.event_rx.try_recv().is_ok()
+            conn2.event_rx.try_recv().is_ok()
         }),
         "event must arrive before waker registration"
     );
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let registrar = conn2.bridge.on_waker_ready.take().unwrap();
+    let registrar = conn2.on_waker_ready.take().unwrap();
     registrar(Box::new(move || {
         wakes_cb.fetch_add(1, Ordering::SeqCst);
     }));
@@ -943,6 +942,31 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
         "registering waker after an earlier event must fire pending wake immediately"
     );
 
-    conn2.disconnect_and_join();
+    // 6. `shutdown_ui_clients` broadcasts Shutdown and waits until window disconnects.
+    let threads = conn2.take_threads();
+    let cmd_tx = conn2.command_tx;
+    let ctrl_rx = conn2.control_rx;
+    let handle = conn2.handle.clone();
+    let watcher = std::thread::spawn(move || {
+        let msg = ctrl_rx.recv_timeout(Duration::from_secs(2)).ok();
+        handle.disconnect();
+        msg
+    });
+    let notified = server
+        .shutdown_ui_clients("applying app update", Duration::from_secs(2))
+        .await;
+    let got_ctrl = watcher.join().unwrap();
+    assert_eq!(notified, 1);
+    assert_eq!(
+        got_ctrl,
+        Some(WindowControlMessage::Shutdown {
+            reason: Some("applying app update".to_string()),
+        })
+    );
+    assert_eq!(server.connected_ui_count(), 0);
+
+    drop(cmd_tx);
+    drop(conn2.event_rx);
+    threads.disconnect_and_join();
     server.shutdown().await;
 }

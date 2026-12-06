@@ -22,7 +22,7 @@ meowoo-helper-proto = { workspace = true }
 meowoo-core-client = { workspace = true }
 meowoo-core-manager = { workspace = true }
 meowoo-platform = { workspace = true }
-meowoo-ui = { workspace = true }
+meowoo-tray = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

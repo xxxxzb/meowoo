@@ -1,0 +1,29 @@
+[package]
+name = "meowoo-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "On-demand GPU-rendered Rune window binary for Meowoo communicating with the resident daemon over ui.sock"
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "meowoo-window"
+path = "src/main.rs"
+
+[dependencies]
+meowoo-ipc = { workspace = true }
+meowoo-model = { workspace = true }
+meowoo-ui = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

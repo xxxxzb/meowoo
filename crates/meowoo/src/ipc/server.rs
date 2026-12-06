@@ -229,6 +229,10 @@ impl SharedServer {
         }
         hub.main_visible = false;
         hub.open_window.last_forwarded = None;
+        hub.state.current_down_bps = 0;
+        hub.state.current_up_bps = 0;
+        hub.state.current_proxy_bps = 0;
+        hub.state.current_direct_bps = 0;
         if shutting_down {
             return None;
         }
@@ -445,6 +449,35 @@ impl IpcServerHandle {
     /// Releases an in-flight `OpenMainWindow` spawn gate (e.g. if spawning the window failed).
     pub fn cancel_pending_open(&self) {
         self.shared.cancel_pending_open();
+    }
+
+    /// Broadcasts `IpcMessage::Shutdown { reason }` to all currently connected `UiWindow` clients
+    /// and waits (bounded by `wait_timeout`) until every window client has disconnected.
+    ///
+    /// Used before replacing `Meowoo.app` during self-update so no active `meowoo-window` holds
+    /// open handles inside the bundle being swapped.
+    pub async fn shutdown_ui_clients(&self, reason: &str, wait_timeout: Duration) -> usize {
+        let targets: Vec<tokio_mpsc::Sender<IpcMessage>> = self
+            .shared
+            .hub
+            .lock()
+            .map(|hub| hub.ui_clients.values().cloned().collect())
+            .unwrap_or_default();
+        let notified = targets.len();
+        if notified == 0 {
+            return 0;
+        }
+        let msg = IpcMessage::Shutdown {
+            reason: Some(reason.to_string()),
+        };
+        for tx in targets {
+            let _ = tx.send(msg.clone()).await;
+        }
+        let deadline = tokio::time::Instant::now() + wait_timeout;
+        while self.connected_ui_count() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        notified
     }
 
     /// Stops accepting new connections, closes active clients, and removes the socket file.

@@ -135,7 +135,7 @@ run_step "cargo fmt --check" cargo fmt --check \
   && run_step "cargo check --workspace --all-targets" cargo check --workspace --all-targets \
   && run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings \
   && run_step "cargo test --workspace" cargo test --workspace \
-  && run_step "cargo build -p meowoo" cargo build -p meowoo \
+  && run_step "cargo build -p meowoo -p meowoo-window" cargo build -p meowoo -p meowoo-window \
   && run_step "Rune 8-page chrome-audit (960x640) + live-e2e smoke" run_rune_smoke
 CI_EXIT=$?
 set -e

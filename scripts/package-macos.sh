@@ -7,6 +7,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="Meowoo"
 BIN_NAME="meowoo"
+WINDOW_BIN_NAME="meowoo-window"
 BUNDLE_ID="app.meowoo"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${APP_NAME}.app"
@@ -185,19 +186,25 @@ if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   CORE_VER="$("$CORE_BIN" -v 2>/dev/null | head -n 1 || echo "unknown")"
 fi
 
-echo "==> Building ${BIN_NAME} and meowoo-helper (${PROFILE})..."
+echo "==> Building ${BIN_NAME}, ${WINDOW_BIN_NAME}, and meowoo-helper (${PROFILE})..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME" -p meowoo-helper
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/release/$BIN_NAME"
+  WINDOW_BIN_PATH="$ROOT_DIR/target/release/$WINDOW_BIN_NAME"
   HELPER_BIN_PATH="$ROOT_DIR/target/release/meowoo-helper"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" -p meowoo-helper
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/debug/$BIN_NAME"
+  WINDOW_BIN_PATH="$ROOT_DIR/target/debug/$WINDOW_BIN_NAME"
   HELPER_BIN_PATH="$ROOT_DIR/target/debug/meowoo-helper"
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "error: built binary missing at $BIN_PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$WINDOW_BIN_PATH" ]]; then
+  echo "error: built window binary missing at $WINDOW_BIN_PATH" >&2
   exit 1
 fi
 if [[ ! -x "$HELPER_BIN_PATH" ]]; then
@@ -246,6 +253,8 @@ STAGE_APP="$WORK_TMP/${APP_NAME}.app"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 chmod 0755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
+cp "$WINDOW_BIN_PATH" "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
+chmod 0755 "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
 cp "$ICNS_PATH" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
 
@@ -303,6 +312,7 @@ EOF
 /usr/bin/plutil -lint "$STAGE_APP/Contents/Info.plist" >/dev/null
 
 echo "==> Code signing (${SIGN_ID})..."
+codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
 codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/helper/meowoo-helper"
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/core/meow"
@@ -355,12 +365,12 @@ if [[ "$DO_INSTALL" -eq 1 ]]; then
   mkdir -p "$INSTALL_DIR"
   TARGET_APP="$INSTALL_DIR/${APP_NAME}.app"
 
-  # Ask an already-running Meowoo.app to quit cleanly so system proxy and core tear down properly.
-  if pgrep -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1; then
+  # Ask an already-running Meowoo.app to quit cleanly so system proxy, core, and meowoo-window tear down properly.
+  if pgrep -f "/${APP_NAME}.app/Contents/MacOS/(${BIN_NAME}|${WINDOW_BIN_NAME})$" >/dev/null 2>&1; then
     echo "==> Quitting running ${APP_NAME}.app before replacing..."
-    osascript -e "tell application id \"${BUNDLE_ID}\" to quit" >/dev/null 2>&1 || true
-    for _ in 1 2 3 4 5 6; do
-      if ! pgrep -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1; then
+    pkill -TERM -f "/${APP_NAME}.app/Contents/MacOS/${BIN_NAME}$" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6 7 8; do
+      if ! pgrep -f "/${APP_NAME}.app/Contents/MacOS/(${BIN_NAME}|${WINDOW_BIN_NAME})$" >/dev/null 2>&1; then
         break
       fi
       sleep 0.5

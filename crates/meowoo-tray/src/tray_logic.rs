@@ -5,7 +5,10 @@
 use std::time::{Duration, Instant};
 
 use meowoo_model::format::format_rate_compact;
-use meowoo_model::{AppState, AppUpdateStatus, HelperServiceState, TunStatus};
+use meowoo_model::{
+    AppState, AppUpdateStatus, CoreStatus, HelperServiceState, OutboundMode, ProxyNode,
+    SystemProxyState, TunStatus,
+};
 
 /// Default logical width (in points) of the Meowoo menu bar flyout popover.
 pub const DEFAULT_POPOVER_WIDTH_PT: f32 = 340.0;
@@ -445,6 +448,128 @@ impl TrayAppUpdateItem {
                 enabled: true,
             },
         }
+    }
+}
+
+/// Read-only status summary line displayed at the top of the native macOS tray menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayStatusLine {
+    pub title: String,
+}
+
+impl TrayStatusLine {
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        let mode_label = match app.mode {
+            OutboundMode::Rule => "规则模式",
+            OutboundMode::Global => "全局模式",
+            OutboundMode::Direct => "直连模式",
+        };
+        let takeover_label = match (app.system_proxy.is_ours(), app.tun_status.is_active()) {
+            (true, true) => "系统代理 + TUN",
+            (true, false) => "系统代理",
+            (false, true) => "TUN 模式",
+            (false, false) => match &app.system_proxy {
+                SystemProxyState::OtherApp { .. } => "系统代理被占用",
+                _ => "未接管流量",
+            },
+        };
+        let port = app.active_mixed_port().get();
+        let title = match &app.core_status {
+            CoreStatus::Running { .. } => {
+                format!("内核运行中 · {mode_label} · {takeover_label} · :{port}")
+            }
+            CoreStatus::Starting { .. } => "内核启动中…".to_string(),
+            CoreStatus::Stopped => format!("内核已停止 · {mode_label}"),
+            CoreStatus::Backoff { .. } => "内核异常，等待重试…".to_string(),
+            CoreStatus::GaveUp { .. } => "内核启动失败".to_string(),
+            CoreStatus::Upgrading { .. } => "正在更新代理内核…".to_string(),
+            CoreStatus::RollingBack { .. } => "正在回滚代理内核…".to_string(),
+        };
+        Self { title }
+    }
+}
+
+/// Single candidate proxy node entry inside a native tray strategy-group submenu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayProxyNodeItem {
+    pub name: String,
+    pub label: String,
+    pub selected: bool,
+}
+
+/// Single selectable strategy group rendered as a submenu inside the native tray menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayProxyGroupItem {
+    pub name: String,
+    pub title: String,
+    pub nodes: Vec<TrayProxyNodeItem>,
+}
+
+/// Diffable snapshot of selectable proxy groups for the native tray `策略组` submenu.
+///
+/// Updates are skipped completely whenever `TrayProxyGroupsSnapshot` is unchanged.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrayProxyGroupsSnapshot {
+    pub groups: Vec<TrayProxyGroupItem>,
+}
+
+impl TrayProxyGroupsSnapshot {
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        let mut ordered: Vec<&ProxyNode> = Vec::new();
+        if app.mode == OutboundMode::Global
+            && let Some(global) = app.proxies.proxies.get("GLOBAL")
+            && global.is_selectable()
+        {
+            ordered.push(global);
+        }
+        for group in app.proxies.visible_groups() {
+            if group.is_selectable() {
+                ordered.push(group);
+            }
+        }
+
+        let groups = ordered
+            .into_iter()
+            .filter_map(|group| {
+                let candidates = group.all.as_ref()?;
+                if candidates.is_empty() {
+                    return None;
+                }
+                let title = match group.now.as_deref().filter(|s| !s.is_empty()) {
+                    Some(now) => format!("{} ({now})", group.name),
+                    None => group.name.clone(),
+                };
+                let nodes = candidates
+                    .iter()
+                    .map(|node_name| {
+                        let selected = group.now.as_deref() == Some(node_name.as_str());
+                        let delay_ms = app
+                            .proxies
+                            .proxies
+                            .get(node_name)
+                            .and_then(ProxyNode::latest_delay_ms);
+                        let label = match delay_ms {
+                            Some(ms) => format!("{node_name}  ({ms} ms)"),
+                            None => node_name.clone(),
+                        };
+                        TrayProxyNodeItem {
+                            name: node_name.clone(),
+                            label,
+                            selected,
+                        }
+                    })
+                    .collect();
+                Some(TrayProxyGroupItem {
+                    name: group.name.clone(),
+                    title,
+                    nodes,
+                })
+            })
+            .collect();
+
+        Self { groups }
     }
 }
 
@@ -1530,5 +1655,42 @@ mod tests {
         let checks = TrayMenuChecks::from_app(&app);
         assert!(!checks.system_proxy);
         assert!(checks.tun);
+    }
+
+    #[test]
+    fn tray_status_line_and_proxy_groups_snapshot_reflect_state_and_diff_cleanly() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.mode = OutboundMode::Rule;
+        app.system_proxy = SystemProxyState::Ours { port: 7890 };
+        app.tun_status = TunStatus::Off;
+
+        let line = TrayStatusLine::from_app(&app);
+        assert!(line.title.contains("内核运行中"));
+        assert!(line.title.contains("规则模式"));
+        assert!(line.title.contains("系统代理"));
+
+        app.tun_status = TunStatus::Running;
+        let both = TrayStatusLine::from_app(&app);
+        assert!(both.title.contains("系统代理 + TUN"));
+        assert_ne!(line, both);
+
+        let snap_rule = TrayProxyGroupsSnapshot::from_app(&app);
+        assert!(!snap_rule.groups.is_empty());
+        assert!(
+            snap_rule.groups.iter().all(|g| g.name != "GLOBAL"),
+            "Rule mode should not prepend GLOBAL"
+        );
+        // Same state produces identical snapshot so native menu rebuilds are skipped.
+        assert_eq!(snap_rule, TrayProxyGroupsSnapshot::from_app(&app));
+
+        // Switching to Global prepends GLOBAL if present.
+        app.mode = OutboundMode::Global;
+        let snap_global = TrayProxyGroupsSnapshot::from_app(&app);
+        if app.proxies.proxies.contains_key("GLOBAL") {
+            assert_eq!(
+                snap_global.groups.first().map(|g| g.name.as_str()),
+                Some("GLOBAL")
+            );
+        }
     }
 }

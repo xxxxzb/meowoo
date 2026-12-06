@@ -5,18 +5,17 @@
 //!   broadcasting [`meowoo_model::BackendEvent`]s, forwarding [`meowoo_model::UiCommand`]s,
 //!   auto-downgrading high-frequency streams on window disconnect, and deduplicating
 //!   `OpenMainWindow` bursts.
-//! - [`client`]: Synchronous Unix-socket IPC client and [`meowoo_ui::UiBridge`] adapter requiring
-//!   zero changes to Rune page components.
+//! - [`meowoo_ipc::client`]: Pure synchronous Unix-socket IPC client re-exported here with zero
+//!   `rune` or `meowoo-ui` dependencies.
 //! - [`single_instance`]: `flock` + `ui.sock` liveness-probe single-instance lock independent of
 //!   `rune::single_instance`.
 
-pub mod client;
 pub mod server;
 pub mod single_instance;
 
-pub use client::{
-    IpcClientError, IpcClientHandle, IpcUiConnection, WindowControlMessage, connect_ui_bridge,
-    connect_ui_bridge_with_timeout, send_open_main_window,
+pub use meowoo_ipc::client::{
+    IpcClientError, IpcClientHandle, IpcSessionThreads, IpcUiSession, WindowControlMessage,
+    connect_ui_session, connect_ui_session_with_timeout, send_open_main_window,
 };
 pub use server::{
     IpcServerConfig, IpcServerError, IpcServerHandle, OpenMainWindowDecision,

@@ -104,6 +104,12 @@ enum AppUpdateInternalMsg {
     },
 }
 
+/// Async hook invoked right before `RestartToApplyAppUpdate` tears down and spawns the detached
+/// `--apply-app-update` helper, allowing the resident daemon to broadcast `IpcMessage::Shutdown`
+/// over `ui.sock` and wait for active `meowoo-window` processes to exit cleanly.
+pub type BeforeAppUpdateHandoff =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 struct AppUpdateRuntime {
     machine: AppUpdateMachine,
     tx: async_mpsc::Sender<AppUpdateInternalMsg>,
@@ -114,6 +120,7 @@ struct AppUpdateRuntime {
     allow_auto_check: bool,
     updates_dir: PathBuf,
     rollback_notice_path: PathBuf,
+    on_before_handoff: Option<BeforeAppUpdateHandoff>,
 }
 
 impl AppUpdateRuntime {
@@ -197,6 +204,7 @@ impl AppUpdateRuntime {
             allow_auto_check,
             updates_dir,
             rollback_notice_path,
+            on_before_handoff: None,
         }
     }
 
@@ -524,6 +532,7 @@ impl Drop for ActiveStreams {
     }
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_backend(
     dirs: AppDirs,
@@ -535,6 +544,32 @@ pub async fn run_backend(
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
 ) {
+    run_backend_with_update_hook(
+        dirs,
+        settings,
+        allow_auto_app_update,
+        helper_policy,
+        sysproxy_policy,
+        cmd_rx,
+        ev_tx,
+        waker,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_backend_with_update_hook(
+    dirs: AppDirs,
+    settings: AppSettings,
+    allow_auto_app_update: bool,
+    helper_policy: HelperEndpointPolicy,
+    sysproxy_policy: SystemProxyPolicy,
+    cmd_rx: mpsc::Receiver<UiCommand>,
+    ev_tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+    on_before_app_update_handoff: Option<BeforeAppUpdateHandoff>,
+) {
     if let SystemProxyPolicy::DisabledForIsolation { reason } = &sysproxy_policy {
         info!(reason, "system proxy isolated with in-memory backend");
     }
@@ -542,7 +577,7 @@ pub async fn run_backend(
         &sysproxy_policy,
     )));
     let helper = HelperBridge::new(helper_policy, Arc::new(MacHelperInstaller), false);
-    run_backend_with_services(
+    run_backend_with_deps_and_hook(
         dirs,
         settings,
         allow_auto_app_update,
@@ -551,10 +586,14 @@ pub async fn run_backend(
         waker,
         sysproxy,
         helper,
+        PlatformKeychain,
+        BackendIntervals::PRODUCTION,
+        on_before_app_update_handoff,
     )
     .await;
 }
 
+#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 async fn run_backend_with_services<
     B: SystemProxyBackend + 'static,
@@ -569,7 +608,7 @@ async fn run_backend_with_services<
     sysproxy: Arc<SystemProxyService<B>>,
     helper: HelperBridge<H>,
 ) {
-    run_backend_with_deps(
+    run_backend_with_deps_and_hook(
         dirs,
         settings,
         allow_auto_app_update,
@@ -580,12 +619,47 @@ async fn run_backend_with_services<
         helper,
         PlatformKeychain,
         BackendIntervals::PRODUCTION,
+        None,
+    )
+    .await;
+}
+
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+async fn run_backend_with_deps<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+    K: CredentialStore + 'static,
+>(
+    dirs: AppDirs,
+    settings: AppSettings,
+    allow_auto_app_update: bool,
+    cmd_rx: mpsc::Receiver<UiCommand>,
+    ev_tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+    sysproxy: Arc<SystemProxyService<B>>,
+    helper: HelperBridge<H>,
+    keychain: K,
+    intervals: BackendIntervals,
+) {
+    run_backend_with_deps_and_hook(
+        dirs,
+        settings,
+        allow_auto_app_update,
+        cmd_rx,
+        ev_tx,
+        waker,
+        sysproxy,
+        helper,
+        keychain,
+        intervals,
+        None,
     )
     .await;
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_backend_with_deps<
+async fn run_backend_with_deps_and_hook<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
     K: CredentialStore + 'static,
@@ -600,6 +674,7 @@ async fn run_backend_with_deps<
     mut helper: HelperBridge<H>,
     keychain: K,
     intervals: BackendIntervals,
+    on_before_app_update_handoff: Option<BeforeAppUpdateHandoff>,
 ) {
     let emit = Arc::new(Emitter { tx: ev_tx, waker });
     emit.send(BackendEvent::ConfigPath(
@@ -654,6 +729,7 @@ async fn run_backend_with_deps<
         settings.auto_check_app_update,
         &emit,
     );
+    app_updater.on_before_handoff = on_before_app_update_handoff;
     let mut already_torn_down = false;
 
     let initial_sysproxy = inspect_sysproxy(&sysproxy, active_port.get()).await;
@@ -1951,10 +2027,28 @@ async fn handle_command<
                     }
                 } else {
                     *mode = next_mode;
+                    if let Ok(cfg) = c.configs().await {
+                        emit.send(BackendEvent::Config(cfg));
+                    } else {
+                        emit.send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
+                            mixed_port: active_port.get(),
+                            allow_lan: settings.allow_lan,
+                            mode: next_mode.as_api_str().to_string(),
+                            log_level: settings.log_level.as_api_str().to_string(),
+                            ..meowoo_model::CoreConfigSnapshot::default()
+                        }));
+                    }
                     spawn_exit_ip_refresh(active_port.get(), emit);
                 }
             } else {
                 *mode = next_mode;
+                emit.send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
+                    mixed_port: active_port.get(),
+                    allow_lan: settings.allow_lan,
+                    mode: next_mode.as_api_str().to_string(),
+                    log_level: settings.log_level.as_api_str().to_string(),
+                    ..meowoo_model::CoreConfigSnapshot::default()
+                }));
             }
         }
         UiCommand::ToggleSystemProxy => {
@@ -3721,6 +3815,12 @@ async fn step_app_update<B: SystemProxyBackend + 'static, H: HelperServiceInstal
                         return false;
                     }
                 };
+
+                // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
+                // before tearing down and handing off bundle replacement to the detached helper.
+                if let Some(hook) = app_updater.on_before_handoff.as_ref() {
+                    hook().await;
+                }
 
                 // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
                 teardown_core_and_proxy(
@@ -7420,6 +7520,7 @@ mod tests {
         let mut saw_traffic = false;
         let mut saw_dual_memory = false;
         let mut saw_dns_answer = false;
+        let mut saw_global_mode = false;
         let mut sent_cmds = false;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
@@ -7473,6 +7574,11 @@ mod tests {
                             saw_dual_memory = true;
                         }
                     }
+                    BackendEvent::Config(cfg) => {
+                        if OutboundMode::parse_lenient(&cfg.mode) == OutboundMode::Global {
+                            saw_global_mode = true;
+                        }
+                    }
                     BackendEvent::DnsQueryAnswer(ans) => {
                         assert_eq!(ans.name, "localhost");
                         saw_dns_answer = true;
@@ -7486,6 +7592,7 @@ mod tests {
                 && saw_traffic
                 && saw_dual_memory
                 && saw_dns_answer
+                && saw_global_mode
             {
                 break;
             }
@@ -7502,6 +7609,10 @@ mod tests {
         assert!(
             saw_dual_memory,
             "backend never emitted live dual ProcessMemory (client + core)"
+        );
+        assert!(
+            saw_global_mode,
+            "UiCommand::SetMode(Global) must emit BackendEvent::Config with global mode so resident IPC/tray stay synced"
         );
         assert!(saw_dns_answer, "backend never answered UiCommand::QueryDns");
 

@@ -64,27 +64,22 @@ Never use production `~/Library/Application Support/Meowoo` or kill unrelated pr
    ```
    (`MEOWOO_NO_SYSPROXY=1` prevents host `scutil`/`networksetup` side effects during manual menubar checks; use `MEOWOO_DEMO=1` to inspect the active `M` + 2-line speed state without starting a core.)
 2. **Probe live `NSStatusItem` via `Quartz` (`uv run`)**: query `CGWindowListCopyWindowInfo` for `kCGWindowOwnerPID == <pid>` and confirm a status-bar-level (`kCGWindowLayer == 25`) window exists at the top of the screen, plus `meow.pid` / `controller.sock` inside `/tmp/meowoo-menubar-live`.
-3. **Drive real menu bar interactions & capture top-right screenshots (`screencapture -R`)**:
-   - Left-click the status item (note: send real CoreGraphics `CGEvent` mouse-down/up at the `NSStatusItem` center; `osascript AXPress` does not trigger `tray-icon` click handlers): confirm the `340pt` floating popover (`menubar-popover`) appears directly below the status item on the very first frame with zero `(0,0)` jump, full unclipped height, `14.0` corner radius, and native shadow, and capture a top-right screenshot.
-   - Re-click the status item / press `Escape` / click outside: confirm clean dismissal with zero flicker reopen.
-   - Right-click the status item: confirm native macOS context menu shows `系统代理`, `TUN 模式`, `打开 Meowoo`, `退出 Meowoo`.
-   - Close main window (`Cmd+W` or red close button): confirm main window disappears, Dock activation policy switches to accessory (no Dock icon), and both the status item and `meow` core remain alive.
-   - Reopen via popover (`打开 Meowoo` / `Cmd+O`) or right-click menu: confirm Dock icon returns, main window focuses, and live uptime reflects total elapsed wall-clock time across the hidden interval.
-4. **Verify GPU release & memory reclamation (`vmmap -summary` / `footprint -p <pid>`)**:
-   - Build release (`cargo build --release -p meowoo`) and check `vmmap -summary <pid>` after settling 3 seconds in each idle state:
-     - `--background` launch: `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`.
-     - Main window closed (`Cmd+W`): `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`, client `phys_footprint` drops by `>= 60%` vs main-window-open state.
-     - Popover opened then dismissed (`Esc`): `IOSurface` dirty == `0 B`, `IOAccelerator` dirty `< 2 MiB`.
-   - Run 5 consecutive main-window open/close cycles and confirm closed `phys_footprint` stays flat with `IOSurface == 0 B` on every cycle.
+3. **Drive real menu bar interactions (Option 1A unified native `NSMenu`)**:
+   - Left-click OR right-click the status item: confirm the unified native macOS `NSMenu` opens immediately with the read-only status summary line, `系统代理` / `TUN 模式` checkmarks, `出站模式` submenu (`规则模式` / `全局模式` / `直连模式`), `策略组` dynamic proxy node submenu, app update action, `打开 Meowoo`, and `退出 Meowoo`.
+   - Close main window (`Cmd+W` or red close button): confirm `meowoo-window` exits cleanly (`pgrep -x meowoo-window` == 0), Dock icon disappears, and both the resident `meowoo` status item and `meow` proxy core remain alive.
+   - Reopen via native menu (`打开 Meowoo`) or launching `meowoo` again (forwarded via `ui.sock`): confirm `meowoo-window` launches within 300 ms, hydrates live state immediately, and shows total elapsed core uptime.
+4. **Verify resident memory & idle CPU (`footprint -p <pid>` / `ps`)**:
+   - Build release (`./scripts/package-macos.sh --no-install`) and check `otool -L target/release/meowoo` links zero `Metal` / `QuartzCore` / `AVFoundation` / `IOSurface`.
+   - After closing `meowoo-window` and settling 3 seconds: confirm `pgrep -x meowoo-window` == 0, resident `meowoo` `phys_footprint` ≤ 20 MB, and idle CPU ≤ 0.2%.
 5. **Verify `--background` silent launch:**
    ```bash
    MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &
    ```
-   Confirm zero main window, accessory activation policy (no Dock icon), active `NSStatusItem` in the menu bar, and live `meow` core running inside `/tmp/meowoo-menubar-bg`.
-6. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` / popover `退出` / right-click `退出 Meowoo`) and confirm the `meowoo` process, its `meow` child, `meow.pid`, `controller.sock`, and `NSStatusItem` window are all gone. Remove the temporary data directories afterwards.
+   Confirm zero `meowoo-window`, AppKit `Accessory` policy (no Dock icon), active `NSStatusItem` in the menu bar, `ui.sock` listening, and live `meow` core running inside `/tmp/meowoo-menubar-bg`.
+6. **Verify clean quit teardown:** trigger Quit (`Cmd+Q` inside `meowoo-window` [Option 2B] or native menu `退出 Meowoo`) and confirm `meowoo`, `meowoo-window`, `meow`, `meow.pid`, `controller.sock`, `ui.sock`, and `NSStatusItem` are all gone. Remove temporary data directories afterwards.
 
 ## Gotchas
 
-- Headless Rune runs (`rune::is_headless() == true`, including `MEOWOO_LIVE_HEADLESS=1` `live-e2e`) intentionally skip registering a native `NSStatusItem` so CI never pollutes the host menu bar.
+- Automated `live-e2e` runs set `MEOWOO_NO_TRAY=1` on the resident `meowoo` daemon so CI never pollutes the host menu bar.
 - Use `--crop menubar-flyout` for headless `menubar*` scenes so screenshots focus cleanly on the popover card instead of empty canvas around it.
 - Because `menubar*` scenes do not render the desktop window sidebar/chrome, do not run `chrome-audit` on `menubar*` scenes.
