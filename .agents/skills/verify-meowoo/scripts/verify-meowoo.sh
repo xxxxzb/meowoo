@@ -32,6 +32,7 @@ Usage:
   verify-meowoo.sh motion-audit --run-id ID --feature NAME --scene SCENE --script FILE.json [--frames N]
   verify-meowoo.sh live-backend --run-id ID
   verify-meowoo.sh live-e2e --run-id ID [--script FILE.json] [--at TIME] [--label LABEL]
+  verify-meowoo.sh resident-audit --run-id ID [--release] [--max-footprint-mb MB]
   verify-meowoo.sh cleanup --run-id ID
 EOF
 }
@@ -365,24 +366,28 @@ JSON
 
   MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" MEOWOO_NO_SYSPROXY=1 MEOWOO_NO_TRAY=1 \
     "$DAEMON_BIN" --background >"$daemon_log" 2>&1 &
-  local daemon_pid=$!
+  LIVE_E2E_DAEMON_PID=$!
 
   cleanup_daemon() {
-    if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-      kill -TERM "$daemon_pid" >/dev/null 2>&1 || true
+    local pid="${LIVE_E2E_DAEMON_PID:-}"
+    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+      kill -TERM "$pid" >/dev/null 2>&1 || true
       for _ in $(seq 1 40); do
-        if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+        if ! kill -0 "$pid" >/dev/null 2>&1; then
           break
         fi
         sleep 0.1
       done
-      if kill -0 "$daemon_pid" >/dev/null 2>&1; then
-        kill -KILL "$daemon_pid" >/dev/null 2>&1 || true
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
       fi
     fi
-    wait "$daemon_pid" >/dev/null 2>&1 || true
+    if [[ -n "$pid" ]]; then
+      wait "$pid" >/dev/null 2>&1 || true
+    fi
+    LIVE_E2E_DAEMON_PID=""
   }
-  trap cleanup_daemon RETURN
+  trap cleanup_daemon EXIT INT TERM
 
   local sock_ready=0
   for _ in $(seq 1 50); do
@@ -390,7 +395,7 @@ JSON
       sock_ready=1
       break
     fi
-    if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+    if ! kill -0 "$LIVE_E2E_DAEMON_PID" >/dev/null 2>&1; then
       echo "[live-e2e] FAIL: resident meowoo exited prematurely (check ${daemon_log})" >&2
       cat "$daemon_log" >&2 || true
       exit 1
@@ -407,7 +412,7 @@ JSON
 
   # Stop resident daemon gracefully and verify complete cleanup of core + IPC artifacts.
   cleanup_daemon
-  trap - RETURN
+  trap - EXIT INT TERM
 
   if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" || -e "${ui_sock}" ]]; then
     echo "[live-e2e] FAIL: stale meow.pid, controller.sock, or ui.sock left in ${data_dir}" >&2
@@ -421,6 +426,242 @@ JSON
   fi
 
   echo "[live-e2e] OK (dual-binary ui.sock + port=${port}, clean teardown) -> ${snap_out} | ${tree_out} | ${log_out}"
+}
+
+cmd_resident_audit() {
+  local run_id="" profile="debug" max_footprint_mb="20"
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --run-id) run_id="${2:?}"; shift 2 ;;
+      --release) profile="release"; shift ;;
+      --max-footprint-mb) max_footprint_mb="${2:?}"; shift 2 ;;
+      *) echo "Unknown resident-audit arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  if [[ -z "$run_id" ]]; then
+    echo "resident-audit requires --run-id" >&2
+    exit 2
+  fi
+
+  local daemon_bin="${TARGET_DIR}/${profile}/meowoo"
+  local window_bin="${TARGET_DIR}/${profile}/meowoo-window"
+  if [[ ! -x "$daemon_bin" || ! -x "$window_bin" ]]; then
+    echo "[resident-audit] FAIL: missing ${profile} binaries (${daemon_bin} or ${window_bin}). Run: cargo build $([[ "$profile" == "release" ]] && echo '--release ')-p meowoo -p meowoo-window" >&2
+    exit 1
+  fi
+
+  local out_dir="${PROOF_ROOT}/${run_id}/resident-audit"
+  mkdir -p "$out_dir"
+  local audit_log="${out_dir}/resident-audit.log"
+  local daemon_log="${out_dir}/daemon.log"
+  local window_log="${out_dir}/window.log"
+  local tree_out="${out_dir}/window.tree.json"
+  local snap_out="${out_dir}/window.png"
+  : >"$audit_log"
+
+  echo "=== [1/3] Dynamic linkage check (otool -L ${daemon_bin}) ===" >>"$audit_log"
+  local otool_out
+  otool_out="$(otool -L "$daemon_bin")"
+  printf '%s\n' "$otool_out" >>"$audit_log"
+  if printf '%s\n' "$otool_out" | grep -E '(Metal|QuartzCore|AVFoundation|IOSurface)\.framework' >/dev/null 2>&1; then
+    echo "[resident-audit] FAIL: resident meowoo binary links forbidden GPU/media framework (see ${audit_log})" >&2
+    printf '%s\n' "$otool_out" | grep -E '(Metal|QuartzCore|AVFoundation|IOSurface)\.framework' >&2 || true
+    exit 1
+  fi
+  echo "[resident-audit] linkage check OK (zero Metal/QuartzCore/AVFoundation/IOSurface)" | tee -a "$audit_log"
+
+  local scratch="/tmp/meowoo-verify-${run_id}"
+  local data_dir="${scratch}/resident-data"
+  rm -rf "$data_dir"
+  mkdir -p "$data_dir"
+  local ui_sock="${data_dir}/ui.sock"
+  local script_file="${scratch}/resident-window-close.json"
+  cat > "$script_file" <<'JSON'
+[
+  {"t": 0.4, "type": "tap", "key": "nav-Settings"},
+  {"t": 0.8, "type": "mark", "name": "end"}
+]
+JSON
+
+  local port
+  port="$(uv run python -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+
+  MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" MEOWOO_NO_SYSPROXY=1 MEOWOO_NO_TRAY=1 \
+    "$daemon_bin" --background >"$daemon_log" 2>&1 &
+  RESIDENT_AUDIT_DAEMON_PID=$!
+
+  cleanup_resident_daemon() {
+    local pid="${RESIDENT_AUDIT_DAEMON_PID:-}"
+    if [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1; then
+      kill -TERM "$pid" >/dev/null 2>&1 || true
+      for _ in $(seq 1 40); do
+        if ! kill -0 "$pid" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$pid" >/dev/null 2>&1; then
+        kill -KILL "$pid" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [[ -n "$pid" ]]; then
+      wait "$pid" >/dev/null 2>&1 || true
+    fi
+    RESIDENT_AUDIT_DAEMON_PID=""
+  }
+  trap cleanup_resident_daemon EXIT INT TERM
+
+  local sock_ready=0
+  for _ in $(seq 1 50); do
+    if [[ -S "$ui_sock" ]]; then
+      sock_ready=1
+      break
+    fi
+    if ! kill -0 "$RESIDENT_AUDIT_DAEMON_PID" >/dev/null 2>&1; then
+      echo "[resident-audit] FAIL: resident meowoo exited prematurely (see ${daemon_log})" >&2
+      cat "$daemon_log" >&2 || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+  if [[ "$sock_ready" -ne 1 ]]; then
+    echo "[resident-audit] FAIL: ui.sock did not appear at ${ui_sock}" >&2
+    exit 1
+  fi
+
+  local sock_mode
+  sock_mode="$(stat -f '%Lp' "$ui_sock")"
+  echo "ui.sock mode=${sock_mode}" >>"$audit_log"
+  if [[ "$sock_mode" != "600" ]]; then
+    echo "[resident-audit] FAIL: expected ui.sock mode 600, got ${sock_mode}" >&2
+    exit 1
+  fi
+
+  echo "=== [2/3] Isolated meowoo-window attach, close, and zero-residual check ===" >>"$audit_log"
+  "$window_bin" --socket "$ui_sock" --realtime --script "$script_file" --at mark:end \
+    --tree "$tree_out" --snap "$snap_out" >"$window_log" 2>&1
+
+  # Give the daemon a brief settle window to observe disconnect, downgrade to Hibernate, and reclaim buffers.
+  sleep 2
+
+  if ! kill -0 "$RESIDENT_AUDIT_DAEMON_PID" >/dev/null 2>&1; then
+    echo "[resident-audit] FAIL: resident meowoo died after meowoo-window closed (see ${daemon_log})" >&2
+    exit 1
+  fi
+
+  local residual_windows
+  residual_windows="$(uv run python - "$ui_sock" <<'PY'
+import subprocess, sys
+
+sock = sys.argv[1]
+out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
+matches = []
+for line in out.splitlines():
+    line = line.strip()
+    if not line:
+        continue
+    parts = line.split(None, 1)
+    if len(parts) != 2:
+        continue
+    pid, args = parts
+    if "meowoo-window" in args and sock in args:
+        matches.append(pid)
+if matches:
+    print(" ".join(matches))
+PY
+)"
+  if [[ -n "$residual_windows" ]]; then
+    echo "[resident-audit] FAIL: residual meowoo-window process(es) left for ${ui_sock}: ${residual_windows}" >&2
+    exit 1
+  fi
+  echo "[resident-audit] window close & zero-residual check OK (daemon pid=${RESIDENT_AUDIT_DAEMON_PID} alive, 0 lingering meowoo-window)" | tee -a "$audit_log"
+
+  echo "=== [3/3] Resident daemon phys_footprint check (<= ${max_footprint_mb} MB) ===" >>"$audit_log"
+  if command -v footprint >/dev/null 2>&1; then
+    footprint -p "$RESIDENT_AUDIT_DAEMON_PID" >>"$audit_log" 2>&1 || true
+  fi
+  if ! uv run python - "$RESIDENT_AUDIT_DAEMON_PID" "$max_footprint_mb" >>"$audit_log" <<'PY'
+import ctypes, sys
+
+pid = int(sys.argv[1])
+limit_mb = float(sys.argv[2])
+
+class RUsageInfoV4(ctypes.Structure):
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+info = RUsageInfoV4()
+rc = lib.proc_pid_rusage(pid, 4, ctypes.byref(info))
+if rc != 0:
+    print(f"[resident-audit] FAIL: proc_pid_rusage({pid}) returned {rc}", file=sys.stderr)
+    sys.exit(1)
+
+fp_bytes = info.ri_phys_footprint
+fp_mib = fp_bytes / (1024 * 1024)
+fp_mb = fp_bytes / 1_000_000
+limit_bytes = int(limit_mb * 1_000_000)
+print(f"resident_phys_footprint_bytes={fp_bytes} ({fp_mb:.2f} MB / {fp_mib:.2f} MiB), limit={limit_mb:.1f} MB ({limit_bytes} B)")
+if fp_bytes > limit_bytes:
+    print(
+        f"[resident-audit] FAIL: resident meowoo phys_footprint {fp_mb:.2f} MB ({fp_mib:.2f} MiB) exceeds limit {limit_mb:.1f} MB",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+  then
+    echo "[resident-audit] FAIL: footprint check failed (see ${audit_log})" >&2
+    exit 1
+  fi
+  local fp_summary
+  fp_summary="$(grep '^resident_phys_footprint_bytes=' "$audit_log" | tail -n 1)"
+
+  cleanup_resident_daemon
+  trap - EXIT INT TERM
+
+  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" || -e "${ui_sock}" ]]; then
+    echo "[resident-audit] FAIL: stale meow.pid, controller.sock, or ui.sock left in ${data_dir}" >&2
+    ls -la "$data_dir" >&2
+    exit 1
+  fi
+
+  echo "[resident-audit] OK (${profile}, ${fp_summary}) -> ${audit_log}"
 }
 
 cmd_cleanup() {
@@ -455,6 +696,7 @@ case "$sub" in
   motion-audit) cmd_motion_audit "$@" ;;
   live-backend) cmd_live_backend "$@" ;;
   live-e2e) cmd_live_e2e "$@" ;;
+  resident-audit) cmd_resident_audit "$@" ;;
   cleanup) cmd_cleanup "$@" ;;
   *) usage; exit 2 ;;
 esac

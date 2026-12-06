@@ -2193,7 +2193,6 @@ name = "meowoo-ui"
 version = "0.5.0"
 dependencies = [
  "meowoo-model",
- "meowoo-tray",
  "rune",
 ]
 

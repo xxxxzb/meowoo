@@ -321,7 +321,7 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                 .gap(3.0)
                 .child(text("配色风格").font(sans(13.0, 500.0)).color(p.ink))
                 .child(
-                    text("与明暗模式独立组合，选择后实时同步主窗口与菜单栏小窗")
+                    text("与明暗模式独立组合，选择后立即生效")
                         .font(sans(12.0, 400.0))
                         .color(p.ink3),
                 ),

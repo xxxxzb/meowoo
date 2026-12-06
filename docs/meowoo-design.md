@@ -65,9 +65,12 @@
 
 另外补了一个小状态：已经有节点、但地区筛选或搜索没有匹配结果时，节点区显示一个虚线框，写明当前的筛选条件（如「美国 · 「东京」」），并给一个「清除筛选」按钮。
 
-## 菜单栏小窗口
+## 菜单栏（生产原生 `NSMenu` 与卡片原型）
 
-原型：[menubar.html](design/desktop-ui/menubar.html)（`?theme=light` 看浅色，`?off=1` 看未接管状态）
+> [!NOTE]
+> 在当前同 Bundle 双二进制架构下，生产态常驻进程 `meowoo` 使用 **纯原生 macOS `NSMenu`**（由 `crates/meowoo-tray` 托管，零 Rune / Metal 依赖）：点击菜单栏猫耳 `M` 图标（左键或右键）直接展开原生菜单，提供实时状态摘要、系统代理与 TUN 勾选开关、出站模式子菜单、策略组节点切换子菜单、应用更新入口、打开主窗口（按需拉起 `meowoo-window`）与退出 Meowoo。
+>
+> 下方 [menubar.html](design/desktop-ui/menubar.html)（`?theme=light` 看浅色，`?off=1` 看未接管状态）及 `crates/meowoo-ui/src/menubar.rs` 仅作为无头卡片预览（`meowoo-window --scene menubar*`）与设计参考保留，不会在生产运行时作为独立 Rune 浮窗常驻。
 
 ````carousel
 ![深色 · 接管中](design/desktop-ui/shots/menubar-dark.png)
@@ -104,13 +107,14 @@
 
 | 页面 | 主角 | 对应 meow-api |
 |---|---|---|
-| 概览 | 实时流量大数字 + 60 秒曲线；出口与完整链路 | `/traffic` 流、`/statistics` |
+| 概览 | 实时代理/直连堆叠流量图（60 秒 / 5 分钟）+ 速率 + 今日流量、出口信息卡、订阅用量环、今日热门目标与规则命中 | `/traffic` 流、`/statistics`、`/connections`、`/rules` |
 | 代理 | 策略组 + 节点卡片（延迟数值 + 信号格），按地区筛选、按延迟排序、测速 | `/proxies`、`/group/{name}/delay` |
 | 连接 | 实时表格，点一行看详情（规则、链路、元数据） | `/connections` |
+| **统计** | 分流统计（今天 / 7 天 / 30 天 / 90 天堆叠柱状图、占比环形图与多维排行）+ 订阅用量（机场数据 / 本地估算、趋势外推、一键校准与周期阈值提醒） | `/connections`、`/statistics`、本地 90 天流量台账 |
 | **规则** | 规则集卡片 + 按顺序排列的规则表：类型、内容、策略、命中次数、最近命中、单条开关、拖动排序 | `/rules`（含 `hit_count`、`disabled`）、`/rules/disable`、`/rules/reorder`、`/rules/append`、`/providers/rules` |
 | **DNS** | 解析一个域名（结果、是否 Fake-IP、来源、耗时）；缓存与 Fake-IP 池用量；解析记录表（地址、上游、剩余 TTL） | `/dns/query`、`/dns/results`、`/cache/dns/flush`、`/cache/fakeip/flush` |
 | **日志** | 按级别筛选的实时日志，最新的在上面，错误行有淡红底色 | `/logs` 流 |
-| 设置 | 外观（三张主题缩略图）、订阅、网络、DNS、内核、通用 | `/configs`、`/api/subscriptions/{name}` |
+| 设置 | 外观（深浅模式与 4 套主题预设）、订阅、网络、DNS、应用自更新、内核更新、通用 | `/configs`、`/api/subscriptions/{name}` |
 
 > [!NOTE]
 > 目前 `/dns/query` 只返回一个 IP，而且会忽略记录类型，所以 DNS 页面没有放 A/AAAA 之类的类型选择。缓存卡片里的「缓存记录」「命中率」「Fake-IP 池用量」三项在 meow-rs 0.30.0 里没有对应接口：位置保留，数值显示「—」，下方有一行提示「当前内核暂未提供这几项数据的接口」。以后内核提供了这个接口，这几项会自动显示出来（原型里用 `?caps=dns` 可以预览有数据时的样子）。

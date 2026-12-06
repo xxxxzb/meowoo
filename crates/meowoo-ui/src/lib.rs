@@ -14,40 +14,22 @@ mod theme;
 mod widgets;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, ColorTheme, ConnectionFilter, CoreStatus,
     HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
     ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, StatsTab, SystemProxyConflictKind,
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
-    UiCommand,
 };
-use meowoo_tray::{DisplayBounds, NativeTrayEvent, PopoverAction, PopoverToggleGate};
-use rune::{
-    AnyWindowSpec, App, AppHandle, AppSpec, Chrome, Key, KeyEvent, MacWindowOptions, RunOptions,
-    Tx, Waker, WindowOptions, WindowSpec,
-};
+use rune::{AnyWindowSpec, App, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker, WindowSpec};
 
-use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
-use crate::state::{DesktopShell, SceneRateTick, WindowHost, hide_and_clear_popover};
-use crate::theme::FLYOUT_WIDTH;
+use crate::state::{SceneRateTick, WindowHost};
 
 pub use state::{UiBridge, UiState, WindowControl};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Initial presentation mode for [`run_app`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum LaunchMode {
-    /// Opens the main desktop window with a Dock icon (standard interactive launch).
-    #[default]
-    Foreground,
-    /// Starts silently in the macOS menu bar with no Dock icon and no main window (`--background`).
-    Background,
-}
 
 type SceneSpec = (&'static str, fn(&mut UiState));
 
@@ -906,30 +888,16 @@ fn load_nomatch_logs_scene(s: &mut UiState, theme: ThemePreference) {
     s.log_search_edit.replace_text("不存在的关键词");
 }
 
-/// Returns whether the process was launched in Rune headless tooling mode (`--snap`, `--tree`, etc.).
-#[must_use]
-pub fn is_headless_invocation() -> bool {
-    rune::is_headless()
-}
-
-/// Enforces single-instance locking outside headless snapshot runs.
-#[must_use]
-pub fn acquire_single_instance(app_id: &str) -> bool {
-    if rune::is_headless() {
-        return true;
-    }
-    rune::single_instance(app_id)
-}
-
 /// Launches the thin single-window Rune desktop process (`meowoo-window`) with explicit Rune CLI
 /// arguments (e.g. after stripping `--socket` / `--page`).
 ///
-/// Unlike [`run_app`], this entrypoint:
-/// - Does NOT install a duplicate macOS `NSStatusItem` (owned by resident `meowoo`);
-/// - Does NOT set `.keep_running()`, so closing the window cleanly ends the event loop and lets
-///   `meowoo-window` exit `0` to release 100% of GPU/Rune memory without stopping the background proxy;
-/// - Routes `Cmd+Q` / Dock Quit to `UiCommand::Quit` over IPC (Option 2B) so quitting exits the
-///   entire Meowoo application cleanly.
+/// This entrypoint:
+/// - Never installs a macOS `NSStatusItem` (owned by the resident `meowoo` daemon via `meowoo-tray`);
+/// - Never keeps a hidden window alive (no `.keep_running()`), so closing the window cleanly ends
+///   the event loop and lets `meowoo-window` exit `0` to release 100% of GPU/Rune memory without
+///   stopping the background proxy;
+/// - Routes `Cmd+Q` / Dock Quit to `UiCommand::Quit` over `ui.sock` so quitting exits the entire
+///   Meowoo application cleanly.
 pub fn run_window_app_with_args(
     initial_state: AppState,
     mut bridge: Option<UiBridge>,
@@ -982,9 +950,7 @@ pub fn run_window_app_with_args(
                     main_handle.wake();
                 })
                 .init(move || {
-                    UiState::new(initial_state, bridge)
-                        .with_initial_main_visible(true)
-                        .with_window_host(host, control_rx)
+                    UiState::new(initial_state, bridge).with_window_host(host, control_rx)
                 });
 
             vec![WindowSpec::from_app("main", main_app).boxed()]
@@ -992,307 +958,16 @@ pub fn run_window_app_with_args(
     );
 }
 
-/// Launches the native multi-window Rune desktop application (main window + menu bar popover)
-/// or runs Rune's headless snapshot/script tooling.
-pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mode: LaunchMode) {
-    let ready_slot = Arc::new(Mutex::new(bridge.as_mut().and_then(|b| b.on_ready.take())));
-    let services_started = Arc::new(AtomicBool::new(false));
-    let run_options = RunOptions {
-        accessory: launch_mode == LaunchMode::Background,
-    };
-
-    rune::run_windows_with(run_options, move |displays| -> Vec<AnyWindowSpec> {
-        let display_bounds: Vec<DisplayBounds> = displays
-            .iter()
-            .map(|d| {
-                let [x, y, width, height] = d.native_bounds();
-                DisplayBounds {
-                    x,
-                    y,
-                    width,
-                    height,
-                    scale: d.scale,
-                    primary: d.primary,
-                }
-            })
-            .collect();
-
-        let toggle_gate = Arc::new(Mutex::new(PopoverToggleGate::default()));
-
-        let main_spec = AppSpec {
-            title: "Meowoo",
-            size: (1280.0, 820.0),
-            min_size: Some((960.0, 640.0)),
-            init: || UiState::new(AppState::default(), None),
-            view: shell::view,
-            scenes: SCENES,
-            fonts: &[],
-            families: ("Inter", "ui-monospace"),
-            setup: Some(on_setup),
-            poll: Some(on_poll),
-            on_key: Some(on_key),
-        };
-        let popover_spec = AppSpec {
-            title: "Meowoo Menu",
-            size: (FLYOUT_WIDTH, 708.0),
-            min_size: Some((FLYOUT_WIDTH, 0.0)),
-            init: || PopoverState::new(AppState::default(), None),
-            view: menubar::popover_view,
-            scenes: &[],
-            fonts: &[],
-            families: ("Inter", "ui-monospace"),
-            setup: None,
-            poll: None,
-            on_key: Some(on_popover_key),
-        };
-
-        let mut main_app = App::new(main_spec);
-        let main_handle = main_app.handle();
-
-        let mut popover_app = App::new(popover_spec);
-        let popover_handle = popover_app.handle();
-
-        let popover_events = build_popover_event_handler(
-            main_handle.clone(),
-            popover_handle.clone(),
-            Arc::clone(&toggle_gate),
-        );
-
-        let initial_tray_app = initial_state.clone();
-        let start_services: Arc<dyn Fn() + Send + Sync> = {
-            let started = Arc::clone(&services_started);
-            let ready_slot = Arc::clone(&ready_slot);
-            let main_handle = main_handle.clone();
-            let popover_handle = popover_handle.clone();
-            let toggle_gate = Arc::clone(&toggle_gate);
-            Arc::new(move || {
-                if started.swap(true, Ordering::AcqRel) {
-                    return;
-                }
-                if !rune::is_headless() {
-                    install_live_tray(
-                        &initial_tray_app,
-                        main_handle.clone(),
-                        popover_handle.clone(),
-                        Arc::clone(&toggle_gate),
-                    );
-                }
-                if let Ok(mut guard) = ready_slot.lock()
-                    && let Some(cb) = guard.take()
-                {
-                    cb();
-                }
-                main_handle.wake();
-            })
-        };
-
-        let start_for_main = Arc::clone(&start_services);
-        let initial_main_visible = launch_mode == LaunchMode::Foreground;
-
-        if launch_mode == LaunchMode::Background {
-            let start_for_bg = Arc::clone(&start_services);
-            main_handle.update(move |s, _| {
-                s.set_visibility(false, false);
-                start_for_bg();
-            });
-        }
-
-        let desktop_shell = DesktopShell {
-            main_handle,
-            popover_handle,
-            toggle_gate,
-            displays: display_bounds,
-        };
-
-        main_app = main_app
-            .chrome(Chrome {
-                full_size_content: true,
-                traffic_lights: Some((16.0, 18.0)),
-                drag_regions: true,
-            })
-            .standard_menus()
-            .keep_running()
-            .release_gpu_when_closed()
-            .on_close(on_main_close)
-            .on_quit(on_main_quit)
-            .on_reopen(on_main_reopen)
-            .on_ready(move |_| {
-                start_for_main();
-            })
-            .init(move || {
-                UiState::new(initial_state, bridge)
-                    .with_initial_main_visible(initial_main_visible)
-                    .with_desktop(desktop_shell)
-            });
-
-        if launch_mode == LaunchMode::Background {
-            main_app = main_app.windowless();
-        }
-
-        let popover_options = WindowOptions {
-            visible: false,
-            borderless: true,
-            transparent: true,
-            resizable: false,
-            min_size: Some((0.0, 0.0)),
-            ..Default::default()
-        }
-        .macos(
-            MacWindowOptions::default()
-                .nonactivating_panel(true)
-                .corner_radius(14.0)
-                .shadow(true)
-                .level(25),
-        );
-        popover_app = popover_app
-            .configured_options(popover_options)
-            .fit_content_height()
-            .windowless()
-            .keep_running()
-            .release_gpu_when_closed()
-            .on_focus(on_popover_focus)
-            .init(move || PopoverState::new(AppState::empty_popover(), Some(popover_events)));
-
-        // Keep `"main"` first so Rune headless tooling targets it by default.
-        vec![
-            WindowSpec::from_app("main", main_app).boxed(),
-            WindowSpec::from_app("menubar-popover", popover_app).boxed(),
-        ]
-    });
-
-    meowoo_tray::teardown();
-}
-
-fn build_popover_event_handler(
-    main_handle: AppHandle<UiState>,
-    popover_handle: AppHandle<PopoverState>,
-    toggle_gate: Arc<Mutex<PopoverToggleGate>>,
-) -> PopoverEventHandler {
-    Arc::new(move |ev| match ev {
-        PopoverEvent::Command(cmd) => {
-            main_handle.update(move |s, _| {
-                s.dispatch(cmd);
-            });
-        }
-        PopoverEvent::DismissSysproxyTakeover => {
-            main_handle.update(|s, _| {
-                s.dismiss_sysproxy_takeover();
-            });
-        }
-        PopoverEvent::OpenPage(page) => {
-            main_handle.update(move |s, _| {
-                s.show_main_window(Some(page));
-            });
-        }
-        PopoverEvent::Dismiss => {
-            if let Ok(mut guard) = toggle_gate.lock() {
-                let _ = guard.on_explicit_dismiss();
-            }
-            hide_and_clear_popover(&popover_handle);
-            main_handle.update(|s, _| {
-                s.on_popover_hidden();
-            });
-        }
-        PopoverEvent::FocusLost => {
-            let action = toggle_gate
-                .lock()
-                .map(|mut g| g.on_focus_lost(Instant::now()))
-                .unwrap_or(PopoverAction::Hide);
-            if action == PopoverAction::Hide {
-                hide_and_clear_popover(&popover_handle);
-                main_handle.update(|s, _| {
-                    s.on_popover_hidden();
-                });
-            }
-        }
-        PopoverEvent::Quit => {
-            if let Ok(mut guard) = toggle_gate.lock() {
-                let _ = guard.on_explicit_dismiss();
-            }
-            hide_and_clear_popover(&popover_handle);
-            main_handle.quit();
-        }
-    })
-}
-
-fn install_live_tray(
-    initial_app: &AppState,
-    main_handle: AppHandle<UiState>,
-    popover_handle: AppHandle<PopoverState>,
-    toggle_gate: Arc<Mutex<PopoverToggleGate>>,
-) {
-    meowoo_tray::install(initial_app, move |ev| match ev {
-        NativeTrayEvent::LeftClickDown(rect) => {
-            main_handle.update(move |s, _| {
-                s.handle_tray_left_click(rect);
-            });
-        }
-        NativeTrayEvent::RightClickDown => {
-            let action = toggle_gate
-                .lock()
-                .map(|mut g| g.on_tray_right_down())
-                .unwrap_or(PopoverAction::None);
-            if action == PopoverAction::Hide {
-                hide_and_clear_popover(&popover_handle);
-                main_handle.update(|s, _| {
-                    s.on_popover_hidden();
-                });
-            }
-        }
-        NativeTrayEvent::ToggleSystemProxy => {
-            main_handle.update(|s, _| {
-                s.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy);
-            });
-        }
-        NativeTrayEvent::ToggleTun => {
-            main_handle.update(|s, _| {
-                if !s.app.tun_status.is_busy() && !s.app.helper_service.is_busy() {
-                    s.dispatch_from_tray_menu(UiCommand::ToggleTun);
-                } else {
-                    s.sync_external_surfaces(true);
-                }
-            });
-        }
-        NativeTrayEvent::SetMode(mode) => {
-            main_handle.update(move |s, _| {
-                s.dispatch_from_tray_menu(UiCommand::SetMode(mode));
-            });
-        }
-        NativeTrayEvent::SelectProxy { group, node } => {
-            main_handle.update(move |s, _| {
-                s.dispatch_from_tray_menu(UiCommand::SelectProxy { group, node });
-            });
-        }
-        NativeTrayEvent::AppUpdateAction => {
-            main_handle.update(|s, _| {
-                s.handle_tray_app_update_action();
-            });
-        }
-        NativeTrayEvent::OpenMain => {
-            main_handle.update(|s, _| {
-                s.show_main_window(Some(Page::Overview));
-            });
-        }
-        NativeTrayEvent::Quit => {
-            main_handle.quit();
-        }
-    });
-}
-
-fn on_setup(s: &mut UiState, waker: Waker) {
+fn on_window_setup(s: &mut UiState, waker: Waker) {
     if let Some(bridge) = &mut s.bridge
         && let Some(cb) = bridge.on_waker_ready.take()
     {
         cb(Box::new(move || waker()));
     }
-}
-
-fn on_window_setup(s: &mut UiState, waker: Waker) {
-    on_setup(s, waker);
     // Notify the resident backend that the main window is now visible so it upgrades
     // from `Hibernate` to `StreamProfile::Full` immediately on window attach.
     if s.bridge.is_some() {
-        s.report_visibility();
+        s.report_main_visible();
     }
 }
 
@@ -1306,12 +981,7 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     let backend_changed = s.drain_backend_events();
     if s.pending_quit_for_update {
         s.pending_quit_for_update = false;
-        if s.window_mode {
-            s.exiting_window_only = true;
-        } else {
-            meowoo_tray::teardown();
-            s.dismiss_popover();
-        }
+        s.exiting_window_only = true;
         tx.quit();
         return true;
     }
@@ -1319,11 +989,8 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     if s.apply_scene_rate_ticks(clock, tx) {
         changed = true;
     }
-    if s.is_main_window_visible() && s.sync_live_uptime() {
+    if s.sync_live_uptime() {
         changed = true;
-    }
-    if backend_changed {
-        s.sync_external_surfaces(false);
     }
     if s.maybe_auto_dismiss_toast() {
         changed = true;
@@ -1350,63 +1017,6 @@ fn on_window_quit(s: &mut UiState, _tx: &mut Tx) {
         {
             cb();
         }
-    }
-}
-
-fn on_main_close(s: &mut UiState, tx: &mut Tx) {
-    s.theme_popover_open = false;
-    s.stats_config_modal_open = false;
-    if !rune::quitting() {
-        s.on_main_window_closed();
-        if s.should_schedule_poll_timer() {
-            tx.wake_after(POLL_INTERVAL);
-        }
-    }
-}
-
-fn on_main_reopen(s: &mut UiState, has_visible_windows: bool, _tx: &mut Tx) -> bool {
-    if !has_visible_windows || !s.is_main_window_visible() {
-        s.show_main_window(None);
-        return true;
-    }
-    false
-}
-
-fn on_main_quit(s: &mut UiState, _tx: &mut Tx) {
-    meowoo_tray::teardown();
-    s.dispatch(UiCommand::Quit);
-    if let Some(bridge) = &s.bridge
-        && let Some(cb) = &bridge.on_quit
-    {
-        cb();
-    }
-}
-
-fn on_popover_focus(s: &mut PopoverState, focused: bool, _tx: &mut Tx) {
-    if !focused {
-        s.emit(PopoverEvent::FocusLost);
-    }
-}
-
-fn on_popover_key(s: &mut PopoverState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    match ev.key {
-        Key::Escape => {
-            s.emit(PopoverEvent::Dismiss);
-            true
-        }
-        Key::Command('o') => {
-            s.emit(PopoverEvent::OpenPage(Page::Overview));
-            true
-        }
-        Key::Command(',') => {
-            s.emit(PopoverEvent::OpenPage(Page::Settings));
-            true
-        }
-        Key::Command('q') => {
-            s.request_quit(tx);
-            true
-        }
-        _ => false,
     }
 }
 
@@ -1495,6 +1105,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meowoo_model::UiCommand;
     use rune::{Env, Runtime};
 
     #[test]
@@ -1685,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn visibility_report_retries_in_on_poll_after_full_channel_then_sleeps() {
+    fn visibility_report_retries_in_on_poll_after_full_channel() {
         use meowoo_model::BackendEvent;
         use std::sync::mpsc;
 
@@ -1706,14 +1317,13 @@ mod tests {
         cmd_tx
             .try_send(UiCommand::ReloadConfig)
             .expect("fill command channel");
-        ui.on_main_window_closed();
+        ui.report_main_visible();
         assert!(ui.has_pending_visibility_report());
         assert!(ui.should_schedule_poll_timer());
 
         let mut tx = Tx::default();
         let _ = on_poll(&mut ui, 0.25, &mut tx);
         assert!(ui.has_pending_visibility_report());
-        assert!(ui.should_schedule_poll_timer());
 
         assert_eq!(
             cmd_rx.try_recv().expect("drain queued command"),
@@ -1725,46 +1335,15 @@ mod tests {
         assert_eq!(
             cmd_rx.try_recv().ok(),
             Some(UiCommand::SetUiVisibility {
-                main_visible: false,
-                popover_visible: false,
-            })
-        );
-        assert!(!ui.has_pending_visibility_report());
-        assert!(!ui.should_schedule_poll_timer());
-
-        cmd_tx
-            .try_send(UiCommand::ReloadConfig)
-            .expect("fill command channel for reopen");
-        ui.set_visibility(true, false);
-        assert!(ui.has_pending_visibility_report());
-        assert_eq!(
-            cmd_rx.try_recv().expect("drain queued command"),
-            UiCommand::ReloadConfig
-        );
-        let mut tx = Tx::default();
-        let _ = on_poll(&mut ui, 0.75, &mut tx);
-        assert_eq!(
-            cmd_rx.try_recv().ok(),
-            Some(UiCommand::SetUiVisibility {
                 main_visible: true,
                 popover_visible: false,
             })
         );
         assert!(!ui.has_pending_visibility_report());
 
-        cmd_tx
-            .try_send(UiCommand::ReloadConfig)
-            .expect("fill command channel for aborted close");
-        ui.on_main_window_closed();
-        assert!(ui.has_pending_visibility_report());
-        ui.set_visibility(true, false);
-        assert!(!ui.has_pending_visibility_report());
-        assert_eq!(
-            cmd_rx.try_recv().expect("drain queued command"),
-            UiCommand::ReloadConfig
-        );
+        // Subsequent poll must not duplicate `SetUiVisibility`.
         let mut tx = Tx::default();
-        let _ = on_poll(&mut ui, 1.0, &mut tx);
+        let _ = on_poll(&mut ui, 0.75, &mut tx);
         assert!(cmd_rx.try_recv().is_err());
     }
 
@@ -1786,7 +1365,6 @@ mod tests {
                 on_quit: None,
             }),
         );
-        ui.window_mode = true;
 
         let mut tx = Tx::default();
         on_window_close(&mut ui, &mut tx);
@@ -1810,7 +1388,6 @@ mod tests {
                 on_quit: None,
             }),
         );
-        ui.window_mode = true;
 
         let mut tx = Tx::default();
         let ev = KeyEvent {
@@ -1840,7 +1417,6 @@ mod tests {
                 on_quit: None,
             }),
         );
-        ui.window_mode = true;
         ui.window_control_rx = Some(ctrl_rx);
 
         ctrl_tx
@@ -1857,6 +1433,28 @@ mod tests {
             .expect("send shutdown");
         let mut tx = Tx::default();
         assert!(on_poll(&mut ui, 0.2, &mut tx));
+        assert!(ui.exiting_window_only);
+        on_window_quit(&mut ui, &mut tx);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // 4. Backend `RequestAppQuitForUpdate` sets `exiting_window_only` and exits window without `UiCommand::Quit`.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ev_tx
+            .send(BackendEvent::RequestAppQuitForUpdate)
+            .expect("send update quit");
+        let mut tx = Tx::default();
+        assert!(on_poll(&mut ui, 0.3, &mut tx));
         assert!(ui.exiting_window_only);
         on_window_quit(&mut ui, &mut tx);
         assert!(cmd_rx.try_recv().is_err());

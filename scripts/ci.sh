@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Local & Self-hosted Runner CI for meowoo.
 # Usage:
-#   scripts/ci.sh                  # Run all checks (fmt, check, clippy, test, Rune 8-page chrome-audit, live-e2e smoke)
+#   scripts/ci.sh                  # Run all checks (fmt, check, clippy, test, resident-audit, Rune 8-page chrome-audit, live-e2e smoke)
 #   scripts/ci.sh --report         # Run checks and report commit status `local-ci` to GitHub (requires clean tree & pushed HEAD)
 #   scripts/ci.sh --push --report  # Run checks on clean tree, push current branch if green, and report `local-ci` to GitHub
 
@@ -119,6 +119,7 @@ run_rune_smoke() {
     return 1
   fi
   "$VERIFY_SCRIPT" doctor
+  "$VERIFY_SCRIPT" resident-audit --run-id "$CI_RUN_ID"
   for sc in overview proxies connections stats rules dns logs settings; do
     "$VERIFY_SCRIPT" chrome-audit --run-id "$CI_RUN_ID" --feature ci-chrome --scene "$sc" --size 960x640
   done
@@ -136,7 +137,7 @@ run_step "cargo fmt --check" cargo fmt --check \
   && run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings \
   && run_step "cargo test --workspace" cargo test --workspace \
   && run_step "cargo build -p meowoo -p meowoo-window" cargo build -p meowoo -p meowoo-window \
-  && run_step "Rune 8-page chrome-audit (960x640) + live-e2e smoke" run_rune_smoke
+  && run_step "Resident lightweight audit + Rune 8-page chrome-audit (960x640) + live-e2e smoke" run_rune_smoke
 CI_EXIT=$?
 set -e
 

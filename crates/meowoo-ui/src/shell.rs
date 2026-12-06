@@ -28,11 +28,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .h_full()
             .fill(p.win)
             .center()
-            .child(menubar::flyout_card(
-                s,
-                p,
-                menubar::FlyoutSurface::ScenePreview,
-            ));
+            .child(menubar::flyout_card(s, p));
     }
 
     let content_size = cx.layout_size("content-scroll").unwrap_or([1056.0, 768.0]);

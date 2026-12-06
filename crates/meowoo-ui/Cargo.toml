@@ -7,7 +7,6 @@ publish.workspace = true
 
 [dependencies]
 meowoo-model = { workspace = true }
-meowoo-tray = { workspace = true }
 rune = { workspace = true }
 
 [lints]

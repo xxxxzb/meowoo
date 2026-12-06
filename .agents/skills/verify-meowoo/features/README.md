@@ -4,10 +4,10 @@ This directory is the maintained source for verifying the user-facing behavior o
 
 ## Baseline preconditions
 
-- Build the binary once: `cargo build -p meowoo`.
+- Build both desktop binaries once: `cargo build -p meowoo -p meowoo-window`.
 - Pick a unique `RUN_ID` (for example `date +%Y%m%d-%H%M%S`) and put scratch input scripts in `/tmp/meowoo-verify-$RUN_ID`.
 - Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh doctor` and require `READY`.
-- Headless Rune drives (`--scene` / `--script` / `--tree` / `--snap`), `live-backend` tests, and `live-e2e` runs (`MEOWOO_LIVE_HEADLESS=1` + `MEOWOO_DATA_DIR`) are fully isolated and never touch the user's real system proxy or `AppDirs::default_platform()`.
+- Headless Rune drives (`target/debug/meowoo-window` with `--scene` / `--script` / `--tree` / `--snap`), `resident-audit`, `live-backend` tests, and dual-binary `live-e2e` runs (`meowoo --background` + `meowoo-window --socket <ui.sock> --realtime` with `MEOWOO_NO_TRAY=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=...`) are fully isolated and never touch the user's real system proxy or `AppDirs::default_platform()`.
 - Never drive an already-running live desktop instance owned by the user.
 
 ## Driving conventions
@@ -18,14 +18,15 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Run tree assertions through `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh assert-key`.
 - Run macOS traffic-light clearance checks through `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh chrome-audit`.
 - Run motion/idle-redraw checks through `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh motion-audit`.
-- Run real-core backend verification through `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-backend` and full-stack GUI+core verification through `verify-meowoo.sh live-e2e`.
+- Run real-core backend verification through `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-backend`, dual-binary lightweight invariants through `verify-meowoo.sh resident-audit`, and full-stack GUI+IPC+core verification through `verify-meowoo.sh live-e2e`.
 - Clean up `/tmp/meowoo-verify-$RUN_ID` after each run; never remove proof artifacts under `target/verify-proof/$RUN_ID/`.
 
 ## Proof and skip reporting
 
 - Capture before and after (or the user action and resulting state), not only the final screen.
 - UI proof includes both the `.tree.json` accessibility snapshot and the `.png` screenshot (visually inspected).
-- Full-stack `live-e2e` proof confirms real UI status `内核运行中`, renders `.png` + `.tree.json`, and verifies `meow.pid` and `controller.sock` are cleanly removed on exit.
+- Full-stack `live-e2e` proof confirms real UI status `内核运行中` hydrated over `ui.sock`, renders `.png` + `.tree.json`, and verifies `meow.pid`, `controller.sock`, and `ui.sock` are cleanly removed on exit.
+- Resident lightweight proof (`resident-audit/resident-audit.log`) verifies zero `Metal`/`QuartzCore`/`AVFoundation`/`IOSurface` linkage on `meowoo`, `0600` `ui.sock`, zero lingering `meowoo-window` after close, and settled `meowoo` `phys_footprint` ≤ 20 MB.
 - Backend proof includes the full command transcript (`transcript.log`) with exit code `0`.
 - If `live-backend` reports a skipped test because no `meow` binary is installed, report the skip explicitly rather than claiming it passed.
 - Record the feature ID and entry point used with every artifact.
@@ -49,5 +50,5 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [DNS](./dns.md) covers ad-hoc DNS lookup, cache/Fake-IP flush actions, record search, and capability-gated modes (`dns` vs `dns-caps`).
 - [Logs](./logs.md) covers severity level pills, log search, filtered no-match reset (`logs-nomatch`, `log-clear-filter`, `log-count-summary`), stream pause, and log folder reveal.
 - [Settings](./settings.md) covers appearance selection, subscription CRUD controls, network/port/DNS settings, TUN mode & privileged helper states (`settings-tun-*`, `set-tun-row`, `set-helper-row`), system proxy OtherApp conflict & takeover confirmation, application self-update states (`settings-update-*` and sidebar pill `sb-app-update-pill`), core update channel, and log verbosity.
-- [Menubar flyout](./menubar.md) covers quick proxy/TUN toggles (`menubar-tun-*`, `mb-tun-notice`), system proxy conflict & takeover confirmation, application update row (`menubar-update-ready`, `menubar-update-manual`), outbound mode switching, quick node selection, and window/quit actions (`menubar`, `menubar-light`, `menubar-off`, `menubar-other-app`, `menubar-takeover`).
-- [Core lifecycle and backend](./core-lifecycle-and-backend.md) covers isolated real `meow` core lifecycle tests, isolated real `meowoo-helper` security & hot-TUN reload tests, unified helper hosting backend tests (`live-backend`), and full-stack Rune GUI + real `meow` core verification (`live-e2e`).
+- [Menubar native menu & headless preview](./menubar.md) covers the resident `meowoo` daemon's pure native macOS `NSMenu` status item (`meowoo-tray`: status summary, System Proxy / TUN checkmarks, Outbound Mode submenu, dynamic Proxy Group submenu, App Update, Open Meowoo, Quit), on-demand `meowoo-window` spawn/exit lifecycle (`resident-audit`), and the headless-only `--scene menubar*` visual preview cards (`menubar`, `menubar-light`, `menubar-off`, `menubar-other-app`, `menubar-takeover`, `menubar-tun-*`, `menubar-update-*`).
+- [Core lifecycle and backend](./core-lifecycle-and-backend.md) covers isolated real `meow` core lifecycle tests, `ui.sock` IPC server/client & single-instance lock tests, isolated real `meowoo-helper` security & hot-TUN reload tests, unified helper hosting backend tests (`live-backend`), resident lightweight baseline verification (`resident-audit`), and full-stack dual-binary `meowoo` + `meowoo-window` + real `meow` core verification (`live-e2e`).
