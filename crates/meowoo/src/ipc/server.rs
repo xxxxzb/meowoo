@@ -1,0 +1,1022 @@
+//! Local Unix domain socket (`ui.sock`) IPC server for the resident Meowoo backend process.
+
+use std::collections::HashMap;
+use std::fs::{self, Permissions};
+use std::io;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use meowoo_ipc::{
+    ClientRole, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, IpcError, IpcMessage, WindowTarget,
+    encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
+};
+use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
+use meowoo_platform::helper::current_effective_uid;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tracing::{debug, info, warn};
+
+const CLIENT_OUTBOUND_CAPACITY: usize = 512;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+/// Upper bound on pre-handshake frames so an unauthenticated peer cannot trigger large allocations.
+const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const DEFAULT_OPEN_INFLIGHT_TTL: Duration = Duration::from_secs(5);
+const DEFAULT_OPEN_DEDUP_WINDOW: Duration = Duration::from_millis(350);
+
+/// Callback invoked by the IPC server when `OpenMainWindow` requires spawning a UI window process.
+///
+/// Must be fast and non-blocking because it may be called from a Tokio worker task.
+pub type OpenMainWindowHandler = Arc<dyn Fn(Option<Page>) + Send + Sync>;
+
+/// Outcome of processing an `OpenMainWindow` request through the server's deduplicator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenMainWindowDecision {
+    /// No UI window was connected; the spawn callback was invoked.
+    Spawned,
+    /// A UI window was already connected; activation was forwarded to it over IPC.
+    ForwardedToExisting,
+    /// Coalesced because a spawn is already in flight or an identical activation just fired.
+    Deduplicated,
+}
+
+/// Configuration for [`spawn_ipc_server`].
+#[derive(Clone, Debug)]
+pub struct IpcServerConfig {
+    /// Path to the Unix domain socket (`ui.sock` or short-hash fallback).
+    pub socket_path: PathBuf,
+    /// Expected peer UID verified via `peer_cred()` (`getpeereid` on macOS).
+    /// When `None`, defaults to the current process's effective UID (falling back to socket UID).
+    pub expected_uid: Option<u32>,
+    /// Maximum encoded JSON payload size per frame in bytes.
+    pub max_frame_bytes: usize,
+    /// Timeout applied to initial handshake and ephemeral launcher requests.
+    pub handshake_timeout: Duration,
+    /// Maximum duration an unfulfilled `OpenMainWindow` spawn stays in-flight before expiring.
+    pub open_spawn_inflight_ttl: Duration,
+    /// Burst deduplication window when forwarding `OpenMainWindow` to an already-connected window.
+    pub open_dedup_window: Duration,
+}
+
+impl IpcServerConfig {
+    /// Creates a server config targeting the resolved `ui.sock` path for `data_dir`.
+    #[must_use]
+    pub fn for_data_dir(data_dir: &Path) -> Self {
+        Self::new(resolve_ui_socket_path(data_dir))
+    }
+
+    /// Creates a server config targeting an explicit Unix socket path.
+    #[must_use]
+    pub fn new(socket_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            expected_uid: None,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            open_spawn_inflight_ttl: DEFAULT_OPEN_INFLIGHT_TTL,
+            open_dedup_window: DEFAULT_OPEN_DEDUP_WINDOW,
+        }
+    }
+
+    /// Overrides the expected peer UID checked on every accepted connection.
+    #[must_use]
+    pub const fn with_expected_uid(mut self, uid: u32) -> Self {
+        self.expected_uid = Some(uid);
+        self
+    }
+
+    /// Overrides the in-flight TTL for deduplicating `OpenMainWindow` spawns.
+    #[must_use]
+    pub const fn with_open_spawn_inflight_ttl(mut self, ttl: Duration) -> Self {
+        self.open_spawn_inflight_ttl = ttl;
+        self
+    }
+
+    /// Overrides the burst deduplication window for already-connected `OpenMainWindow` forwards.
+    #[must_use]
+    pub const fn with_open_dedup_window(mut self, window: Duration) -> Self {
+        self.open_dedup_window = window;
+        self
+    }
+}
+
+/// Errors returned while binding or starting the IPC server.
+#[derive(Debug, Error)]
+pub enum IpcServerError {
+    #[error("refused non-socket or symlink path: {}", .0.display())]
+    InvalidSocketPath(PathBuf),
+    #[error("ipc socket is already served by another live process: {}", .0.display())]
+    SocketAlreadyInUse(PathBuf),
+    #[error("ipc server io error: {0}")]
+    Io(#[from] io::Error),
+}
+
+struct OpenWindowTracker {
+    spawn_in_flight_since: Option<Instant>,
+    pending_page: Option<Page>,
+    last_forwarded: Option<(Instant, Option<Page>)>,
+}
+
+impl OpenWindowTracker {
+    const fn new() -> Self {
+        Self {
+            spawn_in_flight_since: None,
+            pending_page: None,
+            last_forwarded: None,
+        }
+    }
+}
+
+struct HubState {
+    state: AppState,
+    ui_clients: HashMap<u64, tokio_mpsc::Sender<IpcMessage>>,
+    main_visible: bool,
+    popover_visible: bool,
+    open_window: OpenWindowTracker,
+}
+
+struct SharedServer {
+    hub: Mutex<HubState>,
+    backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
+    on_open_main_window: Option<OpenMainWindowHandler>,
+    expected_uid: u32,
+    max_frame_bytes: usize,
+    handshake_timeout: Duration,
+    open_spawn_inflight_ttl: Duration,
+    open_dedup_window: Duration,
+    next_client_id: AtomicU64,
+    rejected_peer_count: AtomicUsize,
+}
+
+impl SharedServer {
+    fn publish_event(&self, event: BackendEvent) {
+        let Ok(mut hub) = self.hub.lock() else {
+            return;
+        };
+        hub.state.apply_event(event.clone());
+        if hub.ui_clients.is_empty() {
+            return;
+        }
+        let msg = IpcMessage::event(event);
+        // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
+        // disconnect visibility downgrade cannot be raced or swallowed.
+        for (&client_id, tx) in &hub.ui_clients {
+            if let Err(tokio_mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
+                warn!(
+                    client_id,
+                    "dropping ipc backend event for slow UI window client"
+                );
+            }
+        }
+    }
+
+    fn state_snapshot(&self) -> AppState {
+        self.hub
+            .lock()
+            .map(|hub| hub.state.clone())
+            .unwrap_or_default()
+    }
+
+    fn connected_ui_count(&self) -> usize {
+        self.hub.lock().map_or(0, |hub| hub.ui_clients.len())
+    }
+
+    fn register_ui_client(&self) -> Option<(u64, tokio_mpsc::Receiver<IpcMessage>)> {
+        let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let (out_tx, out_rx) = tokio_mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
+        let Ok(mut hub) = self.hub.lock() else {
+            return None;
+        };
+        let mut snapshot = hub.state.clone();
+        // Only apply `pending_page` to this connecting window's initial snapshot (never mutate
+        // `hub.state.page`) and only while the in-flight spawn TTL has not expired.
+        let pending_page = hub.open_window.pending_page.take();
+        if let Some(started) = hub.open_window.spawn_in_flight_since.take()
+            && Instant::now().saturating_duration_since(started) < self.open_spawn_inflight_ttl
+            && let Some(page) = pending_page
+        {
+            snapshot.page = page;
+        }
+        // Enqueue `Welcome` inside the same critical section as client registration so the
+        // client is guaranteed to receive `Welcome(snapshot)` strictly before any later `Event`.
+        let _ = out_tx.try_send(IpcMessage::welcome(snapshot));
+        hub.ui_clients.insert(client_id, out_tx);
+        Some((client_id, out_rx))
+    }
+
+    /// Removes a disconnected UI window client and, if no UI window clients remain (and the server
+    /// is not shutting down), immediately attempts to emit `SetUiVisibility { main_visible: false }`
+    /// while holding `hub` so it is strictly serialized against any rapid reconnecting window.
+    ///
+    /// Returns `Some(cmd)` only when `backend_cmd_tx` was transiently full and needs an async
+    /// fallback delivery.
+    fn unregister_ui_client(&self, client_id: u64, shutting_down: bool) -> Option<UiCommand> {
+        let Ok(mut hub) = self.hub.lock() else {
+            return None;
+        };
+        hub.ui_clients.remove(&client_id)?;
+        if !hub.ui_clients.is_empty() {
+            return None;
+        }
+        hub.main_visible = false;
+        hub.open_window.last_forwarded = None;
+        if shutting_down {
+            return None;
+        }
+        let downgrade = UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: hub.popover_visible,
+        };
+        match self.backend_cmd_tx.try_send(downgrade) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
+            Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
+        }
+    }
+
+    /// Forwards a `UiCommand` from an authenticated `UiWindow`. Visibility commands are updated
+    /// and `try_send`-dispatched inside the `hub` lock so they stay strictly ordered with
+    /// disconnect downgrades.
+    async fn dispatch_ui_command(&self, cmd: UiCommand) {
+        if let UiCommand::SetUiVisibility {
+            main_visible,
+            popover_visible,
+        } = cmd
+        {
+            let deferred = {
+                let Ok(mut hub) = self.hub.lock() else {
+                    return;
+                };
+                hub.main_visible = main_visible;
+                hub.popover_visible = popover_visible;
+                match self.backend_cmd_tx.try_send(cmd) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
+                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
+                }
+            };
+            if let Some(cmd) = deferred {
+                self.send_backend_blocking(cmd).await;
+            }
+            return;
+        }
+        self.forward_backend_command(cmd).await;
+    }
+
+    fn handle_open_main_window(&self, page: Option<Page>) -> OpenMainWindowDecision {
+        let now = Instant::now();
+        let decision = {
+            let Ok(mut hub) = self.hub.lock() else {
+                return OpenMainWindowDecision::Deduplicated;
+            };
+
+            let has_live_ui_client = hub.ui_clients.values().any(|tx| !tx.is_closed());
+            if has_live_ui_client {
+                hub.open_window.spawn_in_flight_since = None;
+                let within_window =
+                    hub.open_window
+                        .last_forwarded
+                        .is_some_and(|(last_at, last_page)| {
+                            now.saturating_duration_since(last_at) < self.open_dedup_window
+                                && (page.is_none() || page == last_page)
+                        });
+                if within_window {
+                    OpenMainWindowDecision::Deduplicated
+                } else {
+                    let msg = IpcMessage::OpenMainWindow { page };
+                    let mut delivered = 0usize;
+                    for tx in hub.ui_clients.values() {
+                        match tx.try_send(msg.clone()) {
+                            Ok(()) | Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                                delivered += 1;
+                            }
+                            Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
+                        }
+                    }
+                    if delivered > 0 {
+                        hub.open_window.last_forwarded = Some((now, page));
+                        OpenMainWindowDecision::ForwardedToExisting
+                    } else {
+                        Self::decide_spawn_locked(&mut hub, now, page, self.open_spawn_inflight_ttl)
+                    }
+                }
+            } else {
+                Self::decide_spawn_locked(&mut hub, now, page, self.open_spawn_inflight_ttl)
+            }
+        };
+
+        if decision == OpenMainWindowDecision::Spawned
+            && let Some(handler) = &self.on_open_main_window
+        {
+            handler(page);
+        }
+        decision
+    }
+
+    fn decide_spawn_locked(
+        hub: &mut HubState,
+        now: Instant,
+        page: Option<Page>,
+        inflight_ttl: Duration,
+    ) -> OpenMainWindowDecision {
+        if let Some(started) = hub.open_window.spawn_in_flight_since
+            && now.saturating_duration_since(started) < inflight_ttl
+        {
+            if page.is_some() {
+                hub.open_window.pending_page = page;
+            }
+            OpenMainWindowDecision::Deduplicated
+        } else {
+            hub.open_window.spawn_in_flight_since = Some(now);
+            hub.open_window.pending_page = page;
+            OpenMainWindowDecision::Spawned
+        }
+    }
+
+    fn cancel_pending_open(&self) {
+        if let Ok(mut hub) = self.hub.lock() {
+            hub.open_window.spawn_in_flight_since = None;
+            hub.open_window.pending_page = None;
+        }
+    }
+
+    async fn forward_backend_command(&self, cmd: UiCommand) {
+        match self.backend_cmd_tx.try_send(cmd) {
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
+                self.send_backend_blocking(cmd).await;
+            }
+        }
+    }
+
+    async fn send_backend_blocking(&self, cmd: UiCommand) {
+        let tx = self.backend_cmd_tx.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = tx.send(cmd);
+        })
+        .await;
+    }
+}
+
+struct SocketCleanupGuard {
+    path: PathBuf,
+    cleaned_up: Arc<AtomicBool>,
+}
+
+impl SocketCleanupGuard {
+    fn cleanup_once(path: &Path, cleaned_up: &AtomicBool) {
+        if cleaned_up.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for SocketCleanupGuard {
+    fn drop(&mut self) {
+        Self::cleanup_once(&self.path, &self.cleaned_up);
+    }
+}
+
+/// Control handle for a running `ui.sock` IPC server.
+pub struct IpcServerHandle {
+    socket_path: PathBuf,
+    socket_cleaned_up: Arc<AtomicBool>,
+    shared: Arc<SharedServer>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl IpcServerHandle {
+    /// Returns the bound Unix domain socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Returns the peer UID enforced on accepted connections.
+    #[must_use]
+    pub fn expected_uid(&self) -> u32 {
+        self.shared.expected_uid
+    }
+
+    /// Applies `event` to the server's in-memory [`AppState`] snapshot and broadcasts it to all
+    /// connected `UiWindow` clients.
+    pub fn publish_event(&self, event: BackendEvent) {
+        self.shared.publish_event(event);
+    }
+
+    /// Returns a clone of the server's latest in-memory [`AppState`] snapshot.
+    #[must_use]
+    pub fn state_snapshot(&self) -> AppState {
+        self.shared.state_snapshot()
+    }
+
+    /// Returns the number of currently connected `UiWindow` clients.
+    #[must_use]
+    pub fn connected_ui_count(&self) -> usize {
+        self.shared.connected_ui_count()
+    }
+
+    /// Returns how many unauthorized peer connections were rejected by UID verification.
+    #[must_use]
+    pub fn rejected_peer_count(&self) -> usize {
+        self.shared.rejected_peer_count.load(Ordering::Relaxed)
+    }
+
+    /// Routes an `OpenMainWindow` request through the server's deduplicator (usable from both
+    /// local tray actions and IPC peers).
+    pub fn request_open_main_window(&self, page: Option<Page>) -> OpenMainWindowDecision {
+        self.shared.handle_open_main_window(page)
+    }
+
+    /// Releases an in-flight `OpenMainWindow` spawn gate (e.g. if spawning the window failed).
+    pub fn cancel_pending_open(&self) {
+        self.shared.cancel_pending_open();
+    }
+
+    /// Stops accepting new connections, closes active clients, and removes the socket file.
+    pub async fn shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let task = self
+            .accept_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut handle) = task
+            && tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+        {
+            handle.abort();
+            let _ = handle.await;
+        }
+        SocketCleanupGuard::cleanup_once(&self.socket_path, &self.socket_cleaned_up);
+    }
+}
+
+impl Drop for IpcServerHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut guard) = self.accept_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
+        SocketCleanupGuard::cleanup_once(&self.socket_path, &self.socket_cleaned_up);
+    }
+}
+
+/// Binds `config.socket_path` with `0600` permissions and starts the async IPC server task.
+///
+/// Must be called inside a Tokio runtime.
+///
+/// # Errors
+/// Returns [`IpcServerError::InvalidSocketPath`] if `socket_path` is a symlink or non-socket file,
+/// [`IpcServerError::SocketAlreadyInUse`] if another live server is already listening on it, or
+/// [`IpcServerError::Io`] on filesystem/bind failures.
+pub fn spawn_ipc_server(
+    config: IpcServerConfig,
+    initial_state: AppState,
+    backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
+    on_open_main_window: Option<OpenMainWindowHandler>,
+) -> Result<IpcServerHandle, IpcServerError> {
+    let listener = bind_private_socket(&config.socket_path)?;
+    let socket_uid = fs::symlink_metadata(&config.socket_path)?.uid();
+    let expected_uid = config
+        .expected_uid
+        .unwrap_or_else(|| current_effective_uid().unwrap_or(socket_uid));
+
+    let shared = Arc::new(SharedServer {
+        hub: Mutex::new(HubState {
+            state: initial_state,
+            ui_clients: HashMap::new(),
+            main_visible: false,
+            popover_visible: false,
+            open_window: OpenWindowTracker::new(),
+        }),
+        backend_cmd_tx,
+        on_open_main_window,
+        expected_uid,
+        max_frame_bytes: config.max_frame_bytes,
+        handshake_timeout: config.handshake_timeout,
+        open_spawn_inflight_ttl: config.open_spawn_inflight_ttl,
+        open_dedup_window: config.open_dedup_window,
+        next_client_id: AtomicU64::new(1),
+        rejected_peer_count: AtomicUsize::new(0),
+    });
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let accept_shared = Arc::clone(&shared);
+    let socket_path = config.socket_path;
+    let socket_cleaned_up = Arc::new(AtomicBool::new(false));
+    let accept_task = tokio::spawn(run_accept_loop(
+        listener,
+        socket_path.clone(),
+        Arc::clone(&socket_cleaned_up),
+        accept_shared,
+        shutdown_rx,
+    ));
+
+    info!(
+        socket = %socket_path.display(),
+        expected_uid,
+        "meowoo ui.sock ipc server listening"
+    );
+
+    Ok(IpcServerHandle {
+        socket_path,
+        socket_cleaned_up,
+        shared,
+        shutdown_tx,
+        accept_task: Mutex::new(Some(accept_task)),
+    })
+}
+
+/// Spawns a lightweight background thread that forwards events from a blocking
+/// `std::sync::mpsc::Receiver<BackendEvent>` (such as `backend::run_backend`'s event channel)
+/// into `server_handle.publish_event(...)`.
+///
+/// # Errors
+/// Returns an [`io::Error`] if the OS thread cannot be spawned.
+pub fn spawn_std_event_pump(
+    event_rx: std::sync::mpsc::Receiver<BackendEvent>,
+    server: Arc<IpcServerHandle>,
+) -> io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("meowoo-ipc-event-pump".into())
+        .spawn(move || {
+            while let Ok(event) = event_rx.recv() {
+                server.publish_event(event);
+            }
+        })
+}
+
+fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, IpcServerError> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    match fs::symlink_metadata(socket_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                return Err(IpcServerError::InvalidSocketPath(socket_path.to_path_buf()));
+            }
+            if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
+                return Err(IpcServerError::SocketAlreadyInUse(
+                    socket_path.to_path_buf(),
+                ));
+            }
+            fs::remove_file(socket_path)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(IpcServerError::Io(err)),
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    let meta = fs::symlink_metadata(socket_path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(IpcServerError::InvalidSocketPath(socket_path.to_path_buf()));
+    }
+    fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+async fn run_accept_loop(
+    listener: UnixListener,
+    socket_path: PathBuf,
+    cleaned_up: Arc<AtomicBool>,
+    shared: Arc<SharedServer>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let _cleanup = SocketCleanupGuard {
+        path: socket_path,
+        cleaned_up,
+    };
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    let mut client_tasks: JoinSet<()> = JoinSet::new();
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        while client_tasks.try_join_next().is_some() {}
+
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                        if peer_uid != Some(shared.expected_uid) {
+                            shared.rejected_peer_count.fetch_add(1, Ordering::Relaxed);
+                            warn!(
+                                peer_uid = ?peer_uid,
+                                expected_uid = shared.expected_uid,
+                                "rejected unauthorized ui.sock peer"
+                            );
+                            drop(stream);
+                            continue;
+                        }
+                        let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+                            warn!(
+                                limit = MAX_CONCURRENT_CONNECTIONS,
+                                "rejecting ui.sock connection: max concurrent limit reached"
+                            );
+                            drop(stream);
+                            continue;
+                        };
+                        let task_shared = Arc::clone(&shared);
+                        let task_shutdown = shutdown_rx.clone();
+                        client_tasks.spawn(handle_connection(
+                            stream,
+                            task_shared,
+                            task_shutdown,
+                            permit,
+                        ));
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "ui.sock accept error");
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+        }
+    }
+
+    // Drain active client tasks concurrently within a bounded window, then abort any stragglers.
+    let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    while !client_tasks.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match tokio::time::timeout(deadline - now, client_tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => break,
+        }
+    }
+    client_tasks.abort_all();
+    while client_tasks.join_next().await.is_some() {}
+}
+
+async fn handle_connection(
+    mut stream: UnixStream,
+    shared: Arc<SharedServer>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    _permit: OwnedSemaphorePermit,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
+    let handshake_limit = shared.max_frame_bytes.min(MAX_HANDSHAKE_FRAME_BYTES);
+    let first_msg = tokio::select! {
+        biased;
+        changed = shutdown_rx.changed() => {
+            if changed.is_err() || *shutdown_rx.borrow() {
+                return;
+            }
+            return;
+        }
+        res = tokio::time::timeout(
+            shared.handshake_timeout,
+            read_async_frame(&mut stream, handshake_limit),
+        ) => {
+            match res {
+                Ok(Ok(Some(msg))) => msg,
+                Ok(Ok(None)) => return,
+                Ok(Err(err)) => {
+                    warn!(error = %err, "ipc handshake read failed");
+                    return;
+                }
+                Err(_) => {
+                    warn!("ipc handshake timed out");
+                    return;
+                }
+            }
+        }
+    };
+
+    let role = match validate_hello(&first_msg) {
+        Ok(role) => role,
+        Err(err) => {
+            warn!(error = %err, "rejected ipc handshake");
+            let reject = IpcMessage::Shutdown {
+                reason: Some(err.to_string()),
+            };
+            let _ = tokio::time::timeout(
+                SHUTDOWN_WRITE_TIMEOUT,
+                write_async_frame(&mut stream, &reject, shared.max_frame_bytes),
+            )
+            .await;
+            return;
+        }
+    };
+
+    match role {
+        ClientRole::UiWindow => handle_ui_window(stream, shared, shutdown_rx).await,
+        ClientRole::Launcher => handle_launcher(stream, shared, shutdown_rx).await,
+    }
+}
+
+async fn handle_ui_window(
+    stream: UnixStream,
+    shared: Arc<SharedServer>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    let Some((client_id, mut out_rx)) = shared.register_ui_client() else {
+        return;
+    };
+    debug!(client_id, "ui window connected to ui.sock");
+
+    let (mut read_half, mut write_half) = stream.into_split();
+    let max_frame_bytes = shared.max_frame_bytes;
+    let mut writer_shutdown = shutdown_rx.clone();
+
+    let mut writer_task = tokio::spawn(async move {
+        let mut sent_shutdown = false;
+        loop {
+            if *writer_shutdown.borrow() {
+                let bye = IpcMessage::Shutdown {
+                    reason: Some("server shutting down".into()),
+                };
+                let _ = tokio::time::timeout(
+                    SHUTDOWN_WRITE_TIMEOUT,
+                    write_async_frame(&mut write_half, &bye, max_frame_bytes),
+                )
+                .await;
+                sent_shutdown = true;
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = writer_shutdown.changed() => {
+                    if changed.is_err() || *writer_shutdown.borrow() {
+                        let bye = IpcMessage::Shutdown {
+                            reason: Some("server shutting down".into()),
+                        };
+                        let _ = tokio::time::timeout(
+                            SHUTDOWN_WRITE_TIMEOUT,
+                            write_async_frame(&mut write_half, &bye, max_frame_bytes),
+                        )
+                        .await;
+                        sent_shutdown = true;
+                        break;
+                    }
+                }
+                maybe_msg = out_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    match tokio::time::timeout(
+                        DEFAULT_WRITE_TIMEOUT,
+                        write_async_frame(&mut write_half, &msg, max_frame_bytes),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            debug!(client_id, error = %err, "ui window write failed");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(client_id, "ui window write timed out");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !sent_shutdown && *writer_shutdown.borrow() {
+            let bye = IpcMessage::Shutdown {
+                reason: Some("server shutting down".into()),
+            };
+            let _ = tokio::time::timeout(
+                SHUTDOWN_WRITE_TIMEOUT,
+                write_async_frame(&mut write_half, &bye, max_frame_bytes),
+            )
+            .await;
+        }
+        let _ = write_half.shutdown().await;
+    });
+
+    let mut writer_finished = false;
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            _ = &mut writer_task => {
+                writer_finished = true;
+                break;
+            }
+            frame = read_async_frame(&mut read_half, max_frame_bytes) => {
+                match frame {
+                    Ok(Some(IpcMessage::Command { command })) => {
+                        shared.dispatch_ui_command(*command).await;
+                    }
+                    Ok(Some(IpcMessage::OpenMainWindow { page })) => {
+                        let _ = shared.handle_open_main_window(page);
+                    }
+                    Ok(Some(IpcMessage::ActivateWindow { target })) => {
+                        if target != Some(WindowTarget::Popover) {
+                            let _ = shared.handle_open_main_window(None);
+                        }
+                    }
+                    Ok(Some(IpcMessage::Shutdown { .. })) | Ok(None) => {
+                        break;
+                    }
+                    Ok(Some(other)) => {
+                        warn!(
+                            client_id,
+                            kind = other.kind_name(),
+                            "ignoring unexpected ipc message from ui window"
+                        );
+                    }
+                    Err(err) => {
+                        debug!(client_id, error = %err, "ui window read terminated");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let shutting_down = *shutdown_rx.borrow();
+    if !writer_finished {
+        if shutting_down {
+            // Let `writer_task` flush the `Shutdown` frame before we unregister/drop `out_tx`.
+            if tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+                let _ = writer_task.await;
+            }
+        } else {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
+    }
+
+    // Unregister after `writer_task` stops and atomically emit `SetUiVisibility(false)` inside
+    // the hub lock so a rapid reconnect's `SetUiVisibility(true)` can never be overwritten out of order.
+    if let Some(deferred_downgrade) = shared.unregister_ui_client(client_id, shutting_down)
+        && shared.connected_ui_count() == 0
+    {
+        shared.send_backend_blocking(deferred_downgrade).await;
+    }
+}
+
+async fn handle_launcher(
+    mut stream: UnixStream,
+    shared: Arc<SharedServer>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    let welcome = IpcMessage::welcome(AppState::default());
+    if let Err(err) = tokio::time::timeout(
+        shared.handshake_timeout,
+        write_async_frame(&mut stream, &welcome, shared.max_frame_bytes),
+    )
+    .await
+    .unwrap_or_else(|_| Err(IpcError::Io(io::Error::from(io::ErrorKind::TimedOut))))
+    {
+        debug!(error = %err, "failed to send welcome to launcher");
+        return;
+    }
+
+    let launcher_limit = shared.max_frame_bytes.min(MAX_HANDSHAKE_FRAME_BYTES);
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = tokio::time::timeout(
+                shared.handshake_timeout,
+                read_async_frame(&mut stream, launcher_limit),
+            ) => {
+                match res {
+                    Ok(Ok(Some(IpcMessage::OpenMainWindow { page }))) => {
+                        let _ = shared.handle_open_main_window(page);
+                    }
+                    Ok(Ok(Some(IpcMessage::ActivateWindow { target }))) => {
+                        if target != Some(WindowTarget::Popover) {
+                            let _ = shared.handle_open_main_window(None);
+                        }
+                    }
+                    Ok(Ok(Some(IpcMessage::Shutdown { .. }))) | Ok(Ok(None)) => {
+                        break;
+                    }
+                    Ok(Ok(Some(other))) => {
+                        warn!(
+                            kind = other.kind_name(),
+                            "closing launcher connection after disallowed ipc message"
+                        );
+                        break;
+                    }
+                    Ok(Err(err)) => {
+                        debug!(error = %err, "launcher read error");
+                        break;
+                    }
+                    Err(_) => {
+                        debug!("launcher connection timed out");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn write_async_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &IpcMessage,
+    max_frame_bytes: usize,
+) -> Result<(), IpcError> {
+    let frame = encode_frame_with_limit(msg, max_frame_bytes)?;
+    writer.write_all(&frame).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_async_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_frame_bytes: usize,
+) -> Result<Option<IpcMessage>, IpcError> {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    let mut read_so_far = 0usize;
+    while read_so_far < FRAME_HEADER_LEN {
+        match reader.read(&mut header[read_so_far..]).await {
+            Ok(0) => {
+                return if read_so_far == 0 {
+                    Ok(None)
+                } else {
+                    Err(IpcError::UnexpectedEof)
+                };
+            }
+            Ok(n) => read_so_far += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(IpcError::Io(err)),
+        }
+    }
+
+    let len = u32::from_be_bytes(header) as usize;
+    if len == 0 {
+        return Err(IpcError::EmptyFrame);
+    }
+    if len > max_frame_bytes {
+        return Err(IpcError::FrameTooLarge {
+            len,
+            max: max_frame_bytes,
+        });
+    }
+
+    let mut payload = vec![0u8; len];
+    if let Err(err) = reader.read_exact(&mut payload).await {
+        return if err.kind() == io::ErrorKind::UnexpectedEof {
+            Err(IpcError::UnexpectedEof)
+        } else {
+            Err(IpcError::Io(err))
+        };
+    }
+
+    Ok(Some(serde_json::from_slice(&payload)?))
+}
