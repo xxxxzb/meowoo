@@ -3390,6 +3390,8 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("刚刚同步".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             },
             SubscriptionMeta {
                 id: "local-snapshot".into(),
@@ -3402,6 +3404,8 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("本地导入".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             },
         ];
     });
@@ -3461,6 +3465,8 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         total_bytes: None,
         expire_date: None,
         updated_label: Some("刚刚同步".into()),
+        userinfo_synced_at_unix: None,
+        usage_sync_error: None,
     }];
     let mut rt_small = Runtime::new(
         UiState::new(app_small, None),
@@ -5662,21 +5668,25 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert!(rt.find("stats-usage-projection-chart").is_some());
     assert!(rt.find("stats-usage-breakdown-card").is_some());
 
-    // One-click provider calibration syncs baseline and persists SaveSettings + CalibrateSubscriptionUsage.
+    // One-click provider calibration dispatches a real remote sync probe (never fakes local success).
+    rt.update(|s, _| {
+        s.app.toast = None;
+    });
     click_key(&mut rt, "stats-calibrate-btn", 0.10);
-    assert!(matches!(
+    assert_eq!(
         cmd_rx
             .try_recv()
-            .expect("SaveSettings after provider calibration"),
-        UiCommand::SaveSettings(_)
-    ));
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("CalibrateSubscriptionUsage after provider calibration"),
-        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "nebula"
-    ));
-    assert!(rt.state.app.toast.is_some());
+            .expect("SyncSubscriptionUsage after provider calibration"),
+        UiCommand::SyncSubscriptionUsage("nebula".into())
+    );
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "provider calibration must not optimistically dispatch SaveSettings or CalibrateSubscriptionUsage"
+    );
+    assert!(
+        rt.state.app.toast.is_none(),
+        "provider calibration must not emit a fake local success toast before backend reply"
+    );
 
     // 2. Switch to `backup-local` (`LocalEstimate`, 164 GB / 200 GB = 82% -> Warning highlight).
     click_key(&mut rt, "stats-sub-backup-local", 0.15);
@@ -6408,6 +6418,257 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         vec!["155.0 / 200 GB"]
     );
     assert!(mb_rt.find("mb-sub-est-badge").is_some());
+}
+
+#[test]
+fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_four_surfaces() {
+    use meowoo_model::format::format_bytes;
+    use meowoo_model::{
+        BackendEvent, LedgerCalibrationSource, SubscriptionUsageCalibration,
+        SubscriptionUsageConfig, SubscriptionUsageSummary, TrafficAccountingSummary,
+    };
+
+    const GIB: u64 = 1_073_741_824;
+    const MIB: u64 = 1_048_576;
+
+    let synced_at = 1_796_304_000u64; // 2026-12-03T12:00:00Z
+    let now_unix = 1_796_390_400u64; // 2026-12-04T12:00:00Z
+    let baseline = 88 * GIB;
+    let delta = 2_560 * MIB; // +2.5 GiB post-anchor weighted proxy delta
+    let quota = 200 * GIB;
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.settings.active_subscription_id = Some("nebula".into());
+    app.stats.selected_subscription_id = Some("nebula".into());
+    if let Some(sub) = app
+        .settings
+        .subscriptions
+        .iter_mut()
+        .find(|s| s.id == "nebula")
+    {
+        sub.used_bytes = Some(baseline);
+        sub.total_bytes = Some(quota);
+        sub.userinfo_synced_at_unix = Some(synced_at);
+        sub.usage_sync_error = None;
+    }
+    let sub_summary = SubscriptionUsageSummary {
+        subscription_id: "nebula".into(),
+        config: SubscriptionUsageConfig {
+            enabled: true,
+            quota_bytes: Some(quota),
+            reset_day: Some(1),
+        },
+        calibration: SubscriptionUsageCalibration {
+            baseline_used_bytes: baseline,
+            calibrated_at_unix: synced_at,
+            delta_since_calibration_bytes: delta,
+            cycle_key: Some("2026-12-01".into()),
+            source: LedgerCalibrationSource::ProviderHeader,
+        },
+        effective_quota_bytes: Some(quota),
+        estimated_used_bytes: baseline + delta,
+        remaining_bytes: Some(quota - (baseline + delta)),
+        usage_ratio: Some((baseline + delta) as f64 / quota as f64),
+        avg_daily_proxy_bytes: 5 * GIB,
+        estimated_days_remaining: Some(21),
+        current_cycle_key: Some("2026-12-01".into()),
+        cycle_weighted_proxy_bytes: 12 * GIB,
+        calibration_in_current_cycle: true,
+    };
+    let mut subscription_usages = std::collections::BTreeMap::new();
+    subscription_usages.insert("nebula".into(), sub_summary.clone());
+    app.traffic_accounting = TrafficAccountingSummary {
+        as_of_unix: now_unix,
+        active_subscription_usage: Some(sub_summary),
+        subscription_usages,
+        ..TrafficAccountingSummary::default()
+    };
+
+    // 1. Before failure: ProviderData shows baseline + post-anchor delta (90.5 GB / 200.0 GB) consistently across all 4 surfaces.
+    let expected_full = format!(
+        "{} / {}",
+        format_bytes(baseline + delta),
+        format_bytes(quota)
+    );
+    assert_eq!(
+        app.resolved_active_subscription_usage().used_bytes,
+        baseline + delta
+    );
+    assert_eq!(
+        app.resolved_active_subscription_usage().source_state,
+        UsageSourceState::ProviderData
+    );
+    let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
+    let (_ev_tx, ev_rx) = std::sync::mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut rt = Runtime::new(
+        UiState::new(app.clone(), Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["机场数据"]);
+    assert!(rt.find("stats-calibrate-in").is_none());
+
+    // Clicking one-click calibrate dispatches real SyncSubscriptionUsage without fake toast.
+    click_key(&mut rt, "stats-calibrate-btn", 0.05);
+    assert_eq!(
+        cmd_rx.try_recv().expect("SyncSubscriptionUsage dispatched"),
+        UiCommand::SyncSubscriptionUsage("nebula".into())
+    );
+    assert!(rt.state.app.toast.is_none());
+
+    // 2. Backend reports sync failure (HTTP 404) -> switches to degraded LocalEstimate, exposes manual input & retry button.
+    let mut degraded_subs = rt.state.app.settings.subscriptions.clone();
+    degraded_subs[0].usage_sync_error = Some("订阅链接返回 HTTP 404".into());
+    rt.update(|s, _| {
+        s.app.apply_event(BackendEvent::Subscriptions(
+            degraded_subs.clone(),
+            Some("nebula".into()),
+        ));
+        s.stats_syncing_sub_id = None;
+    });
+    rt.frame(0.10);
+
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().source_state,
+        UsageSourceState::LocalEstimate
+    );
+    assert!(rt.state.app.resolved_stats_usage().is_sync_degraded());
+    assert_eq!(
+        texts_under_key(&rt, "stats-source-badge"),
+        vec!["同步失败 · 本地估算"]
+    );
+    assert!(
+        rt.find("stats-calibrate-in").is_some(),
+        "degraded state must expose manual baseline input"
+    );
+    assert!(
+        rt.find("stats-resync-btn").is_some(),
+        "degraded remote subscription must expose retry sync button"
+    );
+    assert!(
+        rt.find("stats-sync-err").is_some(),
+        "degraded state must render explicit sync failure banner"
+    );
+
+    // Clicking retry sync dispatches SyncSubscriptionUsage again.
+    click_key(&mut rt, "stats-resync-btn", 0.15);
+    assert_eq!(
+        cmd_rx.try_recv().expect("retry SyncSubscriptionUsage"),
+        UiCommand::SyncSubscriptionUsage("nebula".into())
+    );
+
+    // 3. Verify all 4 surfaces (Overview, Menubar, Settings, Stats) agree on degraded badge & 90.5 GB / 200.0 GB.
+    let degraded_app = rt.state.app.clone();
+    // Overview
+    let mut ov_app = degraded_app.clone();
+    ov_app.page = Page::Overview;
+    let mut ov_rt = Runtime::new(
+        UiState::new(ov_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    ov_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&ov_rt, "ov-usage-source-badge"),
+        vec!["同步失败 · 本地估算"]
+    );
+    assert_eq!(
+        texts_under_key(&ov_rt, "ov-usage-amount"),
+        vec![expected_full.clone()]
+    );
+
+    // Settings
+    let mut set_app = degraded_app.clone();
+    set_app.page = Page::Settings;
+    let mut set_rt = Runtime::new(
+        UiState::new(set_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    set_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&set_rt, "sub-usage-nebula"),
+        vec![expected_full]
+    );
+    assert_eq!(
+        texts_under_key(&set_rt, "sub-est-nebula"),
+        vec!["同步失败 · 本地估算"]
+    );
+
+    // Menubar popover snapshot
+    let mut mb_state = UiState::new(degraded_app.popover_snapshot(), None);
+    mb_state.menubar_only = true;
+    let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
+    mb_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&mb_rt, "mb-sub-quota"),
+        vec!["90.5 / 200 GB"]
+    );
+    assert_eq!(texts_under_key(&mb_rt, "mb-sub-est-badge"), vec!["失败·估"]);
+
+    // 4. Manual calibration in degraded mode updates baseline cleanly across all 4 surfaces.
+    rt.update(|s, _| {
+        s.stats_calibrate_edit.replace_text("105");
+    });
+    rt.frame(0.20);
+    click_key(&mut rt, "stats-calibrate-btn", 0.25);
+    assert!(matches!(
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings after manual calibration"),
+        UiCommand::SaveSettings(_)
+    ));
+    assert!(matches!(
+        cmd_rx.try_recv().expect("CalibrateSubscriptionUsage after manual calibration"),
+        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, used_bytes }
+            if subscription_id == "nebula" && used_bytes == 105 * GIB
+    ));
+    assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 105 * GIB);
+
+    // 5. Verify degraded Stats & Overview cards fit cleanly at 960x640 in Dark & Light themes.
+    for is_dark in [true, false] {
+        let theme = if is_dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        for page in [Page::Overview, Page::Stats] {
+            let mut check_app = degraded_app.clone();
+            check_app.settings.theme = theme;
+            check_app.page = page;
+            check_app.stats.tab = StatsTab::Usage;
+            let mut check_rt = Runtime::new(
+                UiState::new(check_app, None),
+                shell::view,
+                (960.0, 640.0),
+                Env::new(is_dark, 2.0),
+            );
+            check_rt.frame(0.0);
+            let target_key = if page == Page::Overview {
+                "ov-usage-card"
+            } else {
+                "stats-usage-hero-card"
+            };
+            let _ = assert_card_bounds_invariant(
+                &check_rt,
+                target_key,
+                &format!("degraded-{page:?}-{theme:?}-960x640"),
+            );
+        }
+    }
 }
 
 #[test]

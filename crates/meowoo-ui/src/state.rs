@@ -109,6 +109,8 @@ pub struct UiState {
     pub stats_modal_error: Option<String>,
     pub stats_calibrate_edit: TextEdit,
     pub stats_calibrate_error: Option<String>,
+    /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
+    pub stats_syncing_sub_id: Option<String>,
 }
 
 /// Applies optimistic local UI updates immediately on user command dispatch.
@@ -229,6 +231,7 @@ impl UiState {
             stats_modal_error: None,
             stats_calibrate_edit: TextEdit::new(""),
             stats_calibrate_error: None,
+            stats_syncing_sub_id: None,
         }
     }
 
@@ -443,6 +446,12 @@ impl UiState {
                 BackendEvent::TrafficAccounting(_) | BackendEvent::Subscriptions(..)
             ) {
                 check_usage_alert = true;
+            }
+            if matches!(
+                &ev,
+                BackendEvent::Subscriptions(..) | BackendEvent::Toast(_)
+            ) {
+                self.stats_syncing_sub_id = None;
             }
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
                 self.pending_quit_for_update = true;
@@ -742,31 +751,43 @@ impl UiState {
         }
     }
 
-    /// Commits a one-click calibration: syncs to provider bytes in ProviderData mode,
-    /// or pins local estimate to the user-entered GB value in LocalEstimate mode.
+    /// Commits a one-click calibration:
+    /// - In `ProviderData` mode, dispatches a real remote `SyncSubscriptionUsage` probe to the
+    ///   backend (never fakes local success).
+    /// - In `LocalEstimate` / `Unconfigured` mode, pins the local baseline to the user-entered GB.
     pub fn submit_stats_calibration(&mut self) {
         let resolved_before = self.app.resolved_stats_usage();
         let target_id = self.app.stats_target_subscription().map(|s| s.id.clone());
         let sub_id = target_id.as_deref();
 
-        let (calibrated_bytes, label) = match resolved_before.source_state {
-            UsageSourceState::ProviderData => {
-                (resolved_before.used_bytes, "已同步机场数据".to_string())
+        if resolved_before.source_state == UsageSourceState::ProviderData {
+            self.stats_calibrate_error = None;
+            if let Some(id) = target_id {
+                self.stats_syncing_sub_id = Some(id.clone());
+                self.dispatch(UiCommand::SyncSubscriptionUsage(id));
             }
-            UsageSourceState::LocalEstimate | UsageSourceState::Unconfigured => {
-                let raw = self.stats_calibrate_edit.text.trim();
-                let Ok(gb) = raw.parse::<f64>() else {
-                    self.stats_calibrate_error =
-                        Some("请输入有效的当前已用流量（数字，单位 GB）".into());
-                    return;
-                };
-                if !gb.is_finite() || !(0.0..=100_000.0).contains(&gb) {
-                    self.stats_calibrate_error = Some("已用流量需在 0 到 100,000 GB 之间".into());
-                    return;
-                }
-                ((gb * 1_073_741_824.0).round() as u64, "刚刚".to_string())
-            }
+            return;
+        }
+
+        let raw = self.stats_calibrate_edit.text.trim();
+        let Ok(gb) = raw.parse::<f64>() else {
+            self.stats_calibrate_error = Some("请输入有效的当前已用流量（数字，单位 GB）".into());
+            return;
         };
+        if !gb.is_finite() || !(0.0..=100_000.0).contains(&gb) {
+            self.stats_calibrate_error = Some("已用流量需在 0 到 100,000 GB 之间".into());
+            return;
+        }
+        let calibrated_bytes = (gb * 1_073_741_824.0).round() as u64;
+        let ledger_ts = sub_id
+            .and_then(|id| self.app.traffic_accounting.subscription_usages.get(id))
+            .map_or(0, |s| s.calibration.calibrated_at_unix);
+        let anchored_at_unix = self
+            .app
+            .traffic_accounting
+            .as_of_unix
+            .max(ledger_ts)
+            .saturating_add(1);
 
         {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
@@ -774,7 +795,8 @@ impl UiState {
                 cycle_key: resolved_before.cycle_key.clone(),
                 calibrated_used_bytes: calibrated_bytes,
                 baseline_weighted_bytes: resolved_before.weighted_proxy_bytes,
-                updated_label: label,
+                updated_label: "刚刚".to_string(),
+                anchored_at_unix,
             });
         }
         self.stats_calibrate_error = None;
@@ -812,6 +834,15 @@ impl UiState {
                 subscription_id: sub_id,
                 used_bytes: calibrated_bytes,
             });
+        }
+    }
+
+    /// Triggers a real remote `SyncSubscriptionUsage` retry for a degraded remote subscription.
+    pub fn retry_stats_provider_sync(&mut self) {
+        self.stats_calibrate_error = None;
+        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone()) {
+            self.stats_syncing_sub_id = Some(id.clone());
+            self.dispatch(UiCommand::SyncSubscriptionUsage(id));
         }
     }
 

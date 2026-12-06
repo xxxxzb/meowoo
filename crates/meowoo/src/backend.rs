@@ -24,7 +24,7 @@ use meowoo_core_manager::{
     build_runtime_config_with_overlay, extract_base_rules, normalize_profile_content,
     resolve_runtime_rules,
 };
-use meowoo_model::format::{format_unix_date_utc, redact_subscription_url};
+use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
@@ -276,14 +276,18 @@ impl UiVisibility {
         popover_visible: false,
     };
 
-    const fn stream_profile(self) -> StreamProfile {
+    const fn stream_profile(self, taking_over: bool) -> StreamProfile {
         if self.main_visible {
             StreamProfile::Full
-        } else if self.popover_visible {
+        } else if self.popover_visible || taking_over {
             StreamProfile::TrafficOnly
         } else {
             StreamProfile::Hibernate
         }
+    }
+
+    const fn ui_stream_profile(self) -> StreamProfile {
+        self.stream_profile(false)
     }
 
     const fn is_hibernating(self) -> bool {
@@ -306,6 +310,7 @@ struct VisibilityTransition {
 
 struct StreamSupervisor {
     visibility: UiVisibility,
+    taking_over: bool,
     active: Option<ActiveStreams>,
     full_bootstrap_done: Arc<AtomicBool>,
     bootstrap_cancel: Option<CancellationToken>,
@@ -317,6 +322,7 @@ impl StreamSupervisor {
     fn new() -> Self {
         Self {
             visibility: UiVisibility::FOREGROUND_DEFAULT,
+            taking_over: false,
             active: None,
             full_bootstrap_done: Arc::new(AtomicBool::new(false)),
             bootstrap_cancel: None,
@@ -342,6 +348,21 @@ impl StreamSupervisor {
         self.active
             .as_ref()
             .map_or(StreamProfile::Hibernate, |s| s.profile)
+    }
+
+    fn set_taking_over(
+        &mut self,
+        taking_over: bool,
+        client: Option<&CoreClient>,
+        core_running: bool,
+        log_level: meowoo_model::LogLevel,
+        emit: &Arc<Emitter>,
+    ) {
+        if self.taking_over == taking_over {
+            return;
+        }
+        self.taking_over = taking_over;
+        self.reconcile(client, core_running, log_level, emit);
     }
 
     fn last_ws_memory_bytes(&self) -> Option<u64> {
@@ -393,7 +414,7 @@ impl StreamSupervisor {
             self.cached_ws_memory_bytes = None;
             return;
         }
-        let desired = self.visibility.stream_profile();
+        let desired = self.visibility.stream_profile(self.taking_over);
         if desired != StreamProfile::Full {
             self.cancel_bootstrap();
         }
@@ -685,6 +706,7 @@ async fn run_backend_with_deps_and_hook<
     let store = CoreStore::new(dirs.clone(), bundled);
     let mut accounting =
         TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    accounting.seed_subscription_anchors_from_settings(&settings, unix_now());
 
     // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)
     // so an already-running helper-managed `meow` holding `settings.mixed_port` (e.g. after GUI
@@ -741,6 +763,7 @@ async fn run_backend_with_deps_and_hook<
         Err(_) => SystemProxyState::Off,
     };
     let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state);
+    streams.taking_over = sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active();
 
     let mut initial_cmds = Vec::new();
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -897,6 +920,13 @@ async fn run_backend_with_deps_and_hook<
                         &mut app_updater,
                         &emit,
                     ).await;
+                    streams.set_taking_over(
+                        sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                        client.as_ref(),
+                        machine.status.is_running(),
+                        settings.log_level,
+                        &emit,
+                    );
                     if is_visibility_cmd {
                         if !was_main_visible && streams.is_main_visible() {
                             force_memory_sample = true;
@@ -926,6 +956,13 @@ async fn run_backend_with_deps_and_hook<
             }
             Some(done) = sysproxy_coord.done_rx.recv() => {
                 sysproxy_coord.on_task_done(done, &emit);
+                streams.set_taking_over(
+                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                    client.as_ref(),
+                    machine.status.is_running(),
+                    settings.log_level,
+                    &emit,
+                );
             }
             Some((started_gen, observed)) = sysproxy_coord.inspect_rx.recv() => {
                 let policy = if streams.is_hibernating() {
@@ -938,6 +975,13 @@ async fn run_backend_with_deps_and_hook<
                     observed,
                     !async_cmd_rx.is_empty(),
                     policy,
+                    &emit,
+                );
+                streams.set_taking_over(
+                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                    client.as_ref(),
+                    machine.status.is_running(),
+                    settings.log_level,
                     &emit,
                 );
             }
@@ -1116,7 +1160,7 @@ async fn run_backend_with_deps_and_hook<
                         .sample_from_client(
                             c,
                             mode,
-                            settings.active_subscription_id.as_deref(),
+                            &settings,
                             now,
                             ACCOUNTING_RPC_TIMEOUT,
                         )
@@ -1188,6 +1232,13 @@ async fn run_backend_with_deps_and_hook<
                     &emit,
                 )
                 .await;
+                streams.set_taking_over(
+                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                    client.as_ref(),
+                    machine.status.is_running(),
+                    settings.log_level,
+                    &emit,
+                );
                 if streams.is_main_visible() {
                     sample_and_emit_memory(
                         machine.status.is_running(),
@@ -1340,12 +1391,7 @@ async fn teardown_core_and_proxy<
 ) {
     info!("shutting down Meowoo backend");
     accounting
-        .finalize_before_core_stop(
-            client,
-            mode,
-            settings.active_subscription_id.as_deref(),
-            unix_now(),
-        )
+        .finalize_before_core_stop(client, mode, settings, unix_now())
         .await;
     if let Some(cancel) = delay_cancel.take() {
         cancel.cancel();
@@ -1462,12 +1508,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
             }
             CoreEffect::StopCore => {
                 accounting
-                    .finalize_before_core_stop(
-                        client.as_ref(),
-                        mode,
-                        settings.active_subscription_id.as_deref(),
-                        unix_now(),
-                    )
+                    .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
                     .await;
                 if let Some(mut core) = managed_core.take() {
                     core.stop_gracefully().await;
@@ -1932,12 +1973,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
 
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
     accounting
-        .finalize_before_core_stop(
-            client.as_ref(),
-            mode,
-            settings.active_subscription_id.as_deref(),
-            unix_now(),
-        )
+        .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
     streams.disconnect();
     if let Some(mut old) = managed_core.take() {
@@ -2788,6 +2824,14 @@ async fn handle_command<
                 });
                 return;
             }
+            if machine.status.is_running()
+                && let Some(c) = client.as_ref()
+            {
+                let _ = accounting
+                    .sample_from_client(c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
+                    .await;
+            }
+            let now = unix_now();
             let meta = SubscriptionMeta {
                 id: id.clone(),
                 name,
@@ -2799,7 +2843,13 @@ async fn handle_command<
                 total_bytes: res.userinfo.total_bytes,
                 expire_date: res.userinfo.expire_unix.and_then(format_unix_date_utc),
                 updated_label: Some("刚刚更新".into()),
+                userinfo_synced_at_unix: res.userinfo.used_bytes.map(|_| now),
+                usage_sync_error: None,
             };
+            if let Some(used_bytes) = res.userinfo.used_bytes {
+                let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
+                accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
+            }
             commit_new_subscription(
                 meta,
                 dirs,
@@ -2815,7 +2865,7 @@ async fn handle_command<
                 emit,
             )
             .await;
-            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
+            emit_traffic_accounting(accounting, streams.is_main_visible(), true, settings, emit);
         }
         UiCommand::AddLocalProfile { name, path } => {
             let src = resolve_local_source_path(&path);
@@ -2933,6 +2983,8 @@ async fn handle_command<
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("刚刚导入".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             };
             commit_new_subscription(
                 meta,
@@ -3014,6 +3066,8 @@ async fn handle_command<
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("本地导入".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             };
             commit_new_subscription(
                 meta,
@@ -3037,13 +3091,7 @@ async fn handle_command<
                 && let Some(c) = client.as_ref()
             {
                 let _ = accounting
-                    .sample_from_client(
-                        c,
-                        *mode,
-                        settings.active_subscription_id.as_deref(),
-                        unix_now(),
-                        ACCOUNTING_RPC_TIMEOUT,
-                    )
+                    .sample_from_client(c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
                     .await;
             }
             let prev_active = settings.active_subscription_id.clone();
@@ -3179,12 +3227,58 @@ async fn handle_command<
                         );
                         return;
                     }
+                    if machine.status.is_running()
+                        && let Some(c) = client.as_ref()
+                    {
+                        let _ = accounting
+                            .sample_from_client(
+                                c,
+                                *mode,
+                                settings,
+                                unix_now(),
+                                ACCOUNTING_RPC_TIMEOUT,
+                            )
+                            .await;
+                    }
+                    let now = unix_now();
+                    let had_prev_provider_usage = settings
+                        .subscriptions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .is_some_and(|s| s.used_bytes.is_some());
                     if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
                         sub.node_count = res.node_count;
-                        sub.used_bytes = res.userinfo.used_bytes;
-                        sub.total_bytes = res.userinfo.total_bytes;
-                        sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
+                        if let Some(used_bytes) = res.userinfo.used_bytes {
+                            sub.used_bytes = Some(used_bytes);
+                            if res.userinfo.total_bytes.is_some() {
+                                sub.total_bytes = res.userinfo.total_bytes;
+                            }
+                            sub.userinfo_synced_at_unix = Some(now);
+                            sub.usage_sync_error = None;
+                        } else if !had_prev_provider_usage {
+                            sub.used_bytes = None;
+                            sub.total_bytes = res.userinfo.total_bytes;
+                        }
+                        if res.userinfo.expire_unix.is_some() {
+                            sub.expire_date =
+                                res.userinfo.expire_unix.and_then(format_unix_date_utc);
+                        }
                         sub.updated_label = Some("刚刚更新".into());
+                    }
+                    if let Some(used_bytes) = res.userinfo.used_bytes {
+                        let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
+                        if let Some(cfg) = settings.usage_estimates.get_mut(&id) {
+                            cfg.calibration = None;
+                        }
+                        accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
+                    } else if had_prev_provider_usage {
+                        degrade_subscription_usage_to_local(
+                            &id,
+                            "订阅响应未返回流量信息",
+                            settings,
+                            accounting,
+                            now,
+                        );
                     }
                     emit.send(BackendEvent::Subscriptions(
                         settings.subscriptions.clone(),
@@ -3193,7 +3287,7 @@ async fn handle_command<
                     emit_traffic_accounting(
                         accounting,
                         streams.is_main_visible(),
-                        false,
+                        true,
                         settings,
                         emit,
                     );
@@ -3284,17 +3378,246 @@ async fn handle_command<
                 && let Some(c) = client.as_ref()
             {
                 let _ = accounting
-                    .sample_from_client(
-                        c,
-                        *mode,
-                        settings.active_subscription_id.as_deref(),
-                        unix_now(),
-                        ACCOUNTING_RPC_TIMEOUT,
-                    )
+                    .sample_from_client(c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
                     .await;
             }
-            accounting.calibrate_subscription(sub_id, used_bytes, unix_now());
+            let now = unix_now();
+            accounting.calibrate_subscription(sub_id, used_bytes, now);
+            if let Some(cfg) = settings.usage_estimates.get_mut(sub_id)
+                && cfg.calibration.is_some()
+            {
+                cfg.calibration = None;
+                persist_and_sync_settings(dirs, settings, emit);
+            }
             emit_traffic_accounting(accounting, true, true, settings, emit);
+        }
+        UiCommand::SyncSubscriptionUsage(id) => {
+            let sub_id = id.trim().to_string();
+            if sub_id.is_empty() {
+                emit.toast(ToastLevel::Error, "无效的订阅标识", None);
+                return;
+            }
+            let Some((sub_name, sub_kind, prev_total)) = settings
+                .subscriptions
+                .iter()
+                .find(|s| s.id == sub_id)
+                .map(|s| (s.name.clone(), s.kind, s.total_bytes))
+            else {
+                emit.toast(ToastLevel::Error, "未找到对应订阅", None);
+                return;
+            };
+            if sub_kind != SubscriptionKind::Remote {
+                emit.toast(
+                    ToastLevel::Error,
+                    "本地配置不支持远端流量同步",
+                    Some("请在输入框填写当前已用 GB 后手动校准。".into()),
+                );
+                return;
+            }
+
+            // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
+            if machine.status.is_running()
+                && let Some(c) = client.as_ref()
+            {
+                let _ = accounting
+                    .sample_from_client(c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
+                    .await;
+            }
+            let now = unix_now();
+
+            let url = match keychain.load(&format!("subscription:{sub_id}")) {
+                Ok(Some(url)) => url,
+                Ok(None) => {
+                    degrade_subscription_usage_to_local(
+                        &sub_id,
+                        "未找到订阅链接",
+                        settings,
+                        accounting,
+                        now,
+                    );
+                    persist_and_sync_settings(dirs, settings, emit);
+                    emit.send(BackendEvent::Subscriptions(
+                        settings.subscriptions.clone(),
+                        settings.active_subscription_id.clone(),
+                    ));
+                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                    emit.toast(
+                        ToastLevel::Error,
+                        "订阅用量同步失败，已转为本地估算",
+                        Some("系统钥匙串中未找到该订阅链接，已保留上次已知基准并继续累加本地代理流量。".into()),
+                    );
+                    return;
+                }
+                Err(e) => {
+                    let formatted = format_keychain_error(&e);
+                    degrade_subscription_usage_to_local(
+                        &sub_id,
+                        "无法读取订阅链接",
+                        settings,
+                        accounting,
+                        now,
+                    );
+                    persist_and_sync_settings(dirs, settings, emit);
+                    emit.send(BackendEvent::Subscriptions(
+                        settings.subscriptions.clone(),
+                        settings.active_subscription_id.clone(),
+                    ));
+                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                    emit.toast_formatted_error(
+                        "订阅用量同步失败，已转为本地估算",
+                        FormattedError::with_detail(
+                            format!(
+                                "{} 已保留上次基准并按本地代理流量继续估算。",
+                                formatted.summary
+                            ),
+                            formatted.detail.unwrap_or_default(),
+                        ),
+                    );
+                    return;
+                }
+            };
+
+            let fetcher = match SubscriptionFetcher::new() {
+                Ok(f) => f,
+                Err(e) => {
+                    let formatted = format_config_gen_error(&e);
+                    degrade_subscription_usage_to_local(
+                        &sub_id,
+                        "初始化同步请求失败",
+                        settings,
+                        accounting,
+                        now,
+                    );
+                    persist_and_sync_settings(dirs, settings, emit);
+                    emit.send(BackendEvent::Subscriptions(
+                        settings.subscriptions.clone(),
+                        settings.active_subscription_id.clone(),
+                    ));
+                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                    emit.toast_formatted_error("订阅用量同步失败，已转为本地估算", formatted);
+                    return;
+                }
+            };
+
+            match fetcher.fetch_userinfo(&url).await {
+                Ok(userinfo) => {
+                    let effective_total = userinfo
+                        .total_bytes
+                        .filter(|&t| t > 0)
+                        .or_else(|| prev_total.filter(|&t| t > 0));
+                    if let (Some(used_bytes), Some(total_bytes)) =
+                        (userinfo.used_bytes, effective_total)
+                    {
+                        if machine.status.is_running()
+                            && let Some(c) = client.as_ref()
+                        {
+                            let _ = accounting
+                                .sample_from_client(
+                                    c,
+                                    *mode,
+                                    settings,
+                                    unix_now(),
+                                    ACCOUNTING_RPC_TIMEOUT,
+                                )
+                                .await;
+                        }
+                        let sync_now = unix_now();
+                        if let Some(sub) =
+                            settings.subscriptions.iter_mut().find(|s| s.id == sub_id)
+                        {
+                            sub.used_bytes = Some(used_bytes);
+                            sub.total_bytes = Some(total_bytes);
+                            if let Some(exp) = userinfo.expire_unix.and_then(format_unix_date_utc) {
+                                sub.expire_date = Some(exp);
+                            }
+                            sub.userinfo_synced_at_unix = Some(sync_now);
+                            sub.usage_sync_error = None;
+                            sub.updated_label = Some("刚刚校准".into());
+                        }
+                        if let Some(cfg) = settings.usage_estimates.get_mut(&sub_id) {
+                            cfg.calibration = None;
+                        }
+                        let reset_day = settings.usage_estimate_for(Some(&sub_id)).reset_day;
+                        accounting
+                            .anchor_provider_subscription(&sub_id, used_bytes, reset_day, sync_now);
+                        persist_and_sync_settings(dirs, settings, emit);
+                        emit.send(BackendEvent::Subscriptions(
+                            settings.subscriptions.clone(),
+                            settings.active_subscription_id.clone(),
+                        ));
+                        emit_traffic_accounting(accounting, true, true, settings, emit);
+                        emit.toast(
+                            ToastLevel::Success,
+                            "已同步机场最新用量",
+                            Some(format!(
+                                "{sub_name} 已用 {} / {}，后续代理流量将从此处实时叠加。",
+                                format_bytes(used_bytes),
+                                format_bytes(total_bytes),
+                            )),
+                        );
+                    } else {
+                        let sync_now = unix_now();
+                        degrade_subscription_usage_to_local(
+                            &sub_id,
+                            "订阅响应未返回流量信息",
+                            settings,
+                            accounting,
+                            sync_now,
+                        );
+                        persist_and_sync_settings(dirs, settings, emit);
+                        emit.send(BackendEvent::Subscriptions(
+                            settings.subscriptions.clone(),
+                            settings.active_subscription_id.clone(),
+                        ));
+                        emit_traffic_accounting(accounting, true, true, settings, emit);
+                        emit.toast(
+                            ToastLevel::Error,
+                            "订阅未返回用量信息，已转为本地估算",
+                            Some(format!(
+                                "「{sub_name}」响应缺少 subscription-userinfo 流量头，已保留上次已知基准继续累加本地代理流量，也可手动修改基准。"
+                            )),
+                        );
+                    }
+                }
+                Err(e) => {
+                    let sync_now = unix_now();
+                    let formatted = format_config_gen_error(&e);
+                    let short_reason = match &e {
+                        meowoo_core_manager::ConfigGenError::DownloadFailed {
+                            kind: meowoo_core_manager::DownloadErrorKind::HttpStatus(code),
+                            ..
+                        } => format!("订阅链接返回 HTTP {code}"),
+                        meowoo_core_manager::ConfigGenError::DownloadFailed {
+                            kind: meowoo_core_manager::DownloadErrorKind::Timeout,
+                            ..
+                        } => "订阅服务器连接超时".into(),
+                        _ => "订阅链接无法访问".into(),
+                    };
+                    degrade_subscription_usage_to_local(
+                        &sub_id,
+                        &short_reason,
+                        settings,
+                        accounting,
+                        sync_now,
+                    );
+                    persist_and_sync_settings(dirs, settings, emit);
+                    emit.send(BackendEvent::Subscriptions(
+                        settings.subscriptions.clone(),
+                        settings.active_subscription_id.clone(),
+                    ));
+                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                    emit.toast_formatted_error(
+                        "订阅用量同步失败，已转为本地估算",
+                        FormattedError {
+                            summary: format!(
+                                "{} 已保留上次基准继续累加本地代理流量，可手动调整基准。",
+                                formatted.summary
+                            ),
+                            detail: formatted.detail,
+                        },
+                    );
+                }
+            }
         }
         UiCommand::RetryCore => {
             let fx = machine.step(CoreEvent::RetryRequested);
@@ -3345,13 +3668,7 @@ async fn handle_command<
                     && let Some(c) = client.clone()
                 {
                     let _ = accounting
-                        .sample_from_client(
-                            &c,
-                            *mode,
-                            settings.active_subscription_id.as_deref(),
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
+                        .sample_from_client(&c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
                         .await;
                     let need_initial_probes = !streams.full_bootstrap_done.load(Ordering::Acquire);
                     let cancel = streams.begin_bootstrap();
@@ -4945,12 +5262,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
         && let Some(hc) = helper.client()
     {
         accounting
-            .finalize_before_core_stop(
-                client.as_ref(),
-                mode,
-                settings.active_subscription_id.as_deref(),
-                unix_now(),
-            )
+            .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
             .await;
         streams.disconnect();
         match hc.apply_core(new_yaml.clone(), tun_req).await {
@@ -5011,12 +5323,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     let _ = std::fs::remove_file(&candidate_path);
 
     accounting
-        .finalize_before_core_stop(
-            client.as_ref(),
-            mode,
-            settings.active_subscription_id.as_deref(),
-            unix_now(),
-        )
+        .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
     streams.disconnect();
     if let Some(mut old_core) = managed_core.take() {
@@ -5868,12 +6175,7 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
 
     // Release user-mode core before helper binds the same mixed port & control socket.
     accounting
-        .finalize_before_core_stop(
-            client.as_ref(),
-            mode,
-            settings.active_subscription_id.as_deref(),
-            unix_now(),
-        )
+        .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
     streams.disconnect();
     if let Some(mut old) = managed_core.take() {
@@ -6054,12 +6356,7 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
     let eff = effective_settings(settings, active_port);
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
     accounting
-        .finalize_before_core_stop(
-            client.as_ref(),
-            mode,
-            settings.active_subscription_id.as_deref(),
-            unix_now(),
-        )
+        .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
     streams.disconnect();
     let _ = std::fs::remove_file(&dirs.control_sock);
@@ -6214,6 +6511,50 @@ fn emit_memory_if_changed(
         true
     } else {
         false
+    }
+}
+
+fn degrade_subscription_usage_to_local(
+    subscription_id: &str,
+    reason: &str,
+    settings: &mut AppSettings,
+    accounting: &mut TrafficAccountingRuntime,
+    now_unix: u64,
+) {
+    let mut last_used = None;
+    let mut last_total = None;
+    let mut synced_at = None;
+    if let Some(sub) = settings
+        .subscriptions
+        .iter_mut()
+        .find(|s| s.id == subscription_id)
+    {
+        sub.usage_sync_error = Some(reason.to_string());
+        last_used = sub.used_bytes;
+        last_total = sub.total_bytes.filter(|&t| t > 0);
+        synced_at = sub.userinfo_synced_at_unix;
+    }
+
+    let (reset_day, ledger_cfg) = {
+        let cfg = settings.usage_estimate_mut(Some(subscription_id));
+        if cfg.quota_bytes.is_none()
+            && let Some(total) = last_total
+        {
+            cfg.quota_bytes = Some(total);
+        }
+        (cfg.reset_day, cfg.to_ledger_config())
+    };
+    accounting.configure_subscription(subscription_id, ledger_cfg, now_unix);
+
+    if !accounting.has_current_cycle_anchor(subscription_id, reset_day, now_unix)
+        && let Some(used) = last_used
+    {
+        let current_cycle = meowoo_model::billing_cycle_key_utc(now_unix, reset_day);
+        let in_current_cycle = synced_at
+            .is_none_or(|ts| meowoo_model::billing_cycle_key_utc(ts, reset_day) == current_cycle);
+        if in_current_cycle {
+            accounting.calibrate_subscription(subscription_id, used, now_unix);
+        }
     }
 }
 
@@ -6438,7 +6779,7 @@ async fn refresh_snapshots_for_visibility(
     visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> Option<meowoo_model::ProxiesSnapshot> {
-    match visibility.stream_profile() {
+    match visibility.ui_stream_profile() {
         StreamProfile::Full => refresh_snapshots(client, emit).await,
         StreamProfile::TrafficOnly => match client.proxies().await {
             Ok(p) => {
@@ -13266,6 +13607,7 @@ rules:
                     calibrated_used_bytes: 42_000_000_000,
                     baseline_weighted_bytes: 12_000_000_000,
                     updated_label: "2026-12-05".into(),
+                    anchored_at_unix: 0,
                 }),
                 fired_alerts_by_cycle: fired,
             },
@@ -13539,5 +13881,805 @@ rules:
             .await
             .expect("shutdown timeout")
             .expect("actor panic");
+    }
+
+    #[tokio::test]
+    async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_hibernates_otherwise()
+     {
+        use std::collections::BTreeMap;
+
+        use base64::Engine as _;
+        use meowoo_model::LogLevel;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws server");
+        let addr = listener.local_addr().expect("mock ws local addr");
+        let active_by_route: Arc<Mutex<BTreeMap<String, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let server_cancel = CancellationToken::new();
+
+        let srv_active = Arc::clone(&active_by_route);
+        let srv_cancel = server_cancel.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let active = Arc::clone(&srv_active);
+                        let conn_cancel = srv_cancel.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let route = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or("/")
+                                .split('?')
+                                .next()
+                                .unwrap_or("/")
+                                .to_string();
+                            let mut ws_key = String::new();
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = hdr.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':')
+                                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                                {
+                                    ws_key = v.trim().to_string();
+                                }
+                            }
+                            if ws_key.is_empty() {
+                                return;
+                            }
+                            let accept_input = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                            let accept = base64::engine::general_purpose::STANDARD
+                                .encode(sha1_digest(accept_input.as_bytes()));
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if w.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+                            {
+                                let mut map = active.lock().expect("lock active");
+                                *map.entry(route.clone()).or_insert(0) += 1;
+                            }
+                            if route == "/traffic" {
+                                let _ = w.write_all(&ws_text_frame(br#"{"up":2048,"down":8192}"#)).await;
+                                let _ = w.flush().await;
+                            }
+                            let mut drain = [0u8; 64];
+                            loop {
+                                tokio::select! {
+                                    _ = conn_cancel.cancelled() => break,
+                                    res = reader.read(&mut drain) => {
+                                        if matches!(res, Ok(0) | Err(_)) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let mut map = active.lock().expect("lock active");
+                            if let Some(count) = map.get_mut(&route) {
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    map.remove(&route);
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        async fn wait_routes(
+            active: &Arc<Mutex<BTreeMap<String, usize>>>,
+            expected: &[(&str, usize)],
+        ) {
+            let target: BTreeMap<String, usize> = expected
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(k, c)| ((*k).to_string(), *c))
+                .collect();
+            let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < dl {
+                if *active.lock().expect("lock active") == target {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!(
+                "timed out waiting for routes {target:?}, actual={:?}",
+                *active.lock().expect("lock active")
+            );
+        }
+
+        let client = CoreClient::new(ControlEndpoint::Tcp(addr), Some("secret".into()));
+        let (emit, ev_rx) = test_emitter();
+        let mut streams = StreamSupervisor::new();
+
+        // 1. Hidden + not taking over -> full Hibernate (0 WS connections).
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+        wait_routes(&active_by_route, &[]).await;
+
+        // 2. Enable takeover while hidden -> TrafficOnly (ONLY /traffic connected, receives live frame).
+        streams.set_taking_over(true, Some(&client), true, LogLevel::Info, &emit);
+        assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+        wait_routes(&active_by_route, &[("/traffic", 1)]).await;
+
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_frame = false;
+        while tokio::time::Instant::now() < dl {
+            if let Ok(BackendEvent::Traffic(s)) = ev_rx.try_recv()
+                && s.up == 2048
+                && s.down == 8192
+            {
+                saw_frame = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(saw_frame, "hidden takeover must deliver /traffic samples");
+
+        // 3. Open main window -> Full (all 4 streams), then close main window -> drops to TrafficOnly.
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: true,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        wait_routes(
+            &active_by_route,
+            &[
+                ("/traffic", 1),
+                ("/memory", 1),
+                ("/connections", 1),
+                ("/logs", 1),
+            ],
+        )
+        .await;
+        streams.set_visibility(
+            UiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            },
+            Some(&client),
+            true,
+            LogLevel::Info,
+            &emit,
+        );
+        assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+        wait_routes(&active_by_route, &[("/traffic", 1)]).await;
+
+        // 4. Disable takeover while hidden -> drops /traffic back to Hibernate (0 WS connections).
+        streams.set_taking_over(false, Some(&client), true, LogLevel::Info, &emit);
+        assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+        wait_routes(&active_by_route, &[]).await;
+
+        server_cancel.cancel();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibernates_when_off()
+    {
+        use meowoo_platform::InMemoryCredentialStore;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        // Local sink so traffic routed through `mixed_port` generates real non-zero throughput.
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sink");
+        let sink_port = sink_listener.local_addr().expect("sink addr").port();
+        let net_cancel = CancellationToken::new();
+        let sink_cancel = net_cancel.clone();
+        let sink_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sink_cancel.cancelled() => break,
+                    res = sink_listener.accept() => {
+                        let Ok((mut conn, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf)).await else { return };
+                            if n == 0 { return; }
+                            let reply = vec![b'R'; 32 * 1024];
+                            let _ = conn.write_all(&reply).await;
+                            let _ = conn.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let mut settings = AppSettings::default();
+        let port_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        settings.mixed_port =
+            Port::try_new(port_probe.local_addr().expect("port").port()).expect("valid port");
+        drop(port_probe);
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        // Start with main window closed (headless daemon / closed-window state).
+        cmd_tx
+            .send(UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false,
+            })
+            .expect("send initial hidden visibility");
+
+        let sysproxy = Arc::new(SystemProxyService::new(
+            meowoo_platform::InMemorySystemProxy::default(),
+        ));
+        let helper = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "unit test",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        );
+        let actor = tokio::spawn(run_backend_with_deps(
+            dirs.clone(),
+            settings,
+            false,
+            cmd_rx,
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+            sysproxy,
+            helper,
+            InMemoryCredentialStore::default(),
+            BackendIntervals::PRODUCTION,
+        ));
+
+        let mut app = meowoo_model::AppState::default();
+        let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < start_dl {
+            for ev in drain_events(&ev_rx) {
+                app.apply_event(ev);
+            }
+            if app.core_status.is_running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(app.core_status.is_running(), "core must reach Running");
+        assert!(
+            !app.is_taking_over_traffic(),
+            "initial takeover must be Off"
+        );
+
+        // 1. Window closed + NOT taking over -> must hibernate with ZERO /traffic events.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let idle_events = drain_events(&ev_rx);
+        let idle_traffic_count = idle_events
+            .iter()
+            .filter(|ev| matches!(ev, BackendEvent::Traffic(_)))
+            .count();
+        for ev in idle_events {
+            app.apply_event(ev);
+        }
+        assert_eq!(
+            idle_traffic_count, 0,
+            "closed window with no takeover must stay hibernated (zero /traffic events)"
+        );
+
+        // 2. Enable SystemProxy while window remains closed -> /traffic must start streaming
+        //    and real throughput must update live rates for the status bar.
+        cmd_tx
+            .send(UiCommand::ToggleSystemProxy)
+            .expect("enable system proxy");
+        let sp_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < sp_dl {
+            for ev in drain_events(&ev_rx) {
+                app.apply_event(ev);
+            }
+            if app.is_taking_over_traffic() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(app.is_taking_over_traffic(), "system proxy must be Ours");
+
+        let mixed_port = app.active_mixed_port().get();
+        let traffic_driver = tokio::spawn(async move {
+            drive_http_connect_traffic(
+                mixed_port,
+                "127.0.0.1",
+                sink_port,
+                16 * 1024,
+                32 * 1024,
+                Duration::from_millis(200),
+            )
+            .await;
+        });
+
+        let mut saw_nonzero_rate = false;
+        let rate_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < rate_dl {
+            for ev in drain_events(&ev_rx) {
+                if let BackendEvent::Traffic(sample) = &ev
+                    && (sample.up > 0 || sample.down > 0)
+                {
+                    saw_nonzero_rate = true;
+                }
+                app.apply_event(ev);
+            }
+            if saw_nonzero_rate {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let _ = traffic_driver.await;
+        assert!(
+            saw_nonzero_rate,
+            "closed window with active system proxy must receive live non-zero /traffic samples for tray"
+        );
+
+        // 3. Turn off SystemProxy while window remains closed -> /traffic disconnects and hibernates.
+        cmd_tx
+            .send(UiCommand::ToggleSystemProxy)
+            .expect("disable system proxy");
+        let off_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < off_dl {
+            for ev in drain_events(&ev_rx) {
+                app.apply_event(ev);
+            }
+            if !app.is_taking_over_traffic() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!app.is_taking_over_traffic(), "system proxy must be Off");
+        // Drain any in-flight event right around teardown, then assert silence over >1.3s.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = drain_events(&ev_rx);
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        let post_off_traffic = drain_events(&ev_rx)
+            .into_iter()
+            .filter(|ev| matches!(ev, BackendEvent::Traffic(_)))
+            .count();
+        assert_eq!(
+            post_off_traffic, 0,
+            "disabling takeover while hidden must stop /traffic stream and hibernate"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(6), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("actor panic");
+        net_cancel.cancel();
+        let _ = sink_task.await;
+    }
+
+    #[tokio::test]
+    async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulates_and_persists_across_restart()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        use meowoo_model::UsageSourceState;
+        use meowoo_platform::InMemoryCredentialStore;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const GIB: u64 = 1_073_741_824;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            return;
+        }
+        dirs.ensure_layout().expect("layout");
+
+        // 1. Local sink + loopback HTTP CONNECT upstream proxy (`HK-Node 2x` -> 2.0x multiplier).
+        let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sink");
+        let sink_port = sink_listener.local_addr().expect("sink addr").port();
+        let net_cancel = CancellationToken::new();
+        let sink_cancel = net_cancel.clone();
+        let sink_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sink_cancel.cancelled() => break,
+                    res = sink_listener.accept() => {
+                        let Ok((mut conn, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), conn.read(&mut buf)).await else { return };
+                            if n == 0 { return; }
+                            let reply = vec![b'P'; 8192];
+                            let _ = conn.write_all(&reply).await;
+                            let _ = conn.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind upstream");
+        let upstream_port = upstream_listener
+            .local_addr()
+            .expect("upstream addr")
+            .port();
+        let up_cancel = net_cancel.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = up_cancel.cancelled() => break,
+                    res = upstream_listener.accept() => {
+                        let Ok((mut client, _)) = res else { break };
+                        tokio::spawn(async move {
+                            let mut head = Vec::new();
+                            let mut chunk = [0u8; 512];
+                            let head_end = tokio::time::timeout(Duration::from_secs(3), async {
+                                loop {
+                                    if let Some(pos) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                                        return Some(pos + 4);
+                                    }
+                                    let n = client.read(&mut chunk).await.ok()?;
+                                    if n == 0 { return None; }
+                                    head.extend_from_slice(&chunk[..n]);
+                                }
+                            }).await.ok().flatten();
+                            let Some(head_end) = head_end else { return; };
+                            if let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", sink_port)).await {
+                                let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
+                                if head.len() > head_end {
+                                    let _ = target.write_all(&head[head_end..]).await;
+                                }
+                                let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        // 2. Local mock subscription HTTP server whose mode can flip between 200 OK and 404 Not Found.
+        // Mode: 0 = 200 OK (40 GiB / 200 GiB), 1 = 404 Not Found, 2 = 200 OK (50 GiB / 200 GiB).
+        let sub_mode = Arc::new(AtomicUsize::new(0));
+        let sub_hits = Arc::new(AtomicUsize::new(0));
+        let sub_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock sub server");
+        let sub_port = sub_listener.local_addr().expect("sub addr").port();
+        let sub_url = format!("http://127.0.0.1:{sub_port}/sub.yaml");
+        let sub_yaml = format!(
+            "proxies:\n  - name: HK-Node 2x\n    type: http\n    server: 127.0.0.1\n    port: {upstream_port}\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies:\n      - HK-Node 2x\nrules:\n  - DOMAIN,proxy-sink.test,节点选择\n  - DOMAIN,direct-sink.test,DIRECT\n  - MATCH,DIRECT\n"
+        );
+        let sub_cancel = net_cancel.clone();
+        let srv_mode = Arc::clone(&sub_mode);
+        let srv_hits = Arc::clone(&sub_hits);
+        let sub_server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sub_cancel.cancelled() => break,
+                    res = sub_listener.accept() => {
+                        let Ok((mut sock, _)) = res else { break };
+                        let mode = srv_mode.load(Ordering::SeqCst);
+                        srv_hits.fetch_add(1, Ordering::SeqCst);
+                        let yaml = sub_yaml.clone();
+                        tokio::spawn(async move {
+                            let mut req = [0u8; 1024];
+                            let _ = tokio::time::timeout(Duration::from_secs(2), sock.read(&mut req)).await;
+                            let resp = match mode {
+                                0 => format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nSubscription-Userinfo: upload={}; download={}; total={}; expire=1893456000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    10 * GIB,
+                                    30 * GIB,
+                                    200 * GIB,
+                                    yaml.len(),
+                                    yaml
+                                ),
+                                1 => "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_string(),
+                                _ => format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/yaml\r\nSubscription-Userinfo: upload={}; download={}; total={}; expire=1893456000\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    20 * GIB,
+                                    30 * GIB,
+                                    200 * GIB,
+                                    yaml.len(),
+                                    yaml
+                                ),
+                            };
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                            let _ = sock.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let test_intervals = BackendIntervals {
+            accounting_poll: Duration::from_millis(120),
+            accounting_flush: Duration::from_millis(200),
+        };
+        let port_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let mixed_port =
+            Port::try_new(port_probe.local_addr().expect("port").port()).expect("valid port");
+        drop(port_probe);
+
+        // === Session 1: import valid sub -> break URL -> SyncSubscriptionUsage fails & degrades -> route traffic ===
+        let (sub_id, expected_after_traffic) = {
+            let settings = AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            };
+            let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+            let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+            let actor = tokio::spawn(run_backend_with_deps(
+                dirs.clone(),
+                settings,
+                false,
+                cmd_rx,
+                ev_tx,
+                Arc::new(Mutex::new(None)),
+                Arc::new(SystemProxyService::new(
+                    meowoo_platform::InMemorySystemProxy::default(),
+                )),
+                HelperBridge::new(
+                    HelperEndpointPolicy::DisabledForIsolation {
+                        reason: "unit test",
+                    },
+                    Arc::new(MacHelperInstaller),
+                    false,
+                ),
+                InMemoryCredentialStore::default(),
+                test_intervals,
+            ));
+
+            let mut app = meowoo_model::AppState::default();
+            let dl = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < dl {
+                for ev in drain_events(&ev_rx) {
+                    app.apply_event(ev);
+                }
+                if app.core_status.is_running() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(app.core_status.is_running());
+
+            cmd_tx
+                .send(UiCommand::AddRemoteSubscription {
+                    name: "MockAirport".into(),
+                    url: sub_url.clone(),
+                })
+                .expect("add remote subscription");
+
+            let import_dl = tokio::time::Instant::now() + Duration::from_secs(10);
+            while tokio::time::Instant::now() < import_dl {
+                for ev in drain_events(&ev_rx) {
+                    app.apply_event(ev);
+                }
+                if app.settings.subscriptions.len() == 1
+                    && app.traffic_accounting.active_subscription_usage.is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert_eq!(app.settings.subscriptions.len(), 1);
+            let sub_id = app.settings.subscriptions[0].id.clone();
+            let initial_view = app.resolved_active_subscription_usage();
+            assert_eq!(initial_view.source_state, UsageSourceState::ProviderData);
+            assert_eq!(initial_view.used_bytes, 40 * GIB);
+            assert_eq!(initial_view.quota_bytes, Some(200 * GIB));
+
+            // Flip mock server to 404 Not Found and trigger one-click remote calibration.
+            sub_mode.store(1, Ordering::SeqCst);
+            let hits_before = sub_hits.load(Ordering::SeqCst);
+            app.toast = None;
+            cmd_tx
+                .send(UiCommand::SyncSubscriptionUsage(sub_id.clone()))
+                .expect("send SyncSubscriptionUsage");
+
+            let mut saw_error_toast = false;
+            let sync_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+            while tokio::time::Instant::now() < sync_dl {
+                for ev in drain_events(&ev_rx) {
+                    if let BackendEvent::Toast(t) = &ev
+                        && t.level == ToastLevel::Error
+                        && t.title.contains("同步失败")
+                    {
+                        saw_error_toast = true;
+                    }
+                    app.apply_event(ev);
+                }
+                if saw_error_toast && app.resolved_active_subscription_usage().is_sync_degraded() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(
+                sub_hits.load(Ordering::SeqCst) > hits_before,
+                "SyncSubscriptionUsage must issue a real HTTP request to the subscription URL"
+            );
+            assert!(
+                saw_error_toast,
+                "dead subscription URL must emit real Error toast (never fake success)"
+            );
+            let degraded = app.resolved_active_subscription_usage();
+            assert_eq!(degraded.source_state, UsageSourceState::LocalEstimate);
+            assert!(degraded.is_sync_degraded());
+            assert_eq!(degraded.used_bytes, 40 * GIB);
+            assert_eq!(degraded.quota_bytes, Some(200 * GIB));
+
+            // Drive real proxy traffic through `HK-Node 2x` (4096 up + 8192 down = 12288 raw -> ~24576 weighted)
+            // plus direct traffic to `127.0.0.1` (must be excluded from subscription usage!).
+            let live_port = app.active_mixed_port().get();
+            drive_http_connect_traffic(
+                live_port,
+                "proxy-sink.test",
+                sink_port,
+                4096,
+                8192,
+                Duration::from_millis(250),
+            )
+            .await;
+
+            let acc_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+            while tokio::time::Instant::now() < acc_dl {
+                for ev in drain_events(&ev_rx) {
+                    app.apply_event(ev);
+                }
+                if app.resolved_active_subscription_usage().used_bytes > 40 * GIB {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+            let after_traffic = app.resolved_active_subscription_usage();
+            assert_eq!(after_traffic.source_state, UsageSourceState::LocalEstimate);
+            assert!(after_traffic.is_sync_degraded());
+            assert!(
+                after_traffic.used_bytes >= 40 * GIB + 20_000,
+                "post-failure 2x weighted proxy traffic must accumulate on top of 40 GiB baseline, got {}",
+                after_traffic.used_bytes
+            );
+
+            cmd_tx.send(UiCommand::Quit).expect("quit session 1");
+            tokio::time::timeout(Duration::from_secs(6), actor)
+                .await
+                .expect("session 1 shutdown timeout")
+                .expect("session 1 panic");
+            (sub_id, after_traffic.used_bytes)
+        };
+
+        // === Session 2: restart from persisted settings.json + traffic_ledger.json ===
+        let persisted_settings: AppSettings = serde_json::from_str(
+            &std::fs::read_to_string(&dirs.settings_json).expect("read persisted settings.json"),
+        )
+        .expect("parse persisted settings.json");
+        let keychain2 = InMemoryCredentialStore::default();
+        keychain2
+            .store(&format!("subscription:{sub_id}"), &sub_url)
+            .expect("seed keychain for session 2");
+        let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(64);
+        let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
+        let actor2 = tokio::spawn(run_backend_with_deps(
+            dirs.clone(),
+            persisted_settings.clone(),
+            false,
+            cmd_rx2,
+            ev_tx2,
+            Arc::new(Mutex::new(None)),
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::default(),
+            )),
+            HelperBridge::new(
+                HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "unit test",
+                },
+                Arc::new(MacHelperInstaller),
+                false,
+            ),
+            keychain2,
+            test_intervals,
+        ));
+
+        let mut app2 = meowoo_model::AppState::default();
+        app2.settings = persisted_settings;
+        let dl2 = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < dl2 {
+            for ev in drain_events(&ev_rx2) {
+                app2.apply_event(ev);
+            }
+            if app2.core_status.is_running()
+                && app2.traffic_accounting.active_subscription_usage.is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let restarted = app2.resolved_active_subscription_usage();
+        assert_eq!(
+            restarted.source_state,
+            UsageSourceState::LocalEstimate,
+            "restart must stay in degraded LocalEstimate and never revert to stale ProviderData"
+        );
+        assert!(restarted.is_sync_degraded());
+        assert_eq!(
+            restarted.used_bytes, expected_after_traffic,
+            "restart must preserve baseline + accumulated proxy delta without reverting to old 40 GiB cache"
+        );
+        assert_eq!(restarted.quota_bytes, Some(200 * GIB));
+
+        // Recover mock server to 200 OK (50 GiB / 200 GiB) and verify SyncSubscriptionUsage re-anchors cleanly.
+        sub_mode.store(2, Ordering::SeqCst);
+        cmd_tx2
+            .send(UiCommand::SyncSubscriptionUsage(sub_id.clone()))
+            .expect("retry SyncSubscriptionUsage after recovery");
+        let mut saw_success_toast = false;
+        let rec_dl = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < rec_dl {
+            for ev in drain_events(&ev_rx2) {
+                if let BackendEvent::Toast(t) = &ev
+                    && t.level == ToastLevel::Success
+                    && t.title.contains("已同步")
+                {
+                    saw_success_toast = true;
+                }
+                app2.apply_event(ev);
+            }
+            if saw_success_toast
+                && app2.resolved_active_subscription_usage().source_state
+                    == UsageSourceState::ProviderData
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_success_toast);
+        let recovered = app2.resolved_active_subscription_usage();
+        assert_eq!(recovered.source_state, UsageSourceState::ProviderData);
+        assert!(!recovered.is_sync_degraded());
+        assert_eq!(recovered.used_bytes, 50 * GIB);
+        assert_eq!(recovered.post_anchor_delta_bytes, 0);
+
+        cmd_tx2.send(UiCommand::Quit).expect("quit session 2");
+        tokio::time::timeout(Duration::from_secs(6), actor2)
+            .await
+            .expect("session 2 shutdown timeout")
+            .expect("session 2 panic");
+        net_cancel.cancel();
+        let _ = sub_server.await;
+        let _ = upstream_task.await;
+        let _ = sink_task.await;
     }
 }

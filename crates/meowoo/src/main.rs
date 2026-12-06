@@ -30,7 +30,8 @@ use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, P
 use meowoo_platform::helper::resolve_helper_endpoint_from_env;
 use meowoo_platform::resolve_system_proxy_policy_from_env;
 use meowoo_tray::{
-    NativeTrayEvent, dispatch_to_main, run_accessory_app_loop, stop_accessory_app_loop,
+    NativeTrayEvent, StatusBarPresentation, dispatch_to_main, run_accessory_app_loop,
+    stop_accessory_app_loop,
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -507,16 +508,29 @@ fn main() {
                 let pump_handle = match std::thread::Builder::new()
                     .name("meowoo-ipc-event-pump".into())
                     .spawn(move || {
+                        let mut last_traffic_presentation: Option<StatusBarPresentation> = None;
                         while let Ok(event) = ev_rx.recv() {
                             let is_takeover_prompt =
                                 matches!(event, BackendEvent::SystemProxyTakeoverRequired(_));
-                            let was_taking_over =
-                                pump_server.state_snapshot().is_taking_over_traffic();
+                            let is_traffic = matches!(event, BackendEvent::Traffic(_));
+                            let (was_taking_over, _, _) = pump_server.tray_traffic_snapshot();
                             let affects_tray = event_affects_tray(&event, was_taking_over);
                             pump_server.publish_event(event);
-                            let now_taking_over =
-                                pump_server.state_snapshot().is_taking_over_traffic();
-                            if affects_tray || was_taking_over != now_taking_over {
+                            let (now_taking_over, up_bps, down_bps) =
+                                pump_server.tray_traffic_snapshot();
+                            let next_presentation =
+                                StatusBarPresentation::from_rates(now_taking_over, up_bps, down_bps);
+                            if is_traffic {
+                                // Skip main-queue dispatch & AppState clone whenever the formatted
+                                // status-bar speed strings did not change.
+                                if now_taking_over
+                                    && last_traffic_presentation.as_ref() != Some(&next_presentation)
+                                {
+                                    last_traffic_presentation = Some(next_presentation);
+                                    pump_tray.schedule(&pump_server, false);
+                                }
+                            } else if affects_tray || was_taking_over != now_taking_over {
+                                last_traffic_presentation = Some(next_presentation);
                                 pump_tray.schedule(&pump_server, false);
                             }
                             if is_takeover_prompt && pump_server.connected_ui_count() == 0 {

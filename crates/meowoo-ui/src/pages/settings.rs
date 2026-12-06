@@ -495,6 +495,28 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
             }
 
             let usage = s.app.resolve_subscription_usage_view(Some(sub));
+            if usage.source_state != UsageSourceState::Unconfigured {
+                let (src_fg, src_bg) = if usage.is_sync_degraded() {
+                    (p.warn_ink, p.warn_soft)
+                } else {
+                    match usage.source_state {
+                        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+                        UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
+                        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+                    }
+                };
+                let badge_key = if usage.source_state == UsageSourceState::LocalEstimate {
+                    format!("sub-est-{}", sub.id)
+                } else {
+                    format!("sub-source-{}", sub.id)
+                };
+                l1 = l1.child(el().key(badge_key).child(pill(
+                    usage.source_badge_label(),
+                    src_fg,
+                    src_bg,
+                    false,
+                )));
+            }
             let mut l2 = row().items_center().gap(10.0);
             if usage.source_state != UsageSourceState::Unconfigured
                 && let Some(total) = usage.quota_bytes
@@ -514,14 +536,6 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     .font(mono(11.0, 400.0))
                     .color(p.ink3),
                 );
-                if usage.source_state == UsageSourceState::LocalEstimate {
-                    l2 = l2.child(el().key(format!("sub-est-{}", sub.id)).child(pill(
-                        "估算",
-                        p.accent_text,
-                        p.accent_soft,
-                        false,
-                    )));
-                }
             } else {
                 l2 = l2.child(
                     text(format!("{} 个节点", sub.node_count))

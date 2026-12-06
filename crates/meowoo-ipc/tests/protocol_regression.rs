@@ -23,15 +23,16 @@ use meowoo_model::{
     CompatibilityStatus, ConnectionEntry, ConnectionFilter, ConnectionMetadata,
     ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot, CoreStatus, CoreUpdateInfo,
     DailyTrafficBucket, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy, DnsMode,
-    DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary, LogEntry,
-    LogLevel, ManualUpdateReason, OutboundMode, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot,
-    ProxyNode, ProxySort, ProxyTrafficTotals, QuickSwitchNode, RegionCode, RegionFilter, RuleEntry,
-    RuleExtra, RuleHitSummary, RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot,
-    StatisticsSnapshot, SubscriptionKind, SubscriptionMeta, SubscriptionUsageCalibration,
-    SubscriptionUsageConfig, SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState,
-    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TodayHostItem,
-    TodayRuleHitItem, TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes,
-    TrafficWindow, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
+    DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary,
+    LedgerCalibrationSource, LogEntry, LogLevel, ManualUpdateReason, OutboundMode, Page, Port,
+    ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, ProxySort, ProxyTrafficTotals,
+    QuickSwitchNode, RegionCode, RegionFilter, RuleEntry, RuleExtra, RuleHitSummary,
+    RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, SubscriptionKind,
+    SubscriptionMeta, SubscriptionUsageCalibration, SubscriptionUsageConfig,
+    SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
+    ThemePreference, ToastLevel, ToastNotice, TodayHostItem, TodayRuleHitItem,
+    TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes, TrafficWindow,
+    TunStatus, UiCommand, UpdateChannel, UpgradeStage,
 };
 
 /// Exhaustive compile-time witness ensuring every `UiCommand` variant has a regression sample.
@@ -79,6 +80,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::DeleteSubscription(_) => "DeleteSubscription",
         UiCommand::ConfigureSubscriptionUsage { .. } => "ConfigureSubscriptionUsage",
         UiCommand::CalibrateSubscriptionUsage { .. } => "CalibrateSubscriptionUsage",
+        UiCommand::SyncSubscriptionUsage(_) => "SyncSubscriptionUsage",
         UiCommand::RetryCore => "RetryCore",
         UiCommand::OpenLogFolder => "OpenLogFolder",
         UiCommand::RevealConfigFile => "RevealConfigFile",
@@ -170,6 +172,8 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             total_bytes: Some(100_000),
             expire_date: Some("2027-01-01".into()),
             updated_label: Some("刚刚".into()),
+            userinfo_synced_at_unix: Some(1_765_000_000),
+            usage_sync_error: None,
         }],
         ..AppSettings::default()
     };
@@ -251,6 +255,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             subscription_id: "sub-1".into(),
             used_bytes: 55_555_555,
         },
+        UiCommand::SyncSubscriptionUsage("sub-1".into()),
         UiCommand::RetryCore,
         UiCommand::OpenLogFolder,
         UiCommand::RevealConfigFile,
@@ -273,7 +278,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 48, "expected all 48 UiCommand variants");
+    assert_eq!(seen_tags.len(), 49, "expected all 49 UiCommand variants");
 }
 
 #[test]
@@ -336,6 +341,8 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             baseline_used_bytes: 10_000_000,
             calibrated_at_unix: 1_765_000_000,
             delta_since_calibration_bytes: 2_345_678,
+            cycle_key: Some("2025-12-01".into()),
+            source: LedgerCalibrationSource::ProviderHeader,
         },
         effective_quota_bytes: Some(100_000_000),
         estimated_used_bytes: 12_345_678,
@@ -343,6 +350,9 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         usage_ratio: Some(0.123_456_78),
         avg_daily_proxy_bytes: 1_500_000,
         estimated_days_remaining: Some(58),
+        current_cycle_key: Some("2025-12-01".into()),
+        cycle_weighted_proxy_bytes: 2_345_678,
+        calibration_in_current_cycle: true,
     };
     let mut sub_usages = BTreeMap::new();
     sub_usages.insert("sub-1".into(), sub_summary.clone());
@@ -556,6 +566,8 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("刚刚".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             }],
             Some("sub-1".into()),
         ),
