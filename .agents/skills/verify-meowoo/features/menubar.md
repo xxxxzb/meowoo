@@ -1,27 +1,23 @@
-# Menubar icon & floating popover
+# Menubar native menu & headless preview
 
-Meowoo runs a persistent macOS menu bar status item (`NSStatusItem`, monochrome template `M` + two-line real-time upload/download readout when active; dimmed `M` without rates when off) paired with a standalone non-activating floating popover (`menubar-popover`) and a native right-click context menu.
+In production, the resident `meowoo` daemon (`Accessory` AppKit process with zero `rune` / GPU linkage) hosts a persistent macOS menu bar status item (`NSStatusItem`, monochrome template `M` + two-line real-time upload/download readout when active; dimmed `M` without rates when off) paired with a unified pure native macOS `NSMenu` (left-click and right-click) via `crates/meowoo-tray`.
 
-The legacy in-window preview button (`tb-menubar-toggle`) has been removed from the main toolbar.
+`crates/meowoo-ui/src/menubar.rs` is strictly headless-only (`--scene menubar*` offscreen visual preview and layout/theme regression coverage) and is never hosted as a live Rune popover window in `meowoo-window`. The legacy in-window preview button (`tb-menubar-toggle`) has been removed from the main toolbar.
 
 ## Sub-features
 
-- `menubar-status-item` shows a monochrome template `M` + stacked right-aligned `↑`/`↓` compact rates while taking over traffic, and dims to `M` only (~55% alpha) when traffic is not taken over.
-- `menubar-toggles` shows and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`) with instant 1-frame optimistic feedback synchronized with the main window and native tray, reflecting enabled (`menubar`, `menubar-tun-running`, `menubar-tun-running-light`), disabled (`menubar-off`), TUN helper states (`menubar-tun-installing`, `menubar-tun-blocked`, `menubar-tun-mismatch` with `mb-tun-notice`), external-app conflict (`menubar-other-app` / `menubar-other-app-light` with `mb-sysproxy-other-notice`), and inline takeover confirmation (`menubar-takeover` / `menubar-takeover-light` with `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, `mb-sysproxy-takeover-cancel`) states.
-- `menubar-modes` switches outbound routing mode via `mb-mode-rule`, `mb-mode-global`, and `mb-mode-direct` with an independently scoped sliding indicator (`menubar:mode-seg/seg-indicator`, isolated from main toolbar `main:mode-seg`) on `theme::motion::CONTROL`.
-- `menubar-glass-material` backs `FlyoutSurface::NativePopover` with `SystemMaterial::Glass` (`NSGlassEffectView` on macOS 26+ with automatic `SystemMaterial::Popover` fallback on older macOS / `RUNE_SYSTEM_MATERIAL=legacy`) and `continuous_corners`, while keeping `FlyoutSurface::ScenePreview` opaque in both Catppuccin Mocha and Latte themes for high-contrast readability.
-- `menubar-nodes` selects quick nodes (`mb-node-自动选择`, `mb-node-东京 03`, etc.) or jumps to all nodes (`mb-all-nodes`).
-- `menubar-window-actions` opens the main window (`mb-open-main` / `mb-open-win`), opens Settings (`mb-open-settings` / `mb-sub-item`), renders unified subscription usage (`mb-sub-usage`, `mb-sub-quota`, and `mb-sub-est-badge` for local estimation via `AppState::resolve_subscription_usage_view`, matching Overview, Settings, and Stats across `menubar`, `menubar-usage-estimate`, and `menubar-usage-estimate-light`), triggers app update restart/download (`mb-app-update` in `menubar-update-ready` and `menubar-update-manual`), or quits (`mb-quit`).
-- `menubar-context-menu` opens on right-click with checkable `系统代理` / `TUN 模式`, separator, dynamic application update item (`检查应用更新…` / `重启更新 Meowoo vX.Y.Z` / `下载新版本 vX.Y.Z…`), `打开 Meowoo`, and `退出 Meowoo`.
-- `menubar-dock-lifecycle` hides the Dock icon and releases the main window's `NSWindow`, `CAMetalLayer` swapchain, and `Arc<Gpu>` (`release_gpu_when_closed()`) when closing the main window (`Cmd+W` / red close button), clearing and `shrink_to_fit()`-ing transient buffers (connections, logs, DNS records) while preserving page selection, scroll position, and input drafts across reopen; restores the Dock icon on reopen.
-- `menubar-popover-gpu-release` runs the popover as a non-activating panel (`nonactivating_panel(true).corner_radius(14.0).shadow(true).level(25)` + `.fit_content_height().windowless().keep_running().release_gpu_when_closed()`) instead of `launcher_panel()`, sends a trimmed `popover_snapshot()` (excluding connections, logs, rules, and DNS tables), pre-measures first-open natural height (`measure_popover_height`) to prevent first-open clipping, and clears the popover snapshot + releases GPU resources on dismiss (`hide_and_clear_popover`).
-- `menubar-background-launch` starts silently with `--background` (accessory mode, no Dock icon, no main window), installs the native tray, starts `meow` core, reports initial `SetUiVisibility { main_visible: false, popover_visible: false }` on first resume, and stops the 250 ms `on_poll` timer while both windows are hidden and no auto-dismissing toast is active.
+- `menubar-status-item` shows a monochrome template `M` + stacked right-aligned `↑`/`↓` compact rates while taking over traffic, and dims to `M` only (~55% alpha) when traffic is not taken over (owned by `meowoo-tray` inside resident `meowoo`).
+- `menubar-native-menu` opens the unified pure native macOS `NSMenu` on left-click or right-click with a read-only status summary line, checkable `系统代理` and `TUN 模式`, `出站模式` submenu (`规则模式 (Rule)` / `全局模式 (Global)` / `直连模式 (Direct)`), dynamic `策略组` proxy-node submenu with monotonic generation IDs, dynamic application update item (`检查应用更新…` / `重启更新 Meowoo vX.Y.Z` / `下载新版本 vX.Y.Z…`), `打开 Meowoo` (spawns or focuses `meowoo-window` over `ui.sock`), and `退出 Meowoo`.
+- `menubar-dual-binary-window-lifecycle` launches `meowoo-window` on demand when opening the main UI and exits `meowoo-window` cleanly (`exit(0)`) on `Cmd+W` or red close button so 100% of GPU/Rune/Metal memory is reclaimed and the Dock icon disappears, while resident `meowoo` stays alive in `Hibernate` stream profile (zero `Metal`/`QuartzCore` linkage, `phys_footprint` ≤ 20 MB); pressing `Cmd+Q` inside `meowoo-window` sends `UiCommand::Quit` over `ui.sock` to exit the entire app cleanly.
+- `menubar-background-launch` starts resident `meowoo --background` (or `MEOWOO_NO_WINDOW=1`) silently as an `Accessory` process with no Dock icon and zero `meowoo-window`, installs the native `NSStatusItem`, binds `0600` `ui.sock` with same-UID `getpeereid` checks, starts `meow` core in `Hibernate` stream profile, and forwards subsequent `meowoo` launches to spawn/focus `meowoo-window`.
+- `menubar-preview-toggles` (headless `--scene menubar*` preview) renders and toggles `mb-sysproxy` (`mb-sysproxy-sw`) and `mb-tun` (`mb-tun-sw`) across enabled (`menubar`, `menubar-tun-running`, `menubar-tun-running-light`), disabled (`menubar-off`), TUN helper states (`menubar-tun-installing`, `menubar-tun-blocked`, `menubar-tun-mismatch` with `mb-tun-notice`), external-app conflict (`menubar-other-app` / `menubar-other-app-light` with `mb-sysproxy-other-notice`), and inline takeover confirmation (`menubar-takeover` / `menubar-takeover-light` with `mb-sysproxy-takeover`, `mb-sysproxy-takeover-confirm`, `mb-sysproxy-takeover-cancel`).
+- `menubar-preview-modes-and-nodes` (headless `--scene menubar*` preview) renders `mb-mode-rule`/`mb-mode-global`/`mb-mode-direct` on `menubar:mode-seg`, quick nodes (`mb-node-*`), `mb-all-nodes`, unified subscription usage (`mb-sub-usage`, `mb-sub-quota`, `mb-sub-est-badge` across `menubar-usage-estimate*`), update footer (`mb-app-update` in `menubar-update-ready` / `menubar-update-manual`), and opaque dual-theme cards across all 8 palettes (`menubar-aurora*`, `menubar-cloud-iris*`, `menubar-pastel-porcelain*`).
 
 ## How to get to it (user POV)
 
-- Left-click the Meowoo status bar icon in the macOS menu bar to open or dismiss the floating popover directly beneath it.
-- Right-click the Meowoo status bar icon to open the native macOS context menu.
-- Press `Escape` or click outside to dismiss the popover; press `Cmd+O` to open Overview, `Cmd+,` to open Settings, or `Cmd+Q` to quit.
+- Left-click OR right-click the Meowoo status bar icon in the macOS menu bar to open the unified native macOS `NSMenu`.
+- Pick `打开 Meowoo` from the menu (or re-launch `Meowoo.app`) to spawn or focus `meowoo-window`; close `meowoo-window` with `Cmd+W` to reclaim 100% of GPU memory while keeping `meow` running in the menu bar.
+- Pick `退出 Meowoo` from the menu bar (or press `Cmd+Q` inside `meowoo-window`) to shut down both binaries and the supervised `meow` core cleanly.
 
 ## Driving it headlessly with verify-meowoo
 
@@ -62,15 +58,15 @@ Never use production `~/Library/Application Support/Meowoo` or kill unrelated pr
    ```bash
    MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-live MEOWOO_MIXED_PORT=17990 target/debug/meowoo &
    ```
-   (`MEOWOO_NO_SYSPROXY=1` prevents host `scutil`/`networksetup` side effects during manual menubar checks; use `MEOWOO_DEMO=1` to inspect the active `M` + 2-line speed state without starting a core.)
+   (`MEOWOO_NO_SYSPROXY=1` prevents host `scutil`/`networksetup` side effects during manual menubar checks; use `MEOWOO_DEMO=1 target/debug/meowoo-window` for pure UI demo previews without starting a resident daemon or core.)
 2. **Probe live `NSStatusItem` via `Quartz` (`uv run`)**: query `CGWindowListCopyWindowInfo` for `kCGWindowOwnerPID == <pid>` and confirm a status-bar-level (`kCGWindowLayer == 25`) window exists at the top of the screen, plus `meow.pid` / `controller.sock` inside `/tmp/meowoo-menubar-live`.
 3. **Drive real menu bar interactions (Option 1A unified native `NSMenu`)**:
    - Left-click OR right-click the status item: confirm the unified native macOS `NSMenu` opens immediately with the read-only status summary line, `系统代理` / `TUN 模式` checkmarks, `出站模式` submenu (`规则模式` / `全局模式` / `直连模式`), `策略组` dynamic proxy node submenu, app update action, `打开 Meowoo`, and `退出 Meowoo`.
    - Close main window (`Cmd+W` or red close button): confirm `meowoo-window` exits cleanly (`pgrep -x meowoo-window` == 0), Dock icon disappears, and both the resident `meowoo` status item and `meow` proxy core remain alive.
    - Reopen via native menu (`打开 Meowoo`) or launching `meowoo` again (forwarded via `ui.sock`): confirm `meowoo-window` launches within 300 ms, hydrates live state immediately, and shows total elapsed core uptime.
-4. **Verify resident memory & idle CPU (`footprint -p <pid>` / `ps`)**:
-   - Build release (`./scripts/package-macos.sh --no-install`) and check `otool -L target/release/meowoo` links zero `Metal` / `QuartzCore` / `AVFoundation` / `IOSurface`.
-   - After closing `meowoo-window` and settling 3 seconds: confirm `pgrep -x meowoo-window` == 0, resident `meowoo` `phys_footprint` ≤ 20 MB, and idle CPU ≤ 0.2%.
+4. **Verify resident memory & zero-GPU linkage automatically (`resident-audit`)**:
+   - Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh resident-audit --run-id "$RUN_ID"` (or pass `--release` after `cargo build --release -p meowoo -p meowoo-window`).
+   - Confirm `otool -L` on `meowoo` links zero `Metal` / `QuartzCore` / `AVFoundation` / `IOSurface`, `ui.sock` is `0600`, zero `meowoo-window` processes linger after close, and settled resident `meowoo` `phys_footprint` ≤ 20 MB.
 5. **Verify `--background` silent launch:**
    ```bash
    MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &

@@ -792,4 +792,31 @@ mod tests {
             "verify-meowoo.sh still references stale name 'control.sock'"
         );
     }
+
+    #[test]
+    fn verify_meowoo_resident_audit_checks_linkage_zero_window_residual_and_footprint_cap() {
+        let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crates dir")
+            .parent()
+            .expect("workspace root")
+            .join(".agents/skills/verify-meowoo/scripts/verify-meowoo.sh");
+        let script = std::fs::read_to_string(&script_path).expect("read verify-meowoo.sh");
+
+        for required in [
+            "resident-audit)",
+            "cmd_resident_audit()",
+            "otool -L",
+            "Metal|QuartzCore|AVFoundation|IOSurface",
+            "max_footprint_mb=\"20\"",
+            "proc_pid_rusage",
+            "residual_windows",
+            "sock_mode",
+        ] {
+            assert!(
+                script.contains(required),
+                "verify-meowoo.sh resident-audit must enforce '{required}'"
+            );
+        }
+    }
 }

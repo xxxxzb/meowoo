@@ -4,7 +4,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::mpsc;
 
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme, ConnectionEntry,
@@ -16,14 +16,10 @@ use meowoo_model::{
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UsageAlertLevel,
     UsageSourceState,
 };
-use rune::{
-    Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, SystemMaterial, col, motion_gate, text,
-};
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, motion_gate, text};
 
-use crate::menubar::{self, PopoverEvent, PopoverState};
 use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT};
-use crate::{UiBridge, UiState, on_key, on_popover_key, shell};
-use meowoo_tray::{StatusBarPresentation, TrayMenuChecks};
+use crate::{UiBridge, UiState, on_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
@@ -249,98 +245,69 @@ fn main_toolbar_omits_in_window_menubar_preview_toggle() {
     );
 }
 
-#[test]
-fn menubar_popover_dispatches_toggles_mode_node_navigation_and_quit() {
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
+fn make_menubar_preview_runtime(
+    app: AppState,
+    size: (f32, f32),
+    dark: bool,
+) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
     };
-
-    let app = AppState::demo_fixture(ThemePreference::Dark, false);
-    let mut rt = Runtime::new(
-        PopoverState::new(app, Some(sink)),
-        menubar::popover_view,
-        (340.0, 800.0),
-        Env::new(true, 2.0),
-    );
-    rt.on_key = Some(on_popover_key);
+    let mut state = UiState::new(app, Some(bridge));
+    state.menubar_only = true;
+    let mut rt = Runtime::new(state, shell::view, size, Env::new(dark, 2.0));
     rt.frame(0.0);
+    (rt, cmd_rx)
+}
+
+#[test]
+fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
+    let app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let (mut rt, cmd_rx) = make_menubar_preview_runtime(app, (340.0, 800.0), true);
     let (_, active_quit_y) = rt
         .find("mb-quit")
-        .expect("mb-quit present in active popover");
-
-    let click_popover = |rt: &mut Runtime<PopoverState>, key: &str, t: f64| {
-        let (x, y) = rt
-            .find(key)
-            .unwrap_or_else(|| panic!("expected popover control '{key}' to be rendered"));
-        rt.pointer_down(x, y);
-        rt.pointer_up(x, y);
-        rt.frame(t);
-    };
+        .expect("mb-quit present in active menubar preview");
 
     assert!(rt.find("menubar-flyout").is_some());
     assert!(rt.find("mb-sysproxy-sw").is_some());
     assert!(rt.find("mb-tun-sw").is_some());
 
-    click_popover(&mut rt, "mb-sysproxy", 0.05);
-    click_popover(&mut rt, "mb-tun", 0.10);
-    click_popover(&mut rt, "mb-mode-global", 0.15);
+    click_key(&mut rt, "mb-sysproxy", 0.05);
+    click_key(&mut rt, "mb-tun", 0.10);
+    click_key(&mut rt, "mb-mode-global", 0.15);
     assert_eq!(rt.state.app.mode, OutboundMode::Global);
 
-    click_popover(&mut rt, "mb-node-东京 02", 0.20);
-    click_popover(&mut rt, "mb-all-nodes", 0.25);
-    click_popover(&mut rt, "mb-open-settings", 0.30);
-    click_popover(&mut rt, "mb-sub-item", 0.35);
-    click_popover(&mut rt, "mb-open-win", 0.40);
-    click_popover(&mut rt, "mb-open-main", 0.45);
-    click_popover(&mut rt, "mb-quit", 0.50);
+    click_key(&mut rt, "mb-node-东京 02", 0.20);
+    click_key(&mut rt, "mb-all-nodes", 0.25);
+    assert_eq!(rt.state.app.page, Page::Proxies);
+    click_key(&mut rt, "mb-open-settings", 0.30);
+    assert_eq!(rt.state.app.page, Page::Settings);
+    click_key(&mut rt, "mb-sub-item", 0.35);
+    assert_eq!(rt.state.app.page, Page::Settings);
+    click_key(&mut rt, "mb-open-win", 0.40);
+    assert_eq!(rt.state.app.page, Page::Overview);
+    click_key(&mut rt, "mb-open-main", 0.45);
+    assert_eq!(rt.state.app.page, Page::Overview);
+    click_key(&mut rt, "mb-quit", 0.50);
 
-    // Verify popover keyboard shortcuts (Escape, Cmd+O, Cmd+,, Cmd+Q).
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
-    rt.frame(0.55);
-    rt.key(KeyEvent {
-        key: Key::Command('o'),
-        mods: Mods::default(),
-    });
-    rt.frame(0.60);
-    rt.key(KeyEvent {
-        key: Key::Command(','),
-        mods: Mods::default(),
-    });
-    rt.frame(0.65);
-    rt.key(KeyEvent {
-        key: Key::Command('q'),
-        mods: Mods::default(),
-    });
-    rt.frame(0.70);
-
-    let recorded = events.lock().expect("lock popover events").clone();
+    let recorded: Vec<UiCommand> = std::iter::from_fn(|| cmd_rx.try_recv().ok()).collect();
     assert_eq!(
         recorded,
         vec![
-            PopoverEvent::Command(UiCommand::ToggleSystemProxy),
-            PopoverEvent::Command(UiCommand::ToggleTun),
-            PopoverEvent::Command(UiCommand::SetMode(OutboundMode::Global)),
-            PopoverEvent::Command(UiCommand::SelectProxy {
+            UiCommand::ToggleSystemProxy,
+            UiCommand::ToggleTun,
+            UiCommand::SetMode(OutboundMode::Global),
+            UiCommand::SelectProxy {
                 group: "节点选择".into(),
                 node: "东京 02".into(),
-            }),
-            PopoverEvent::OpenPage(Page::Proxies),
-            PopoverEvent::OpenPage(Page::Settings),
-            PopoverEvent::OpenPage(Page::Settings),
-            PopoverEvent::OpenPage(Page::Overview),
-            PopoverEvent::OpenPage(Page::Overview),
-            PopoverEvent::Quit,
-            PopoverEvent::Dismiss,
-            PopoverEvent::OpenPage(Page::Overview),
-            PopoverEvent::OpenPage(Page::Settings),
-            PopoverEvent::Quit,
+            },
+            UiCommand::Quit,
         ]
     );
 
@@ -349,10 +316,12 @@ fn menubar_popover_dispatches_toggles_mode_node_navigation_and_quit() {
         s.app.system_proxy = SystemProxyState::Off;
     });
     rt.frame(0.75);
-    let (_, off_quit_y) = rt.find("mb-quit").expect("mb-quit present in off popover");
+    let (_, off_quit_y) = rt
+        .find("mb-quit")
+        .expect("mb-quit present in off menubar preview");
     assert!(
         active_quit_y > off_quit_y,
-        "active popover bottom ({active_quit_y}pt) should be lower than compact off popover ({off_quit_y}pt)"
+        "active preview bottom ({active_quit_y}pt) should be lower than compact off preview ({off_quit_y}pt)"
     );
     assert!(rt.find("menubar-flyout").is_some());
     assert!(rt.find("mb-sysproxy").is_some());
@@ -360,16 +329,8 @@ fn menubar_popover_dispatches_toggles_mode_node_navigation_and_quit() {
 }
 
 #[test]
-fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
+fn menubar_preview_long_primary_group_keeps_all_nodes_inside_340pt_card() {
     const LONG_GROUP: &str = "🚀 全球高速低延迟专线节点自动负载均衡选择组";
-
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
-    };
 
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     let mut primary = app
@@ -384,30 +345,17 @@ fn menubar_popover_long_primary_group_keeps_all_nodes_inside_340pt_card() {
     app.proxies.proxies.insert(LONG_GROUP.into(), primary);
     assert_eq!(app.primary_group_name().as_deref(), Some(LONG_GROUP));
 
-    let mut rt = Runtime::new(
-        PopoverState::new(app, Some(sink)),
-        menubar::popover_view,
-        (340.0, 720.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
+    let (mut rt, _cmd_rx) = make_menubar_preview_runtime(app, (340.0, 720.0), true);
 
     let ([x, _y, w, _h], _opacity) = rt.presented("mb-all-nodes").expect("mb-all-nodes rendered");
     let right_edge = x + w;
     assert!(
         right_edge <= 326.5,
-        "mb-all-nodes overflows 340pt popover inner margin: x={x}, w={w}, right_edge={right_edge}"
+        "mb-all-nodes overflows 340pt menubar inner margin: x={x}, w={w}, right_edge={right_edge}"
     );
 
-    let (cx, cy) = rt.find("mb-all-nodes").expect("mb-all-nodes hit center");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.05);
-
-    assert_eq!(
-        *events.lock().expect("lock popover events"),
-        vec![PopoverEvent::OpenPage(Page::Proxies)]
-    );
+    click_key(&mut rt, "mb-all-nodes", 0.05);
+    assert_eq!(rt.state.app.page, Page::Proxies);
 }
 
 fn assert_dual_memory_geometry(rt: &Runtime<UiState>, label: &str) {
@@ -933,15 +881,7 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
 }
 
 #[test]
-fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_cancel() {
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
-    };
-
+fn menubar_preview_displays_other_app_conflict_and_handles_takeover_confirm_and_cancel() {
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.active_port = Some(Port::try_new(17890).expect("valid port"));
     app.system_proxy = SystemProxyState::OtherApp {
@@ -953,13 +893,7 @@ fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_
         kind: SystemProxyConflictKind::ActiveLocalProxy,
     });
 
-    let mut rt = Runtime::new(
-        PopoverState::new(app, Some(sink)),
-        menubar::popover_view,
-        (340.0, 900.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
+    let (mut rt, cmd_rx) = make_menubar_preview_runtime(app, (340.0, 900.0), true);
 
     assert!(rt.find("mb-sysproxy-other-notice").is_some());
     assert!(rt.find("mb-sysproxy-takeover").is_some());
@@ -968,17 +902,14 @@ fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_
         .expect("confirm button rendered");
     assert!(
         cx + cw <= 326.5,
-        "mb-sysproxy-takeover-confirm overflows 340pt popover: x={cx}, w={cw}"
+        "mb-sysproxy-takeover-confirm overflows 340pt menubar preview: x={cx}, w={cw}"
     );
 
-    // Cancel dismisses inline takeover banner and notifies main window.
-    let (kx, ky) = rt
-        .find("mb-sysproxy-takeover-cancel")
-        .expect("cancel button rendered");
-    rt.pointer_down(kx, ky);
-    rt.pointer_up(kx, ky);
-    rt.frame(0.05);
+    // Cancel dismisses inline takeover banner without sending a takeover command.
+    click_key(&mut rt, "mb-sysproxy-takeover-cancel", 0.05);
     assert!(rt.find("mb-sysproxy-takeover").is_none());
+    assert!(rt.state.app.sysproxy_takeover.is_none());
+    assert!(cmd_rx.try_recv().is_err());
 
     // Re-show takeover banner and confirm takeover.
     rt.update(|s, _| {
@@ -989,20 +920,11 @@ fn menubar_popover_displays_other_app_conflict_and_handles_takeover_confirm_and_
         });
     });
     rt.frame(0.10);
-    let (fx, fy) = rt
-        .find("mb-sysproxy-takeover-confirm")
-        .expect("confirm button rendered");
-    rt.pointer_down(fx, fy);
-    rt.pointer_up(fx, fy);
-    rt.frame(0.15);
+    click_key(&mut rt, "mb-sysproxy-takeover-confirm", 0.15);
     assert!(rt.find("mb-sysproxy-takeover").is_none());
-
     assert_eq!(
-        *events.lock().expect("lock popover events"),
-        vec![
-            PopoverEvent::DismissSysproxyTakeover,
-            PopoverEvent::Command(UiCommand::ForceTakeoverSystemProxy),
-        ]
+        cmd_rx.try_recv().ok(),
+        Some(UiCommand::ForceTakeoverSystemProxy)
     );
 }
 
@@ -1206,25 +1128,12 @@ fn sidebar_app_update_pill_fits_960x640_and_navigates_to_settings() {
 }
 
 #[test]
-fn menubar_popover_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
+fn menubar_preview_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
     let release_url = "https://github.com/xxxxzb/meowoo/releases/tag/v0.3.0";
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
-    };
 
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.app_update = AppUpdateStatus::Idle;
-    let mut rt = Runtime::new(
-        PopoverState::new(app, Some(sink)),
-        menubar::popover_view,
-        (340.0, 820.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
+    let (mut rt, cmd_rx) = make_menubar_preview_runtime(app, (340.0, 820.0), true);
     assert!(
         rt.find("mb-app-update").is_none(),
         "mb-app-update must be hidden when Idle"
@@ -1245,12 +1154,9 @@ fn menubar_popover_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
         .expect("mb-app-update presented in ready state");
     assert!(
         x + w <= 326.5,
-        "mb-app-update overflows 340pt popover inner margin: x={x}, w={w}"
+        "mb-app-update overflows 340pt menubar preview inner margin: x={x}, w={w}"
     );
-    let (cx, cy) = rt.find("mb-app-update").expect("mb-app-update hit target");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(0.65);
+    click_key(&mut rt, "mb-app-update", 0.65);
 
     // ManualDownloadRequired -> dispatches OpenAppReleasePage.
     rt.update(|s, _| {
@@ -1268,18 +1174,16 @@ fn menubar_popover_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
         .expect("mb-app-update presented in manual state");
     assert!(
         x + w <= 326.5,
-        "mb-app-update overflows 340pt popover in manual state: x={x}, w={w}"
+        "mb-app-update overflows 340pt menubar preview in manual state: x={x}, w={w}"
     );
-    let (cx, cy) = rt.find("mb-app-update").expect("mb-app-update hit target");
-    rt.pointer_down(cx, cy);
-    rt.pointer_up(cx, cy);
-    rt.frame(1.30);
+    click_key(&mut rt, "mb-app-update", 1.30);
 
+    let recorded: Vec<UiCommand> = std::iter::from_fn(|| cmd_rx.try_recv().ok()).collect();
     assert_eq!(
-        *events.lock().expect("lock popover events"),
+        recorded,
         vec![
-            PopoverEvent::Command(UiCommand::RestartToApplyAppUpdate),
-            PopoverEvent::Command(UiCommand::OpenAppReleasePage(release_url.into())),
+            UiCommand::RestartToApplyAppUpdate,
+            UiCommand::OpenAppReleasePage(release_url.into()),
         ]
     );
 }
@@ -1779,14 +1683,10 @@ fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_s
         "main seg-indicator did not land on tb-direct: pill={last_pill:?}, tb-direct={direct_rect:?}"
     );
 
-    // 2) Menubar popover mode segmented control ("menubar:mode-seg") is independently scoped.
-    let app = AppState::demo_fixture(ThemePreference::Dark, false);
-    let mut pop_rt = Runtime::new(
-        PopoverState::new(app, None),
-        menubar::popover_view,
-        (340.0, 800.0),
-        Env::new(true, 2.0),
-    );
+    // 2) Menubar preview mode segmented control ("menubar:mode-seg") is independently scoped.
+    let mut mb_state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+    mb_state.menubar_only = true;
+    let mut pop_rt = Runtime::new(mb_state, shell::view, (340.0, 800.0), Env::new(true, 2.0));
     pop_rt.frame(0.0);
     let (mb_rule_rect, _) = pop_rt
         .presented("mb-mode-rule")
@@ -1889,30 +1789,7 @@ fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
 }
 
 #[test]
-fn menubar_uses_glass_material_natively_and_preserves_dual_theme_scene_preview() {
-    assert_eq!(
-        menubar::NATIVE_POPOVER_MATERIAL,
-        SystemMaterial::Glass,
-        "native macOS popover must opt into SystemMaterial::Glass (with automatic legacy Popover fallback)"
-    );
-
-    // Native popover mounts the SystemMaterial::Glass wrapper around menubar-flyout.
-    let app = AppState::demo_fixture(ThemePreference::Dark, false);
-    let mut native_rt = Runtime::new(
-        PopoverState::new(app, None),
-        menubar::popover_view,
-        (340.0, 800.0),
-        Env::new(true, 2.0),
-    );
-    native_rt.frame(0.0);
-    assert!(
-        native_rt.find("menubar-glass-shell").is_some(),
-        "NativePopover must mount menubar-glass-shell"
-    );
-    assert!(native_rt.find("menubar-flyout").is_some());
-    assert!(!native_rt.animating);
-
-    // ScenePreview renders opaque dual-theme card without native glass shell.
+fn menubar_scene_preview_renders_opaque_dual_theme_cards_without_native_glass_shell() {
     for (theme, dark) in [
         (ThemePreference::Dark, true),
         (ThemePreference::Light, false),
@@ -2073,7 +1950,7 @@ fn switch_checked<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
 }
 
 #[test]
-fn sysproxy_optimistic_toggle_syncs_all_four_surfaces_within_one_frame_and_handles_rapid_clicks() {
+fn sysproxy_optimistic_toggle_syncs_ui_surfaces_within_one_frame_and_handles_rapid_clicks() {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
     let bridge = UiBridge {
@@ -2098,30 +1975,12 @@ fn sysproxy_optimistic_toggle_syncs_all_four_surfaces_within_one_frame_and_handl
     );
     main_rt.frame(0.0);
 
-    let popover_events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let popover_sink = {
-        let popover_events = Arc::clone(&popover_events);
-        Arc::new(move |ev: PopoverEvent| {
-            popover_events.lock().expect("lock popover events").push(ev);
-        })
-    };
-    let mut popover_rt = Runtime::new(
-        PopoverState::new(app, Some(popover_sink)),
-        menubar::popover_view,
-        (340.0, 820.0),
-        Env::new(true, 2.0),
-    );
-    popover_rt.frame(0.0);
+    let (mut mb_rt, mb_cmd_rx) = make_menubar_preview_runtime(app, (340.0, 820.0), true);
 
-    // Baseline: all four surfaces agree Off.
+    // Baseline: all surfaces agree Off.
     assert!(!switch_checked(&main_rt, "tb-sysproxy"));
     assert!(!switch_checked(&main_rt, "set-sysproxy"));
-    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
-    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
-    assert_eq!(
-        StatusBarPresentation::from_app(&main_rt.state.app),
-        StatusBarPresentation::Inactive
-    );
+    assert!(!switch_checked(&mb_rt, "mb-sysproxy-sw"));
 
     // 1. Entry #1 (Toolbar switch): flips within 1 frame without waiting for backend event.
     let t0 = std::time::Instant::now();
@@ -2136,116 +1995,68 @@ fn sysproxy_optimistic_toggle_syncs_all_four_surfaces_within_one_frame_and_handl
     );
     assert!(switch_checked(&main_rt, "tb-sysproxy"));
     assert!(switch_checked(&main_rt, "set-sysproxy"));
-    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
-    assert!(matches!(
-        StatusBarPresentation::from_app(&main_rt.state.app),
-        StatusBarPresentation::Active { .. }
-    ));
     assert_eq!(
         cmd_rx.try_recv().expect("toolbar ToggleSystemProxy"),
         UiCommand::ToggleSystemProxy
     );
-    // Sync snapshot into popover (as DesktopShell::sync_external_surfaces does when visible).
     let snap = main_rt.state.app.clone();
-    popover_rt.update(|p, _| p.app = snap);
-    popover_rt.frame(0.016);
-    assert!(switch_checked(&popover_rt, "mb-sysproxy-sw"));
+    mb_rt.update(|p, _| p.app = snap);
+    mb_rt.frame(0.016);
+    assert!(switch_checked(&mb_rt, "mb-sysproxy-sw"));
 
-    // 2. Entry #2 (Settings switch): turns Off within 1 frame across toolbar/settings/tray.
+    // 2. Entry #2 (Settings switch): turns Off within 1 frame across toolbar and settings.
     click_key(&mut main_rt, "set-sysproxy", 0.032);
     assert_eq!(main_rt.state.app.system_proxy, SystemProxyState::Off);
     assert!(!switch_checked(&main_rt, "tb-sysproxy"));
     assert!(!switch_checked(&main_rt, "set-sysproxy"));
-    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
     assert_eq!(
         cmd_rx.try_recv().expect("settings ToggleSystemProxy"),
         UiCommand::ToggleSystemProxy
     );
     let snap = main_rt.state.app.clone();
-    popover_rt.update(|p, _| p.app = snap);
-    popover_rt.frame(0.032);
-    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
+    mb_rt.update(|p, _| p.app = snap);
+    mb_rt.frame(0.032);
+    assert!(!switch_checked(&mb_rt, "mb-sysproxy-sw"));
 
-    // 3. Entry #3 (Menubar popover tile + inner switch): flips immediately in popover and syncs to main.
-    let (mx, my) = popover_rt.find("mb-sysproxy").expect("mb-sysproxy present");
-    popover_rt.pointer_down(mx, my);
-    popover_rt.pointer_up(mx, my);
-    popover_rt.frame(0.048);
+    // 3. Menubar preview tile + inner switch: flips immediately and emits once (no double-toggle bubble).
+    click_key(&mut mb_rt, "mb-sysproxy", 0.048);
     assert_eq!(
-        popover_rt.state.app.system_proxy,
+        mb_rt.state.app.system_proxy,
         SystemProxyState::Ours { port: 17890 }
     );
-    assert!(switch_checked(&popover_rt, "mb-sysproxy-sw"));
-    {
-        let mut evs = popover_events.lock().expect("lock popover events");
-        assert_eq!(
-            *evs,
-            vec![PopoverEvent::Command(UiCommand::ToggleSystemProxy)]
-        );
-        evs.clear();
-    }
-    main_rt.update(|s, _| s.dispatch(UiCommand::ToggleSystemProxy));
-    main_rt.frame(0.048);
-    assert!(switch_checked(&main_rt, "tb-sysproxy"));
-    assert!(switch_checked(&main_rt, "set-sysproxy"));
-    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
+    assert!(switch_checked(&mb_rt, "mb-sysproxy-sw"));
     assert_eq!(
-        cmd_rx
+        mb_cmd_rx
             .try_recv()
-            .expect("popover forwarded ToggleSystemProxy"),
+            .expect("menubar tile ToggleSystemProxy"),
         UiCommand::ToggleSystemProxy
     );
+    assert!(mb_cmd_rx.try_recv().is_err());
 
-    // Clicking the nested switch `mb-sysproxy-sw` directly must dispatch ONCE (no double-toggle bubble).
-    let (sx, sy) = popover_rt
-        .find("mb-sysproxy-sw")
-        .expect("mb-sysproxy-sw present");
-    popover_rt.pointer_down(sx, sy);
-    popover_rt.pointer_up(sx, sy);
-    popover_rt.frame(0.064);
-    assert_eq!(popover_rt.state.app.system_proxy, SystemProxyState::Off);
-    assert!(!switch_checked(&popover_rt, "mb-sysproxy-sw"));
-    {
-        let mut evs = popover_events.lock().expect("lock popover events");
-        assert_eq!(
-            *evs,
-            vec![PopoverEvent::Command(UiCommand::ToggleSystemProxy)],
-            "clicking mb-sysproxy-sw must emit ToggleSystemProxy exactly once"
-        );
-        evs.clear();
-    }
-    main_rt.update(|s, _| s.dispatch(UiCommand::ToggleSystemProxy));
-    main_rt.frame(0.064);
-    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
-    assert!(!switch_checked(&main_rt, "set-sysproxy"));
+    click_key(&mut mb_rt, "mb-sysproxy-sw", 0.064);
+    assert_eq!(mb_rt.state.app.system_proxy, SystemProxyState::Off);
+    assert!(!switch_checked(&mb_rt, "mb-sysproxy-sw"));
     assert_eq!(
-        cmd_rx.try_recv().expect("popover switch forwarded"),
+        mb_cmd_rx
+            .try_recv()
+            .expect("menubar switch ToggleSystemProxy"),
         UiCommand::ToggleSystemProxy
     );
+    assert!(
+        mb_cmd_rx.try_recv().is_err(),
+        "clicking mb-sysproxy-sw must emit ToggleSystemProxy exactly once"
+    );
 
-    // 4. Entry #4 (Native tray menu): flips within 1 frame and keeps all surfaces consistent.
-    main_rt.update(|s, _| s.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy));
-    main_rt.frame(0.080);
+    // Rapid 3-click burst on toolbar switch: Off -> Ours -> Off -> Ours.
+    click_key(&mut main_rt, "tb-sysproxy", 0.096);
+    click_key(&mut main_rt, "tb-sysproxy", 0.112);
+    click_key(&mut main_rt, "tb-sysproxy", 0.128);
     assert_eq!(
         main_rt.state.app.system_proxy,
         SystemProxyState::Ours { port: 17890 }
     );
     assert!(switch_checked(&main_rt, "tb-sysproxy"));
     assert!(switch_checked(&main_rt, "set-sysproxy"));
-    assert!(TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
-    assert_eq!(
-        cmd_rx.try_recv().expect("tray ToggleSystemProxy"),
-        UiCommand::ToggleSystemProxy
-    );
-
-    // Rapid 3-click burst on toolbar switch: Ours -> Off -> Ours -> Off.
-    click_key(&mut main_rt, "tb-sysproxy", 0.096);
-    click_key(&mut main_rt, "tb-sysproxy", 0.112);
-    click_key(&mut main_rt, "tb-sysproxy", 0.128);
-    assert_eq!(main_rt.state.app.system_proxy, SystemProxyState::Off);
-    assert!(!switch_checked(&main_rt, "tb-sysproxy"));
-    assert!(!switch_checked(&main_rt, "set-sysproxy"));
-    assert!(!TrayMenuChecks::from_app(&main_rt.state.app).system_proxy);
 }
 
 #[test]
@@ -2311,7 +2122,7 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
         !switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"),
         "conflict must roll both switches cleanly back to off"
     );
-    assert!(!TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(!rt.state.app.system_proxy.is_ours());
     assert!(rt.find("sysproxy-takeover-card").is_some());
     assert!(rt.find("tb-sysproxy-conflict-dot").is_some());
     assert!(rt.find("set-sysproxy-other-badge").is_some());
@@ -2345,7 +2156,7 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
     });
     rt.frame(0.064);
     assert!(!switch_checked(&rt, "tb-sysproxy") && !switch_checked(&rt, "set-sysproxy"));
-    assert!(!TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(!rt.state.app.system_proxy.is_ours());
     assert!(rt.find("toast-card").is_some());
 
     // 3. Toggle Off -> On failure rolls back to Off + toast; Toggle Ours -> Off failure rolls back to Ours + toast.
@@ -2407,7 +2218,7 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
     });
     rt.frame(0.160);
     assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "set-sysproxy"));
-    assert!(TrayMenuChecks::from_app(&rt.state.app).system_proxy);
+    assert!(rt.state.app.system_proxy.is_ours());
     assert!(rt.find("toast-card").is_some());
 }
 
@@ -2605,12 +2416,14 @@ fn all_eight_palettes_render_all_seven_pages_and_menubar_without_overflow_or_pan
                 );
             }
 
-            // Menubar flyout surface at 340pt width.
+            // Menubar flyout scene preview at 340pt width.
             let mut mb_app = AppState::demo_fixture(mode, false);
             mb_app.settings.color_theme = color_theme;
+            let mut mb_state = UiState::new(mb_app, None);
+            mb_state.menubar_only = true;
             let mut mb_rt = Runtime::new(
-                PopoverState::new(mb_app, None),
-                menubar::popover_view,
+                mb_state,
+                shell::view,
                 (340.0, 800.0),
                 Env::new(is_dark, 2.0),
             );
@@ -2835,34 +2648,17 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
 }
 
 #[test]
-fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
-    };
-
+fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.system_proxy = SystemProxyState::Off;
     app.tun_status = TunStatus::Off;
     app.helper_service = HelperServiceState::NotInstalled;
 
-    let mut rt = Runtime::new(
-        PopoverState::new(app, Some(sink)),
-        menubar::popover_view,
-        (340.0, 900.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
+    let (mut rt, cmd_rx) = make_menubar_preview_runtime(app, (340.0, 900.0), true);
 
     // Off -> clicking mb-tun dispatches ToggleTun.
     assert!(rt.find("mb-tun-notice").is_none());
-    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile rendered");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.05);
+    click_key(&mut rt, "mb-tun", 0.05);
 
     // InstallingHelper -> shows mb-tun-notice within 340pt bounds and ignores click.
     rt.update(|s, _| {
@@ -2875,12 +2671,9 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
         .expect("mb-tun-notice rendered during install");
     assert!(
         nx + nw <= 326.5,
-        "mb-tun-notice overflows 340pt popover: x={nx}, w={nw}"
+        "mb-tun-notice overflows 340pt menubar preview: x={nx}, w={nw}"
     );
-    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile during install");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.15);
+    click_key(&mut rt, "mb-tun", 0.15);
 
     // Running -> takes over traffic (hides mb-tun-notice) even when system_proxy is Off.
     rt.update(|s, _| {
@@ -2892,10 +2685,7 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
         rt.find("mb-tun-notice").is_none(),
         "active TUN should display speed/sparkline hero instead of notice"
     );
-    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile when running");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.25);
+    click_key(&mut rt, "mb-tun", 0.25);
 
     // BlockedByOther -> shows warning notice within bounds.
     rt.update(|s, _| {
@@ -2907,7 +2697,10 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
     let ([nx, _, nw, _], _) = rt
         .presented("mb-tun-notice")
         .expect("mb-tun-notice rendered when blocked");
-    assert!(nx + nw <= 326.5, "blocked notice overflows 340pt popover");
+    assert!(
+        nx + nw <= 326.5,
+        "blocked notice overflows 340pt menubar preview"
+    );
 
     // HelperVersionMismatch -> shows mismatch notice and allows click to trigger repair.
     rt.update(|s, _| {
@@ -2924,11 +2717,11 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
     let ([nx, _, nw, _], _) = rt
         .presented("mb-tun-notice")
         .expect("mb-tun-notice rendered on mismatch");
-    assert!(nx + nw <= 326.5, "mismatch notice overflows 340pt popover");
-    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile on mismatch");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.40);
+    assert!(
+        nx + nw <= 326.5,
+        "mismatch notice overflows 340pt menubar preview"
+    );
+    click_key(&mut rt, "mb-tun", 0.40);
 
     // Uninstalling -> shows notice and suppresses clicks.
     rt.update(|s, _| {
@@ -2937,17 +2730,15 @@ fn menubar_popover_renders_all_tun_states_and_syncs_toggle() {
     });
     rt.frame(0.45);
     assert!(rt.find("mb-tun-notice").is_some());
-    let (tx, ty) = rt.find("mb-tun").expect("mb-tun tile when uninstalling");
-    rt.pointer_down(tx, ty);
-    rt.pointer_up(tx, ty);
-    rt.frame(0.50);
+    click_key(&mut rt, "mb-tun", 0.50);
 
+    let recorded: Vec<UiCommand> = std::iter::from_fn(|| cmd_rx.try_recv().ok()).collect();
     assert_eq!(
-        *events.lock().expect("lock popover events"),
+        recorded,
         vec![
-            PopoverEvent::Command(UiCommand::ToggleTun),
-            PopoverEvent::Command(UiCommand::ToggleTun),
-            PopoverEvent::Command(UiCommand::ToggleTun),
+            UiCommand::ToggleTun,
+            UiCommand::ToggleTun,
+            UiCommand::ToggleTun,
         ]
     );
 }
@@ -4293,172 +4084,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-detail-text").is_some());
 }
 
-#[test]
-fn main_window_close_and_reopen_preserves_page_scroll_and_drafts_while_clearing_buffers() {
-    let (mut rt, cmd_rx) = make_runtime(Page::Dns);
-    rt.update(|s, _| {
-        s.dns_query_edit.replace_text("api.github.com");
-        s.add_rule_edit
-            .replace_text("DOMAIN-SUFFIX,github.com,节点选择");
-        s.app.dns_query_draft = "api.github.com".into();
-        s.app.add_rule_draft = "DOMAIN-SUFFIX,github.com,节点选择".into();
-    });
-    rt.frame(0.05);
-
-    rt.wheel(640.0, 400.0, -240.0);
-    rt.frame(0.10);
-    assert!(!rt.state.app.connections.connections.is_empty());
-    assert!(!rt.state.app.logs.is_empty());
-    assert!(!rt.state.app.dns_results.is_empty());
-
-    rt.update(|s, _| {
-        s.on_main_window_closed();
-    });
-    assert!(rt.state.app.connections.connections.is_empty());
-    assert_eq!(rt.state.app.connections.connections.capacity(), 0);
-    assert!(rt.state.app.logs.is_empty());
-    assert_eq!(rt.state.app.logs.capacity(), 0);
-    assert!(rt.state.app.dns_results.is_empty());
-    assert_eq!(rt.state.app.dns_results.capacity(), 0);
-    assert!(!rt.state.should_schedule_poll_timer());
-    assert_eq!(
-        cmd_rx.try_recv().expect("hidden visibility sent"),
-        UiCommand::SetUiVisibility {
-            main_visible: false,
-            popover_visible: false,
-        }
-    );
-
-    rt.update(|s, _| {
-        s.set_visibility(true, false);
-    });
-    rt.frame(0.20);
-    assert_eq!(rt.state.app.page, Page::Dns);
-    assert_eq!(rt.state.dns_query_edit.text, "api.github.com");
-    assert_eq!(
-        rt.state.add_rule_edit.text,
-        "DOMAIN-SUFFIX,github.com,节点选择"
-    );
-    assert!(rt.find("page-Dns").is_some());
-    assert!(rt.state.should_schedule_poll_timer());
-    assert_eq!(
-        cmd_rx.try_recv().expect("visible visibility sent"),
-        UiCommand::SetUiVisibility {
-            main_visible: true,
-            popover_visible: false,
-        }
-    );
-}
-
-#[test]
-fn menubar_popover_renders_trimmed_snapshot_and_clears_state_on_dismiss() {
-    let events: Arc<Mutex<Vec<PopoverEvent>>> = Arc::new(Mutex::new(Vec::new()));
-    let sink = {
-        let events = Arc::clone(&events);
-        Arc::new(move |ev: PopoverEvent| {
-            events.lock().expect("lock popover events").push(ev);
-        })
-    };
-
-    let full = AppState::demo_fixture(ThemePreference::Dark, true);
-    let trimmed = full.popover_snapshot();
-    assert!(trimmed.connections.connections.is_empty());
-    assert!(trimmed.logs.is_empty());
-    assert!(trimmed.rules.rules.is_empty());
-
-    let mut rt = Runtime::new(
-        PopoverState::new(trimmed, Some(sink)),
-        menubar::popover_view,
-        (340.0, 900.0),
-        Env::new(true, 2.0),
-    );
-    rt.frame(0.0);
-
-    assert!(rt.find("mb-sysproxy").is_some());
-    assert!(rt.find("mb-tun").is_some());
-    assert!(rt.find("mb-mode-global").is_some());
-    assert!(rt.find("mb-open-main").is_some());
-
-    let (x, y) = rt.find("mb-mode-global").expect("mode global button");
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(0.05);
-    assert_eq!(
-        *events.lock().expect("lock popover events"),
-        vec![PopoverEvent::Command(UiCommand::SetMode(
-            OutboundMode::Global
-        ))]
-    );
-
-    rt.update(|p, _| {
-        p.clear_snapshot();
-    });
-    assert!(rt.state.app.proxies.proxies.is_empty());
-    assert_eq!(rt.state.app.down_history.capacity(), 0);
-    assert_eq!(rt.state.app.up_history.capacity(), 0);
-    assert_eq!(rt.state.app.connections.connections.capacity(), 0);
-    assert_eq!(rt.state.app.logs.capacity(), 0);
-
-    let empty_h = menubar::measure_popover_height(AppState::empty_popover(), 2.0);
-    let mut other_app = AppState::empty_popover();
-    other_app.system_proxy = SystemProxyState::OtherApp {
-        endpoint: "127.0.0.1:7890".into(),
-    };
-    let other_h = menubar::measure_popover_height(other_app, 2.0);
-    let rich_h = menubar::measure_popover_height(full.popover_snapshot(), 2.0);
-    assert!(
-        other_h > empty_h,
-        "OtherApp 3-line notice ({other_h}) must measure taller than empty bootstrap ({empty_h})"
-    );
-    assert!(
-        rich_h > other_h + 150.0,
-        "popover with quick-switch nodes & sparkline ({rich_h}) must measure taller than idle ({other_h})"
-    );
-}
-
-#[test]
-fn main_close_while_connections_and_logs_paused_recovers_live_tables_on_reopen() {
-    let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
-    let fresh_conns = rt.state.app.connections.clone();
-    let fresh_logs: Vec<meowoo_model::LogEntry> = rt.state.app.logs.iter().cloned().collect();
-    let first_id = fresh_conns.connections[0].id.clone();
-
-    rt.update(|s, _| {
-        s.app.selected_conn_id = Some(first_id);
-    });
-    rt.frame(0.05);
-    click_key(&mut rt, "cx-pause", 0.10);
-    assert!(rt.state.app.conn_paused);
-
-    rt.update(|s, _| s.go(Page::Logs));
-    rt.frame(0.15);
-    click_key(&mut rt, "log-pause", 0.20);
-    assert!(rt.state.app.log_paused);
-
-    rt.update(|s, _| {
-        s.go(Page::Connections);
-        s.app.selected_conn_id = Some(fresh_conns.connections[0].id.clone());
-        s.on_main_window_closed();
-    });
-    assert!(!rt.state.app.conn_paused);
-    assert!(!rt.state.app.log_paused);
-    assert!(rt.state.app.selected_conn_id.is_none());
-
-    rt.update(|s, _| {
-        s.set_visibility(true, false);
-        s.app.apply_event(BackendEvent::Connections(fresh_conns));
-        s.app.apply_event(BackendEvent::LogsBatch(fresh_logs));
-    });
-    rt.frame(0.25);
-    assert!(!rt.state.app.connections.connections.is_empty());
-    assert!(rt.find("conn-empty-state").is_none());
-
-    rt.update(|s, _| s.go(Page::Logs));
-    rt.frame(0.30);
-    assert!(!rt.state.app.logs.is_empty());
-    assert!(rt.find("log-1").is_some());
-}
-
 fn premul_matches(actual: [f32; 4], expected: [f32; 4]) -> bool {
     (0..4).all(|i| (actual[i] - expected[i]).abs() < 1e-3)
 }
@@ -4485,14 +4110,6 @@ fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
     fn probe_shell_view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         let root = shell::view(s, cx);
         root.child(text("fg-probe").key("fg-probe"))
-    }
-
-    fn probe_popover_view(s: &PopoverState, cx: &mut Cx<PopoverState>) -> El {
-        let root = menubar::popover_view(s, cx);
-        col()
-            .w(340.0)
-            .child(root)
-            .child(text("fg-probe").key("fg-probe"))
     }
 
     for preset in ColorTheme::ALL {
@@ -4522,27 +4139,6 @@ fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
                     "shell::view (preset={preset:?}, dark={dark}, menubar_only={menubar_only}) must set cx.foreground(p.ink)"
                 );
             }
-
-            // Standalone menubar popover view.
-            let mut app = AppState::demo_fixture(pref, false);
-            app.settings.color_theme = preset;
-            let mut rt = Runtime::new(
-                PopoverState::new(app, None),
-                probe_popover_view,
-                (340.0, 900.0),
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            let probe = rt
-                .elements()
-                .into_iter()
-                .find(|el| el.key.as_deref() == Some("fg-probe"))
-                .expect("popover fg-probe element rendered");
-            assert_eq!(
-                probe.text_color,
-                Some(expected),
-                "menubar::popover_view (preset={preset:?}, dark={dark}) must set cx.foreground(p.ink)"
-            );
         }
     }
 }
@@ -4854,7 +4450,7 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
         let raw = std::fs::read_to_string(path).expect("read ui source file");
         let code = strip_cfg_test_items(&strip_comments_and_strings(&raw));
 
-        if rel == "lib.rs" && code.contains("pub fn run_app") {
+        if rel == "lib.rs" && code.contains("pub fn run_window_app_with_args") {
             scanned_lib_rs_past_cfg_test = true;
         }
 
@@ -5096,16 +4692,13 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
     main_rt.wheel(760.0, 410.0, -240.0);
     main_rt.frame(0.05);
 
-    let mut popover_rt = Runtime::new(
-        PopoverState::new(app.popover_snapshot(), None),
-        menubar::popover_view,
-        (340.0, 900.0),
-        Env::new(true, 2.0),
-    );
+    let mut mb_state = UiState::new(app.popover_snapshot(), None);
+    mb_state.menubar_only = true;
+    let mut popover_rt = Runtime::new(mb_state, shell::view, (340.0, 900.0), Env::new(true, 2.0));
     popover_rt.frame(0.0);
 
     let sync_and_render =
-        |main_rt: &mut Runtime<UiState>, popover_rt: &mut Runtime<PopoverState>, t: f64| {
+        |main_rt: &mut Runtime<UiState>, popover_rt: &mut Runtime<UiState>, t: f64| {
             main_rt.update(|s, _| {
                 s.drain_backend_events();
             });

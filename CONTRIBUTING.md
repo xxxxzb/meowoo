@@ -8,22 +8,27 @@
 - **Rust 工具链**：仓库根目录已配置 [rust-toolchain.toml](rust-toolchain.toml)（`stable` + `rustfmt` + `clippy`），安装 `rustup` 后会自动匹配
 - **代理内核**：安装 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`），放在 `PATH` 下或通过 `MEOWOO_CORE_BINARY`（兼容 `MEOW_CORE_BINARY`）指定路径
 
-建议使用隔离开发模式运行，避免影响你电脑上正在使用的正式版数据与系统代理：
+建议使用隔离开发模式运行，避免影响你电脑上正在使用的正式版数据与系统代理（双二进制架构需同时构建 `meowoo` 守护进程与 `meowoo-window` 窗口进程）：
 
 ```bash
-# 隔离单实例锁、端口与数据目录
-MEOWOO_DEV=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev cargo run -p meowoo
+# 先构建常驻守护进程与按需窗口双二进制
+cargo build -p meowoo -p meowoo-window
 
-# 仅调试界面（使用内置演示数据，不启动真实内核）
-MEOWOO_DEMO=1 cargo run -p meowoo
+# 隔离单实例锁、ui.sock、端口与数据目录（启动后自动拉起同目录 meowoo-window）
+MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev target/debug/meowoo
+
+# 仅调试界面（使用内置演示数据，不启动常驻守护进程与真实内核）
+MEOWOO_DEMO=1 cargo run -p meowoo-window
 ```
 
 ## 架构与代码约束
 
-仓库内置了静态与动态守门测试，PR 需要全部通过：
+仓库按双二进制职责拆分为 11 个 crate 并内置静态与动态守门测试，PR 需要全部通过：
 
 1. **依赖边界（[architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs)）**
-   - 只有 `meowoo-ui` 允许依赖 `rune`。
+   - 只有 `meowoo-ui` 允许依赖 `rune`，且不得依赖 `meowoo-tray` / `tray-icon`。
+   - 常驻守护进程 `meowoo`、`meowoo-ipc` 与 `meowoo-tray` 零 `rune` / `meowoo-ui` 传递依赖（且 `meowoo` 不链接 `Metal` / `QuartzCore`）。
+   - 按需窗口进程 `meowoo-window` 仅宿主 `meowoo-ui` + `meowoo-ipc`，不依赖 `tokio` / `meowoo-tray` / 内核托管 crate。
    - `meowoo-model` 保持纯粹，仅依赖 `serde`（零网络、I/O、异步或 UI 依赖）。
    - 工作区禁止直接依赖 `meow-rs` 内部 crate，统一通过进程与 Control API 解耦。
 2. **严格 Lint（[Cargo.toml](Cargo.toml)）**
@@ -48,8 +53,8 @@ MEOWOO_DEMO=1 cargo run -p meowoo
 2. `cargo check --workspace --all-targets`
 3. `cargo clippy --workspace --all-targets -- -D warnings`
 4. `cargo test --workspace`
-5. `cargo build -p meowoo`
-6. 7 个主页面 `960x640` 窗口 chrome 重叠检查与隔离真内核 `live-e2e` 冒烟测试
+5. `cargo build -p meowoo -p meowoo-window`
+6. 常驻轻量化基线自检（`resident-audit`：无 GPU 框架链接、关窗零残留、`footprint` ≤ 20 MB）、8 个主页面 `960x640` 窗口 chrome 重叠检查与双二进制隔离真内核 `live-e2e` 冒烟测试
 
 ## 隐私与安全提醒
 

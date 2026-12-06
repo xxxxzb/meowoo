@@ -1,24 +1,17 @@
-//! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, backend bridge,
-//! and multi-window handles for coordinating the native menu bar popover and Dock icon).
+//! UI state wrapper (holds pure `AppState`, Rune `TextEdit` controllers, IPC UI bridge,
+//! and thin single-window host control for `meowoo-window`).
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppState, AppUpdateStatus, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page,
-    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
-    USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState, evaluate_usage_alert,
+    AppState, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page, SystemProxyState,
+    ThemePreference, ToastLevel, ToastNotice, TrafficSample, USAGE_ALERT_THRESHOLDS, UiCommand,
+    UsageCalibration, UsageSourceState, evaluate_usage_alert,
 };
-use meowoo_tray::{
-    DisplayBounds, PopoverAction, PopoverToggleGate, RawTrayRect, compute_popover_anchor,
-};
-use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit, Tx};
-
-use crate::menubar::{PopoverState, measure_popover_height};
-use crate::theme::FLYOUT_WIDTH;
+use rune::{AppHandle, TextEdit, Tx};
 
 const TOAST_AUTO_DISMISS: Duration = Duration::from_millis(4500);
 
@@ -45,14 +38,6 @@ pub enum WindowControl {
     ShutdownWindow,
 }
 
-/// Live multi-window coordination handles attached to `"main"` outside headless unit tests.
-pub(crate) struct DesktopShell {
-    pub main_handle: AppHandle<UiState>,
-    pub popover_handle: AppHandle<PopoverState>,
-    pub toggle_gate: Arc<Mutex<PopoverToggleGate>>,
-    pub displays: Vec<DisplayBounds>,
-}
-
 /// Thin single-window host handle used by `meowoo-window` (tray & backend live in resident `meowoo`).
 pub(crate) struct WindowHost {
     pub main_handle: AppHandle<UiState>,
@@ -68,39 +53,31 @@ pub(crate) struct SceneRateTick {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VisibilitySync {
-    Synced(Option<(bool, bool)>),
-    PendingRetry { last_sent: Option<(bool, bool)> },
+    Idle,
+    Sent,
+    PendingRetry,
 }
 
-/// Top-level Rune window state.
+/// Top-level Rune window state for `meowoo-window`.
 pub struct UiState {
     pub app: AppState,
     pub bridge: Option<UiBridge>,
-    pub(crate) desktop: Option<DesktopShell>,
     pub(crate) window_host: Option<WindowHost>,
     pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
-    /// True when hosted inside the thin `meowoo-window` process (tray & backend live in `meowoo`).
-    pub(crate) window_mode: bool,
     /// Set on window close or daemon `Shutdown` so `on_quit` never sends `UiCommand::Quit`.
     pub(crate) exiting_window_only: bool,
     /// Prevents sending duplicate `UiCommand::Quit` frames on `Cmd+Q` followed by `on_quit`.
     pub(crate) quit_command_sent: bool,
-    /// Renders the standalone macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
+    /// Renders the headless-only macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
     pub menubar_only: bool,
     /// Whether the lightweight toolbar color-theme preset popover is currently open.
     pub theme_popover_open: bool,
     /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
     pub toast_shown_at: Option<Instant>,
-    /// Tracks an in-flight `ToggleSystemProxy` triggered from the native macOS tray context menu
-    /// so a conflict prompt still activates a minimized or occluded main window.
-    pending_tray_sysproxy_toggle: bool,
     /// Deterministic headless scene traffic ticks (`overview-5m-live` / `overview-5m-aurora-live`).
     pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
-    /// Set when the backend has spawned the detached updater helper and requests clean app exit.
+    /// Set when the backend has spawned the detached updater helper and requests clean window exit.
     pub(crate) pending_quit_for_update: bool,
-    main_visible: bool,
-    popover_visible: bool,
-    popover_opened_once: bool,
     visibility_sync: VisibilitySync,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
@@ -134,8 +111,8 @@ pub struct UiState {
     pub stats_calibrate_error: Option<String>,
 }
 
-/// Applies optimistic local UI updates shared between the main window and menubar popover.
-pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
+/// Applies optimistic local UI updates immediately on user command dispatch.
+fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     match cmd {
         UiCommand::SetMode(m) => app.mode = *m,
         UiCommand::ToggleSystemProxy => {
@@ -204,13 +181,6 @@ pub(crate) fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     }
 }
 
-pub(crate) fn hide_and_clear_popover(popover_handle: &AppHandle<PopoverState>) {
-    popover_handle.hide();
-    popover_handle.update(|p, _| {
-        p.clear_snapshot();
-    });
-}
-
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -226,22 +196,16 @@ impl UiState {
         Self {
             app,
             bridge,
-            desktop: None,
             window_host: None,
             window_control_rx: None,
-            window_mode: false,
             exiting_window_only: false,
             quit_command_sent: false,
             menubar_only: false,
             theme_popover_open: false,
             toast_shown_at: None,
-            pending_tray_sysproxy_toggle: false,
             scene_rate_ticks: VecDeque::new(),
             pending_quit_for_update: false,
-            main_visible: true,
-            popover_visible: false,
-            popover_opened_once: false,
-            visibility_sync: VisibilitySync::Synced(None),
+            visibility_sync: VisibilitySync::Idle,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -268,11 +232,6 @@ impl UiState {
         }
     }
 
-    pub(crate) fn with_desktop(mut self, desktop: DesktopShell) -> Self {
-        self.desktop = Some(desktop);
-        self
-    }
-
     pub(crate) fn with_window_host(
         mut self,
         host: WindowHost,
@@ -280,12 +239,6 @@ impl UiState {
     ) -> Self {
         self.window_host = Some(host);
         self.window_control_rx = control_rx;
-        self.window_mode = true;
-        self
-    }
-
-    pub(crate) fn with_initial_main_visible(mut self, main_visible: bool) -> Self {
-        self.main_visible = main_visible;
         self
     }
 
@@ -332,200 +285,44 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) {
-        if matches!(
-            cmd,
-            UiCommand::ToggleSystemProxy | UiCommand::ForceTakeoverSystemProxy
-        ) {
-            self.pending_tray_sysproxy_toggle = false;
-        }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
         }
-        self.sync_external_surfaces(false);
     }
 
-    pub(crate) fn dispatch_from_tray_menu(&mut self, cmd: UiCommand) {
-        if matches!(cmd, UiCommand::ToggleSystemProxy) {
-            self.pending_tray_sysproxy_toggle = true;
-        }
-        apply_optimistic_command(&mut self.app, &cmd);
-        if let Some(bridge) = &self.bridge {
-            let _ = bridge.command_tx.try_send(cmd);
-        }
-        self.sync_external_surfaces(true);
-    }
-
-    /// Synchronizes the native menu bar icon/menu and, ONLY while visible, the floating popover.
-    /// No-op in thin `meowoo-window` mode because the resident `meowoo` daemon owns `meowoo-tray`.
-    pub(crate) fn sync_external_surfaces(&self, force_tray_checks: bool) {
-        if self.window_mode {
-            return;
-        }
-        meowoo_tray::sync(&self.app, force_tray_checks);
-        if let Some(desk) = &self.desktop
-            && self.popover_visible
-        {
-            let snapshot = self.app.popover_snapshot();
-            desk.popover_handle.update(move |p, _| {
-                p.app = snapshot;
-            });
-        }
-    }
-
-    pub(crate) fn set_visibility(&mut self, main_visible: bool, popover_visible: bool) {
-        let was_hibernating = !self.main_visible && !self.popover_visible;
-        let now_hibernating = !main_visible && !popover_visible;
-        self.main_visible = main_visible;
-        self.popover_visible = popover_visible;
-        if !was_hibernating && now_hibernating {
-            self.app.current_down_bps = 0;
-            self.app.current_up_bps = 0;
-            self.app.current_proxy_bps = 0;
-            self.app.current_direct_bps = 0;
-            meowoo_tray::sync(&self.app, false);
-        }
-        self.report_visibility();
-    }
-
-    pub(crate) fn report_visibility(&mut self) {
-        let next = (self.main_visible, self.popover_visible);
-        let last_sent = match self.visibility_sync {
-            VisibilitySync::Synced(sent) | VisibilitySync::PendingRetry { last_sent: sent } => sent,
-        };
-        if last_sent == Some(next) {
-            self.visibility_sync = VisibilitySync::Synced(last_sent);
+    /// Notifies the resident daemon that `meowoo-window` is visible so it upgrades telemetry
+    /// streams from `Hibernate` to `StreamProfile::Full` (retrying in `on_poll` if full).
+    pub(crate) fn report_main_visible(&mut self) {
+        if self.visibility_sync == VisibilitySync::Sent {
             return;
         }
         if let Some(bridge) = &self.bridge {
             match bridge.command_tx.try_send(UiCommand::SetUiVisibility {
-                main_visible: next.0,
-                popover_visible: next.1,
+                main_visible: true,
+                popover_visible: false,
             }) {
                 Ok(()) | Err(TrySendError::Disconnected(_)) => {
-                    self.visibility_sync = VisibilitySync::Synced(Some(next));
+                    self.visibility_sync = VisibilitySync::Sent;
                 }
                 Err(TrySendError::Full(_)) => {
-                    self.visibility_sync = VisibilitySync::PendingRetry { last_sent };
+                    self.visibility_sync = VisibilitySync::PendingRetry;
                 }
             }
         } else {
-            self.visibility_sync = VisibilitySync::Synced(Some(next));
+            self.visibility_sync = VisibilitySync::Sent;
         }
     }
 
     #[must_use]
     pub fn has_pending_visibility_report(&self) -> bool {
-        self.bridge.is_some() && matches!(self.visibility_sync, VisibilitySync::PendingRetry { .. })
+        self.bridge.is_some() && self.visibility_sync == VisibilitySync::PendingRetry
     }
 
     pub(crate) fn flush_pending_visibility(&mut self) {
         if self.has_pending_visibility_report() {
-            self.report_visibility();
+            self.report_main_visible();
         }
-    }
-
-    pub(crate) fn on_main_window_closed(&mut self) {
-        self.theme_popover_open = false;
-        self.stats_config_modal_open = false;
-        self.stats_modal_target_sub_id = None;
-        self.hide_dock_icon_for_close();
-        self.app.release_transient_buffers();
-        self.set_visibility(false, self.popover_visible);
-    }
-
-    pub(crate) fn on_popover_hidden(&mut self) {
-        self.set_visibility(self.main_visible, false);
-    }
-
-    pub(crate) fn dismiss_popover(&mut self) {
-        if let Some(desk) = &self.desktop {
-            if let Ok(mut guard) = desk.toggle_gate.lock() {
-                let _ = guard.on_explicit_dismiss();
-            }
-            hide_and_clear_popover(&desk.popover_handle);
-        }
-        self.on_popover_hidden();
-    }
-
-    pub(crate) fn handle_tray_left_click(&mut self, rect: RawTrayRect) {
-        let action = {
-            let Some(desk) = &self.desktop else {
-                return;
-            };
-            let action = desk
-                .toggle_gate
-                .lock()
-                .map(|mut g| g.on_tray_left_down(Instant::now()))
-                .unwrap_or(PopoverAction::None);
-
-            match action {
-                PopoverAction::None => {}
-                PopoverAction::Hide => {
-                    hide_and_clear_popover(&desk.popover_handle);
-                }
-                PopoverAction::Open => {
-                    let live_displays = meowoo_tray::current_displays();
-                    let displays = if live_displays.is_empty() {
-                        &desk.displays
-                    } else {
-                        &live_displays
-                    };
-                    let anchor = compute_popover_anchor(
-                        rect,
-                        displays,
-                        FLYOUT_WIDTH,
-                        self.app.is_taking_over_traffic(),
-                    );
-                    let snapshot = self.app.popover_snapshot();
-                    let first_open_height = (!self.popover_opened_once).then(|| {
-                        let scale = displays
-                            .iter()
-                            .find(|d| d.primary)
-                            .or_else(|| displays.first())
-                            .map_or(2.0, |d| d.scale as f32);
-                        measure_popover_height(snapshot.clone(), scale)
-                    });
-                    desk.popover_handle.update(move |p, tx| {
-                        p.app = snapshot;
-                        if let Some(height) = first_open_height {
-                            tx.resize_window_instant((FLYOUT_WIDTH, height));
-                        }
-                    });
-                    desk.popover_handle.place(
-                        DisplayTarget::Primary,
-                        OverlayPlacement::Edge {
-                            edge: ScreenEdge::Top,
-                            margin: anchor.top_y,
-                            align: Align::Start,
-                            inset: anchor.left_x,
-                        },
-                    );
-                    desk.popover_handle.open();
-                    desk.main_handle.wake();
-                }
-            }
-            action
-        };
-
-        match action {
-            PopoverAction::None => {}
-            PopoverAction::Hide => self.on_popover_hidden(),
-            PopoverAction::Open => {
-                self.popover_opened_once = true;
-                self.set_visibility(self.main_visible, true);
-            }
-        }
-    }
-
-    #[must_use]
-    pub fn is_main_window_visible(&self) -> bool {
-        self.main_visible
-    }
-
-    #[must_use]
-    pub fn is_popover_visible(&self) -> bool {
-        self.popover_visible
     }
 
     #[must_use]
@@ -555,10 +352,7 @@ impl UiState {
 
     #[must_use]
     pub fn should_schedule_poll_timer(&self) -> bool {
-        if self.has_auto_dismissing_toast() || self.has_pending_visibility_report() {
-            return true;
-        }
-        self.bridge.is_some() && (self.main_visible || self.popover_visible)
+        self.bridge.is_some() || self.has_auto_dismissing_toast()
     }
 
     pub fn sync_live_uptime(&mut self) -> bool {
@@ -574,43 +368,11 @@ impl UiState {
 
     pub fn dismiss_sysproxy_takeover(&mut self) {
         self.app.sysproxy_takeover = None;
-        self.sync_external_surfaces(false);
     }
 
     pub fn confirm_sysproxy_takeover(&mut self) {
         self.app.sysproxy_takeover = None;
         self.dispatch(UiCommand::ForceTakeoverSystemProxy);
-    }
-
-    /// Restores the Dock icon, optionally switches page, dismisses the popover, and focuses main.
-    pub(crate) fn show_main_window(&mut self, target_page: Option<Page>) {
-        if let Some(page) = target_page {
-            self.go(page);
-        }
-        if let Some(desk) = &self.desktop {
-            let dismiss = desk
-                .toggle_gate
-                .lock()
-                .map(|mut g| g.on_explicit_dismiss())
-                .unwrap_or(PopoverAction::Hide);
-            if dismiss == PopoverAction::Hide
-                || self.popover_visible
-                || desk.popover_handle.is_visible()
-            {
-                hide_and_clear_popover(&desk.popover_handle);
-            }
-            desk.main_handle.set_dock_icon(true);
-            desk.main_handle.open();
-            desk.main_handle.wake();
-        }
-        self.sync_live_uptime();
-        self.set_visibility(true, false);
-    }
-
-    pub(crate) fn hide_dock_icon_for_close(&self) {
-        if let Some(desk) = &self.desktop {
-            desk.main_handle.set_dock_icon(false);
-        }
     }
 
     pub fn show_toast(
@@ -658,35 +420,8 @@ impl UiState {
             .is_some_and(|t| t.level != ToastLevel::Error && !self.app.toast_details_open)
     }
 
-    pub(crate) fn handle_tray_app_update_action(&mut self) {
-        match self.app.app_update.clone() {
-            AppUpdateStatus::ReadyToRestart { .. } => {
-                self.dispatch(UiCommand::RestartToApplyAppUpdate);
-            }
-            AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
-                self.dispatch(UiCommand::OpenAppReleasePage(release_url));
-            }
-            _ => {
-                self.show_main_window(Some(Page::Settings));
-                self.dispatch(UiCommand::CheckAppUpdate);
-            }
-        }
-    }
-
-    fn should_drop_hidden_event(&self, ev: &BackendEvent) -> bool {
-        match ev {
-            BackendEvent::Connections(_)
-            | BackendEvent::LogsBatch(_)
-            | BackendEvent::DnsResults(_) => !self.main_visible,
-            BackendEvent::Traffic(_) => !self.main_visible && !self.popover_visible,
-            _ => false,
-        }
-    }
-
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
-        let mut takeover_required = false;
-        let mut takeover_from_tray = false;
         let mut check_usage_alert = false;
         let mut events = Vec::new();
         if let Some(bridge) = &self.bridge {
@@ -695,9 +430,6 @@ impl UiState {
             }
         }
         for ev in events {
-            if self.should_drop_hidden_event(&ev) {
-                continue;
-            }
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
@@ -712,27 +444,8 @@ impl UiState {
             ) {
                 check_usage_alert = true;
             }
-            match &ev {
-                BackendEvent::SystemProxyTakeoverRequired(_) => {
-                    takeover_required = true;
-                    takeover_from_tray |= self.pending_tray_sysproxy_toggle;
-                    self.pending_tray_sysproxy_toggle = false;
-                }
-                BackendEvent::SystemProxy(
-                    SystemProxyState::Off | SystemProxyState::Ours { .. },
-                ) => {
-                    self.pending_tray_sysproxy_toggle = false;
-                }
-                BackendEvent::Toast(t)
-                    if t.level == ToastLevel::Error
-                        && matches!(t.title.as_str(), "切换系统代理失败" | "接管系统代理失败") =>
-                {
-                    self.pending_tray_sysproxy_toggle = false;
-                }
-                BackendEvent::RequestAppQuitForUpdate => {
-                    self.pending_quit_for_update = true;
-                }
-                _ => {}
+            if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
+                self.pending_quit_for_update = true;
             }
             self.app.apply_event(ev);
             if is_running_status {
@@ -752,15 +465,6 @@ impl UiState {
         }
         if check_usage_alert {
             self.evaluate_live_usage_alerts();
-        }
-        let takeover_active = takeover_required && self.app.sysproxy_takeover.is_some();
-        if should_reveal_main_for_takeover(
-            takeover_active,
-            takeover_from_tray,
-            self.is_main_window_visible(),
-            self.is_popover_visible(),
-        ) {
-            self.show_main_window(Some(Page::Settings));
         }
         changed
     }
@@ -1133,100 +837,41 @@ impl UiState {
     }
 }
 
-/// Decides whether a system-proxy takeover confirmation should focus and reveal the main window.
-///
-/// Rune's `AppHandle::is_visible()` treats minimized and occluded windows as visible, so a conflict
-/// triggered from the native tray context menu must activate the main window unless the floating
-/// popover is already visible to show the inline banner.
-#[must_use]
-pub(crate) fn should_reveal_main_for_takeover(
-    takeover_active: bool,
-    from_tray_menu: bool,
-    main_visible: bool,
-    popover_visible: bool,
-) -> bool {
-    takeover_active && !popover_visible && (!main_visible || from_tray_menu)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use std::sync::mpsc;
 
-    use meowoo_model::{SystemProxyConflictKind, SystemProxyTakeoverPrompt, ThemePreference};
+    use meowoo_model::ThemePreference;
 
     use super::*;
 
     #[test]
-    fn takeover_reveal_policy_activates_minimized_or_occluded_main_for_tray_triggers() {
-        // Tray menu trigger while main window is minimized/occluded (is_visible() == true) MUST reveal.
-        assert!(should_reveal_main_for_takeover(true, true, true, false));
-        // Main window hidden/closed -> reveal regardless of trigger.
-        assert!(should_reveal_main_for_takeover(true, false, false, false));
-        assert!(should_reveal_main_for_takeover(true, true, false, false));
-        // Popover visible -> show inline takeover banner without switching to main window.
-        assert!(!should_reveal_main_for_takeover(true, true, false, true));
-        assert!(!should_reveal_main_for_takeover(true, false, true, true));
-        // Direct click inside visible main window -> stay on current page with floating card.
-        assert!(!should_reveal_main_for_takeover(true, false, true, false));
-        // Same-batch resolution cleared prompt -> never reveal empty settings page.
-        assert!(!should_reveal_main_for_takeover(false, true, false, false));
-    }
-
-    #[test]
-    fn tray_pending_flag_survives_other_app_poll_and_clears_on_resolution() {
-        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
-        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
-        let bridge = UiBridge {
-            command_tx: cmd_tx,
-            event_rx: ev_rx,
-            on_waker_ready: None,
-            on_ready: None,
-            on_quit: None,
-        };
-        let mut ui = UiState::new(
-            AppState::demo_fixture(ThemePreference::Dark, false),
-            Some(bridge),
+    fn visibility_reporting_dedups_and_headless_mode_suppresses_idle_poll_timer() {
+        let mut headless = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        assert!(
+            !headless.should_schedule_poll_timer(),
+            "headless scene without bridge or toast must not schedule poll timer"
         );
 
-        ui.dispatch_from_tray_menu(UiCommand::ToggleSystemProxy);
-        assert!(ui.pending_tray_sysproxy_toggle);
+        headless.app.toast = Some(ToastNotice {
+            level: ToastLevel::Info,
+            title: "info".into(),
+            summary: None,
+            detail: None,
+        });
+        headless.toast_shown_at = Some(Instant::now());
+        assert!(headless.should_schedule_poll_timer());
 
-        // Preceding OtherApp event (from 4s poll or toggle handler) must NOT clear pending flag.
-        ev_tx
-            .send(BackendEvent::SystemProxy(SystemProxyState::OtherApp {
-                endpoint: "127.0.0.1:7890".into(),
-            }))
-            .expect("send other app");
-        ui.drain_backend_events();
-        assert!(ui.pending_tray_sysproxy_toggle);
+        headless.app.toast = Some(ToastNotice {
+            level: ToastLevel::Error,
+            title: "err".into(),
+            summary: None,
+            detail: None,
+        });
+        assert!(!headless.should_schedule_poll_timer());
 
-        // Same batch containing TakeoverRequired followed by Ours leaves sysproxy_takeover empty
-        // and consumes the pending tray flag without switching page.
-        ui.app.page = Page::Overview;
-        ev_tx
-            .send(BackendEvent::SystemProxyTakeoverRequired(
-                SystemProxyTakeoverPrompt {
-                    endpoint: "127.0.0.1:7890".into(),
-                    our_port: 17890,
-                    kind: SystemProxyConflictKind::ActiveLocalProxy,
-                },
-            ))
-            .expect("send takeover");
-        ev_tx
-            .send(BackendEvent::SystemProxy(SystemProxyState::Ours {
-                port: 17890,
-            }))
-            .expect("send ours");
-        ui.drain_backend_events();
-        assert!(!ui.pending_tray_sysproxy_toggle);
-        assert!(ui.app.sysproxy_takeover.is_none());
-        assert_eq!(ui.app.page, Page::Overview);
-    }
-
-    #[test]
-    fn visibility_reporting_dedups_and_suppresses_idle_poll_timer_unless_toast_active() {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
         let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
         let bridge = UiBridge {
@@ -1236,87 +881,24 @@ mod tests {
             on_ready: None,
             on_quit: None,
         };
-        let mut ui = UiState::new(
+        let mut live = UiState::new(
             AppState::demo_fixture(ThemePreference::Dark, false),
             Some(bridge),
-        )
-        .with_initial_main_visible(false);
-
-        assert!(!ui.should_schedule_poll_timer());
-
-        ui.set_visibility(false, false);
-        assert_eq!(
-            cmd_rx.try_recv().expect("initial background visibility"),
-            UiCommand::SetUiVisibility {
-                main_visible: false,
-                popover_visible: false,
-            }
         );
-        ui.set_visibility(false, false);
-        assert!(
-            cmd_rx.try_recv().is_err(),
-            "duplicate visibility suppressed"
-        );
+        assert!(live.should_schedule_poll_timer());
 
-        ui.app.toast = Some(ToastNotice {
-            level: ToastLevel::Info,
-            title: "info".into(),
-            summary: None,
-            detail: None,
-        });
-        ui.toast_shown_at = Some(Instant::now());
-        assert!(ui.should_schedule_poll_timer());
-
-        ui.app.toast = Some(ToastNotice {
-            level: ToastLevel::Error,
-            title: "err".into(),
-            summary: None,
-            detail: None,
-        });
-        assert!(!ui.should_schedule_poll_timer());
-        ui.app.toast = None;
-        ui.toast_shown_at = None;
-
-        ui.set_visibility(false, true);
-        assert!(ui.should_schedule_poll_timer());
+        live.report_main_visible();
         assert_eq!(
-            cmd_rx.try_recv().expect("popover visibility"),
-            UiCommand::SetUiVisibility {
-                main_visible: false,
-                popover_visible: true,
-            }
-        );
-
-        ui.set_visibility(true, false);
-        assert!(ui.should_schedule_poll_timer());
-        assert_eq!(
-            cmd_rx.try_recv().expect("main visibility"),
+            cmd_rx.try_recv().expect("initial main visibility"),
             UiCommand::SetUiVisibility {
                 main_visible: true,
                 popover_visible: false,
             }
         );
-
-        assert!(!ui.app.connections.connections.is_empty());
-        assert!(!ui.app.logs.is_empty());
-        assert!(!ui.app.dns_results.is_empty());
-        ui.on_main_window_closed();
-
-        assert!(ui.app.connections.connections.is_empty());
-        assert_eq!(ui.app.connections.connections.capacity(), 0);
-        assert!(ui.app.logs.is_empty());
-        assert_eq!(ui.app.logs.capacity(), 0);
-        assert!(ui.app.dns_results.is_empty());
-        assert_eq!(ui.app.dns_results.capacity(), 0);
-        assert_eq!(ui.app.current_down_bps, 0);
-        assert_eq!(ui.app.current_up_bps, 0);
-        assert!(!ui.should_schedule_poll_timer());
-        assert_eq!(
-            cmd_rx.try_recv().expect("closed visibility"),
-            UiCommand::SetUiVisibility {
-                main_visible: false,
-                popover_visible: false,
-            }
+        live.report_main_visible();
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "duplicate visibility report suppressed"
         );
     }
 
@@ -1346,121 +928,5 @@ mod tests {
             }));
         assert!(live.sync_live_uptime_at(10_420));
         assert_eq!(live.app.uptime_secs, 420);
-    }
-
-    #[test]
-    fn hidden_ui_drops_in_flight_transient_telemetry_and_hibernating_traffic_but_keeps_control_events()
-     {
-        use meowoo_model::{DnsResultEntry, LogEntry, TrafficSample};
-        use meowoo_tray::StatusBarPresentation;
-
-        let demo = AppState::demo_fixture(ThemePreference::Dark, true);
-        let sample_conns = demo.connections.clone();
-        let sample_logs: Vec<LogEntry> = demo.logs.iter().cloned().collect();
-        let sample_dns: Vec<DnsResultEntry> = demo.dns_results.clone();
-
-        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
-        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
-        let bridge = UiBridge {
-            command_tx: cmd_tx,
-            event_rx: ev_rx,
-            on_waker_ready: None,
-            on_ready: None,
-            on_quit: None,
-        };
-        let mut ui = UiState::new(demo, Some(bridge));
-
-        ev_tx
-            .send(BackendEvent::Connections(sample_conns.clone()))
-            .expect("queue connections");
-        ev_tx
-            .send(BackendEvent::LogsBatch(sample_logs.clone()))
-            .expect("queue logs");
-        ev_tx
-            .send(BackendEvent::DnsResults(sample_dns.clone()))
-            .expect("queue dns");
-        ev_tx
-            .send(BackendEvent::Traffic(TrafficSample {
-                up: 180_000,
-                down: 4_500_000,
-                up_total: 10_000_000,
-                down_total: 50_000_000,
-            }))
-            .expect("queue traffic");
-
-        ui.on_main_window_closed();
-        assert!(!ui.drain_backend_events());
-        assert!(ui.app.connections.connections.is_empty());
-        assert_eq!(ui.app.connections.connections.capacity(), 0);
-        assert!(ui.app.logs.is_empty());
-        assert_eq!(ui.app.logs.capacity(), 0);
-        assert!(ui.app.dns_results.is_empty());
-        assert_eq!(ui.app.dns_results.capacity(), 0);
-        assert_eq!(ui.app.current_down_bps, 0);
-        assert_eq!(ui.app.current_up_bps, 0);
-        assert_eq!(
-            StatusBarPresentation::from_app(&ui.app),
-            StatusBarPresentation::Active {
-                up: "0B↑".into(),
-                down: "0B↓".into(),
-            }
-        );
-
-        let conflict = SystemProxyState::OtherApp {
-            endpoint: "127.0.0.1:7890".into(),
-        };
-        ev_tx
-            .send(BackendEvent::SystemProxy(conflict.clone()))
-            .expect("queue sysproxy");
-        ev_tx
-            .send(BackendEvent::Toast(ToastNotice::new(
-                ToastLevel::Info,
-                "bg-notice",
-                None,
-                None,
-            )))
-            .expect("queue toast");
-        assert!(ui.drain_backend_events());
-        assert_eq!(ui.app.system_proxy, conflict);
-        assert_eq!(
-            ui.app.toast.as_ref().map(|t| t.title.as_str()),
-            Some("bg-notice")
-        );
-
-        ui.set_visibility(false, true);
-        ev_tx
-            .send(BackendEvent::Connections(sample_conns))
-            .expect("queue popover connections");
-        ev_tx
-            .send(BackendEvent::LogsBatch(sample_logs))
-            .expect("queue popover logs");
-        ev_tx
-            .send(BackendEvent::DnsResults(sample_dns))
-            .expect("queue popover dns");
-        ev_tx
-            .send(BackendEvent::Traffic(TrafficSample {
-                up: 256_000,
-                down: 8_388_608,
-                ..TrafficSample::default()
-            }))
-            .expect("queue popover traffic");
-        assert!(ui.drain_backend_events());
-        assert!(ui.app.connections.connections.is_empty());
-        assert!(ui.app.logs.is_empty());
-        assert!(ui.app.dns_results.is_empty());
-        assert_eq!(ui.app.current_down_bps, 8_388_608);
-        assert_eq!(ui.app.current_up_bps, 256_000);
-
-        ev_tx
-            .send(BackendEvent::Traffic(TrafficSample {
-                up: 512_000,
-                down: 9_000_000,
-                ..TrafficSample::default()
-            }))
-            .expect("queue late traffic");
-        ui.on_popover_hidden();
-        assert!(!ui.drain_backend_events());
-        assert_eq!(ui.app.current_down_bps, 0);
-        assert_eq!(ui.app.current_up_bps, 0);
     }
 }

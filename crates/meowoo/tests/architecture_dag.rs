@@ -70,7 +70,8 @@ fn workspace_obeys_strict_dependency_rules() {
             .filter_map(|d| d["name"].as_str())
             .collect();
 
-        // Rule 1: Only `meowoo-ui` may depend directly on `rune`.
+        // Rule 1: Only `meowoo-ui` may depend directly on `rune`, and tray ownership lives strictly
+        // in the resident `meowoo` daemon (`meowoo-tray`), never in `meowoo-ui`.
         if name != "meowoo-ui" {
             assert!(
                 !deps.iter().any(|d| d.starts_with("rune")),
@@ -79,14 +80,11 @@ fn workspace_obeys_strict_dependency_rules() {
         } else {
             assert!(deps.contains(&"rune"), "meowoo-ui must depend on rune");
             assert!(
-                deps.contains(&"meowoo-tray"),
-                "meowoo-ui must delegate native tray handling to meowoo-tray"
-            );
-            assert!(
-                !deps
-                    .iter()
-                    .any(|d| *d == "tray-icon" || d.starts_with("objc2")),
-                "meowoo-ui must not depend directly on tray-icon/objc2 (found deps: {deps:?})"
+                !deps.iter().any(|d| *d == "meowoo-tray"
+                    || *d == "tray-icon"
+                    || *d == "muda"
+                    || d.starts_with("objc2")),
+                "meowoo-ui must not depend on tray/AppKit crates (found deps: {deps:?})"
             );
         }
 
@@ -142,7 +140,7 @@ fn workspace_obeys_strict_dependency_rules() {
             );
         }
 
-        // Rule 7: Thin `meowoo-window` binary hosts `meowoo-ui` + `meowoo-ipc` without pulling in tokio/core-manager.
+        // Rule 7: Thin `meowoo-window` binary hosts `meowoo-ui` + `meowoo-ipc` without pulling in tokio/tray/core-manager.
         if name == "meowoo-window" {
             assert!(
                 deps.contains(&"meowoo-ui"),
@@ -155,9 +153,11 @@ fn workspace_obeys_strict_dependency_rules() {
             assert!(
                 !deps.iter().any(|d| d.starts_with("tokio")
                     || *d == "meowoo"
+                    || *d == "meowoo-tray"
+                    || *d == "tray-icon"
                     || *d == "meowoo-core-manager"
                     || *d == "meowoo-core-client"),
-                "meowoo-window must remain thin without backend/tokio deps (found deps: {deps:?})"
+                "meowoo-window must remain thin without backend/tray/tokio deps (found deps: {deps:?})"
             );
         }
     }
@@ -220,6 +220,30 @@ fn resident_meowoo_ipc_and_tray_have_zero_transitive_rune_or_ui_dependencies() {
             assert!(
                 !pkg_name.starts_with("rune") && pkg_name != "meowoo-ui",
                 "crate '{root_crate}' must have zero transitive rune/meowoo-ui dependencies (reached '{pkg_name}')"
+            );
+            if let Some(children) = adj.get(curr) {
+                for &child in children {
+                    if visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    for ui_crate in ["meowoo-ui", "meowoo-window"] {
+        let root_id = *name_to_id
+            .get(ui_crate)
+            .unwrap_or_else(|| panic!("missing workspace crate '{ui_crate}'"));
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::from([root_id]);
+        visited.insert(root_id);
+
+        while let Some(curr) = queue.pop_front() {
+            let pkg_name = id_to_name[curr];
+            assert!(
+                pkg_name != "meowoo-tray" && pkg_name != "tray-icon" && pkg_name != "muda",
+                "crate '{ui_crate}' must have zero transitive tray dependencies (reached '{pkg_name}')"
             );
             if let Some(children) = adj.get(curr) {
                 for &child in children {

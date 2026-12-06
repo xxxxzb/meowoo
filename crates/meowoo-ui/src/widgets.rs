@@ -158,16 +158,6 @@ pub fn switch_control(
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
-    switch_control_for(key, on, compact, p, on_press)
-}
-
-pub fn switch_control_for<S: 'static>(
-    key: impl Into<String>,
-    on: bool,
-    compact: bool,
-    p: Palette,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
     let (w, h, knob) = if compact {
         (26.0, 15.0, 11.0)
     } else {
@@ -205,7 +195,7 @@ pub fn switch_control_for<S: 'static>(
     )
 }
 
-/// A single option built by [`seg_item`] / [`seg_item_for`] for [`seg_container`].
+/// A single option built by [`seg_item`] for [`seg_container`].
 pub struct SegItem {
     el: El,
     active: bool,
@@ -247,16 +237,6 @@ pub fn seg_item(
     active: bool,
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
-) -> SegItem {
-    seg_item_for(key, label, active, p, on_press)
-}
-
-pub fn seg_item_for<S: 'static>(
-    key: impl Into<String>,
-    label: &str,
-    active: bool,
-    p: Palette,
-    on_press: impl Fn(&mut S) + 'static,
 ) -> SegItem {
     let mut b = el()
         .key(key)
@@ -327,16 +307,6 @@ pub fn button_primary(
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
-    button_primary_for(key, ic, label, p, on_press)
-}
-
-pub fn button_primary_for<S: 'static>(
-    key: impl Into<String>,
-    ic: Option<&'static Icon>,
-    label: &str,
-    p: Palette,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
     let mut inner = row().items_center().gap(6.0);
     if let Some(ic) = ic {
         inner = inner.child(icon(ic, 14.0).color(p.accent_ink));
@@ -360,16 +330,6 @@ pub fn button_tonal(
     label: &str,
     p: Palette,
     on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    button_tonal_for(key, ic, label, p, on_press)
-}
-
-pub fn button_tonal_for<S: 'static>(
-    key: impl Into<String>,
-    ic: Option<&'static Icon>,
-    label: &str,
-    p: Palette,
-    on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let mut inner = row().items_center().gap(6.0);
     if let Some(ic) = ic {

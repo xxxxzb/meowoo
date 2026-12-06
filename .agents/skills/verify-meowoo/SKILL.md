@@ -6,8 +6,8 @@ description: "Drive and prove user-facing behavior of the Meowoo macOS Rune GUI 
 # Verify Meowoo
 
 `meowoo` is a dual-binary native macOS desktop app inside `Meowoo.app/Contents/MacOS/`:
-- `meowoo` (`crates/meowoo`): lightweight resident `Accessory` daemon supervising the local `meow` proxy core (`crates/meowoo-core-manager`, `crates/meowoo-core-client`, `crates/meowoo-helper`), hosting the native macOS menu bar (`crates/meowoo-tray`), and serving `ui.sock` IPC (`crates/meowoo-ipc`) with zero `rune` / GPU linkage.
-- `meowoo-window` (`crates/meowoo-window` + `crates/meowoo-ui`): on-demand GPU-rendered Rune UI binary connecting over `ui.sock` and exiting cleanly when the window closes.
+- `meowoo` (`crates/meowoo`): lightweight resident `Accessory` daemon supervising the local `meow` proxy core (`crates/meowoo-core-manager`, `crates/meowoo-core-client`, `crates/meowoo-helper`), hosting the pure native macOS `NSMenu` status item (`crates/meowoo-tray`), and serving `0600` + same-UID `getpeereid` authenticated `ui.sock` IPC (`crates/meowoo-ipc`) with zero `rune` / `meowoo-ui` / `Metal` / `QuartzCore` linkage.
+- `meowoo-window` (`crates/meowoo-window` + `crates/meowoo-ui`): on-demand GPU-rendered Rune UI binary connecting over `ui.sock`, exiting cleanly (`0`) as soon as the window closes so 100% of GPU/Rune memory is reclaimed, and carrying zero `meowoo-tray` linkage.
 
 This skill leverages **Rune's built-in AI verification tooling** so agents can drive the real GPU-rendered UI headlessly, inspect structured accessibility trees, verify macOS chrome clearance, audit motion/idle-draw quality, crop specific components, and capture filmstrip or video proofs without touching the user's live desktop session.
 
@@ -103,19 +103,30 @@ Capture `--trace-all --trace` JSONL over an interaction script and run Rune's `m
   --script /tmp/meowoo-verify-<RUN_ID>/open-drawer.json
 ```
 
-### 5. Full-stack GUI + live `meow` core E2E (`live-e2e`)
+### 5. Full-stack dual-binary GUI + live `meow` core E2E (`live-e2e`)
 
-Run the real desktop binary with Rune `--realtime`, an isolated `MEOWOO_DATA_DIR`, and an ephemeral `MEOWOO_MIXED_PORT` to prove `UI <-> backend.rs <-> real meow core` end to end:
+Run the resident `meowoo` daemon + on-demand `meowoo-window --socket <ui.sock> --realtime` inside an isolated `MEOWOO_DATA_DIR` with an ephemeral `MEOWOO_MIXED_PORT`, `MEOWOO_NO_TRAY=1`, and `MEOWOO_NO_SYSPROXY=1` to prove `meowoo-window <-> ui.sock <-> resident meowoo <-> real meow core` end to end:
 
 ```bash
 .agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id <RUN_ID>
 ```
 
-You can also pass a custom `--script FILE.json`, `--at mark:end`, and `--label <name>`. `live-e2e` automatically verifies `内核运行中` appears in the rendered accessibility tree and that `meow.pid` and `controller.sock` are cleanly removed on exit.
+You can also pass a custom `--script FILE.json`, `--at mark:end`, and `--label <name>`. `live-e2e` automatically verifies `内核运行中` appears in the rendered accessibility tree and that `meow.pid`, `controller.sock`, and `ui.sock` are cleanly removed on exit.
 
-### 6. Live-core & UI runtime integration checks (`live-backend`)
+### 6. Resident lightweight baseline audit (`resident-audit`)
 
-Run isolated real-`meow` backend tests and headless Rune `Runtime` interaction tests:
+Verify the dual-binary resident lightweight invariants automatically in an isolated environment:
+1. `otool -L` on `meowoo` links zero `Metal`, `QuartzCore`, `AVFoundation`, or `IOSurface` frameworks.
+2. Launching isolated `meowoo --background` creates `0600` `ui.sock`; attaching and closing `meowoo-window` leaves zero lingering `meowoo-window` processes while `meowoo` stays alive.
+3. Settled resident `meowoo` `phys_footprint` (`proc_pid_rusage` / `footprint -p`) stays ≤ 20 MB (pass `--release` to audit release binaries or `--max-footprint-mb` to tighten the cap).
+
+```bash
+.agents/skills/verify-meowoo/scripts/verify-meowoo.sh resident-audit --run-id <RUN_ID>
+```
+
+### 7. Live-core & UI runtime integration checks (`live-backend`)
+
+Run isolated real-`meow` backend tests, `ui.sock` IPC runtime tests, `meowoo-window` tests, and headless Rune `Runtime` interaction tests:
 
 ```bash
 .agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-backend --run-id <RUN_ID>
@@ -130,7 +141,8 @@ Proof artifacts are stored under `target/verify-proof/<RUN_ID>/` (ignored by git
 - `<feature-id>/<label>.strip.png` / `<label>.mp4` — filmstrip or annotated video proof for transitions/animations
 - `<feature-id>/<label>.trace.jsonl` / `<label>.motion.log` — Rune motion-lint trace and analyzer findings
 - `<feature-id>/<label>.log` — Rune frame timings (`gpu init`, `first frame`, `at-rest frames`), `--first-pixels`, and `--chrome` overlap checks
-- `live-backend/transcript.log` — full `cargo test` stdout/stderr and exit code for real `meow` core lifecycle & backend tests
+- `live-backend/transcript.log` — full `cargo test` stdout/stderr and exit code for real `meow` core lifecycle, `ui.sock` IPC, `meowoo-window`, & backend tests
+- `resident-audit/resident-audit.log` — `otool -L` zero-GPU linkage proof, `ui.sock` `0600` check, zero lingering `meowoo-window` check, and settled `meowoo` `footprint` measurement (≤ 20 MB)
 
 Proof standards:
 - Exercise the real user path (key-based tap, keyboard shortcut, real `meow` core) rather than internal state setters.
@@ -150,4 +162,4 @@ Confirm after cleanup that `target/verify-proof/<RUN_ID>/` still contains every 
 
 ## Helpers
 
-- [`.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`](scripts/verify-meowoo.sh) — executable helper implementing `doctor`, `drive`, `assert-key`, `chrome-audit`, `motion-audit`, `live-e2e`, `live-backend`, and `cleanup`.
+- [`.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`](scripts/verify-meowoo.sh) — executable helper implementing `doctor`, `drive`, `assert-key`, `chrome-audit`, `motion-audit`, `live-e2e`, `resident-audit`, `live-backend`, and `cleanup`.
