@@ -726,9 +726,10 @@ fn terminate_direct_child_group(child: &mut Child) {
     }
 }
 
-/// Discovers and terminates all running processes whose executable matches
-/// `<target_app>/Contents/MacOS/<CFBundleExecutable>`, plus their direct and transitive
-/// descendant processes, and waits for Launch Services registration to clear.
+/// Discovers and terminates all running processes whose executable lives inside
+/// `<target_app>/Contents/MacOS/` (both the resident `meowoo` daemon and on-demand `meowoo-window`
+/// UI binary), plus their direct and transitive descendant processes, and waits for Launch
+/// Services registration to clear.
 ///
 /// Never signals PID `0`/`1`, the current process, its ancestors, or `exclude_pids`.
 /// Returns the PIDs that were targeted for termination.
@@ -738,6 +739,8 @@ pub fn terminate_bundle_processes(target_app: &Path, exclude_pids: &[u32]) -> Ve
         return Vec::new();
     };
     let target_exe = fs::canonicalize(&exe).unwrap_or(exe);
+    let macos_dir = target_app.join("Contents").join("MacOS");
+    let target_macos_dir = fs::canonicalize(&macos_dir).unwrap_or(macos_dir);
 
     let my_pid = std::process::id();
     let initial_table = read_ps_table();
@@ -745,7 +748,7 @@ pub fn terminate_bundle_processes(target_app: &Path, exclude_pids: &[u32]) -> Ve
     excluded.extend(exclude_pids.iter().copied());
     excluded.extend(collect_ancestors(my_pid, &initial_table));
 
-    let matched_roots = discover_bundle_pids(&target_exe, &excluded);
+    let matched_roots = discover_bundle_pids(&target_exe, &target_macos_dir, &excluded);
     if matched_roots.is_empty() {
         return Vec::new();
     }
@@ -808,7 +811,11 @@ pub fn terminate_bundle_processes(target_app: &Path, exclude_pids: &[u32]) -> Ve
 }
 
 #[cfg(target_os = "macos")]
-fn discover_bundle_pids(target_exe: &Path, excluded: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn discover_bundle_pids(
+    target_exe: &Path,
+    target_macos_dir: &Path,
+    excluded: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     let mut matched = BTreeSet::new();
     let Ok(pids) = libproc::processes::pids_by_type(libproc::processes::ProcFilter::All) else {
         return matched;
@@ -824,10 +831,12 @@ fn discover_bundle_pids(target_exe: &Path, excluded: &BTreeSet<u32>) -> BTreeSet
             continue;
         };
         let proc_path = Path::new(&path_str);
+        let canon = fs::canonicalize(proc_path).ok();
         let is_match = proc_path == target_exe
-            || fs::canonicalize(proc_path)
-                .ok()
-                .is_some_and(|canon| canon == target_exe);
+            || proc_path.starts_with(target_macos_dir)
+            || canon
+                .as_deref()
+                .is_some_and(|c| c == target_exe || c.starts_with(target_macos_dir));
         if is_match {
             matched.insert(pid);
         }
@@ -836,7 +845,11 @@ fn discover_bundle_pids(target_exe: &Path, excluded: &BTreeSet<u32>) -> BTreeSet
 }
 
 #[cfg(not(target_os = "macos"))]
-fn discover_bundle_pids(_target_exe: &Path, _excluded: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn discover_bundle_pids(
+    _target_exe: &Path,
+    _target_macos_dir: &Path,
+    _excluded: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     BTreeSet::new()
 }
 

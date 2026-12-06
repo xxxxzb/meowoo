@@ -16,12 +16,10 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use meowoo_ipc::{IpcError, resolve_ui_socket_path};
+use meowoo_ipc::{IpcClientError, IpcError, resolve_ui_socket_path, send_open_main_window};
 use meowoo_model::Page;
 use thiserror::Error;
 use tracing::{debug, info, warn};
-
-use crate::ipc::client::{IpcClientError, send_open_main_window};
 
 /// Lock file created inside `data_dir` to coordinate the single resident Meowoo instance.
 pub const LOCK_FILENAME: &str = "meowoo.lock";

@@ -140,8 +140,8 @@ jobs:
       - name: Workspace tests (unit, formal core machine, UI regression, live core)
         run: cargo test --workspace
 
-      - name: Build Meowoo binary
-        run: cargo build -p meowoo
+      - name: Build Meowoo binaries (resident daemon + window)
+        run: cargo build -p meowoo -p meowoo-window
 
   ci-gate:
     name: CI Gate

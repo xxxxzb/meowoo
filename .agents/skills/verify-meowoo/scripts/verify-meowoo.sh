@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
-BIN="${TARGET_DIR}/debug/meowoo"
+DAEMON_BIN="${TARGET_DIR}/debug/meowoo"
+WINDOW_BIN="${TARGET_DIR}/debug/meowoo-window"
 PROOF_ROOT="${TARGET_DIR}/verify-proof"
 RUNE_MOTION_ANALYZE="${RUNE_MOTION_ANALYZE:-}"
 
@@ -37,15 +38,20 @@ EOF
 
 cmd_doctor() {
   echo "[doctor] repo: ${ROOT_DIR}"
-  if [[ ! -x "$BIN" ]]; then
-    echo "[doctor] FAIL: binary missing at ${BIN}. Run: cargo build -p meowoo" >&2
+  if [[ ! -x "$DAEMON_BIN" ]]; then
+    echo "[doctor] FAIL: resident daemon binary missing at ${DAEMON_BIN}. Run: cargo build -p meowoo -p meowoo-window" >&2
+    exit 1
+  fi
+  if [[ ! -x "$WINDOW_BIN" ]]; then
+    echo "[doctor] FAIL: window binary missing at ${WINDOW_BIN}. Run: cargo build -p meowoo -p meowoo-window" >&2
     exit 1
   fi
   local scenes
-  scenes="$("$BIN" --list-scenes)"
+  scenes="$("$WINDOW_BIN" --list-scenes)"
   local count
   count="$(printf '%s\n' "$scenes" | wc -l | tr -d ' ')"
-  echo "[doctor] binary: OK (${BIN}, ${count} scenes)"
+  echo "[doctor] daemon binary: OK (${DAEMON_BIN})"
+  echo "[doctor] window binary: OK (${WINDOW_BIN}, ${count} scenes)"
   for required in overview proxies proxies-empty connections stats drawer settings; do
     if ! printf '%s\n' "$scenes" | grep -qx "$required"; then
       echo "[doctor] FAIL: expected scene '${required}' missing" >&2
@@ -109,8 +115,8 @@ cmd_drive() {
     echo "drive requires --run-id, --feature, and --scene" >&2
     exit 2
   fi
-  if [[ ! -x "$BIN" ]]; then
-    echo "Missing binary ${BIN}. Run: cargo build -p meowoo" >&2
+  if [[ ! -x "$WINDOW_BIN" ]]; then
+    echo "Missing binary ${WINDOW_BIN}. Run: cargo build -p meowoo -p meowoo-window" >&2
     exit 1
   fi
 
@@ -133,14 +139,14 @@ cmd_drive() {
     args+=(--trace-all --trace "${out_dir}/${base_name}.trace.jsonl")
   fi
 
-  "$BIN" "${args[@]}" >"$log_out" 2>&1
+  "$WINDOW_BIN" "${args[@]}" >"$log_out" 2>&1
 
   if [[ -n "$strip_rect" ]]; then
     local strip_args=(--scene "$scene" --frames "$frames" --fps 60 --strip "${out_dir}/${base_name}.strip.png" --crop "$strip_rect" --every "$every")
     [[ -n "$script_file" ]] && strip_args+=(--script "$script_file")
     [[ -n "$size" ]] && strip_args+=(--size "$size")
     [[ -n "$theme" ]] && strip_args+=(--theme "$theme")
-    "$BIN" "${strip_args[@]}" >>"$log_out" 2>&1
+    "$WINDOW_BIN" "${strip_args[@]}" >>"$log_out" 2>&1
   fi
 
   if [[ "$video" == true ]]; then
@@ -148,7 +154,7 @@ cmd_drive() {
     [[ -n "$script_file" ]] && vid_args+=(--script "$script_file")
     [[ -n "$size" ]] && vid_args+=(--size "$size")
     [[ -n "$theme" ]] && vid_args+=(--theme "$theme")
-    "$BIN" "${vid_args[@]}" >>"$log_out" 2>&1
+    "$WINDOW_BIN" "${vid_args[@]}" >>"$log_out" 2>&1
   fi
 
   echo "[drive] OK -> ${snap_out} | ${tree_out} | ${log_out}"
@@ -199,7 +205,7 @@ cmd_motion_audit() {
   local trace_out="${out_dir}/${scene}.trace.jsonl"
   local log_out="${out_dir}/${scene}.motion.log"
 
-  "$BIN" --scene "$scene" --script "$script_file" --frames "$frames" --fps 60 --trace-all --trace "$trace_out" >"$log_out" 2>&1
+  "$WINDOW_BIN" --scene "$scene" --script "$script_file" --frames "$frames" --fps 60 --trace-all --trace "$trace_out" >"$log_out" 2>&1
   echo "[motion-audit] Trace recorded -> ${trace_out}"
   if [[ -f "$RUNE_MOTION_ANALYZE" ]]; then
     uv run python "$RUNE_MOTION_ANALYZE" "$trace_out" >>"$log_out" 2>&1 || {
@@ -295,6 +301,12 @@ cmd_live_backend() {
     echo "=== cargo test -p meowoo backend::tests::live_backend_ -- --nocapture ==="
     cargo test -p meowoo backend::tests::live_backend_ -- --nocapture
     echo ""
+    echo "=== cargo test -p meowoo --test ipc_runtime -- --nocapture ==="
+    cargo test -p meowoo --test ipc_runtime -- --nocapture
+    echo ""
+    echo "=== cargo test -p meowoo-window -- --nocapture ==="
+    cargo test -p meowoo-window -- --nocapture
+    echo ""
     echo "=== cargo test -p meowoo-ui -- --nocapture ==="
     cargo test -p meowoo-ui -- --nocapture
   } >"$log_out" 2>&1
@@ -321,8 +333,8 @@ cmd_live_e2e() {
     echo "live-e2e requires --run-id" >&2
     exit 2
   fi
-  if [[ ! -x "$BIN" ]]; then
-    echo "Missing binary ${BIN}. Run: cargo build -p meowoo" >&2
+  if [[ ! -x "$DAEMON_BIN" || ! -x "$WINDOW_BIN" ]]; then
+    echo "Missing binaries (${DAEMON_BIN} or ${WINDOW_BIN}). Run: cargo build -p meowoo -p meowoo-window" >&2
     exit 1
   fi
 
@@ -348,23 +360,67 @@ JSON
   local tree_out="${out_dir}/${label}.tree.json"
   local snap_out="${out_dir}/${label}.png"
   local log_out="${out_dir}/${label}.log"
+  local daemon_log="${out_dir}/${label}.daemon.log"
+  local ui_sock="${data_dir}/ui.sock"
 
-  MEOWOO_LIVE_HEADLESS=1 MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" \
-    "$BIN" --realtime --script "$script_file" --at "$at_time" \
+  MEOWOO_DATA_DIR="$data_dir" MEOWOO_MIXED_PORT="$port" MEOWOO_NO_SYSPROXY=1 MEOWOO_NO_TRAY=1 \
+    "$DAEMON_BIN" --background >"$daemon_log" 2>&1 &
+  local daemon_pid=$!
+
+  cleanup_daemon() {
+    if kill -0 "$daemon_pid" >/dev/null 2>&1; then
+      kill -TERM "$daemon_pid" >/dev/null 2>&1 || true
+      for _ in $(seq 1 40); do
+        if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+          break
+        fi
+        sleep 0.1
+      done
+      if kill -0 "$daemon_pid" >/dev/null 2>&1; then
+        kill -KILL "$daemon_pid" >/dev/null 2>&1 || true
+      fi
+    fi
+    wait "$daemon_pid" >/dev/null 2>&1 || true
+  }
+  trap cleanup_daemon RETURN
+
+  local sock_ready=0
+  for _ in $(seq 1 50); do
+    if [[ -S "$ui_sock" ]]; then
+      sock_ready=1
+      break
+    fi
+    if ! kill -0 "$daemon_pid" >/dev/null 2>&1; then
+      echo "[live-e2e] FAIL: resident meowoo exited prematurely (check ${daemon_log})" >&2
+      cat "$daemon_log" >&2 || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+  if [[ "$sock_ready" -ne 1 ]]; then
+    echo "[live-e2e] FAIL: ui.sock did not appear at ${ui_sock} (check ${daemon_log})" >&2
+    exit 1
+  fi
+
+  "$WINDOW_BIN" --socket "$ui_sock" --realtime --script "$script_file" --at "$at_time" \
     --tree "$tree_out" --snap "$snap_out" --chrome >"$log_out" 2>&1
 
-  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" ]]; then
-    echo "[live-e2e] FAIL: stale meow.pid or controller.sock left in ${data_dir}" >&2
+  # Stop resident daemon gracefully and verify complete cleanup of core + IPC artifacts.
+  cleanup_daemon
+  trap - RETURN
+
+  if [[ -e "${data_dir}/meow.pid" || -e "${data_dir}/controller.sock" || -e "${ui_sock}" ]]; then
+    echo "[live-e2e] FAIL: stale meow.pid, controller.sock, or ui.sock left in ${data_dir}" >&2
     ls -la "$data_dir" >&2
     exit 1
   fi
 
   if ! grep -q '"内核运行中"' "$tree_out"; then
-    echo "[live-e2e] FAIL: UI did not show '内核运行中' in ${tree_out} (check ${log_out})" >&2
+    echo "[live-e2e] FAIL: UI did not show '内核运行中' in ${tree_out} (check ${log_out} and ${daemon_log})" >&2
     exit 1
   fi
 
-  echo "[live-e2e] OK (port=${port}, clean teardown) -> ${snap_out} | ${tree_out} | ${log_out}"
+  echo "[live-e2e] OK (dual-binary ui.sock + port=${port}, clean teardown) -> ${snap_out} | ${tree_out} | ${log_out}"
 }
 
 cmd_cleanup() {

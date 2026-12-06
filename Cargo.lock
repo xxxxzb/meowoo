@@ -2046,7 +2046,7 @@ dependencies = [
  "meowoo-ipc",
  "meowoo-model",
  "meowoo-platform",
- "meowoo-ui",
+ "meowoo-tray",
  "serde-saphyr",
  "serde_json",
  "sha2",
@@ -2144,6 +2144,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
@@ -2179,9 +2180,11 @@ dependencies = [
 name = "meowoo-tray"
 version = "0.5.0"
 dependencies = [
+ "dispatch2",
  "meowoo-model",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "tray-icon",
 ]
 
@@ -2192,6 +2195,18 @@ dependencies = [
  "meowoo-model",
  "meowoo-tray",
  "rune",
+]
+
+[[package]]
+name = "meowoo-window"
+version = "0.5.0"
+dependencies = [
+ "meowoo-ipc",
+ "meowoo-model",
+ "meowoo-ui",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

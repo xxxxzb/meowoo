@@ -893,17 +893,20 @@ fn e2e_terminate_bundle_processes_kills_hung_macho_bundle_and_descendants() {
 "#;
     fs::write(fake_app.join("Contents/Info.plist"), plist).unwrap();
 
-    // Copy our real compiled Mach-O test binary into `<fake_app>/Contents/MacOS/meowoo` so
-    // macOS `libproc::proc_pid::pidpath` resolves the exact bundle executable path just like Launch Services.
+    // Copy our real compiled Mach-O test binary into BOTH `<fake_app>/Contents/MacOS/meowoo`
+    // and sibling `<fake_app>/Contents/MacOS/meowoo-window` so macOS `libproc::proc_pid::pidpath`
+    // resolves both executables inside the dual-binary bundle.
     let fake_exe = macos_dir.join("meowoo");
-    fs::copy(
-        std::env::current_exe().expect("current test exe"),
-        &fake_exe,
-    )
-    .expect("copy Mach-O test executable into fake .app");
+    let fake_window_exe = macos_dir.join("meowoo-window");
+    let current_exe = std::env::current_exe().expect("current test exe");
+    fs::copy(&current_exe, &fake_exe).expect("copy Mach-O test executable into fake .app");
     fs::set_permissions(&fake_exe, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::copy(&current_exe, &fake_window_exe)
+        .expect("copy sibling meowoo-window executable into fake .app");
+    fs::set_permissions(&fake_window_exe, fs::Permissions::from_mode(0o755)).unwrap();
 
     let pids_file = tmp.path().join("macho-bundle.pids");
+    let window_pids_file = tmp.path().join("macho-window.pids");
     // Double-fork via `/bin/sh` so launchd (PID 1) adopts and immediately reaps the detached
     // process on termination (identical to Launch Services), avoiding zombie artifacts in the test runner.
     let spawn_status = Command::new("/bin/sh")
@@ -921,8 +924,26 @@ fn e2e_terminate_bundle_processes_kills_hung_macho_bundle_and_descendants() {
         .expect("spawn detached fake Mach-O bundle process");
     assert!(spawn_status.success());
 
-    let recorded = wait_until(Duration::from_secs(5), || pids_file.is_file());
-    assert!(recorded, "hung Mach-O bundle child did not record PIDs");
+    let spawn_window_status = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "\"$1\" --exact helper_child_hang_with_subprocess --ignored --nocapture >/dev/null 2>&1 &",
+            "sh",
+        ])
+        .arg(&fake_window_exe)
+        .env("MEOWOO_TEST_PIDS_FILE", &window_pids_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn detached fake Mach-O meowoo-window process");
+    assert!(spawn_window_status.success());
+
+    assert!(
+        wait_until(Duration::from_secs(5), || pids_file.is_file()
+            && window_pids_file.is_file()),
+        "hung Mach-O bundle children did not record PIDs"
+    );
 
     let lines: Vec<u32> = fs::read_to_string(&pids_file)
         .expect("read pids file")
@@ -931,28 +952,47 @@ fn e2e_terminate_bundle_processes_kills_hung_macho_bundle_and_descendants() {
         .collect();
     assert_eq!(lines.len(), 2, "expected parent + child pids: {lines:?}");
     let (parent_pid, child_pid) = (lines[0], lines[1]);
-    let _guard = PidCleanupGuard(vec![child_pid, parent_pid]);
+
+    let window_lines: Vec<u32> = fs::read_to_string(&window_pids_file)
+        .expect("read window pids file")
+        .lines()
+        .map(|l| l.trim().parse::<u32>().expect("parse window pid"))
+        .collect();
+    assert_eq!(
+        window_lines.len(),
+        2,
+        "expected window parent + child pids: {window_lines:?}"
+    );
+    let (window_pid, window_child_pid) = (window_lines[0], window_lines[1]);
+    let _guard = PidCleanupGuard(vec![child_pid, parent_pid, window_child_pid, window_pid]);
 
     assert!(is_pid_alive(parent_pid), "bundle parent should be alive");
     assert!(is_pid_alive(child_pid), "bundle child should be alive");
+    assert!(
+        is_pid_alive(window_pid),
+        "sibling meowoo-window should be alive"
+    );
 
-    // Excluded PID is never touched.
-    assert!(terminate_bundle_processes(&fake_app, &[parent_pid]).is_empty());
+    // Excluded PIDs are never touched.
+    assert!(terminate_bundle_processes(&fake_app, &[parent_pid, window_pid]).is_empty());
     assert!(is_pid_alive(parent_pid));
+    assert!(is_pid_alive(window_pid));
 
-    // Zero-unsafe bundle process termination kills BOTH parent Mach-O process and its descendant.
+    // Zero-unsafe bundle process termination kills BOTH `meowoo` + descendant AND sibling `meowoo-window` + descendant.
     let killed = terminate_bundle_processes(&fake_app, &[]);
     assert!(
-        killed.contains(&parent_pid) && killed.contains(&child_pid),
-        "expected both parent ({parent_pid}) and descendant ({child_pid}) in killed={killed:?}"
+        killed.contains(&parent_pid)
+            && killed.contains(&child_pid)
+            && killed.contains(&window_pid)
+            && killed.contains(&window_child_pid),
+        "expected meowoo ({parent_pid}/{child_pid}) and meowoo-window ({window_pid}/{window_child_pid}) in killed={killed:?}"
     );
     assert!(
-        wait_until(Duration::from_secs(2), || !is_pid_alive(parent_pid)),
-        "bundle parent pid={parent_pid} still alive after terminate_bundle_processes"
-    );
-    assert!(
-        wait_until(Duration::from_secs(2), || !is_pid_alive(child_pid)),
-        "bundle descendant pid={child_pid} still alive after terminate_bundle_processes"
+        wait_until(Duration::from_secs(2), || !is_pid_alive(parent_pid)
+            && !is_pid_alive(child_pid)
+            && !is_pid_alive(window_pid)
+            && !is_pid_alive(window_child_pid)),
+        "bundle processes still alive after terminate_bundle_processes"
     );
 }
 
@@ -1733,4 +1773,111 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
             "{label}: publish job must fail with ::error:: when private key is set without public key"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap() {
+    use meowoo::ipc::{
+        IpcServerConfig, WindowControlMessage, connect_ui_session, spawn_ipc_server,
+    };
+    use meowoo_model::{AppState, UiCommand};
+    use std::sync::mpsc;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let apps_dir = tmp.path().join("Applications");
+    let build_dir = tmp.path().join("build");
+    fs::create_dir_all(&apps_dir).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+
+    let marker_file = tmp.path().join("launch-marker.txt");
+    let target_app = build_fake_app_bundle(
+        &apps_dir,
+        "0.2.0",
+        &FakeBundleBehavior::Healthy {
+            marker_file: marker_file.clone(),
+        },
+    );
+    let unpacked_app = build_fake_app_bundle(
+        &build_dir,
+        "0.3.0",
+        &FakeBundleBehavior::Healthy {
+            marker_file: marker_file.clone(),
+        },
+    );
+
+    // Start a live `ui.sock` IPC server and attach an active UI window client simulating `meowoo-window`.
+    let sock_path = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let ipc_server = spawn_ipc_server(
+        IpcServerConfig::new(sock_path.clone()),
+        AppState::default(),
+        cmd_tx,
+        None,
+    )
+    .expect("spawn ui.sock server");
+
+    let window_conn = connect_ui_session(&sock_path).expect("connect simulated meowoo-window");
+    assert_eq!(ipc_server.connected_ui_count(), 1);
+
+    // Spawn a thread simulating `meowoo-window` exiting immediately on receiving `Shutdown`.
+    let window_handle = window_conn.handle.clone();
+    let window_ctrl = window_conn.control_rx;
+    let window_watcher = std::thread::spawn(move || {
+        let msg = window_ctrl.recv_timeout(Duration::from_secs(3)).ok();
+        window_handle.disconnect();
+        msg
+    });
+
+    // Step 1: Pre-handoff sends `IpcMessage::Shutdown` over `ui.sock` and waits until active window disconnects.
+    let notified = ipc_server
+        .shutdown_ui_clients("applying app update", Duration::from_secs(2))
+        .await;
+    assert_eq!(notified, 1, "active window client must be notified");
+    assert_eq!(
+        ipc_server.connected_ui_count(),
+        0,
+        "active window client must disconnect before bundle swap"
+    );
+    assert_eq!(
+        window_watcher.join().expect("join window watcher"),
+        Some(WindowControlMessage::Shutdown {
+            reason: Some("applying app update".to_string()),
+        })
+    );
+    ipc_server.shutdown().await;
+
+    // Step 2: Now run the real `meowoo --apply-app-update` helper and verify atomic bundle swap succeeds.
+    let mut parent_proc = Command::new("/bin/sleep")
+        .arg("0.1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn dummy parent");
+    let parent_pid = parent_proc.id();
+
+    let notice_path = tmp.path().join(ROLLBACK_NOTICE_FILENAME);
+    let mut handoff = prepare_same_volume_handoff(
+        &target_app,
+        &unpacked_app,
+        Path::new(MEOWOO_BIN),
+        "0.3.0",
+        Some(notice_path.clone()),
+        LaunchModeArg::DirectExec,
+    )
+    .expect("prepare same-volume handoff");
+    handoff.args.wait_pid = parent_pid;
+    handoff.args.wait_timeout_ms = 5_000;
+    handoff.args.ready_timeout_ms = 5_000;
+
+    let mut helper = Command::new(&handoff.helper_bin)
+        .args(handoff.args.to_cli_args())
+        .current_dir(&handoff.stage_dir)
+        .spawn()
+        .expect("spawn meowoo --apply-app-update");
+    let _ = parent_proc.wait();
+    let status = helper.wait().expect("wait helper");
+    assert!(status.success(), "helper swap must succeed: {status}");
+    assert_eq!(read_bundle_short_version(&target_app), "0.3.0");
+    assert!(!notice_path.exists());
 }

@@ -1,4 +1,6 @@
-//! Static architecture DAG verification (`cargo metadata`), enforcing §7.1 crate boundaries.
+//! Static architecture DAG verification (`cargo metadata`), enforcing dual-binary crate
+//! boundaries and verifying that the resident `meowoo` binary has zero transitive `rune` or
+//! `meowoo-ui` dependencies.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -54,7 +56,7 @@ fn workspace_obeys_strict_dependency_rules() {
 
     let meta: Value = serde_json::from_slice(&output.stdout).unwrap();
     let packages = meta["packages"].as_array().unwrap();
-    assert_eq!(packages.len(), 10, "expected all 10 workspace crates");
+    assert_eq!(packages.len(), 11, "expected all 11 workspace crates");
 
     let mut seen_crates = BTreeSet::new();
 
@@ -105,7 +107,7 @@ fn workspace_obeys_strict_dependency_rules() {
             );
         }
 
-        // Rule 4: `meowoo-ipc` is a pure protocol crate (zero rune, tray, UI, or async runtime deps).
+        // Rule 4: `meowoo-ipc` is a pure protocol + std client crate (zero rune, tray, UI, or async runtime deps).
         if name == "meowoo-ipc" {
             assert!(
                 !deps.iter().any(|d| d.starts_with("rune")
@@ -125,20 +127,51 @@ fn workspace_obeys_strict_dependency_rules() {
                 "meowoo-tray must not depend on rune or meowoo-ui (found deps: {deps:?})"
             );
         }
+
+        // Rule 6: Resident `meowoo` daemon must NEVER depend on `meowoo-ui` or `rune`, and hosts `meowoo-tray`.
+        if name == "meowoo" {
+            assert!(
+                !deps
+                    .iter()
+                    .any(|d| d.starts_with("rune") || *d == "meowoo-ui"),
+                "resident crate 'meowoo' must not depend on rune or meowoo-ui (found deps: {deps:?})"
+            );
+            assert!(
+                deps.contains(&"meowoo-tray"),
+                "resident crate 'meowoo' must depend on meowoo-tray"
+            );
+        }
+
+        // Rule 7: Thin `meowoo-window` binary hosts `meowoo-ui` + `meowoo-ipc` without pulling in tokio/core-manager.
+        if name == "meowoo-window" {
+            assert!(
+                deps.contains(&"meowoo-ui"),
+                "meowoo-window must depend on meowoo-ui"
+            );
+            assert!(
+                deps.contains(&"meowoo-ipc"),
+                "meowoo-window must depend on meowoo-ipc"
+            );
+            assert!(
+                !deps.iter().any(|d| d.starts_with("tokio")
+                    || *d == "meowoo"
+                    || *d == "meowoo-core-manager"
+                    || *d == "meowoo-core-client"),
+                "meowoo-window must remain thin without backend/tokio deps (found deps: {deps:?})"
+            );
+        }
     }
 
-    assert!(
-        seen_crates.contains("meowoo-ipc"),
-        "workspace must include meowoo-ipc"
-    );
-    assert!(
-        seen_crates.contains("meowoo-tray"),
-        "workspace must include meowoo-tray"
-    );
+    for required in ["meowoo-ipc", "meowoo-tray", "meowoo-window", "meowoo"] {
+        assert!(
+            seen_crates.contains(required),
+            "workspace must include {required}"
+        );
+    }
 }
 
 #[test]
-fn ipc_and_tray_have_zero_transitive_rune_dependencies() {
+fn resident_meowoo_ipc_and_tray_have_zero_transitive_rune_or_ui_dependencies() {
     let manifest = workspace_manifest_path();
 
     let output = Command::new("cargo")
@@ -174,7 +207,7 @@ fn ipc_and_tray_have_zero_transitive_rune_dependencies() {
         adj.insert(id, deps);
     }
 
-    for root_crate in ["meowoo-ipc", "meowoo-tray"] {
+    for root_crate in ["meowoo", "meowoo-ipc", "meowoo-tray"] {
         let root_id = *name_to_id
             .get(root_crate)
             .unwrap_or_else(|| panic!("missing workspace crate '{root_crate}'"));
@@ -185,8 +218,8 @@ fn ipc_and_tray_have_zero_transitive_rune_dependencies() {
         while let Some(curr) = queue.pop_front() {
             let pkg_name = id_to_name[curr];
             assert!(
-                !pkg_name.starts_with("rune"),
-                "crate '{root_crate}' must have zero transitive rune dependencies (reached '{pkg_name}')"
+                !pkg_name.starts_with("rune") && pkg_name != "meowoo-ui",
+                "crate '{root_crate}' must have zero transitive rune/meowoo-ui dependencies (reached '{pkg_name}')"
             );
             if let Some(children) = adj.get(curr) {
                 for &child in children {

@@ -36,12 +36,26 @@ pub struct UiBridge {
     pub on_quit: Option<QuitCallback>,
 }
 
+/// Out-of-band window lifecycle commands pushed from the resident `meowoo` daemon over `ui.sock`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowControl {
+    /// Raise and focus the main window, optionally navigating to `page`.
+    FocusMain { page: Option<Page> },
+    /// Exit the thin UI window process cleanly without sending `UiCommand::Quit` to the daemon.
+    ShutdownWindow,
+}
+
 /// Live multi-window coordination handles attached to `"main"` outside headless unit tests.
 pub(crate) struct DesktopShell {
     pub main_handle: AppHandle<UiState>,
     pub popover_handle: AppHandle<PopoverState>,
     pub toggle_gate: Arc<Mutex<PopoverToggleGate>>,
     pub displays: Vec<DisplayBounds>,
+}
+
+/// Thin single-window host handle used by `meowoo-window` (tray & backend live in resident `meowoo`).
+pub(crate) struct WindowHost {
+    pub main_handle: AppHandle<UiState>,
 }
 
 /// Deterministic traffic tick used solely by headless verification scenes (`overview-5m-*live`).
@@ -63,6 +77,14 @@ pub struct UiState {
     pub app: AppState,
     pub bridge: Option<UiBridge>,
     pub(crate) desktop: Option<DesktopShell>,
+    pub(crate) window_host: Option<WindowHost>,
+    pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
+    /// True when hosted inside the thin `meowoo-window` process (tray & backend live in `meowoo`).
+    pub(crate) window_mode: bool,
+    /// Set on window close or daemon `Shutdown` so `on_quit` never sends `UiCommand::Quit`.
+    pub(crate) exiting_window_only: bool,
+    /// Prevents sending duplicate `UiCommand::Quit` frames on `Cmd+Q` followed by `on_quit`.
+    pub(crate) quit_command_sent: bool,
     /// Renders the standalone macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
     pub menubar_only: bool,
     /// Whether the lightweight toolbar color-theme preset popover is currently open.
@@ -205,6 +227,11 @@ impl UiState {
             app,
             bridge,
             desktop: None,
+            window_host: None,
+            window_control_rx: None,
+            window_mode: false,
+            exiting_window_only: false,
+            quit_command_sent: false,
             menubar_only: false,
             theme_popover_open: false,
             toast_shown_at: None,
@@ -246,9 +273,62 @@ impl UiState {
         self
     }
 
+    pub(crate) fn with_window_host(
+        mut self,
+        host: WindowHost,
+        control_rx: Option<Receiver<WindowControl>>,
+    ) -> Self {
+        self.window_host = Some(host);
+        self.window_control_rx = control_rx;
+        self.window_mode = true;
+        self
+    }
+
     pub(crate) fn with_initial_main_visible(mut self, main_visible: bool) -> Self {
         self.main_visible = main_visible;
         self
+    }
+
+    /// Sends `UiCommand::Quit` at most once (Option 2B: `Cmd+Q` / Dock Quit exits whole Meowoo).
+    pub(crate) fn dispatch_app_quit_once(&mut self) {
+        if self.quit_command_sent {
+            return;
+        }
+        self.quit_command_sent = true;
+        self.dispatch(UiCommand::Quit);
+    }
+
+    /// Drains out-of-band window control messages from the resident daemon.
+    ///
+    /// Returns `(changed, should_quit_window)`.
+    pub(crate) fn drain_window_control(&mut self) -> (bool, bool) {
+        let mut msgs = Vec::new();
+        if let Some(rx) = &self.window_control_rx {
+            while let Ok(msg) = rx.try_recv() {
+                msgs.push(msg);
+            }
+        }
+        let mut changed = false;
+        let mut should_quit = false;
+        for msg in msgs {
+            match msg {
+                WindowControl::FocusMain { page } => {
+                    if let Some(target_page) = page {
+                        self.go(target_page);
+                    }
+                    if let Some(host) = &self.window_host {
+                        host.main_handle.open();
+                        host.main_handle.wake();
+                    }
+                    changed = true;
+                }
+                WindowControl::ShutdownWindow => {
+                    self.exiting_window_only = true;
+                    should_quit = true;
+                }
+            }
+        }
+        (changed, should_quit)
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) {
@@ -277,7 +357,11 @@ impl UiState {
     }
 
     /// Synchronizes the native menu bar icon/menu and, ONLY while visible, the floating popover.
+    /// No-op in thin `meowoo-window` mode because the resident `meowoo` daemon owns `meowoo-tray`.
     pub(crate) fn sync_external_surfaces(&self, force_tray_checks: bool) {
+        if self.window_mode {
+            return;
+        }
         meowoo_tray::sync(&self.app, force_tray_checks);
         if let Some(desk) = &self.desktop
             && self.popover_visible

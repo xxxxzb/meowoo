@@ -32,10 +32,10 @@ use rune::{
 };
 
 use crate::menubar::{FlyoutTarget, PopoverEvent, PopoverEventHandler, PopoverState};
-use crate::state::{DesktopShell, SceneRateTick, hide_and_clear_popover};
+use crate::state::{DesktopShell, SceneRateTick, WindowHost, hide_and_clear_popover};
 use crate::theme::FLYOUT_WIDTH;
 
-pub use state::{UiBridge, UiState};
+pub use state::{UiBridge, UiState, WindowControl};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -921,6 +921,77 @@ pub fn acquire_single_instance(app_id: &str) -> bool {
     rune::single_instance(app_id)
 }
 
+/// Launches the thin single-window Rune desktop process (`meowoo-window`) with explicit Rune CLI
+/// arguments (e.g. after stripping `--socket` / `--page`).
+///
+/// Unlike [`run_app`], this entrypoint:
+/// - Does NOT install a duplicate macOS `NSStatusItem` (owned by resident `meowoo`);
+/// - Does NOT set `.keep_running()`, so closing the window cleanly ends the event loop and lets
+///   `meowoo-window` exit `0` to release 100% of GPU/Rune memory without stopping the background proxy;
+/// - Routes `Cmd+Q` / Dock Quit to `UiCommand::Quit` over IPC (Option 2B) so quitting exits the
+///   entire Meowoo application cleanly.
+pub fn run_window_app_with_args(
+    initial_state: AppState,
+    mut bridge: Option<UiBridge>,
+    control_rx: Option<std::sync::mpsc::Receiver<WindowControl>>,
+    rune_args: Vec<String>,
+) {
+    let ready_slot = Arc::new(Mutex::new(bridge.as_mut().and_then(|b| b.on_ready.take())));
+    let run_options = RunOptions { accessory: false };
+
+    rune::run_windows_with_args(
+        run_options,
+        rune_args,
+        move |_displays| -> Vec<AnyWindowSpec> {
+            let main_spec = AppSpec {
+                title: "Meowoo",
+                size: (1280.0, 820.0),
+                min_size: Some((960.0, 640.0)),
+                init: || UiState::new(AppState::default(), None),
+                view: shell::view,
+                scenes: SCENES,
+                fonts: &[],
+                families: ("Inter", "ui-monospace"),
+                setup: Some(on_window_setup),
+                poll: Some(on_poll),
+                on_key: Some(on_key),
+            };
+
+            let mut main_app = App::new(main_spec);
+            let main_handle = main_app.handle();
+            let host = WindowHost {
+                main_handle: main_handle.clone(),
+            };
+            let ready_for_main = Arc::clone(&ready_slot);
+
+            main_app = main_app
+                .chrome(Chrome {
+                    full_size_content: true,
+                    traffic_lights: Some((16.0, 18.0)),
+                    drag_regions: true,
+                })
+                .standard_menus()
+                .on_close(on_window_close)
+                .on_quit(on_window_quit)
+                .on_ready(move |_| {
+                    if let Ok(mut guard) = ready_for_main.lock()
+                        && let Some(cb) = guard.take()
+                    {
+                        cb();
+                    }
+                    main_handle.wake();
+                })
+                .init(move || {
+                    UiState::new(initial_state, bridge)
+                        .with_initial_main_visible(true)
+                        .with_window_host(host, control_rx)
+                });
+
+            vec![WindowSpec::from_app("main", main_app).boxed()]
+        },
+    );
+}
+
 /// Launches the native multi-window Rune desktop application (main window + menu bar popover)
 /// or runs Rune's headless snapshot/script tooling.
 pub fn run_app(initial_state: AppState, mut bridge: Option<UiBridge>, launch_mode: LaunchMode) {
@@ -1182,6 +1253,16 @@ fn install_live_tray(
                 }
             });
         }
+        NativeTrayEvent::SetMode(mode) => {
+            main_handle.update(move |s, _| {
+                s.dispatch_from_tray_menu(UiCommand::SetMode(mode));
+            });
+        }
+        NativeTrayEvent::SelectProxy { group, node } => {
+            main_handle.update(move |s, _| {
+                s.dispatch_from_tray_menu(UiCommand::SelectProxy { group, node });
+            });
+        }
         NativeTrayEvent::AppUpdateAction => {
             main_handle.update(|s, _| {
                 s.handle_tray_app_update_action();
@@ -1206,17 +1287,35 @@ fn on_setup(s: &mut UiState, waker: Waker) {
     }
 }
 
+fn on_window_setup(s: &mut UiState, waker: Waker) {
+    on_setup(s, waker);
+    // Notify the resident backend that the main window is now visible so it upgrades
+    // from `Hibernate` to `StreamProfile::Full` immediately on window attach.
+    if s.bridge.is_some() {
+        s.report_visibility();
+    }
+}
+
 fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     s.flush_pending_visibility();
-    let backend_changed = s.drain_backend_events();
-    if s.pending_quit_for_update {
-        s.pending_quit_for_update = false;
-        meowoo_tray::teardown();
-        s.dismiss_popover();
+    let (control_changed, control_quit) = s.drain_window_control();
+    if control_quit {
         tx.quit();
         return true;
     }
-    let mut changed = backend_changed;
+    let backend_changed = s.drain_backend_events();
+    if s.pending_quit_for_update {
+        s.pending_quit_for_update = false;
+        if s.window_mode {
+            s.exiting_window_only = true;
+        } else {
+            meowoo_tray::teardown();
+            s.dismiss_popover();
+        }
+        tx.quit();
+        return true;
+    }
+    let mut changed = backend_changed || control_changed;
     if s.apply_scene_rate_ticks(clock, tx) {
         changed = true;
     }
@@ -1233,6 +1332,25 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(POLL_INTERVAL);
     }
     changed
+}
+
+fn on_window_close(s: &mut UiState, _tx: &mut Tx) {
+    s.theme_popover_open = false;
+    s.stats_config_modal_open = false;
+    if !rune::quitting() {
+        s.exiting_window_only = true;
+    }
+}
+
+fn on_window_quit(s: &mut UiState, _tx: &mut Tx) {
+    if !s.exiting_window_only {
+        s.dispatch_app_quit_once();
+        if let Some(bridge) = &s.bridge
+            && let Some(cb) = &bridge.on_quit
+        {
+            cb();
+        }
+    }
 }
 
 fn on_main_close(s: &mut UiState, tx: &mut Tx) {
@@ -1347,7 +1465,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         Key::Command('q') => {
-            s.dispatch(UiCommand::Quit);
+            s.dispatch_app_quit_once();
             tx.quit();
             return true;
         }
@@ -1647,6 +1765,100 @@ mod tests {
         );
         let mut tx = Tx::default();
         let _ = on_poll(&mut ui, 1.0, &mut tx);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn window_mode_close_does_not_quit_daemon_while_cmd_q_sends_quit_once() {
+        use meowoo_model::BackendEvent;
+        use std::sync::mpsc;
+
+        // 1. Closing the window (red X / Cmd+W) marks `exiting_window_only` and NEVER sends `UiCommand::Quit`.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.window_mode = true;
+
+        let mut tx = Tx::default();
+        on_window_close(&mut ui, &mut tx);
+        assert!(ui.exiting_window_only);
+        on_window_quit(&mut ui, &mut tx);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "closing meowoo-window must not emit UiCommand::Quit"
+        );
+
+        // 2. Cmd+Q in `meowoo-window` (Option 2B) emits exactly one `UiCommand::Quit` even when `on_window_quit` follows.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.window_mode = true;
+
+        let mut tx = Tx::default();
+        let ev = KeyEvent {
+            key: Key::Command('q'),
+            mods: rune::Mods::default(),
+        };
+        assert!(on_key(&mut ui, &ev, &mut tx));
+        assert_eq!(cmd_rx.try_recv().ok(), Some(UiCommand::Quit));
+        on_window_quit(&mut ui, &mut tx);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "subsequent on_window_quit must not duplicate UiCommand::Quit"
+        );
+
+        // 3. Daemon `WindowControl::ShutdownWindow` sets `exiting_window_only` and emits no `UiCommand::Quit`,
+        // while `FocusMain { page }` switches page cleanly.
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<WindowControl>(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.window_mode = true;
+        ui.window_control_rx = Some(ctrl_rx);
+
+        ctrl_tx
+            .send(WindowControl::FocusMain {
+                page: Some(Page::Settings),
+            })
+            .expect("send focus");
+        let mut tx = Tx::default();
+        assert!(on_poll(&mut ui, 0.1, &mut tx));
+        assert_eq!(ui.app.page, Page::Settings);
+
+        ctrl_tx
+            .send(WindowControl::ShutdownWindow)
+            .expect("send shutdown");
+        let mut tx = Tx::default();
+        assert!(on_poll(&mut ui, 0.2, &mut tx));
+        assert!(ui.exiting_window_only);
+        on_window_quit(&mut ui, &mut tx);
         assert!(cmd_rx.try_recv().is_err());
     }
 }

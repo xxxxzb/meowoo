@@ -5,7 +5,9 @@ description: "Drive and prove user-facing behavior of the Meowoo macOS Rune GUI 
 
 # Verify Meowoo
 
-`meowoo` is a native macOS GPU-rendered desktop app built with **Rune UI** (`crates/meowoo` + `crates/meowoo-ui`) supervising a local `meow` proxy core (`crates/meowoo-core-manager`, `crates/meowoo-core-client`, `crates/meowoo-helper`).
+`meowoo` is a dual-binary native macOS desktop app inside `Meowoo.app/Contents/MacOS/`:
+- `meowoo` (`crates/meowoo`): lightweight resident `Accessory` daemon supervising the local `meow` proxy core (`crates/meowoo-core-manager`, `crates/meowoo-core-client`, `crates/meowoo-helper`), hosting the native macOS menu bar (`crates/meowoo-tray`), and serving `ui.sock` IPC (`crates/meowoo-ipc`) with zero `rune` / GPU linkage.
+- `meowoo-window` (`crates/meowoo-window` + `crates/meowoo-ui`): on-demand GPU-rendered Rune UI binary connecting over `ui.sock` and exiting cleanly when the window closes.
 
 This skill leverages **Rune's built-in AI verification tooling** so agents can drive the real GPU-rendered UI headlessly, inspect structured accessibility trees, verify macOS chrome clearance, audit motion/idle-draw quality, crop specific components, and capture filmstrip or video proofs without touching the user's live desktop session.
 
@@ -13,19 +15,19 @@ Read [`features/README.md`](features/README.md) first, then follow the matching 
 
 ## Launch
 
-Build the desktop binary once before driving:
+Build both desktop binaries once before driving:
 
 ```bash
-cargo build -p meowoo
+cargo build -p meowoo -p meowoo-window
 ```
 
 `meowoo` has three fully isolated verification surfaces (safe to run concurrently across worktrees and never touch your real OS system proxy or real app data):
 
-1. **Headless Rune UI surface (primary AI-first UI harness)**: invoking `target/debug/meowoo` with Rune tooling flags (`--scene`, `--script`, `--tree`, `--snap`, `--crop`, `--chrome`, `--trace`, `--strip`, `--video`, `--first-pixels`) triggers `is_headless_invocation()`, bypasses the single-instance lock, renders GPU-complete frames offscreen in ~150 ms, and exits cleanly when finished.
-2. **Full-stack headless GUI + live `meow` core (`live-e2e`)**: setting `MEOWOO_LIVE_HEADLESS=1` together with an explicit isolated `MEOWOO_DATA_DIR` and ephemeral `MEOWOO_MIXED_PORT` and running with Rune's `--realtime` executes `on_ready`, spawns a real `meow` core in the disposable directory, feeds live `BackendEvent`s into the real Rune UI (`内核运行中`), replays UI interactions, captures `.png` + `.tree.json`, and tears down `meow.pid` and `controller.sock` cleanly on exit. (`MEOWOO_LIVE_HEADLESS=1` is refused if `MEOWOO_DATA_DIR` is missing.)
-3. **Isolated live-core backend tests (`live-backend`)**: `cargo test -p meowoo backend::tests::live_backend_` and `cargo test -p meowoo-core-manager --test lifecycle` create a disposable `tempfile::tempdir()` (`AppDirs::from_root`), validate generated YAML with real `meow -t`, spawn a real `meow` process on ephemeral loopback ports, exercise the Unix control socket, and shut down cleanly.
+1. **Headless Rune UI surface (primary AI-first UI harness)**: invoking `target/debug/meowoo-window` with Rune tooling flags (`--scene`, `--script`, `--tree`, `--snap`, `--crop`, `--chrome`, `--trace`, `--strip`, `--video`, `--first-pixels`) renders GPU-complete frames offscreen in ~150 ms without contacting any live daemon and exits cleanly when finished.
+2. **Full-stack dual-binary GUI + live `meow` core (`live-e2e`)**: `verify-meowoo.sh live-e2e` starts the real resident `target/debug/meowoo` (`--background`, `MEOWOO_NO_TRAY=1`, `MEOWOO_NO_SYSPROXY=1`, isolated `MEOWOO_DATA_DIR`, ephemeral `MEOWOO_MIXED_PORT`), waits for `ui.sock`, drives `target/debug/meowoo-window --socket <ui.sock> --realtime` over live IPC so real `BackendEvent`s hydrate the Rune UI (`内核运行中`), replays UI interactions, captures `.png` + `.tree.json`, stops the daemon gracefully, and verifies `meow.pid`, `controller.sock`, and `ui.sock` are cleanly removed on exit.
+3. **Isolated live-core backend tests (`live-backend`)**: `cargo test -p meowoo backend::tests::live_backend_`, `cargo test -p meowoo --test ipc_runtime`, `cargo test -p meowoo-window`, and `cargo test -p meowoo-core-manager --test lifecycle` create disposable `tempfile::tempdir()` environments, validate generated YAML with real `meow -t`, exercise `ui.sock` IPC, and shut down cleanly.
 
-**Live interactive window tip**: `MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev-manual cargo run -p meowoo` isolates single-instance lock (`app.meowoo.dev`), default port (`Port::DEV_MIXED`), host system proxy (`MEOWOO_NO_SYSPROXY=1`), and data directory (`MEOWOO_DATA_DIR`) when manually inspecting native AppKit windowing (omit `MEOWOO_NO_SYSPROXY=1` only when intentionally testing real macOS system proxy changes).
+**Live interactive window tip**: `MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev-manual target/debug/meowoo` starts the resident daemon with isolated single-instance lock, `ui.sock`, dev port (`Port::DEV_MIXED`), and data directory, and automatically spawns sibling `target/debug/meowoo-window`.
 
 ## Doctor
 
@@ -36,8 +38,8 @@ Run the read-only doctor check before driving any feature:
 ```
 
 Doctor verifies:
-- `target/debug/meowoo` exists and is executable
-- `--list-scenes` succeeds and lists the required built-in scenes (`overview`, `proxies`, `proxies-empty`, `connections`, `stats`, `drawer`, `settings`)
+- `target/debug/meowoo` and `target/debug/meowoo-window` exist and are executable
+- `meowoo-window --list-scenes` succeeds and lists the required built-in scenes (`overview`, `proxies`, `proxies-empty`, `connections`, `stats`, `drawer`, `settings`)
 - `cargo`, `ffmpeg` (for `--video`), Rune's `motion-audit/analyze.py`, and `meow` core availability
 
 ## Drive
