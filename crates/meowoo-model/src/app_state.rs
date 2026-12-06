@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 use crate::api::{
     ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot,
     DelayHistoryEntry, DnsCacheStats, DnsQueryAnswer, DnsResultEntry, LogEntry,
@@ -31,7 +33,7 @@ pub const TRAFFIC_HISTORY_CAPACITY: usize = 300;
 pub const POPOVER_SPARKLINE_HISTORY_CAPACITY: usize = 40;
 pub const MAX_LOG_ENTRIES: usize = 1_000;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToastLevel {
     Info,
     Success,
@@ -39,7 +41,7 @@ pub enum ToastLevel {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastNotice {
     pub level: ToastLevel,
     pub title: String,
@@ -66,7 +68,7 @@ impl ToastNotice {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
     pub name: String,
     pub badge: String,
@@ -78,7 +80,7 @@ pub struct ExitInfo {
     pub stability: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleHitSummary {
     pub rule_text: String,
     pub policy: String,
@@ -86,7 +88,7 @@ pub struct RuleHitSummary {
     pub muted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostTrafficSummary {
     pub host: String,
     pub app: String,
@@ -95,7 +97,7 @@ pub struct HostTrafficSummary {
 }
 
 /// Top destination host row aggregated for "Today" on the Overview page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodayHostItem {
     pub host: String,
     pub subtitle: String,
@@ -105,7 +107,7 @@ pub struct TodayHostItem {
 }
 
 /// Top rule hit row ranked by "Today" connection count on the Overview page.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodayRuleHitItem {
     pub rule_text: String,
     pub policy: String,
@@ -114,7 +116,7 @@ pub struct TodayRuleHitItem {
     pub route: TrafficRoute,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickSwitchNode {
     pub name: String,
     pub subtitle: Option<String>,
@@ -124,7 +126,7 @@ pub struct QuickSwitchNode {
     pub is_group: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoreUpdateInfo {
     pub latest_version: String,
     pub channel: UpdateChannel,
@@ -133,7 +135,7 @@ pub struct CoreUpdateInfo {
 }
 
 /// Commands dispatched from the Rune UI thread to the Tokio backend actor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiCommand {
     SetMode(OutboundMode),
     ToggleSystemProxy,
@@ -220,7 +222,7 @@ pub enum UiCommand {
 }
 
 /// Coalesced backend updates pushed from the Tokio runtime to the Rune UI thread.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BackendEvent {
     CoreStatus(CoreStatus),
     Capabilities {
@@ -265,7 +267,8 @@ pub enum BackendEvent {
     Toast(ToastNotice),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppState {
     pub page: Page,
     pub mode: OutboundMode,

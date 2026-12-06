@@ -1182,7 +1182,8 @@ pub fn evaluate_usage_alert(
 }
 
 /// Holds UI selection state and optional fixture datasets inside [`crate::AppState`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StatsState {
     pub tab: StatsTab,
     pub range: StatsRange,

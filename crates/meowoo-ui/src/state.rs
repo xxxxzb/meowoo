@@ -12,14 +12,13 @@ use meowoo_model::{
     SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
     USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState, evaluate_usage_alert,
 };
+use meowoo_tray::{
+    DisplayBounds, PopoverAction, PopoverToggleGate, RawTrayRect, compute_popover_anchor,
+};
 use rune::{Align, AppHandle, DisplayTarget, OverlayPlacement, ScreenEdge, TextEdit, Tx};
 
 use crate::menubar::{PopoverState, measure_popover_height};
-use crate::native_tray;
 use crate::theme::FLYOUT_WIDTH;
-use crate::tray_logic::{
-    DisplayBounds, PopoverAction, PopoverToggleGate, RawTrayRect, compute_popover_anchor,
-};
 
 const TOAST_AUTO_DISMISS: Duration = Duration::from_millis(4500);
 
@@ -279,7 +278,7 @@ impl UiState {
 
     /// Synchronizes the native menu bar icon/menu and, ONLY while visible, the floating popover.
     pub(crate) fn sync_external_surfaces(&self, force_tray_checks: bool) {
-        native_tray::sync(&self.app, force_tray_checks);
+        meowoo_tray::sync(&self.app, force_tray_checks);
         if let Some(desk) = &self.desktop
             && self.popover_visible
         {
@@ -300,7 +299,7 @@ impl UiState {
             self.app.current_up_bps = 0;
             self.app.current_proxy_bps = 0;
             self.app.current_direct_bps = 0;
-            native_tray::sync(&self.app, false);
+            meowoo_tray::sync(&self.app, false);
         }
         self.report_visibility();
     }
@@ -382,14 +381,18 @@ impl UiState {
                     hide_and_clear_popover(&desk.popover_handle);
                 }
                 PopoverAction::Open => {
-                    let live_displays = native_tray::current_displays();
+                    let live_displays = meowoo_tray::current_displays();
                     let displays = if live_displays.is_empty() {
                         &desk.displays
                     } else {
                         &live_displays
                     };
-                    let anchor =
-                        compute_popover_anchor(rect, displays, self.app.is_taking_over_traffic());
+                    let anchor = compute_popover_anchor(
+                        rect,
+                        displays,
+                        FLYOUT_WIDTH,
+                        self.app.is_taking_over_traffic(),
+                    );
                     let snapshot = self.app.popover_snapshot();
                     let first_open_height = (!self.popover_opened_once).then(|| {
                         let scale = displays
@@ -1264,8 +1267,8 @@ mod tests {
     #[test]
     fn hidden_ui_drops_in_flight_transient_telemetry_and_hibernating_traffic_but_keeps_control_events()
      {
-        use crate::tray_logic::StatusBarPresentation;
         use meowoo_model::{DnsResultEntry, LogEntry, TrafficSample};
+        use meowoo_tray::StatusBarPresentation;
 
         let demo = AppState::demo_fixture(ThemePreference::Dark, true);
         let sample_conns = demo.connections.clone();
