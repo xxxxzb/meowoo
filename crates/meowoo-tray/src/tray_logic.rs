@@ -329,15 +329,24 @@ pub enum StatusBarPresentation {
 
 impl StatusBarPresentation {
     #[must_use]
-    pub fn from_app(app: &AppState) -> Self {
-        if app.is_taking_over_traffic() {
+    pub fn from_rates(taking_over: bool, up_bps: u64, down_bps: u64) -> Self {
+        if taking_over {
             Self::Active {
-                up: format!("{}↑", format_rate_compact(app.current_up_bps)),
-                down: format!("{}↓", format_rate_compact(app.current_down_bps)),
+                up: format!("{}↑", format_rate_compact(up_bps)),
+                down: format!("{}↓", format_rate_compact(down_bps)),
             }
         } else {
             Self::Inactive
         }
+    }
+
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        Self::from_rates(
+            app.is_taking_over_traffic(),
+            app.current_up_bps,
+            app.current_down_bps,
+        )
     }
 }
 
@@ -1692,5 +1701,20 @@ mod tests {
                 Some("GLOBAL")
             );
         }
+    }
+
+    #[test]
+    fn status_bar_presentation_from_rates_deduplicates_unchanged_formatted_strings() {
+        assert_eq!(
+            StatusBarPresentation::from_rates(false, 99_999, 88_888),
+            StatusBarPresentation::Inactive
+        );
+        // Distinct raw bps values that format identically produce equal deduplication keys
+        // so status-bar bitmaps are never re-rasterized unnecessarily.
+        let p1 = StatusBarPresentation::from_rates(true, 1_500_000, 2_500_000);
+        let p2 = StatusBarPresentation::from_rates(true, 1_500_010, 2_500_020);
+        assert_eq!(p1, p2);
+        let p3 = StatusBarPresentation::from_rates(true, 3_200_000, 2_500_020);
+        assert_ne!(p1, p3);
     }
 }

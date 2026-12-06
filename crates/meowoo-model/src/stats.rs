@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::api::ConnectionsSnapshot;
 use crate::app_state::{ToastLevel, ToastNotice};
 use crate::format::{country_badge, format_bytes};
-use crate::settings::SubscriptionMeta;
+use crate::settings::{SubscriptionKind, SubscriptionMeta};
 use crate::subscription_usage::{BillingCycle, BillingCycleRule};
 use crate::traffic_ledger::{
-    DailyTrafficBucket, SubscriptionUsageConfig, TrafficAccountingSummary,
+    DailyTrafficBucket, LedgerCalibrationSource, SubscriptionUsageConfig, TrafficAccountingSummary,
+    billing_cycle_key_utc,
 };
 use crate::traffic_stats::{
     CivilDate, NodeMultiplier, TrafficCategory, classify_chains, local_date_from_hour,
@@ -578,6 +579,10 @@ pub struct UsageCalibration {
     pub calibrated_used_bytes: u64,
     pub baseline_weighted_bytes: u64,
     pub updated_label: String,
+    /// Optional Unix timestamp when this UI calibration was recorded, used to arbitrate
+    /// optimistic UI calibrations against backend ledger anchors.
+    #[serde(default)]
+    pub anchored_at_unix: u64,
 }
 
 fn default_reset_day() -> u8 {
@@ -760,6 +765,32 @@ pub struct ResolvedUsageView {
     pub auto_parse_multiplier: bool,
     pub node_breakdown: Vec<UsageNodeBreakdownRow>,
     pub alert_level: UsageAlertLevel,
+    /// Non-empty diagnostic summary when remote usage sync failed and degraded to local estimation.
+    pub sync_error: Option<String>,
+    /// Whether this subscription supports remote HTTP usage sync (`SubscriptionKind::Remote`).
+    pub can_remote_sync: bool,
+    /// Active calibration baseline (provider snapshot or manual calibration) in the current cycle.
+    pub anchor_baseline_bytes: Option<u64>,
+    /// Multiplier-weighted local proxy bytes accumulated strictly after the active anchor.
+    pub post_anchor_delta_bytes: u64,
+}
+
+impl ResolvedUsageView {
+    /// Returns `true` when remote usage sync failed and the view degraded into local estimation.
+    #[must_use]
+    pub fn is_sync_degraded(&self) -> bool {
+        self.sync_error.is_some() && self.source_state == UsageSourceState::LocalEstimate
+    }
+
+    /// Canonical source badge label shared across Overview, Stats, Settings, and Menubar.
+    #[must_use]
+    pub fn source_badge_label(&self) -> &'static str {
+        if self.is_sync_degraded() {
+            "同步失败 · 本地估算"
+        } else {
+            self.source_state.label()
+        }
+    }
 }
 
 /// Aggregates per-leaf-node raw proxy byte totals from an active [`ConnectionsSnapshot`].
@@ -903,9 +934,26 @@ pub fn resolve_usage_view_with_node_bytes(
 
     // When live backend accounting has accumulated more cycle proxy traffic than active connections,
     // use the persisted ledger totals so local estimates survive restarts and idle windows.
-    let ledger_delta = ledger_sub.map_or(0, |s| s.calibration.delta_since_calibration_bytes);
-    let raw_proxy_bytes = node_raw_sum.max(live_cycle_proxy).max(ledger_delta);
-    let weighted_proxy_bytes = if node_raw_sum > 0 && node_raw_sum >= live_cycle_proxy {
+    let ledger_cycle_weighted = ledger_sub.map_or(0, |s| s.cycle_weighted_proxy_bytes);
+    let ledger_in_cycle = ledger_sub.is_some_and(|ls| {
+        ls.calibration.calibrated_at_unix > 0
+            && (ls.calibration_in_current_cycle
+                || (ls.current_cycle_key.is_none()
+                    && ls
+                        .calibration
+                        .cycle_key
+                        .as_deref()
+                        .is_none_or(|ck| ck == cycle_key)))
+    });
+    let ledger_delta = if ledger_in_cycle {
+        ledger_sub.map_or(0, |s| s.calibration.delta_since_calibration_bytes)
+    } else {
+        0
+    };
+    let raw_proxy_bytes = node_raw_sum.max(live_cycle_proxy);
+    let weighted_proxy_bytes = if ledger_cycle_weighted > 0 {
+        ledger_cycle_weighted.max(node_weighted_sum)
+    } else if node_raw_sum > 0 && node_raw_sum >= live_cycle_proxy {
         node_weighted_sum
     } else if node_raw_sum > 0 && raw_proxy_bytes > node_raw_sum {
         let extra = raw_proxy_bytes.saturating_sub(node_raw_sum);
@@ -914,67 +962,189 @@ pub fn resolve_usage_view_with_node_bytes(
         raw_proxy_bytes
     };
 
-    let active_calibration = cfg
+    let sync_error = sub
+        .and_then(|s| s.usage_sync_error.clone())
+        .filter(|e| !e.trim().is_empty());
+    let can_remote_sync = sub.is_some_and(|s| s.kind == SubscriptionKind::Remote);
+    let provider_snapshot_stale_cycle =
+        sub.and_then(|s| s.userinfo_synced_at_unix)
+            .is_some_and(|ts| {
+                accounting.is_some_and(|acc| acc.as_of_unix > 0)
+                    && billing_cycle_key_utc(ts, reset_day) != cycle_key
+            });
+
+    let active_cfg_cal = cfg
         .calibration
         .as_ref()
         .filter(|cal| cal.cycle_key == cycle_key);
+    let active_ledger_cal = ledger_sub.filter(|_| ledger_in_cycle);
 
-    let (local_used_bytes, calibration_delta_bytes, calibration_label) =
-        if let Some(cal) = active_calibration {
-            let post_cal_delta = weighted_proxy_bytes.saturating_sub(cal.baseline_weighted_bytes);
-            let used = cal.calibrated_used_bytes.saturating_add(post_cal_delta);
-            let offset =
-                i128::from(cal.calibrated_used_bytes) - i128::from(cal.baseline_weighted_bytes);
-            (
-                used,
-                offset,
-                Some(format!(
-                    "已校准至 {}（{}）",
-                    format_bytes(cal.calibrated_used_bytes),
-                    if cal.updated_label.is_empty() {
-                        "本周期"
-                    } else {
-                        &cal.updated_label
-                    }
-                )),
-            )
-        } else if let Some(ls) = ledger_sub
-            && ls.calibration.calibrated_at_unix > 0
-        {
-            let used = ls.estimated_used_bytes;
-            let offset = i128::from(used) - i128::from(weighted_proxy_bytes);
-            (
-                used,
-                offset,
-                Some(format!(
-                    "已校准至 {}（本地账本）",
-                    format_bytes(ls.calibration.baseline_used_bytes)
-                )),
+    // Prefer the authoritative backend ledger anchor whenever live accounting is present,
+    // allowing an optimistic newer UI calibration (`anchored_at_unix > ledger.calibrated_at_unix`)
+    // or offline/demo `cfg.calibration` to take effect immediately.
+    let use_cfg_cal = match (active_cfg_cal, active_ledger_cal) {
+        (Some(cal), Some(ls)) => cal.anchored_at_unix > ls.calibration.calibrated_at_unix,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+
+    let (
+        anchored_used_bytes,
+        anchor_baseline_bytes,
+        post_anchor_delta_bytes,
+        calibration_delta_bytes,
+        base_calibration_label,
+        anchor_is_manual,
+    ) = if use_cfg_cal && let Some(cal) = active_cfg_cal {
+        let post_cal_delta = weighted_proxy_bytes.saturating_sub(cal.baseline_weighted_bytes);
+        let used = cal.calibrated_used_bytes.saturating_add(post_cal_delta);
+        let offset =
+            i128::from(cal.calibrated_used_bytes) - i128::from(cal.baseline_weighted_bytes);
+        let label = format!(
+            "已校准至 {}（{}）",
+            format_bytes(cal.calibrated_used_bytes),
+            if cal.updated_label.is_empty() {
+                "本周期"
+            } else {
+                &cal.updated_label
+            }
+        );
+        (
+            used,
+            Some(cal.calibrated_used_bytes),
+            post_cal_delta,
+            offset,
+            Some(label),
+            true,
+        )
+    } else if let Some(ls) = active_ledger_cal {
+        let baseline = ls.calibration.baseline_used_bytes;
+        let delta = ls.calibration.delta_since_calibration_bytes;
+        let used = baseline.saturating_add(delta);
+        let offset = i128::from(used) - i128::from(weighted_proxy_bytes);
+        let is_manual = ls.calibration.source == LedgerCalibrationSource::Manual;
+        let label = if delta > 0 {
+            format!(
+                "基准 {} + 本地增量 {}",
+                format_bytes(baseline),
+                format_bytes(delta)
             )
         } else {
-            (weighted_proxy_bytes, 0, None)
+            format!("已校准至 {}（本地账本）", format_bytes(baseline))
         };
+        (used, Some(baseline), delta, offset, Some(label), is_manual)
+    } else {
+        (weighted_proxy_bytes, None, ledger_delta, 0, None, false)
+    };
 
-    let provider_pair = sub.and_then(|s| match (s.used_bytes, s.total_bytes) {
-        (Some(used), Some(total)) if total > 0 => Some((used, total)),
-        _ => None,
-    });
+    let provider_used = sub.and_then(|s| s.used_bytes);
+    let provider_quota = sub.and_then(|s| s.total_bytes).filter(|&total| total > 0);
+    let provider_valid = provider_used.is_some()
+        && provider_quota.is_some()
+        && sync_error.is_none()
+        && !provider_snapshot_stale_cycle;
 
     let effective_local_quota = cfg
         .quota_bytes
         .or_else(|| ledger_sub.and_then(|ls| ls.config.quota_bytes))
-        .filter(|&q| q > 0);
+        .filter(|&q| q > 0)
+        .or(provider_quota);
 
-    let (source_state, used_bytes, quota_bytes) = if let Some((used, total)) = provider_pair {
-        (UsageSourceState::ProviderData, used, Some(total))
+    let (
+        source_state,
+        used_bytes,
+        quota_bytes,
+        final_baseline,
+        final_post_delta,
+        calibration_label,
+    ) = if provider_valid && let (Some(p_used), Some(p_total)) = (provider_used, provider_quota) {
+        let (used, baseline, delta) = if let Some(anchor_base) = anchor_baseline_bytes {
+            (
+                anchored_used_bytes,
+                Some(anchor_base),
+                post_anchor_delta_bytes,
+            )
+        } else {
+            (p_used, Some(p_used), 0)
+        };
+        let label = if delta > 0 {
+            Some(format!(
+                "机场基准 {} + 本地代理增量 {}",
+                format_bytes(baseline.unwrap_or(p_used)),
+                format_bytes(delta)
+            ))
+        } else if active_ledger_cal.is_some() || active_cfg_cal.is_some() {
+            Some(format!(
+                "已同步机场基准 {}，新代理流量将实时叠加",
+                format_bytes(baseline.unwrap_or(p_used))
+            ))
+        } else {
+            None
+        };
+        (
+            UsageSourceState::ProviderData,
+            used,
+            Some(p_total),
+            baseline,
+            delta,
+            label,
+        )
     } else if let Some(quota) = effective_local_quota {
+        let (used, baseline, delta) = if let Some(anchor_base) = anchor_baseline_bytes {
+            (
+                anchored_used_bytes,
+                Some(anchor_base),
+                post_anchor_delta_bytes,
+            )
+        } else if sync_error.is_some()
+            && !provider_snapshot_stale_cycle
+            && let Some(last_known) = provider_used
+        {
+            (last_known, Some(last_known), 0)
+        } else {
+            (weighted_proxy_bytes, None, weighted_proxy_bytes)
+        };
+        let label = if sync_error.is_some() {
+            if let Some(base) = baseline {
+                if delta > 0 {
+                    Some(format!(
+                        "同步失败 · 基准 {} + 本地增量 {}",
+                        format_bytes(base),
+                        format_bytes(delta)
+                    ))
+                } else if anchor_is_manual {
+                    Some(format!("同步失败 · 已手动校准基准 {}", format_bytes(base)))
+                } else {
+                    Some(format!(
+                        "同步失败 · 已保留上次基准 {} 转本地估算",
+                        format_bytes(base)
+                    ))
+                }
+            } else {
+                Some("同步失败 · 已按本周期本地代理流量估算".into())
+            }
+        } else if provider_snapshot_stale_cycle && baseline.is_none() {
+            Some("已进入新计费周期，按本周期本地代理流量估算".into())
+        } else {
+            base_calibration_label
+        };
         (
             UsageSourceState::LocalEstimate,
-            local_used_bytes,
+            used,
             Some(quota),
+            baseline,
+            delta,
+            label,
         )
     } else {
-        (UsageSourceState::Unconfigured, local_used_bytes, None)
+        (
+            UsageSourceState::Unconfigured,
+            anchored_used_bytes,
+            None,
+            anchor_baseline_bytes,
+            post_anchor_delta_bytes,
+            base_calibration_label,
+        )
     };
 
     let remaining_bytes = quota_bytes.map(|q| q.saturating_sub(used_bytes));
@@ -1029,6 +1199,10 @@ pub fn resolve_usage_view_with_node_bytes(
         auto_parse_multiplier: cfg.auto_parse_multiplier,
         node_breakdown,
         alert_level,
+        sync_error,
+        can_remote_sync,
+        anchor_baseline_bytes: final_baseline,
+        post_anchor_delta_bytes: final_post_delta,
     }
 }
 
@@ -2422,6 +2596,7 @@ mod tests {
             calibrated_used_bytes: 184 * GIB,
             baseline_weighted_bytes: v_est.weighted_proxy_bytes,
             updated_label: "刚刚".into(),
+            anchored_at_unix: 0,
         });
         let v_cal = resolve_usage_view(Some(&local_sub), &cfg_local, Some(&tel), None, None);
         assert_eq!(v_cal.used_bytes, 184 * GIB);

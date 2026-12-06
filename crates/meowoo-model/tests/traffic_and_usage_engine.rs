@@ -679,3 +679,310 @@ fn connection_id_reuse_partial_drop_and_extreme_forecast_boundaries_behave_safel
     assert_eq!(fc.estimated_exhaustion_date, Some(d(2025, 12, 31)));
     assert_eq!(fc.days_until_exhaustion, Some(0));
 }
+
+#[test]
+fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollover_no_double_count_and_no_direct()
+ {
+    use meowoo_model::{
+        AppSettings, LedgerCalibrationSource, OutboundMode, StatsUsageConfig, SubscriptionKind,
+        TrafficLedger, TrafficSampler, UsageSourceState, WeightedConnectionSampleOutcome,
+        resolve_usage_view,
+    };
+
+    // Billing cycle resets monthly on day 15 (UTC).
+    // Cycle 1: [2026-01-15, 2026-02-15), Cycle 2: [2026-02-15, 2026-03-15).
+    let ts_jan18 = local_ts(d(2026, 1, 18), 10, 0, 0) as u64; // pre-anchor historical traffic
+    let ts_jan20 = local_ts(d(2026, 1, 20), 12, 0, 0) as u64; // initial provider sync T0
+    let ts_jan21 = local_ts(d(2026, 1, 21), 14, 0, 0) as u64; // post-anchor traffic T1
+    let ts_jan22 = local_ts(d(2026, 1, 22), 16, 0, 0) as u64; // re-sync T2
+    let ts_jan23 = local_ts(d(2026, 1, 23), 18, 0, 0) as u64; // sync failure T3 + post-failure traffic
+    let ts_feb16 = local_ts(d(2026, 2, 16), 10, 0, 0) as u64; // next billing cycle T4
+
+    let mut settings = AppSettings {
+        active_subscription_id: Some("sub-main".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "sub-main".into(),
+            name: "主订阅".into(),
+            kind: SubscriptionKind::Remote,
+            used_bytes: Some(40 * GIB),
+            total_bytes: Some(200 * GIB),
+            userinfo_synced_at_unix: Some(ts_jan20),
+            usage_sync_error: None,
+            ..SubscriptionMeta::default()
+        }],
+        ..AppSettings::default()
+    };
+    settings.usage_estimates.insert(
+        "sub-main".into(),
+        StatsUsageConfig {
+            quota_bytes: None,
+            reset_day: 15,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        },
+    );
+
+    let usage_cfg = settings.usage_estimate_for(Some("sub-main"));
+    let mut sampler = TrafficSampler::new();
+    let mut ledger = TrafficLedger::default();
+
+    // 1. Historical pre-anchor traffic (20 GiB raw @ 1x proxy + 50 GiB DIRECT) BEFORE T0.
+    let snap_hist = ConnectionsSnapshot {
+        upload_total: 10 * GIB,
+        download_total: 60 * GIB,
+        memory: 0,
+        connections: vec![
+            conn("hist-p", 5 * GIB, 15 * GIB, &["东京 01", "节点选择"]),
+            conn("hist-d", 5 * GIB, 45 * GIB, &["DIRECT", "国内直连"]),
+        ],
+    };
+    let WeightedConnectionSampleOutcome::Complete(d_hist) =
+        sampler.sample_connections_weighted(&snap_hist, OutboundMode::Rule, Some(&usage_cfg))
+    else {
+        panic!("expected complete weighted sample");
+    };
+    assert_eq!(d_hist.split.proxy_total(), 20 * GIB);
+    assert_eq!(d_hist.split.direct_total(), 50 * GIB);
+    assert_eq!(d_hist.proxy_weighted_bytes, 20 * GIB);
+    ledger.record_delta_weighted(
+        ts_jan18,
+        d_hist.split,
+        d_hist.proxy_weighted_bytes,
+        Some("sub-main"),
+        usage_cfg.reset_day,
+    );
+
+    // 2. At T0, provider subscription-userinfo returns 40 GiB / 200 GiB -> anchor resets delta to 0.
+    // Historical 20 GiB proxy must NOT be double-counted!
+    ledger.anchor_provider_subscription("sub-main", 40 * GIB, usage_cfg.reset_day, ts_jan20);
+    let summary_t0 = ledger.summarize_with_settings(ts_jan20, &settings);
+    let view_t0 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &usage_cfg,
+        None,
+        Some(&summary_t0),
+        None,
+    );
+    assert_eq!(view_t0.source_state, UsageSourceState::ProviderData);
+    assert_eq!(view_t0.used_bytes, 40 * GIB);
+    assert_eq!(view_t0.post_anchor_delta_bytes, 0);
+    assert_eq!(view_t0.remaining_bytes, Some(160 * GIB));
+
+    // 3. At T1, 2 GiB raw through 2x proxy (= 4 GiB weighted) + 10 GiB DIRECT + 1 GiB REJECT.
+    let snap_t1 = ConnectionsSnapshot {
+        upload_total: 10 * GIB + 3 * GIB,
+        download_total: 60 * GIB + 10 * GIB,
+        memory: 0,
+        connections: vec![
+            conn("hist-p", 5 * GIB, 15 * GIB, &["东京 01", "节点选择"]),
+            conn("hist-d", 5 * GIB, 45 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-p", GIB, GIB, &["香港 01 2x", "节点选择"]),
+            conn("post-d", GIB, 9 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-r", GIB, 0, &["REJECT", "广告拦截"]),
+        ],
+    };
+    let WeightedConnectionSampleOutcome::Complete(d_t1) =
+        sampler.sample_connections_weighted(&snap_t1, OutboundMode::Rule, Some(&usage_cfg))
+    else {
+        panic!("expected complete weighted sample at T1");
+    };
+    assert_eq!(d_t1.split.proxy_total(), 2 * GIB);
+    assert_eq!(d_t1.split.direct_total(), 10 * GIB);
+    assert_eq!(
+        d_t1.proxy_weighted_bytes,
+        4 * GIB,
+        "2x proxy only; direct & reject excluded"
+    );
+    ledger.record_delta_weighted(
+        ts_jan21,
+        d_t1.split,
+        d_t1.proxy_weighted_bytes,
+        Some("sub-main"),
+        usage_cfg.reset_day,
+    );
+
+    let summary_t1 = ledger.summarize_with_settings(ts_jan21, &settings);
+    let view_t1 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &usage_cfg,
+        None,
+        Some(&summary_t1),
+        None,
+    );
+    assert_eq!(view_t1.source_state, UsageSourceState::ProviderData);
+    assert_eq!(
+        view_t1.used_bytes,
+        44 * GIB,
+        "40 GiB anchor + 4 GiB weighted proxy delta"
+    );
+    assert_eq!(view_t1.post_anchor_delta_bytes, 4 * GIB);
+    assert_eq!(view_t1.remaining_bytes, Some(156 * GIB));
+
+    // 4. At T2, successful provider re-sync returns 46 GiB / 200 GiB -> re-anchors without double-counting T1.
+    settings.subscriptions[0].used_bytes = Some(46 * GIB);
+    settings.subscriptions[0].userinfo_synced_at_unix = Some(ts_jan22);
+    ledger.anchor_provider_subscription("sub-main", 46 * GIB, usage_cfg.reset_day, ts_jan22);
+    let summary_t2 = ledger.summarize_with_settings(ts_jan22, &settings);
+    let view_t2 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &usage_cfg,
+        None,
+        Some(&summary_t2),
+        None,
+    );
+    assert_eq!(view_t2.source_state, UsageSourceState::ProviderData);
+    assert_eq!(view_t2.used_bytes, 46 * GIB);
+    assert_eq!(view_t2.post_anchor_delta_bytes, 0);
+
+    // 5. At T3, remote sync FAILS (HTTP 404): degrades to LocalEstimate, preserves 46 GiB baseline
+    // & 200 GiB quota, and continues accumulating weighted proxy delta (2 GiB @ 1.5x = 3 GiB).
+    settings.subscriptions[0].usage_sync_error = Some("订阅链接返回 HTTP 404".into());
+    let snap_t3 = ConnectionsSnapshot {
+        upload_total: 10 * GIB + 3 * GIB + 3 * GIB,
+        download_total: 60 * GIB + 10 * GIB + 9 * GIB,
+        memory: 0,
+        connections: vec![
+            conn("hist-p", 5 * GIB, 15 * GIB, &["东京 01", "节点选择"]),
+            conn("hist-d", 5 * GIB, 45 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-p", GIB, GIB, &["香港 01 2x", "节点选择"]),
+            conn("post-d", GIB, 9 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-r", GIB, 0, &["REJECT", "广告拦截"]),
+            conn("fail-p", GIB, GIB, &["日本 02 1.5x", "节点选择"]),
+            conn("fail-d", 2 * GIB, 8 * GIB, &["DIRECT", "国内直连"]),
+        ],
+    };
+    let WeightedConnectionSampleOutcome::Complete(d_t3) =
+        sampler.sample_connections_weighted(&snap_t3, OutboundMode::Rule, Some(&usage_cfg))
+    else {
+        panic!("expected complete weighted sample at T3");
+    };
+    assert_eq!(d_t3.proxy_weighted_bytes, 3 * GIB);
+    ledger.record_delta_weighted(
+        ts_jan23,
+        d_t3.split,
+        d_t3.proxy_weighted_bytes,
+        Some("sub-main"),
+        usage_cfg.reset_day,
+    );
+
+    let summary_t3 = ledger.summarize_with_settings(ts_jan23, &settings);
+    let view_t3 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &settings.usage_estimate_for(Some("sub-main")),
+        None,
+        Some(&summary_t3),
+        None,
+    );
+    assert_eq!(view_t3.source_state, UsageSourceState::LocalEstimate);
+    assert!(view_t3.is_sync_degraded());
+    assert_eq!(view_t3.source_badge_label(), "同步失败 · 本地估算");
+    assert_eq!(
+        view_t3.used_bytes,
+        49 * GIB,
+        "46 GiB preserved baseline + 3 GiB weighted delta"
+    );
+    assert_eq!(view_t3.quota_bytes, Some(200 * GIB));
+    assert_eq!(view_t3.remaining_bytes, Some(151 * GIB));
+    assert_eq!(
+        ledger.subscription_usage["sub-main"].calibration.source,
+        LedgerCalibrationSource::ProviderHeader
+    );
+
+    // 6. At T4 (2026-02-16, crossed reset_day=15 into new billing cycle [2026-02-15, 2026-03-15)):
+    // Old cycle's 46/49 GiB baseline must NOT carry over; only new cycle's 6 GiB weighted proxy counts!
+    let snap_t4 = ConnectionsSnapshot {
+        upload_total: 10 * GIB + 3 * GIB + 3 * GIB + 3 * GIB,
+        download_total: 60 * GIB + 10 * GIB + 9 * GIB + 8 * GIB,
+        memory: 0,
+        connections: vec![
+            conn("hist-p", 5 * GIB, 15 * GIB, &["东京 01", "节点选择"]),
+            conn("hist-d", 5 * GIB, 45 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-p", GIB, GIB, &["香港 01 2x", "节点选择"]),
+            conn("post-d", GIB, 9 * GIB, &["DIRECT", "国内直连"]),
+            conn("post-r", GIB, 0, &["REJECT", "广告拦截"]),
+            conn("fail-p", GIB, GIB, &["日本 02 1.5x", "节点选择"]),
+            conn("fail-d", 2 * GIB, 8 * GIB, &["DIRECT", "国内直连"]),
+            conn("new-cycle-p", GIB, 2 * GIB, &["香港 01 2x", "节点选择"]), // 3 GiB * 2x = 6 GiB
+            conn("new-cycle-d", 2 * GIB, 6 * GIB, &["DIRECT", "国内直连"]), // 8 GiB direct -> 0
+        ],
+    };
+    let WeightedConnectionSampleOutcome::Complete(d_t4) =
+        sampler.sample_connections_weighted(&snap_t4, OutboundMode::Rule, Some(&usage_cfg))
+    else {
+        panic!("expected complete weighted sample at T4");
+    };
+    assert_eq!(d_t4.proxy_weighted_bytes, 6 * GIB);
+    ledger.record_delta_weighted(
+        ts_feb16,
+        d_t4.split,
+        d_t4.proxy_weighted_bytes,
+        Some("sub-main"),
+        usage_cfg.reset_day,
+    );
+    let summary_t4 = ledger.summarize_with_settings(ts_feb16, &settings);
+    let view_t4 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &usage_cfg,
+        None,
+        Some(&summary_t4),
+        None,
+    );
+    assert_eq!(view_t4.source_state, UsageSourceState::LocalEstimate);
+    assert_eq!(view_t4.cycle_key, "2026-02-15");
+    assert_eq!(
+        view_t4.used_bytes,
+        6 * GIB,
+        "new cycle must drop expired cycle baseline and count only new-cycle weighted proxy bytes"
+    );
+    assert_eq!(view_t4.quota_bytes, Some(200 * GIB));
+
+    // Also verify `SubscriptionUsageProfile` + `resolve_subscription_usage` timeline parity.
+    let mut hourly = HourlyTrafficLedger::new();
+    let mut profile = SubscriptionUsageProfile {
+        billing_rule: BillingCycleRule::Monthly { reset_day: 15 },
+        quota_bytes: None,
+        ..SubscriptionUsageProfile::default()
+    };
+    let mk_tick = |proxy_raw: u64, proxy_weighted: u64, direct: u64| TrafficTickDelta {
+        global_delta: TrafficBytes::new(0, proxy_raw + direct),
+        breakdown: TrafficBreakdown {
+            proxy: TrafficBytes::new(0, proxy_raw),
+            direct: TrafficBytes::new(0, direct),
+            ..TrafficBreakdown::ZERO
+        },
+        proxy_weighted: TrafficBytes::new(0, proxy_weighted),
+        core_restarted: false,
+    };
+    // Pre-anchor historical traffic + direct traffic
+    hourly.record(ts_jan18 as i64, 0, &mk_tick(20 * GIB, 20 * GIB, 50 * GIB));
+    // Sync header at T0 -> 40 GiB / 200 GiB
+    let mut hdr = SubscriptionHeaderUsage {
+        used_bytes: Some(40 * GIB),
+        total_bytes: Some(200 * GIB),
+        synced_at_unix_secs: Some(ts_jan20 as i64),
+        sync_failed: false,
+        ..SubscriptionHeaderUsage::default()
+    };
+    profile.sync_provider_header(&hdr, &hourly, ts_jan20 as i64, 0);
+    let r0 = resolve_subscription_usage(Some(&hdr), &profile, &hourly, ts_jan20 as i64, 0);
+    assert_eq!(r0.source, UsageSource::Header);
+    assert_eq!(r0.used_bytes, 40 * GIB);
+    // Post-anchor traffic at T1 (+4 GiB weighted proxy, +10 GiB direct)
+    hourly.record(ts_jan21 as i64, 0, &mk_tick(2 * GIB, 4 * GIB, 10 * GIB));
+    let r1 = resolve_subscription_usage(Some(&hdr), &profile, &hourly, ts_jan21 as i64, 0);
+    assert_eq!(r1.source, UsageSource::Header);
+    assert_eq!(r1.used_bytes, 44 * GIB);
+    // Sync fails at T3 -> degrades to LocalCalibrated and keeps accumulating
+    hdr.sync_failed = true;
+    hourly.record(ts_jan23 as i64, 0, &mk_tick(2 * GIB, 3 * GIB, 10 * GIB));
+    let r3 = resolve_subscription_usage(Some(&hdr), &profile, &hourly, ts_jan23 as i64, 0);
+    assert_eq!(r3.source, UsageSource::LocalCalibrated);
+    assert_eq!(r3.used_bytes, 47 * GIB);
+    assert_eq!(r3.total_bytes, Some(200 * GIB));
+    // Cross-cycle rollover at T4 -> ignores old 40 GiB anchor & header, uses new cycle's 6 GiB only
+    hourly.record(ts_feb16 as i64, 0, &mk_tick(3 * GIB, 6 * GIB, 8 * GIB));
+    let r4 = resolve_subscription_usage(Some(&hdr), &profile, &hourly, ts_feb16 as i64, 0);
+    assert_eq!(r4.source, UsageSource::LocalEstimated);
+    assert_eq!(r4.used_bytes, 6 * GIB);
+    assert_eq!(r4.total_bytes, Some(200 * GIB));
+}

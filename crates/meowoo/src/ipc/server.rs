@@ -163,7 +163,18 @@ impl SharedServer {
         let Ok(mut hub) = self.hub.lock() else {
             return;
         };
+        let was_taking_over = hub.state.is_taking_over_traffic();
         hub.state.apply_event(event.clone());
+        let now_taking_over = hub.state.is_taking_over_traffic();
+        // When background takeover turns off with no visible UI or popover, clear transient rates
+        // so stale speeds never flash if takeover is later re-enabled before the first /traffic tick.
+        if was_taking_over && !now_taking_over && hub.ui_clients.is_empty() && !hub.popover_visible
+        {
+            hub.state.current_down_bps = 0;
+            hub.state.current_up_bps = 0;
+            hub.state.current_proxy_bps = 0;
+            hub.state.current_direct_bps = 0;
+        }
         if hub.ui_clients.is_empty() {
             return;
         }
@@ -178,6 +189,16 @@ impl SharedServer {
                 );
             }
         }
+    }
+
+    fn tray_traffic_snapshot(&self) -> (bool, u64, u64) {
+        self.hub.lock().map_or((false, 0, 0), |hub| {
+            (
+                hub.state.is_taking_over_traffic(),
+                hub.state.current_up_bps,
+                hub.state.current_down_bps,
+            )
+        })
     }
 
     fn state_snapshot(&self) -> AppState {
@@ -231,10 +252,14 @@ impl SharedServer {
             }
             hub.main_visible = false;
             hub.open_window.last_forwarded = None;
-            hub.state.current_down_bps = 0;
-            hub.state.current_up_bps = 0;
-            hub.state.current_proxy_bps = 0;
-            hub.state.current_direct_bps = 0;
+            // Preserve live speed fields when traffic takeover (system proxy or TUN) or popover
+            // keeps `/traffic` running in the background; zero them only when fully hibernating.
+            if !hub.state.is_taking_over_traffic() && !hub.popover_visible {
+                hub.state.current_down_bps = 0;
+                hub.state.current_up_bps = 0;
+                hub.state.current_proxy_bps = 0;
+                hub.state.current_direct_bps = 0;
+            }
             if shutting_down {
                 (None, false)
             } else {
@@ -441,6 +466,13 @@ impl IpcServerHandle {
     #[must_use]
     pub fn state_snapshot(&self) -> AppState {
         self.shared.state_snapshot()
+    }
+
+    /// Returns `(is_taking_over_traffic, current_up_bps, current_down_bps)` without cloning
+    /// the full [`AppState`] snapshot (used on the 1Hz tray traffic pump hot path).
+    #[must_use]
+    pub fn tray_traffic_snapshot(&self) -> (bool, u64, u64) {
+        self.shared.tray_traffic_snapshot()
     }
 
     /// Returns the number of currently connected `UiWindow` clients.

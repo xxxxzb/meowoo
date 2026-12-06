@@ -705,10 +705,14 @@ fn subscription_usage_card(s: &UiState, p: Palette) -> El {
     let usage = s.app.resolved_active_subscription_usage();
     let active_sub_id = s.app.active_subscription().map(|sub| sub.id.clone());
 
-    let (source_fg, source_bg) = match usage.source_state {
-        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
-        UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
-        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+    let (source_fg, source_bg) = if usage.is_sync_degraded() {
+        (p.warn_ink, p.warn_soft)
+    } else {
+        match usage.source_state {
+            UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+            UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
+            UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+        }
     };
 
     let ring_color = match usage.alert_level {
@@ -739,7 +743,7 @@ fn subscription_usage_card(s: &UiState, p: Palette) -> El {
                 .gap(8.0)
                 .child(text("订阅用量").font(sans(12.0, 500.0)).color(p.ink2))
                 .child(el().key("ov-usage-source-badge").child(pill(
-                    usage.source_state.label(),
+                    usage.source_badge_label(),
                     source_fg,
                     source_bg,
                     false,
@@ -810,14 +814,40 @@ fn subscription_usage_card(s: &UiState, p: Palette) -> El {
             )
         };
         let footnote = match usage.source_state {
-            UsageSourceState::LocalEstimate => usage
-                .calibration_label
-                .clone()
-                .unwrap_or_else(|| "基于本地代理流量与节点倍率估算".into()),
-            UsageSourceState::ProviderData => match &usage.expire_date {
-                Some(exp) => format!("到期 {exp} · 每月 {} 日重置", usage.reset_day),
-                None => format!("每月 {} 日重置", usage.reset_day),
-            },
+            UsageSourceState::LocalEstimate => {
+                if usage.is_sync_degraded() {
+                    match (usage.anchor_baseline_bytes, usage.post_anchor_delta_bytes) {
+                        (Some(base), delta) if delta > 0 => format!(
+                            "基准 {} + 本地增量 {}",
+                            format_bytes(base),
+                            format_bytes(delta)
+                        ),
+                        (Some(base), _) => format!("保留基准 {} · 本地估算", format_bytes(base)),
+                        (None, _) => "同步失败 · 按本地代理流量估算".into(),
+                    }
+                } else {
+                    usage
+                        .calibration_label
+                        .clone()
+                        .unwrap_or_else(|| "基于本地代理流量与节点倍率估算".into())
+                }
+            }
+            UsageSourceState::ProviderData => {
+                if usage.post_anchor_delta_bytes > 0
+                    && let Some(base) = usage.anchor_baseline_bytes
+                {
+                    format!(
+                        "机场基准 {} + 本地增量 {}",
+                        format_bytes(base),
+                        format_bytes(usage.post_anchor_delta_bytes)
+                    )
+                } else {
+                    match &usage.expire_date {
+                        Some(exp) => format!("到期 {exp} · 每月 {} 日重置", usage.reset_day),
+                        None => format!("每月 {} 日重置", usage.reset_day),
+                    }
+                }
+            }
             UsageSourceState::Unconfigured => String::new(),
         };
 
@@ -845,10 +875,15 @@ fn subscription_usage_card(s: &UiState, p: Palette) -> El {
             .child(
                 text(footnote)
                     .key("ov-usage-footnote")
-                    .font(sans(11.0, 400.0))
-                    .color(p.ink3)
-                    .truncate()
-                    .min_w(0.0),
+                    .w_full()
+                    .min_w(0.0)
+                    .font(sans(11.0, 400.0).lh(16.0))
+                    .color(if usage.is_sync_degraded() {
+                        p.warn_ink
+                    } else {
+                        p.ink3
+                    })
+                    .wrap(),
             )
     } else {
         let nav_id_setup = active_sub_id;

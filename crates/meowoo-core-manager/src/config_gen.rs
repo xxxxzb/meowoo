@@ -769,6 +769,37 @@ impl SubscriptionFetcher {
             node_count,
         })
     }
+
+    /// Probes the remote subscription URL solely for its `subscription-userinfo` HTTP header
+    /// without parsing or replacing the local Clash YAML profile.
+    pub async fn fetch_userinfo(&self, url: &str) -> Result<SubscriptionUserInfo, ConfigGenError> {
+        let host = redact_subscription_url(url);
+        let resp = self.client.get(url).send().await.map_err(|e| {
+            let e = e.without_url();
+            let kind = classify_reqwest_error(&e);
+            let reason = format_reqwest_diagnostic(&e);
+            ConfigGenError::DownloadFailed {
+                host: host.clone(),
+                kind,
+                reason,
+            }
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            return Err(ConfigGenError::DownloadFailed {
+                host,
+                kind: DownloadErrorKind::HttpStatus(status.as_u16()),
+                reason: format!("HTTP {status}"),
+            });
+        }
+        let userinfo = resp
+            .headers()
+            .get("subscription-userinfo")
+            .and_then(|v| v.to_str().ok())
+            .map(parse_subscription_userinfo)
+            .unwrap_or_default();
+        Ok(userinfo)
+    }
 }
 
 /// Normalizes a Clash YAML profile, plaintext node-URI list, or Base64 subscription body

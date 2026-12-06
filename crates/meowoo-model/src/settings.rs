@@ -34,6 +34,13 @@ pub struct SubscriptionMeta {
     pub total_bytes: Option<u64>,
     pub expire_date: Option<String>,
     pub updated_label: Option<String>,
+    /// Unix timestamp (seconds) of the last successful `subscription-userinfo` header sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub userinfo_synced_at_unix: Option<u64>,
+    /// Diagnostic summary recorded when the most recent remote usage sync failed and
+    /// automatically fell back to local estimation using the last known baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_sync_error: Option<String>,
 }
 
 impl SubscriptionMeta {
@@ -61,6 +68,8 @@ impl Default for SubscriptionMeta {
             total_bytes: None,
             expire_date: None,
             updated_label: None,
+            userinfo_synced_at_unix: None,
+            usage_sync_error: None,
         }
     }
 }

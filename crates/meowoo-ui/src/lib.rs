@@ -49,6 +49,12 @@ static SCENES: &[SceneSpec] = &[
     ("overview-usage-unset", |s| {
         load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", true)
     }),
+    ("overview-usage-degraded", |s| {
+        load_degraded_usage_scene(s, Page::Overview, ThemePreference::Dark)
+    }),
+    ("overview-usage-degraded-light", |s| {
+        load_degraded_usage_scene(s, Page::Overview, ThemePreference::Light)
+    }),
     ("overview-5m", |s| {
         load_overview_5m_scene(s, ThemePreference::Dark, ColorTheme::Catppuccin, false)
     }),
@@ -197,6 +203,12 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("stats-usage-modal", |s| {
         load_stats_usage_scene(s, ThemePreference::Dark, "backup-local", false, true)
+    }),
+    ("stats-usage-degraded", |s| {
+        load_degraded_usage_scene(s, Page::Stats, ThemePreference::Dark)
+    }),
+    ("stats-usage-degraded-light", |s| {
+        load_degraded_usage_scene(s, Page::Stats, ThemePreference::Light)
     }),
     ("rules", |s| {
         load_scene(s, Page::Rules, ThemePreference::Dark, false)
@@ -769,6 +781,72 @@ fn load_stats_usage_scene(
     if open_modal {
         s.open_stats_usage_modal();
     }
+}
+
+fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference) {
+    use meowoo_model::{
+        LedgerCalibrationSource, SubscriptionUsageCalibration, SubscriptionUsageConfig,
+        SubscriptionUsageSummary, TrafficAccountingSummary,
+    };
+
+    const GIB: u64 = 1_073_741_824;
+    const MIB: u64 = 1_048_576;
+
+    load_scene(s, page, theme, false);
+    s.app.settings.active_subscription_id = Some("nebula".into());
+    s.app.stats.tab = StatsTab::Usage;
+    s.app.stats.selected_subscription_id = Some("nebula".into());
+
+    let synced_at = 1_796_304_000u64; // 2026-12-03T12:00:00Z
+    let now_unix = 1_796_390_400u64; // 2026-12-04T12:00:00Z
+    let baseline = 88 * GIB;
+    let delta = 2_560 * MIB; // +2.5 GiB local weighted proxy delta since anchor
+    let quota = 200 * GIB;
+
+    if let Some(sub) = s
+        .app
+        .settings
+        .subscriptions
+        .iter_mut()
+        .find(|sub| sub.id == "nebula")
+    {
+        sub.used_bytes = Some(baseline);
+        sub.total_bytes = Some(quota);
+        sub.userinfo_synced_at_unix = Some(synced_at);
+        sub.usage_sync_error = Some("订阅链接返回 HTTP 404".into());
+    }
+    let sub_summary = SubscriptionUsageSummary {
+        subscription_id: "nebula".into(),
+        config: SubscriptionUsageConfig {
+            enabled: true,
+            quota_bytes: Some(quota),
+            reset_day: Some(1),
+        },
+        calibration: SubscriptionUsageCalibration {
+            baseline_used_bytes: baseline,
+            calibrated_at_unix: synced_at,
+            delta_since_calibration_bytes: delta,
+            cycle_key: Some("2026-12-01".into()),
+            source: LedgerCalibrationSource::ProviderHeader,
+        },
+        effective_quota_bytes: Some(quota),
+        estimated_used_bytes: baseline + delta,
+        remaining_bytes: Some(quota.saturating_sub(baseline + delta)),
+        usage_ratio: Some((baseline + delta) as f64 / quota as f64),
+        avg_daily_proxy_bytes: 5 * GIB,
+        estimated_days_remaining: Some(21),
+        current_cycle_key: Some("2026-12-01".into()),
+        cycle_weighted_proxy_bytes: 12 * GIB,
+        calibration_in_current_cycle: true,
+    };
+    let mut subscription_usages = std::collections::BTreeMap::new();
+    subscription_usages.insert("nebula".into(), sub_summary.clone());
+    s.app.traffic_accounting = TrafficAccountingSummary {
+        as_of_unix: now_unix,
+        active_subscription_usage: Some(sub_summary),
+        subscription_usages,
+        ..TrafficAccountingSummary::default()
+    };
 }
 
 fn load_color_scene(

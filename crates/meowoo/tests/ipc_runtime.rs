@@ -970,3 +970,92 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
     threads.disconnect_and_join();
     server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_preserves_live_rates_while_taking_over_and_zeros_when_hibernating() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+
+    let spawn_count = Arc::new(AtomicUsize::new(0));
+    let spawn_cb = Arc::clone(&spawn_count);
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(sock.clone()),
+        AppState::default(),
+        cmd_tx,
+        Some(Arc::new(move |_| {
+            spawn_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    )
+    .expect("spawn ipc server");
+
+    // Put resident state into active traffic takeover (Core Running + SystemProxy Ours).
+    server.publish_event(BackendEvent::CoreStatus(CoreStatus::Running {
+        version: "v1.0.0".into(),
+        pid: Some(1234),
+        started_at_unix: 1_700_000_000,
+        under_helper: false,
+    }));
+    server.publish_event(BackendEvent::SystemProxy(SystemProxyState::Ours {
+        port: 17890,
+    }));
+    server.publish_event(BackendEvent::Traffic(TrafficSample {
+        up: 120_000,
+        down: 850_000,
+        up_total: 1_000_000,
+        down_total: 8_000_000,
+    }));
+
+    // Connect and disconnect main window while taking over traffic.
+    let conn = connect_ui_session(&sock).expect("connect ui window");
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 1
+    }));
+    conn.disconnect_and_join();
+    let downgraded = recv_cmd_timeout(&cmd_rx, Duration::from_secs(2));
+    assert_eq!(
+        downgraded,
+        UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: false,
+        }
+    );
+
+    // Rates must NOT be zeroed on window close while taking over traffic!
+    assert_eq!(server.tray_traffic_snapshot(), (true, 120_000, 850_000));
+
+    // Subsequent background /traffic events continue updating live rates without spawning window.
+    server.publish_event(BackendEvent::Traffic(TrafficSample {
+        up: 256_000,
+        down: 2_048_000,
+        up_total: 1_256_000,
+        down_total: 10_048_000,
+    }));
+    assert_eq!(server.tray_traffic_snapshot(), (true, 256_000, 2_048_000));
+    assert_eq!(
+        spawn_count.load(Ordering::SeqCst),
+        0,
+        "background traffic updates must never wake meowoo-window"
+    );
+
+    // Turning off takeover while hidden clears transient rates cleanly.
+    server.publish_event(BackendEvent::SystemProxy(SystemProxyState::Off));
+    assert_eq!(server.tray_traffic_snapshot(), (false, 0, 0));
+
+    // When NOT taking over traffic, closing the window zeros transient rates.
+    server.publish_event(BackendEvent::Traffic(TrafficSample {
+        up: 42_000,
+        down: 99_000,
+        up_total: 1_298_000,
+        down_total: 10_147_000,
+    }));
+    let conn2 = connect_ui_session(&sock).expect("connect second window");
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 1
+    }));
+    conn2.disconnect_and_join();
+    let _ = recv_cmd_timeout(&cmd_rx, Duration::from_secs(2));
+    assert_eq!(server.tray_traffic_snapshot(), (false, 0, 0));
+
+    server.shutdown().await;
+}

@@ -734,11 +734,19 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                 .child(progress_bar(ratio, 44.0, false, p));
             if usage.source_state == UsageSourceState::LocalEstimate {
                 r = r.child(
-                    text("估")
-                        .key("mb-sub-est-badge")
-                        .font(sans(10.0, 500.0))
-                        .color(p.accent_text)
-                        .group_color(p.accent_ink),
+                    text(if usage.is_sync_degraded() {
+                        "失败·估"
+                    } else {
+                        "估"
+                    })
+                    .key("mb-sub-est-badge")
+                    .font(sans(10.0, 500.0))
+                    .color(if usage.is_sync_degraded() {
+                        p.warn_ink
+                    } else {
+                        p.accent_text
+                    })
+                    .group_color(p.accent_ink),
                 );
             }
             r.child(

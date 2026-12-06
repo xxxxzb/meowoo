@@ -54,11 +54,13 @@ pub use subscription_usage::{
     resolve_subscription_usage,
 };
 pub use traffic_ledger::{
-    ConnectionSampleOutcome, DailyTrafficBucket, PendingStatisticsFallback, SECS_PER_DAY,
-    SECS_PER_HOUR, SubscriptionUsageCalibration, SubscriptionUsageConfig, SubscriptionUsageRecord,
+    ConnectionSampleOutcome, DailyTrafficBucket, LedgerCalibrationSource,
+    PendingStatisticsFallback, SECS_PER_DAY, SECS_PER_HOUR, SampledTrafficDelta,
+    SubscriptionUsageCalibration, SubscriptionUsageConfig, SubscriptionUsageRecord,
     SubscriptionUsageSummary, TRAFFIC_LEDGER_SCHEMA_VERSION, TRAFFIC_RETENTION_DAYS,
     TRAFFIC_RETENTION_HOURS, TrafficAccountingSummary, TrafficLedger, TrafficRoute, TrafficSampler,
-    TrafficSplitBytes, classify_connection_route, classify_proxy_name,
+    TrafficSplitBytes, WeightedConnectionSampleOutcome, WeightedPendingStatisticsFallback,
+    billing_cycle_key_utc, classify_connection_route, classify_proxy_name,
 };
 pub use traffic_stats::{
     CivilDate, DailyTrafficSummary, HourlyTrafficBucket, HourlyTrafficLedger,

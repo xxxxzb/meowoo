@@ -378,6 +378,29 @@ impl SubscriptionUsageProfile {
         record
     }
 
+    /// Records a fresh provider `subscription-userinfo` snapshot as the active cycle anchor
+    /// (preserving `total_bytes` as fallback quota when positive) so subsequent weighted proxy
+    /// traffic adds strictly on top of the snapshot without double-counting historical traffic.
+    pub fn sync_provider_header(
+        &mut self,
+        header: &SubscriptionHeaderUsage,
+        ledger: &HourlyTrafficLedger,
+        now_unix_secs: i64,
+        tz_offset_secs: i32,
+    ) -> Option<CalibrationRecord> {
+        if let Some(total) = header.total_bytes.filter(|&t| t > 0) {
+            self.quota_bytes = Some(total);
+        }
+        let used = header.effective_used_bytes()?;
+        Some(self.calibrate(
+            used,
+            CalibrationSource::Header,
+            ledger,
+            now_unix_secs,
+            tz_offset_secs,
+        ))
+    }
+
     /// Returns the most recent calibration record, if any.
     #[must_use]
     pub fn latest_calibration(&self) -> Option<&CalibrationRecord> {
@@ -538,6 +561,12 @@ pub struct SubscriptionHeaderUsage {
     pub used_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub expire_unix_secs: Option<i64>,
+    /// Unix timestamp (seconds) when this provider snapshot was fetched (`None` if unknown).
+    #[serde(default)]
+    pub synced_at_unix_secs: Option<i64>,
+    /// `true` when the latest remote sync/probe failed and the subscription degraded to local estimation.
+    #[serde(default)]
+    pub sync_failed: bool,
 }
 
 impl SubscriptionHeaderUsage {
@@ -595,18 +624,25 @@ impl SubscriptionHeaderUsage {
             used_bytes,
             total_bytes,
             expire_unix_secs,
+            synced_at_unix_secs: None,
+            sync_failed: false,
         }
     }
 
     /// Bridges persisted [`SubscriptionMeta`] header fields into [`SubscriptionHeaderUsage`].
     #[must_use]
-    pub const fn from_meta(meta: &SubscriptionMeta) -> Self {
+    pub fn from_meta(meta: &SubscriptionMeta) -> Self {
         Self {
             upload_bytes: None,
             download_bytes: None,
             used_bytes: meta.used_bytes,
             total_bytes: meta.total_bytes,
             expire_unix_secs: None,
+            synced_at_unix_secs: meta.userinfo_synced_at_unix.map(|ts| ts as i64),
+            sync_failed: meta
+                .usage_sync_error
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty()),
         }
     }
 
@@ -656,13 +692,17 @@ pub struct ResolvedSubscriptionUsage {
     pub latest_calibration: Option<CalibrationRecord>,
 }
 
-/// Unified subscription usage resolver: prefers authoritative HTTP response headers when present,
-/// and seamlessly falls back to local weighted-traffic estimation (with optional calibration).
+/// Unified subscription usage resolver using the "last provider snapshot baseline + post-anchor
+/// local weighted proxy delta" model:
 ///
-/// - `used_bytes`: uses `header.effective_used_bytes()` if `Some` (`UsageSource::Header`), otherwise
-///   uses `profile.estimate_local_cycle_used(...)` (`UsageSource::LocalCalibrated` or `LocalEstimated`).
-/// - `total_bytes`: uses positive `header.total_bytes` (`> 0`) if present, otherwise falls back to
-///   positive `profile.quota_bytes` (`> 0`).
+/// - When an in-cycle, non-failed provider header is present:
+///   - If `profile` holds a current-cycle `Header` calibration anchor at or after `header.synced_at_unix_secs`,
+///     uses `anchor.baseline_used_bytes + delta_since_anchor` (`local.used_bytes`) under `UsageSource::Header`,
+///     so subsequent weighted proxy traffic accumulates in real time without double-counting historical traffic.
+///   - Otherwise uses `header.effective_used_bytes()` under `UsageSource::Header`.
+/// - When `header` is absent, marked `sync_failed`, or stamped from a previous billing cycle:
+///   - Falls back seamlessly to local weighted-traffic estimation (`LocalCalibrated` / `LocalEstimated`),
+///     preserving `header.total_bytes` as fallback quota and never carrying an expired cycle's baseline forward.
 /// - Always computes recent 7-day extrapolation and cycle exhaustion forecast against the resolved
 ///   `(used_bytes, total_bytes)`.
 #[must_use]
@@ -676,16 +716,49 @@ pub fn resolve_subscription_usage(
     let today = CivilDate::from_unix_secs(now_unix_secs, tz_offset_secs);
     let local = profile.estimate_local_cycle_used(ledger, now_unix_secs, tz_offset_secs);
 
-    let (source, used_bytes) = match header.and_then(SubscriptionHeaderUsage::effective_used_bytes)
-    {
-        Some(header_used) => (UsageSource::Header, header_used),
-        None => {
-            let src = if local.is_calibrated {
-                UsageSource::LocalCalibrated
+    let active_anchor = profile
+        .calibration_anchor
+        .filter(|a| a.cycle_start == local.cycle.start);
+
+    let header_in_current_cycle = header.and_then(|h| h.synced_at_unix_secs).is_none_or(|ts| {
+        local
+            .cycle
+            .contains_date(CivilDate::from_unix_secs(ts, tz_offset_secs))
+    });
+    let header_sync_failed = header.is_some_and(|h| h.sync_failed);
+    let valid_header_used = if !header_sync_failed && header_in_current_cycle {
+        header.and_then(SubscriptionHeaderUsage::effective_used_bytes)
+    } else {
+        None
+    };
+
+    let (source, used_bytes) = match valid_header_used {
+        Some(header_used) => {
+            let use_anchored_delta = active_anchor.is_some_and(|anchor| {
+                anchor.source == CalibrationSource::Header
+                    && header
+                        .and_then(|h| h.synced_at_unix_secs)
+                        .is_none_or(|ts| ts <= anchor.calibrated_at_unix_secs)
+            });
+            let resolved_used = if use_anchored_delta {
+                local.used_bytes
             } else {
-                UsageSource::LocalEstimated
+                header_used
             };
-            (src, local.used_bytes)
+            (UsageSource::Header, resolved_used)
+        }
+        None => {
+            if local.is_calibrated {
+                (UsageSource::LocalCalibrated, local.used_bytes)
+            } else if header_sync_failed
+                && header_in_current_cycle
+                && let Some(last_known) =
+                    header.and_then(SubscriptionHeaderUsage::effective_used_bytes)
+            {
+                (UsageSource::LocalCalibrated, last_known)
+            } else {
+                (UsageSource::LocalEstimated, local.used_bytes)
+            }
         }
     };
 

@@ -210,6 +210,7 @@ pub enum UiCommand {
         subscription_id: String,
         used_bytes: u64,
     },
+    SyncSubscriptionUsage(String),
     RetryCore,
     OpenLogFolder,
     RevealConfigFile,
@@ -452,6 +453,10 @@ impl AppState {
                 if !status.is_running() {
                     self.core_memory_bytes = None;
                     self.uptime_secs = 0;
+                    self.current_down_bps = 0;
+                    self.current_up_bps = 0;
+                    self.current_proxy_bps = 0;
+                    self.current_direct_bps = 0;
                 }
                 self.core_status = status;
             }
@@ -1918,6 +1923,8 @@ impl AppState {
                 total_bytes: Some(214_748_364_800),
                 expire_date: Some("2027-03-18".into()),
                 updated_label: Some("12 分钟前更新".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             },
             SubscriptionMeta {
                 id: "backup-local".into(),
@@ -1930,6 +1937,8 @@ impl AppState {
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("已关联源文件".into()),
+                userinfo_synced_at_unix: None,
+                usage_sync_error: None,
             },
         ];
 

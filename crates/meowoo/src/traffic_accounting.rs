@@ -7,8 +7,8 @@ use std::time::Duration;
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
 use meowoo_model::{
-    AppSettings, ConnectionSampleOutcome, OutboundMode, SubscriptionUsageConfig,
-    TrafficAccountingSummary, TrafficLedger, TrafficSampler,
+    AppSettings, OutboundMode, SubscriptionUsageConfig, TrafficAccountingSummary, TrafficLedger,
+    TrafficSampler, WeightedConnectionSampleOutcome, billing_cycle_key_utc,
 };
 use tracing::warn;
 
@@ -75,14 +75,15 @@ impl TrafficAccountingRuntime {
     }
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
-    /// closed between polls in `Rule` mode) and accumulates into the current UTC hour bucket.
+    /// closed between polls in `Rule` mode) and accumulates both raw split bytes and
+    /// multiplier-weighted proxy bytes into the current UTC hour bucket.
     ///
     /// Returns `true` when the ledger changed (non-zero delta or expired-bucket pruning).
     pub(crate) async fn sample_from_client(
         &mut self,
         client: &CoreClient,
         mode: OutboundMode,
-        active_subscription_id: Option<&str>,
+        settings: &AppSettings,
         now_unix: u64,
         timeout: Duration,
     ) -> bool {
@@ -90,17 +91,26 @@ impl TrafficAccountingRuntime {
         let Ok(snap) = client.connections().await else {
             return false;
         };
-        let delta = match self.sampler.sample_connections(&snap, mode) {
-            ConnectionSampleOutcome::Complete(d) => d,
-            ConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
+        let active_subscription_id = settings.active_subscription_id.as_deref();
+        let usage_cfg = settings.usage_estimate_for(active_subscription_id);
+        let sampled = match self
+            .sampler
+            .sample_connections_weighted(&snap, mode, Some(&usage_cfg))
+        {
+            WeightedConnectionSampleOutcome::Complete(d) => d,
+            WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
                 let stats = client.statistics().await.ok();
                 self.sampler
-                    .resolve_with_statistics(pending, stats.as_ref())
+                    .resolve_with_statistics_weighted(pending, stats.as_ref())
             }
         };
-        let changed = self
-            .ledger
-            .record_delta(now_unix, delta, active_subscription_id);
+        let changed = self.ledger.record_delta_weighted(
+            now_unix,
+            sampled.split,
+            sampled.proxy_weighted_bytes,
+            active_subscription_id,
+            usage_cfg.reset_day,
+        );
         if changed {
             self.dirty = true;
         }
@@ -113,18 +123,12 @@ impl TrafficAccountingRuntime {
         &mut self,
         client: Option<&CoreClient>,
         mode: OutboundMode,
-        active_subscription_id: Option<&str>,
+        settings: &AppSettings,
         now_unix: u64,
     ) {
         if let Some(c) = client {
             let _ = self
-                .sample_from_client(
-                    c,
-                    mode,
-                    active_subscription_id,
-                    now_unix,
-                    ACCOUNTING_TEARDOWN_TIMEOUT,
-                )
+                .sample_from_client(c, mode, settings, now_unix, ACCOUNTING_TEARDOWN_TIMEOUT)
                 .await;
         }
         let _ = self.flush_if_dirty(now_unix);
@@ -182,6 +186,64 @@ impl TrafficAccountingRuntime {
         let _ = self.flush_if_dirty(now_unix);
     }
 
+    pub(crate) fn anchor_provider_subscription(
+        &mut self,
+        subscription_id: &str,
+        used_bytes: u64,
+        reset_day: u8,
+        now_unix: u64,
+    ) {
+        self.ledger
+            .anchor_provider_subscription(subscription_id, used_bytes, reset_day, now_unix);
+        self.dirty = true;
+        let _ = self.flush_if_dirty(now_unix);
+    }
+
+    pub(crate) fn seed_subscription_anchors_from_settings(
+        &mut self,
+        settings: &AppSettings,
+        now_unix: u64,
+    ) {
+        let mut seeded = false;
+        for sub in &settings.subscriptions {
+            if let Some(used_bytes) = sub.used_bytes {
+                let reset_day = settings.usage_estimate_for(Some(&sub.id)).reset_day;
+                let synced_at = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
+                if self.ledger.ensure_provider_anchor_seeded(
+                    &sub.id, used_bytes, reset_day, synced_at, now_unix,
+                ) {
+                    seeded = true;
+                }
+            }
+        }
+        if seeded {
+            self.dirty = true;
+            let _ = self.flush_if_dirty(now_unix);
+        }
+    }
+
+    pub(crate) fn has_current_cycle_anchor(
+        &self,
+        subscription_id: &str,
+        reset_day: u8,
+        now_unix: u64,
+    ) -> bool {
+        let Some(rec) = self.ledger.subscription_usage.get(subscription_id) else {
+            return false;
+        };
+        if rec.calibration.calibrated_at_unix == 0 {
+            return false;
+        }
+        let current_cycle = billing_cycle_key_utc(now_unix, reset_day);
+        rec.calibration.cycle_key.as_deref().map_or_else(
+            || {
+                billing_cycle_key_utc(rec.calibration.calibrated_at_unix, reset_day)
+                    == current_cycle
+            },
+            |k| k == current_cycle,
+        )
+    }
+
     pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {
         if self.ledger.remove_subscription(subscription_id) {
             self.dirty = true;
@@ -201,11 +263,7 @@ impl TrafficAccountingRuntime {
         if !main_visible && !force {
             return None;
         }
-        let next = self.ledger.summarize(
-            now_unix,
-            &settings.subscriptions,
-            settings.active_subscription_id.as_deref(),
-        );
+        let next = self.ledger.summarize_with_settings(now_unix, settings);
         if !force
             && self
                 .last_emitted

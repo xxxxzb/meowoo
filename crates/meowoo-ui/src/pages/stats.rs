@@ -650,10 +650,14 @@ fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: Palette) -> El {
 }
 
 fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El {
-    let (source_fg, source_bg) = match resolved.source_state {
-        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
-        UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
-        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+    let (source_fg, source_bg) = if resolved.is_sync_degraded() {
+        (p.warn_ink, p.warn_soft)
+    } else {
+        match resolved.source_state {
+            UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+            UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
+            UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+        }
     };
 
     let pct = resolved.usage_pct.unwrap_or(0.0);
@@ -677,7 +681,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                 .min_w(0.0),
         )
         .child(el().key("stats-source-badge").child(pill(
-            resolved.source_state.label(),
+            resolved.source_badge_label(),
             source_fg,
             source_bg,
             false,
@@ -735,26 +739,51 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
         track
     };
 
-    let cal_status = match (&resolved.calibration_label, resolved.source_state) {
-        (Some(lbl), _) => lbl.clone(),
-        (None, UsageSourceState::ProviderData) => {
-            "数据来自机场响应头，可一键同步为本地估算校准基准".into()
+    let is_syncing = s.stats_syncing_sub_id.as_deref() == Some(resolved.subscription_id.as_str())
+        && !resolved.subscription_id.is_empty();
+    let cal_status = if resolved.is_sync_degraded() {
+        match (
+            resolved.anchor_baseline_bytes,
+            resolved.post_anchor_delta_bytes,
+        ) {
+            (Some(base), delta) if delta > 0 => format!(
+                "基准 {} + 本地增量 {}",
+                format_bytes(base),
+                format_bytes(delta)
+            ),
+            (Some(base), _) => format!("保留基准 {} · 本地估算", format_bytes(base)),
+            (None, _) => "同步失败 · 本地代理流量估算".into(),
         }
-        (None, _) => "未校准 · 基于本地代理流量与节点倍率累加".into(),
+    } else {
+        match (&resolved.calibration_label, resolved.source_state) {
+            (Some(lbl), _) => lbl.clone(),
+            (None, UsageSourceState::ProviderData) => {
+                "基于上次机场快照，点击一键校准将向订阅拉取最新用量".into()
+            }
+            (None, _) => "未校准 · 基于本地代理流量与节点倍率累加".into(),
+        }
     };
 
     let has_cal_err = s.stats_calibrate_error.is_some();
     let cal_controls = match resolved.source_state {
-        UsageSourceState::ProviderData => row().items_center().gap(8.0).child(button_tonal(
-            "stats-calibrate-btn",
-            Some(&icons::REFRESH),
-            "一键校准",
-            p,
-            |st| st.submit_stats_calibration(),
-        )),
+        UsageSourceState::ProviderData => row()
+            .key("stats-cal-controls-provider")
+            .items_center()
+            .gap(8.0)
+            .child(button_tonal(
+                "stats-calibrate-btn",
+                Some(&icons::REFRESH),
+                if is_syncing {
+                    "同步中…"
+                } else {
+                    "一键校准"
+                },
+                p,
+                |st| st.submit_stats_calibration(),
+            )),
         UsageSourceState::LocalEstimate | UsageSourceState::Unconfigured => {
             let mut input_box = el()
-                .w(128.0)
+                .w(116.0)
                 .h(28.0)
                 .radius(7.0)
                 .fill(p.field_bg)
@@ -790,7 +819,8 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                     inset: false,
                 });
             }
-            row()
+            let mut controls = row()
+                .key("stats-cal-controls-local")
                 .items_center()
                 .gap(8.0)
                 .child(input_box)
@@ -800,7 +830,21 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                     "一键校准",
                     p,
                     |st| st.submit_stats_calibration(),
-                ))
+                ));
+            if resolved.can_remote_sync {
+                controls = controls.child(button_tonal(
+                    "stats-resync-btn",
+                    Some(&icons::REFRESH),
+                    if is_syncing {
+                        "同步中…"
+                    } else {
+                        "重试同步"
+                    },
+                    p,
+                    |st| st.retry_stats_provider_sync(),
+                ));
+            }
+            controls
         }
     };
 
@@ -808,7 +852,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
         .key("stats-calibrate-row")
         .w_full()
         .pt(12.0)
-        .gap(6.0)
+        .gap(8.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
         .child(
             row()
@@ -817,16 +861,46 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                 .justify_between()
                 .gap(12.0)
                 .child(
-                    text(cal_status)
-                        .key("stats-calibrate-status")
-                        .font(sans(11.5, 400.0))
-                        .color(p.ink3)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
+                    el().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(cal_status)
+                            .key("stats-calibrate-status")
+                            .font(sans(11.5, 400.0))
+                            .color(if resolved.is_sync_degraded() {
+                                p.warn_ink
+                            } else {
+                                p.ink3
+                            })
+                            .w_full()
+                            .min_w(0.0)
+                            .wrap(),
+                    ),
                 )
                 .child(cal_controls),
         );
+
+    if let Some(sync_err) = &resolved.sync_error {
+        cal_block = cal_block.child(
+            col()
+                .key("stats-sync-err")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(7.0)
+                .fill(p.warn_soft)
+                .border(1.0, p.warn.alpha(0.35))
+                .child(
+                    text(format!(
+                        "远端同步失败（{sync_err}）：已保留上次已知基准并累加本地代理流量，可手动修改已用 GB 或重试同步。"
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .font(sans(11.5, 400.0).lh(17.0))
+                    .color(p.warn_ink)
+                    .wrap(),
+                ),
+        );
+    }
 
     if let Some(err) = &s.stats_calibrate_error {
         cal_block = cal_block.child(
@@ -1172,9 +1246,9 @@ fn usage_breakdown_card(resolved: &ResolvedUsageView, p: Palette) -> El {
                         .child(text("估算明细").font(sans(12.5, 500.0)).color(p.ink2))
                         .child(
                             text(if resolved.source_state == UsageSourceState::ProviderData {
-                                "本地节点折算（供核对）"
+                                "机场基准 + 锚点后本地加权代理增量"
                             } else {
-                                "原始流量 × 节点倍率 + 校准偏移"
+                                "原始流量 × 节点倍率 + 校准基准"
                             })
                             .font(sans(11.0, 400.0))
                             .color(p.ink3),

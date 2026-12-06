@@ -27,6 +27,7 @@ mod imp {
 
     use meowoo_model::{AppState, OutboundMode};
     use objc2::MainThreadMarker;
+    use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSScreen;
     use tray_icon::menu::{
         CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
@@ -319,65 +320,69 @@ mod imp {
     }
 
     pub fn sync(app: &AppState, force_checks: bool) {
-        TRAY_SLOT.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            let Some(native) = slot.as_mut() else {
-                return;
-            };
+        // Drain Cocoa autoreleased objects (`NSImage` / `NSBitmapImageRep` created when the
+        // formatted rate string changes) immediately on each GCD main-queue sync tick.
+        autoreleasepool(|_| {
+            TRAY_SLOT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                let Some(native) = slot.as_mut() else {
+                    return;
+                };
 
-            let presentation = StatusBarPresentation::from_app(app);
-            if presentation != native.last_presentation
-                && let Some(icon) = build_template_icon(&presentation)
-                && native.tray.set_icon_templated(Some(icon)).is_ok()
-            {
-                native.last_presentation = presentation;
-            }
+                let presentation = StatusBarPresentation::from_app(app);
+                if presentation != native.last_presentation
+                    && let Some(icon) = build_template_icon(&presentation)
+                    && native.tray.set_icon_templated(Some(icon)).is_ok()
+                {
+                    native.last_presentation = presentation;
+                }
 
-            let status_line = TrayStatusLine::from_app(app);
-            if status_line != native.last_status_line {
-                native.status_item.set_text(&status_line.title);
-                native.last_status_line = status_line;
-            }
+                let status_line = TrayStatusLine::from_app(app);
+                if status_line != native.last_status_line {
+                    native.status_item.set_text(&status_line.title);
+                    native.last_status_line = status_line;
+                }
 
-            let checks = TrayMenuChecks::from_app(app);
-            if force_checks || native.last_checks != Some(checks) {
-                native.sysproxy_item.set_checked(checks.system_proxy);
-                native.last_checks = Some(checks);
-            }
+                let checks = TrayMenuChecks::from_app(app);
+                if force_checks || native.last_checks != Some(checks) {
+                    native.sysproxy_item.set_checked(checks.system_proxy);
+                    native.last_checks = Some(checks);
+                }
 
-            let tun_meta = TrayTunItem::from_status(&app.tun_status, app.helper_service);
-            if force_checks || native.last_tun.as_ref() != Some(&tun_meta) {
-                native.tun_item.set_text(&tun_meta.title);
-                native.tun_item.set_checked(tun_meta.checked);
-                native.tun_item.set_enabled(tun_meta.enabled);
-                native.last_tun = Some(tun_meta);
-            }
+                let tun_meta = TrayTunItem::from_status(&app.tun_status, app.helper_service);
+                if force_checks || native.last_tun.as_ref() != Some(&tun_meta) {
+                    native.tun_item.set_text(&tun_meta.title);
+                    native.tun_item.set_checked(tun_meta.checked);
+                    native.tun_item.set_enabled(tun_meta.enabled);
+                    native.last_tun = Some(tun_meta);
+                }
 
-            if force_checks || native.last_mode != app.mode {
-                native
-                    .mode_rule_item
-                    .set_checked(app.mode == OutboundMode::Rule);
-                native
-                    .mode_global_item
-                    .set_checked(app.mode == OutboundMode::Global);
-                native
-                    .mode_direct_item
-                    .set_checked(app.mode == OutboundMode::Direct);
-                native.last_mode = app.mode;
-            }
+                if force_checks || native.last_mode != app.mode {
+                    native
+                        .mode_rule_item
+                        .set_checked(app.mode == OutboundMode::Rule);
+                    native
+                        .mode_global_item
+                        .set_checked(app.mode == OutboundMode::Global);
+                    native
+                        .mode_direct_item
+                        .set_checked(app.mode == OutboundMode::Direct);
+                    native.last_mode = app.mode;
+                }
 
-            let proxy_groups = TrayProxyGroupsSnapshot::from_app(app);
-            if native.last_proxy_groups != proxy_groups {
-                rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
-                native.last_proxy_groups = proxy_groups;
-            }
+                let proxy_groups = TrayProxyGroupsSnapshot::from_app(app);
+                if native.last_proxy_groups != proxy_groups {
+                    rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
+                    native.last_proxy_groups = proxy_groups;
+                }
 
-            let app_update_meta = TrayAppUpdateItem::from_status(&app.app_update);
-            if native.last_app_update.as_ref() != Some(&app_update_meta) {
-                native.app_update_item.set_text(&app_update_meta.title);
-                native.app_update_item.set_enabled(app_update_meta.enabled);
-                native.last_app_update = Some(app_update_meta);
-            }
+                let app_update_meta = TrayAppUpdateItem::from_status(&app.app_update);
+                if native.last_app_update.as_ref() != Some(&app_update_meta) {
+                    native.app_update_item.set_text(&app_update_meta.title);
+                    native.app_update_item.set_enabled(app_update_meta.enabled);
+                    native.last_app_update = Some(app_update_meta);
+                }
+            });
         });
     }
 
