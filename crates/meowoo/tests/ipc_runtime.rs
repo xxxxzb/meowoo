@@ -8,7 +8,6 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _, symlink};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
-use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -637,9 +636,6 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
         acquire_single_instance(&symlink_dir, None).expect_err("symlink lock path must be refused");
     assert!(matches!(sym_err, SingleInstanceError::SymlinkLockPath(_)));
     assert_eq!(fs::read_to_string(&victim).unwrap(), "intact");
-
-    // Keep unused Path import suppressed only if needed.
-    assert!(Path::new(&data_dir).is_dir());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -677,26 +673,53 @@ async fn launcher_cannot_inject_backend_commands_and_server_shutdown_notifies_ui
         "launcher role must not be allowed to inject UiCommand into backend"
     );
 
-    // Connected UI client observes `Shutdown` + `Disconnected` when the resident server shuts down.
+    // Connected UI client deterministically observes `Shutdown` when the resident server shuts down.
     let conn = connect_ui_bridge(&sock).expect("connect ui bridge");
     assert!(conn.handle.is_connected());
+
+    // Attach 5 clients that hang mid-handshake to verify server.shutdown() aborts them promptly.
+    let mut hung_clients = Vec::new();
+    for _ in 0..5 {
+        hung_clients.push(StdUnixStream::connect(&sock).expect("connect hung handshake client"));
+    }
+
+    let shutdown_start = Instant::now();
     server.shutdown().await;
+    assert!(
+        shutdown_start.elapsed() < Duration::from_secs(1),
+        "server.shutdown() must abort hung handshake clients promptly, took {:?}",
+        shutdown_start.elapsed()
+    );
+    drop(hung_clients);
 
     let first = conn
         .control_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("client must observe server shutdown");
     assert!(
-        matches!(
-            first,
-            WindowControlMessage::Shutdown { .. } | WindowControlMessage::Disconnected
-        ),
-        "expected Shutdown or Disconnected on server shutdown, got {first:?}"
+        matches!(first, WindowControlMessage::Shutdown { .. }),
+        "expected deterministic Shutdown frame on server shutdown, got {first:?}"
     );
     assert!(wait_until(Duration::from_secs(2), || {
         !conn.handle.is_connected()
     }));
     conn.disconnect_and_join();
+
+    // Client refuses connecting to a symlink socket path fail-closed.
+    let real_sock = tmp.path().join("real.sock");
+    let _listener = StdUnixListener::bind(&real_sock).unwrap();
+    let sym_sock = tmp.path().join("sym-ui.sock");
+    symlink(&real_sock, &sym_sock).unwrap();
+    let err = connect_ui_bridge(&sym_sock)
+        .err()
+        .expect("client must refuse symlink socket");
+    assert!(matches!(err, IpcClientError::UnsafeSocketPath { .. }));
+    let launcher_err = send_open_main_window(&sym_sock, None, Duration::from_secs(1))
+        .expect_err("launcher must refuse symlink socket");
+    assert!(matches!(
+        launcher_err,
+        IpcClientError::UnsafeSocketPath { .. }
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -742,4 +765,184 @@ async fn single_instance_waits_for_primary_socket_startup_and_handles_deep_data_
 
     server.shutdown().await;
     drop(primary_guard);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn event_flood_during_disconnect_never_swallows_visibility_downgrade() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+
+    let server = Arc::new(
+        spawn_ipc_server(
+            IpcServerConfig::new(sock.clone()),
+            AppState::default(),
+            cmd_tx,
+            None,
+        )
+        .expect("spawn ipc server"),
+    );
+
+    let conn = connect_ui_bridge(&sock).expect("connect ui bridge");
+    conn.bridge
+        .command_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: true,
+        })
+        .unwrap();
+    assert_eq!(
+        recv_cmd_timeout(&cmd_rx, Duration::from_secs(2)),
+        UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: true,
+        }
+    );
+
+    // Continuously flood `publish_event` from a background thread while the UI window disconnects.
+    let stop_flood = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flood_flag = Arc::clone(&stop_flood);
+    let flood_server = Arc::clone(&server);
+    let flood_thread = std::thread::spawn(move || {
+        let mut seq = 0u64;
+        while !flood_flag.load(Ordering::Relaxed) {
+            seq += 1;
+            flood_server.publish_event(BackendEvent::Traffic(TrafficSample {
+                down: seq,
+                up: seq,
+                down_total: seq,
+                up_total: seq,
+            }));
+        }
+    });
+
+    std::thread::sleep(Duration::from_millis(15));
+    conn.disconnect_and_join();
+
+    let downgraded = recv_cmd_timeout(&cmd_rx, Duration::from_secs(2));
+    stop_flood.store(true, Ordering::Relaxed);
+    flood_thread.join().unwrap();
+
+    assert_eq!(
+        downgraded,
+        UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: true,
+        },
+        "concurrent publish_event flood must never swallow disconnect visibility downgrade"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pages_work() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_cb = Arc::clone(&spawns);
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(sock.clone())
+            .with_open_spawn_inflight_ttl(Duration::from_millis(80))
+            .with_open_dedup_window(Duration::from_secs(2)),
+        AppState::default(),
+        cmd_tx,
+        Some(Arc::new(move |_| {
+            spawns_cb.fetch_add(1, Ordering::SeqCst);
+        })),
+    )
+    .expect("spawn ipc server");
+
+    // 1. Trigger spawn with `Page::Settings`, then expire TTL -> next spawn is allowed and
+    //    `cancel_pending_open` also resets immediately.
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Settings)),
+        OpenMainWindowDecision::Spawned
+    );
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Rules)),
+        OpenMainWindowDecision::Spawned
+    );
+    server.cancel_pending_open();
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Settings)),
+        OpenMainWindowDecision::Spawned
+    );
+    assert_eq!(spawns.load(Ordering::SeqCst), 3);
+
+    // 2. Connecting window inherits `Page::Settings`, while `hub.state.page` remains `Overview`.
+    let conn1 = connect_ui_bridge(&sock).expect("connect window 1");
+    assert_eq!(conn1.initial_state.page, Page::Settings);
+    assert_eq!(server.state_snapshot().page, Page::Overview);
+
+    // 3. Connected window receives distinct target page even within `open_dedup_window`.
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Settings)),
+        OpenMainWindowDecision::ForwardedToExisting
+    );
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Settings)),
+        OpenMainWindowDecision::Deduplicated
+    );
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Rules)),
+        OpenMainWindowDecision::ForwardedToExisting
+    );
+    assert_eq!(
+        conn1
+            .control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        WindowControlMessage::OpenMainWindow {
+            page: Some(Page::Settings)
+        }
+    );
+    assert_eq!(
+        conn1
+            .control_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        WindowControlMessage::OpenMainWindow {
+            page: Some(Page::Rules)
+        }
+    );
+
+    // 4. After window 1 closes and window 2 opens with `page: None`, it lands on `Overview` (not stuck on `Settings`).
+    conn1.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 0
+    }));
+    assert_eq!(
+        server.request_open_main_window(None),
+        OpenMainWindowDecision::Spawned
+    );
+    let mut conn2 = connect_ui_bridge(&sock).expect("connect window 2");
+    assert_eq!(conn2.initial_state.page, Page::Overview);
+
+    // 5. Event arriving BEFORE `on_waker_ready` triggers an immediate wake upon registration (no lost wakeup).
+    server.publish_event(BackendEvent::ExitIp {
+        ip: "198.51.100.7".to_string(),
+        location: None,
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            conn2.bridge.event_rx.try_recv().is_ok()
+        }),
+        "event must arrive before waker registration"
+    );
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let registrar = conn2.bridge.on_waker_ready.take().unwrap();
+    registrar(Box::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    assert!(
+        wakes.load(Ordering::SeqCst) >= 1,
+        "registering waker after an earlier event must fire pending wake immediately"
+    );
+
+    conn2.disconnect_and_join();
+    server.shutdown().await;
 }

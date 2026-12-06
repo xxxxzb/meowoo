@@ -144,6 +144,7 @@ fn finalize_primary_lock(
                 }
                 Err(
                     err @ (IpcClientError::HandshakeRejected { .. }
+                    | IpcClientError::UnsafeSocketPath { .. }
                     | IpcClientError::Protocol(IpcError::VersionMismatch { .. })),
                 ) => {
                     return Err(SingleInstanceError::NotifyFailed(err));
@@ -198,6 +199,7 @@ fn notify_existing_or_takeover(
             }
             Err(
                 err @ (IpcClientError::HandshakeRejected { .. }
+                | IpcClientError::UnsafeSocketPath { .. }
                 | IpcClientError::Protocol(IpcError::VersionMismatch { .. })),
             ) => {
                 return Err(SingleInstanceError::NotifyFailed(err));

@@ -3,12 +3,14 @@
 //! Uses `std::os::unix::net::UnixStream` on lightweight background I/O threads so on-demand UI
 //! window processes and ephemeral second-instance launchers do not need a Tokio runtime.
 
+use std::fs;
 use std::io::{self, Write as _};
 use std::net::Shutdown;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -17,6 +19,7 @@ use meowoo_ipc::{
     validate_welcome, write_frame,
 };
 use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
+use meowoo_platform::helper::current_effective_uid;
 use meowoo_ui::UiBridge;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -28,7 +31,21 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIT_FLUSH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
-type WakeFn = Box<dyn Fn() + Send + Sync>;
+type SharedWakeFn = Arc<dyn Fn() + Send + Sync>;
+
+struct WakerState {
+    wake: Option<SharedWakeFn>,
+    pending: bool,
+}
+
+impl WakerState {
+    const fn new() -> Self {
+        Self {
+            wake: None,
+            pending: false,
+        }
+    }
+}
 
 /// Control notifications pushed by the resident backend over `ui.sock` outside [`BackendEvent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +63,8 @@ pub enum WindowControlMessage {
 /// Errors produced while connecting, handshaking, or sending requests to `ui.sock`.
 #[derive(Debug, Error)]
 pub enum IpcClientError {
+    #[error("refused unsafe ipc socket path {}: {reason}", path.display())]
+    UnsafeSocketPath { path: PathBuf, reason: String },
     #[error("ipc client io error: {0}")]
     Io(#[from] io::Error),
     #[error("ipc protocol error: {0}")]
@@ -150,8 +169,8 @@ impl IpcUiConnection {
 /// retrieves the initial [`AppState`] snapshot, and returns a [`UiBridge`] adapter.
 ///
 /// # Errors
-/// Returns [`IpcClientError`] if the socket cannot be reached, the handshake times out, or the
-/// server rejects the protocol version / peer credentials.
+/// Returns [`IpcClientError`] if the socket path is unsafe or unreachable, the handshake times
+/// out, or the server rejects the protocol version / peer credentials.
 pub fn connect_ui_bridge(socket_path: &Path) -> Result<IpcUiConnection, IpcClientError> {
     connect_ui_bridge_with_timeout(socket_path, DEFAULT_HANDSHAKE_TIMEOUT)
 }
@@ -164,6 +183,7 @@ pub fn connect_ui_bridge_with_timeout(
     socket_path: &Path,
     handshake_timeout: Duration,
 ) -> Result<IpcUiConnection, IpcClientError> {
+    verify_owned_socket(socket_path)?;
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(handshake_timeout))?;
     stream.set_write_timeout(Some(handshake_timeout))?;
@@ -197,12 +217,10 @@ pub fn connect_ui_bridge_with_timeout(
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(EVENT_CHANNEL_CAPACITY);
     let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<WindowControlMessage>(CONTROL_CHANNEL_CAPACITY);
 
-    let waker_slot: Arc<Mutex<Option<WakeFn>>> = Arc::new(Mutex::new(None));
-    let pending_wake = Arc::new(AtomicBool::new(false));
+    let waker_state = Arc::new(Mutex::new(WakerState::new()));
 
     let reader_control = Arc::clone(&control);
-    let reader_waker = Arc::clone(&waker_slot);
-    let reader_pending = Arc::clone(&pending_wake);
+    let reader_waker = Arc::clone(&waker_state);
     let reader_thread = std::thread::Builder::new()
         .name("meowoo-ipc-reader".into())
         .spawn(move || {
@@ -216,19 +234,19 @@ pub fn connect_ui_bridge_with_timeout(
                             }
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
                         }
-                        wake_ui(&reader_waker, &reader_pending);
+                        wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::OpenMainWindow { page })) => {
                         let _ = ctrl_tx.try_send(WindowControlMessage::OpenMainWindow { page });
-                        wake_ui(&reader_waker, &reader_pending);
+                        wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::ActivateWindow { target })) => {
                         let _ = ctrl_tx.try_send(WindowControlMessage::ActivateWindow { target });
-                        wake_ui(&reader_waker, &reader_pending);
+                        wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::Shutdown { reason })) => {
                         let _ = ctrl_tx.try_send(WindowControlMessage::Shutdown { reason });
-                        wake_ui(&reader_waker, &reader_pending);
+                        wake_ui(&reader_waker);
                         break;
                     }
                     Ok(Some(other)) => {
@@ -248,11 +266,11 @@ pub fn connect_ui_bridge_with_timeout(
             }
             reader_control.connected.store(false, Ordering::Release);
             let _ = ctrl_tx.try_send(WindowControlMessage::Disconnected);
-            wake_ui(&reader_waker, &reader_pending);
+            wake_ui(&reader_waker);
         })?;
 
     let writer_control = Arc::clone(&control);
-    let writer_thread = std::thread::Builder::new()
+    let writer_thread = match std::thread::Builder::new()
         .name("meowoo-ipc-writer".into())
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
@@ -262,34 +280,41 @@ pub fn connect_ui_bridge_with_timeout(
                     .and_then(|()| write_stream.flush().map_err(IpcError::Io))
                 {
                     debug!(error = %err, "ipc writer terminated");
-                    if is_quit {
-                        writer_control.mark_quit_flushed();
-                    }
                     break;
                 }
                 if is_quit {
                     writer_control.mark_quit_flushed();
                 }
             }
+            // Always wake any `on_quit` waiter when the writer exits (even after an earlier I/O
+            // error) so teardown never stalls for `QUIT_FLUSH_WAIT_TIMEOUT`.
+            writer_control.mark_quit_flushed();
             writer_control.disconnect_now();
-        })?;
+        }) {
+        Ok(handle) => handle,
+        Err(err) => {
+            control.disconnect_now();
+            let _ = reader_thread.join();
+            return Err(IpcClientError::Io(err));
+        }
+    };
 
-    let reg_waker = Arc::clone(&waker_slot);
-    let reg_pending = Arc::clone(&pending_wake);
+    let reg_waker = Arc::clone(&waker_state);
     let quit_control = Arc::clone(&control);
 
     let bridge = UiBridge {
         command_tx: cmd_tx,
         event_rx: ev_rx,
         on_waker_ready: Some(Box::new(move |wake| {
-            if let Ok(mut guard) = reg_waker.lock() {
-                *guard = Some(wake);
-            }
-            if reg_pending.swap(false, Ordering::AcqRel)
-                && let Ok(guard) = reg_waker.lock()
-                && let Some(w) = guard.as_ref()
-            {
-                w();
+            let shared_wake: SharedWakeFn = Arc::from(wake);
+            let pending_wake = if let Ok(mut guard) = reg_waker.lock() {
+                guard.wake = Some(Arc::clone(&shared_wake));
+                std::mem::take(&mut guard.pending)
+            } else {
+                false
+            };
+            if pending_wake {
+                shared_wake();
             }
         })),
         on_ready: None,
@@ -312,13 +337,14 @@ pub fn connect_ui_bridge_with_timeout(
 /// sends [`IpcMessage::OpenMainWindow`], and waits for the server to finish handling the request.
 ///
 /// # Errors
-/// Returns [`IpcClientError`] if the socket is unreachable, the handshake fails or is rejected, or
-/// the request cannot be delivered within `timeout`.
+/// Returns [`IpcClientError`] if the socket path is unsafe or unreachable, the handshake fails or
+/// is rejected, or the request cannot be delivered within `timeout`.
 pub fn send_open_main_window(
     socket_path: &Path,
     page: Option<Page>,
     timeout: Duration,
 ) -> Result<(), IpcClientError> {
+    verify_owned_socket(socket_path)?;
     let mut stream = UnixStream::connect(socket_path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
@@ -356,12 +382,55 @@ pub fn send_open_main_window(
     }
 }
 
-fn wake_ui(waker_slot: &Mutex<Option<WakeFn>>, pending_wake: &AtomicBool) {
-    if let Ok(guard) = waker_slot.lock()
-        && let Some(wake) = guard.as_ref()
-    {
-        wake();
-        return;
+fn verify_owned_socket(socket_path: &Path) -> Result<(), IpcClientError> {
+    let meta = fs::symlink_metadata(socket_path)?;
+    if meta.file_type().is_symlink() {
+        return Err(IpcClientError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "path is a symlink".to_string(),
+        });
     }
-    pending_wake.store(true, Ordering::Release);
+    if !meta.file_type().is_socket() {
+        return Err(IpcClientError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: "path is not a Unix domain socket".to_string(),
+        });
+    }
+    let expected_uid = cached_effective_uid()?;
+    if meta.uid() != expected_uid {
+        return Err(IpcClientError::UnsafeSocketPath {
+            path: socket_path.to_path_buf(),
+            reason: format!(
+                "socket owned by uid {}, expected uid {expected_uid}",
+                meta.uid()
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn cached_effective_uid() -> Result<u32, IpcClientError> {
+    static CACHED_UID: OnceLock<u32> = OnceLock::new();
+    if let Some(&uid) = CACHED_UID.get() {
+        return Ok(uid);
+    }
+    let uid = current_effective_uid().map_err(|err| io::Error::other(err.to_string()))?;
+    let _ = CACHED_UID.set(uid);
+    Ok(uid)
+}
+
+fn wake_ui(waker_state: &Mutex<WakerState>) {
+    let wake = if let Ok(mut guard) = waker_state.lock() {
+        if let Some(w) = guard.wake.as_ref() {
+            Some(Arc::clone(w))
+        } else {
+            guard.pending = true;
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
 }
