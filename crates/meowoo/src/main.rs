@@ -811,6 +811,7 @@ mod tests {
             "max_footprint_mb=\"20\"",
             "limit_mb * 1_000_000",
             "trap cleanup_resident_daemon EXIT INT TERM",
+            "subprocess.check_output([\"ps\", \"-eo\", \"pid=,args=\"]",
             "proc_pid_rusage",
             "residual_windows",
             "sock_mode",
@@ -820,5 +821,9 @@ mod tests {
                 "verify-meowoo.sh resident-audit must enforce '{required}'"
             );
         }
+        assert!(
+            !script.contains("ps -eo pid=,args= | uv run python -"),
+            "verify-meowoo.sh must not pipe ps into `python - <<'PY'` (heredoc overrides stdin)"
+        );
     }
 }

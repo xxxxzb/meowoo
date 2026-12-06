@@ -550,12 +550,13 @@ JSON
   fi
 
   local residual_windows
-  residual_windows="$(ps -eo pid=,args= | uv run python - "$ui_sock" <<'PY'
-import sys
+  residual_windows="$(uv run python - "$ui_sock" <<'PY'
+import subprocess, sys
 
 sock = sys.argv[1]
+out = subprocess.check_output(["ps", "-eo", "pid=,args="], text=True)
 matches = []
-for line in sys.stdin:
+for line in out.splitlines():
     line = line.strip()
     if not line:
         continue
