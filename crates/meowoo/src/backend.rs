@@ -732,7 +732,13 @@ async fn run_backend_with_deps_and_hook<
     let mut active_port = if helper_already_owns_saved_port {
         settings.mixed_port
     } else {
-        pick_startup_port(settings.mixed_port, &emit)
+        pick_startup_port_with_grace(
+            settings.mixed_port,
+            Duration::from_secs(3),
+            Duration::from_millis(150),
+            &emit,
+        )
+        .await
     };
     emit.send(BackendEvent::ActivePort(active_port));
 
@@ -1407,7 +1413,7 @@ async fn teardown_core_and_proxy<
     if (machine.status.is_under_helper() || helper.core_pid.is_some())
         && let Some(hc) = helper.client()
     {
-        let _ = hc.with_timeout(Duration::from_secs(6)).stop_core().await;
+        let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
         helper.core_pid = None;
         helper.tun_status = TunStatus::Off;
     }
@@ -1516,7 +1522,7 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                 if helper.core_pid.is_some()
                     && let Some(hc) = helper.client()
                 {
-                    let _ = hc.with_timeout(Duration::from_secs(6)).stop_core().await;
+                    let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
                     helper.core_pid = None;
                     if helper.tun_status.is_active() {
                         helper.tun_status = TunStatus::Off;
@@ -2409,7 +2415,7 @@ async fn handle_command<
             )
             .await
             {
-                Ok(()) => {
+                Ok(outcome) => {
                     *active_port = new_port;
                     settings.mixed_port = new_port;
                     persist_and_sync_settings(dirs, settings, emit);
@@ -2424,11 +2430,13 @@ async fn handle_command<
                         let _ =
                             refresh_snapshots_for_visibility(c, streams.visibility(), emit).await;
                     }
-                    emit.toast(
-                        ToastLevel::Success,
-                        format!("代理端口已切换为 {}", new_port.get()),
-                        None,
-                    );
+                    if !outcome.tun_degraded {
+                        emit.toast(
+                            ToastLevel::Success,
+                            format!("代理端口已切换为 {}", new_port.get()),
+                            None,
+                        );
+                    }
                 }
                 Err(err) => {
                     emit.send(BackendEvent::Settings(Box::new(settings.clone())));
@@ -5235,6 +5243,11 @@ async fn validate_candidate_profile(
     check.map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PortChangeOutcome {
+    tun_degraded: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
@@ -5250,7 +5263,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     streams: &mut StreamSupervisor,
     accounting: &mut TrafficAccountingRuntime,
     emit: &Arc<Emitter>,
-) -> Result<(), String> {
+) -> Result<PortChangeOutcome, String> {
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
     let eff_new = effective_settings(settings, new_port);
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
@@ -5265,7 +5278,161 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
             .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
             .await;
         streams.disconnect();
-        match hc.apply_core(new_yaml.clone(), tun_req).await {
+        if tun_req {
+            let eff_old = effective_settings(settings, old_port);
+            let old_tun_off_yaml =
+                build_runtime_config(&eff_old, mode, false, active_sub_yaml.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let new_tun_off_yaml =
+                build_runtime_config(&eff_new, mode, false, active_sub_yaml.as_deref())
+                    .map_err(|e| e.to_string())?;
+
+            // Step 1: Hot-disable TUN on old_port so macOS utun/DNS/routes tear down cleanly
+            // before the helper restarts `meow` on `new_port`.
+            match hc.apply_core(old_tun_off_yaml.clone(), false).await {
+                Ok(_) => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(err) => {
+                    warn!(
+                        old_port = old_port.get(),
+                        error = %err,
+                        "pre-disabling TUN before port rebind failed; continuing with port restart"
+                    );
+                }
+            }
+
+            // Step 2: Rebind to new_port with TUN off to avoid a SIGTERM-to-spawn utun race.
+            let status = match hc.apply_core(new_tun_off_yaml.clone(), false).await {
+                Ok(status) => status,
+                Err(err) => {
+                    if let Ok(st) = hc.apply_core(old_tun_off_yaml.clone(), false).await {
+                        let _ =
+                            atomic_write_private(&dirs.config_yaml, old_tun_off_yaml.as_bytes());
+                        helper.core_pid = st.core_pid;
+                        if let Ok(restored_client) = make_helper_core_client(&st) {
+                            *client = Some(restored_client);
+                        }
+                        let rollback_tun_yaml = prev_yaml.unwrap_or_else(|| {
+                            build_runtime_config(&eff_old, mode, true, active_sub_yaml.as_deref())
+                                .unwrap_or_default()
+                        });
+                        match hc.apply_core(rollback_tun_yaml.clone(), true).await {
+                            Ok(tun_st) => {
+                                let _ = atomic_write_private(
+                                    &dirs.config_yaml,
+                                    rollback_tun_yaml.as_bytes(),
+                                );
+                                helper.core_pid = tun_st.core_pid;
+                                if let Ok(restored_client) = make_helper_core_client(&tun_st) {
+                                    *client = Some(restored_client);
+                                }
+                            }
+                            Err(tun_err) => {
+                                warn!(
+                                    old_port = old_port.get(),
+                                    error = %tun_err,
+                                    "failed to restore TUN on rollback port; marking TUN off"
+                                );
+                                helper.tun_desired = false;
+                                helper.tun_status = TunStatus::Off;
+                                emit.send(BackendEvent::Tun(TunStatus::Off));
+                            }
+                        }
+                        if let Some(c) = client.as_ref() {
+                            replay_active_disabled_rules(c, dirs, settings).await;
+                            streams.reconnect(
+                                Some(c),
+                                machine.status.is_running(),
+                                settings.log_level,
+                                emit,
+                            );
+                        }
+                    }
+                    return Err(err.to_string());
+                }
+            };
+
+            let _ = atomic_write_private(&dirs.config_yaml, new_tun_off_yaml.as_bytes());
+            helper.core_pid = status.core_pid;
+            if let Ok(new_client) = make_helper_core_client(&status) {
+                *client = Some(new_client);
+            }
+            let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
+            let _ = step_supervision_running(machine, ver, status.core_pid, true);
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+
+            // Step 3: Same-PID hot-reload TUN back on at new_port (1 brief retry on tun_apply_failed).
+            let tun_restore_res = match hc.apply_core(new_yaml.clone(), true).await {
+                Err(HelperClientError::Remote { ref code, .. }) if code == "tun_apply_failed" => {
+                    warn!(
+                        new_port = new_port.get(),
+                        "TUN hot-reload after port rebind failed with tun_apply_failed; retrying once"
+                    );
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    hc.apply_core(new_yaml.clone(), true).await
+                }
+                other => other,
+            };
+
+            let tun_degraded = match tun_restore_res {
+                Ok(tun_st) => {
+                    let _ = atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes());
+                    helper.core_pid = tun_st.core_pid;
+                    if let Ok(new_client) = make_helper_core_client(&tun_st) {
+                        *client = Some(new_client);
+                    }
+                    if helper.tun_status != TunStatus::Running {
+                        helper.tun_status = TunStatus::Running;
+                        emit.send(BackendEvent::Tun(TunStatus::Running));
+                    }
+                    false
+                }
+                Err(tun_err) => {
+                    warn!(
+                        new_port = new_port.get(),
+                        error = %tun_err,
+                        "keeping new port after TUN restore failed; degrading TUN to off"
+                    );
+                    helper.tun_desired = false;
+                    let (next_status, detail) = match &tun_err {
+                        HelperClientError::Remote { code, message } if code == "tun_blocked" => (
+                            TunStatus::BlockedByOther {
+                                reason: message.clone(),
+                            },
+                            message.clone(),
+                        ),
+                        _ => (TunStatus::Off, tun_err.to_string()),
+                    };
+                    helper.tun_status = next_status.clone();
+                    emit.send(BackendEvent::Tun(next_status));
+                    emit.toast_formatted_error(
+                        "代理端口已切换，但恢复 TUN 模式失败",
+                        format_text_error(
+                            &format!(
+                                "本地监听端口已切换为 {}，但恢复 TUN 模式失败，已暂时关闭 TUN。",
+                                new_port.get()
+                            ),
+                            &detail,
+                        ),
+                    );
+                    true
+                }
+            };
+
+            if let Some(c) = client.as_ref() {
+                replay_active_disabled_rules(c, dirs, settings).await;
+                streams.reconnect(
+                    Some(c),
+                    machine.status.is_running(),
+                    settings.log_level,
+                    emit,
+                );
+            }
+            return Ok(PortChangeOutcome { tun_degraded });
+        }
+
+        match hc.apply_core(new_yaml.clone(), false).await {
             Ok(status) => {
                 let _ = atomic_write_private(&dirs.config_yaml, new_yaml.as_bytes());
                 helper.core_pid = status.core_pid;
@@ -5284,15 +5451,17 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
                         emit,
                     );
                 }
-                return Ok(());
+                return Ok(PortChangeOutcome {
+                    tun_degraded: false,
+                });
             }
             Err(err) => {
                 let rollback_yaml = prev_yaml.unwrap_or_else(|| {
                     let eff_old = effective_settings(settings, old_port);
-                    build_runtime_config(&eff_old, mode, tun_req, active_sub_yaml.as_deref())
+                    build_runtime_config(&eff_old, mode, false, active_sub_yaml.as_deref())
                         .unwrap_or_default()
                 });
-                if let Ok(st) = hc.apply_core(rollback_yaml.clone(), tun_req).await {
+                if let Ok(st) = hc.apply_core(rollback_yaml.clone(), false).await {
                     let _ = atomic_write_private(&dirs.config_yaml, rollback_yaml.as_bytes());
                     helper.core_pid = st.core_pid;
                     if let Ok(restored_client) = make_helper_core_client(&st) {
@@ -5394,7 +5563,9 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
             emit,
         );
     }
-    Ok(())
+    Ok(PortChangeOutcome {
+        tun_degraded: false,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6896,9 +7067,23 @@ fn persist_and_sync_settings(dirs: &AppDirs, settings: &AppSettings, emit: &Arc<
     emit.send(BackendEvent::Settings(Box::new(settings.clone())));
 }
 
-fn pick_startup_port(preferred: Port, emit: &Arc<Emitter>) -> Port {
-    if is_loopback_port_free(preferred.get()) {
-        return preferred;
+async fn pick_startup_port_with_grace(
+    preferred: Port,
+    grace: Duration,
+    poll_interval: Duration,
+    emit: &Arc<Emitter>,
+) -> Port {
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        if is_loopback_port_free(preferred.get()) {
+            return preferred;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_dur).await;
     }
     for candidate in [17890, 17893, 17894, 17895, 17896] {
         if is_loopback_port_free(candidate)
@@ -14681,5 +14866,409 @@ rules:
         let _ = sub_server.await;
         let _ = upstream_task.await;
         let _ = sink_task.await;
+    }
+
+    #[tokio::test]
+    async fn startup_port_grace_waits_for_releasing_port_and_falls_back_after_deadline() {
+        // 1. Preferred port is temporarily held (e.g. exiting core after app update) and released
+        // within the grace window -> must return preferred without falling back or toasting.
+        let (emit, ev_rx) = test_emitter();
+        let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind temp port");
+        let releasing_port = Port::try_new(holder.local_addr().unwrap().port()).unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            drop(holder);
+        });
+
+        let picked = pick_startup_port_with_grace(
+            releasing_port,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            &emit,
+        )
+        .await;
+        releaser.await.expect("releaser task");
+        assert_eq!(
+            picked, releasing_port,
+            "must wait for releasing preferred port instead of falling back"
+        );
+        let events = drain_events(&ev_rx);
+        assert!(
+            !events.iter().any(|ev| matches!(ev, BackendEvent::Toast(_))),
+            "must not emit fallback toast when preferred port becomes free during grace window"
+        );
+
+        // 2. Preferred port remains occupied past the grace window -> must fall back to a free
+        // candidate port and emit the info toast.
+        let (emit2, ev_rx2) = test_emitter();
+        let permanent_holder =
+            std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
+        let occupied_port = Port::try_new(permanent_holder.local_addr().unwrap().port()).unwrap();
+
+        let fallback = pick_startup_port_with_grace(
+            occupied_port,
+            Duration::from_millis(120),
+            Duration::from_millis(30),
+            &emit2,
+        )
+        .await;
+        drop(permanent_holder);
+
+        assert_ne!(
+            fallback, occupied_port,
+            "must fall back when preferred port stays occupied past grace window"
+        );
+        assert!(
+            [17890, 17893, 17894, 17895, 17896].contains(&fallback.get()),
+            "fallback port {fallback} must come from candidate list"
+        );
+        let events2 = drain_events(&ev_rx2);
+        assert!(
+            events2.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::Toast(t)
+                    if t.level == ToastLevel::Info
+                        && t.title.contains(&occupied_port.get().to_string())
+            )),
+            "must emit info toast explaining fallback port"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cleanly() {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use meowoo_platform::InMemoryCredentialStore;
+        use meowoo_platform::helper::{HelperInstallError, HelperInstallRequest};
+        use std::sync::atomic::AtomicU32;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        struct NoopInstaller;
+        impl HelperServiceInstaller for NoopInstaller {
+            fn install(&self, _req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+                Ok(())
+            }
+            fn uninstall(&self, _helper_bin: Option<&Path>) -> Result<(), HelperInstallError> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().join("app"));
+        dirs.ensure_layout().expect("layout");
+        let helper_sock = tmp.path().join("mock-helper.sock");
+
+        let recorded_calls: Arc<Mutex<Vec<(u16, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let fail_tun_enable_remaining = Arc::new(AtomicU32::new(0));
+        let server_cancel = CancellationToken::new();
+
+        let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mock helper sock");
+        let srv_calls = Arc::clone(&recorded_calls);
+        let srv_fails = Arc::clone(&fail_tun_enable_remaining);
+        let srv_cancel = server_cancel.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let calls = Arc::clone(&srv_calls);
+                        let fails = Arc::clone(&srv_fails);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let resp = match decode_request(line.as_bytes()) {
+                                Ok(HelperRequest::ApplyCore {
+                                    config_yaml,
+                                    tun_enabled,
+                                }) => {
+                                    let parsed: serde_json::Value =
+                                        serde_saphyr::from_str(&config_yaml)
+                                            .expect("valid yaml in ApplyCore");
+                                    let port = parsed
+                                        .get("mixed-port")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .and_then(|p| u16::try_from(p).ok())
+                                        .expect("mixed-port in yaml");
+                                    calls.lock().unwrap().push((port, tun_enabled));
+
+                                    if tun_enabled
+                                        && fails
+                                            .try_update(
+                                                Ordering::AcqRel,
+                                                Ordering::Acquire,
+                                                |cur| cur.checked_sub(1),
+                                            )
+                                            .is_ok()
+                                    {
+                                        HelperResponse::Error {
+                                            code: "tun_apply_failed".into(),
+                                            message: "simulated utun teardown race".into(),
+                                        }
+                                    } else {
+                                        HelperResponse::Ok {
+                                            status: HelperStatus {
+                                                protocol_version: PROTOCOL_VERSION,
+                                                core_running: true,
+                                                core_version: Some("0.30.0".into()),
+                                                core_pid: Some(4242),
+                                                tun_enabled,
+                                                restart_count: 0,
+                                                gave_up: false,
+                                                control_socket_path: None,
+                                            },
+                                        }
+                                    }
+                                }
+                                _ => HelperResponse::Error {
+                                    code: "unexpected".into(),
+                                    message: "unexpected helper request".into(),
+                                },
+                            };
+                            let bytes = encode_response(&resp).expect("encode helper response");
+                            let _ = w.write_all(&bytes).await;
+                            let _ = w.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let port_a = pick_free_port();
+        let port_b = pick_free_port();
+        let port_c = pick_free_port();
+        let port_d = pick_free_port();
+
+        let (emit, ev_rx) = test_emitter();
+        let store = CoreStore::new(dirs.clone(), None);
+        let init_snap = OsProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: port_a.get(),
+            },
+            https: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: port_a.get(),
+            },
+            socks: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: port_a.get(),
+            },
+            ..OsProxySnapshot::default()
+        };
+        let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
+            init_snap,
+            vec![],
+        )));
+        let mut sysproxy_coord = SysproxyCoordinator::new(
+            Arc::clone(&sysproxy),
+            SystemProxyState::Ours { port: port_a.get() },
+        );
+        let keychain = InMemoryCredentialStore::default();
+        let mut settings = AppSettings {
+            mixed_port: port_a,
+            ..AppSettings::default()
+        };
+        let mut active_port = port_a;
+        let mut mode = OutboundMode::Rule;
+        let mut machine = CoreMachine::new();
+        let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(4242), true);
+        let mut managed_core: Option<ManagedCore> = None;
+        let mut pending_under_helper = false;
+        let mut helper = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
+            Arc::new(NoopInstaller),
+            true,
+        );
+        helper.service_state = HelperServiceState::Installed;
+        helper.tun_desired = true;
+        helper.tun_status = TunStatus::Running;
+        helper.core_pid = Some(4242);
+        let mut client: Option<CoreClient> = None;
+        let mut streams = StreamSupervisor::new();
+        let mut accounting =
+            TrafficAccountingRuntime::load(dirs.root.join("traffic-ledger.json"), unix_now());
+        let mut delay_cancel: Option<CancellationToken> = None;
+        let mut backoff_deadline: Option<tokio::time::Instant> = None;
+        let (internal_tx, _internal_rx) = async_mpsc::channel(8);
+        let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
+
+        // Scenario 1: Happy path 3-step sequence: (old, false) -> (new, false) -> (new, true).
+        handle_command(
+            UiCommand::SetMixedPort(port_b),
+            &dirs,
+            &store,
+            &mut sysproxy_coord,
+            &keychain,
+            &mut settings,
+            &mut active_port,
+            &mut mode,
+            &mut machine,
+            &mut managed_core,
+            &mut pending_under_helper,
+            &mut helper,
+            &mut client,
+            &mut streams,
+            &mut accounting,
+            &mut delay_cancel,
+            &mut backoff_deadline,
+            &internal_tx,
+            &mut app_updater,
+            &emit,
+        )
+        .await;
+        drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+
+        assert_eq!(
+            *recorded_calls.lock().unwrap(),
+            vec![
+                (port_a.get(), false),
+                (port_b.get(), false),
+                (port_b.get(), true),
+            ]
+        );
+        assert_eq!(active_port, port_b);
+        assert_eq!(settings.mixed_port, port_b);
+        assert!(helper.tun_desired);
+        assert_eq!(helper.tun_status, TunStatus::Running);
+        let evs1 = drain_events(&ev_rx);
+        assert!(evs1.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::SystemProxy(SystemProxyState::Ours { port }) if *port == port_b.get()
+        )));
+        assert!(evs1.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::Toast(t)
+                if t.level == ToastLevel::Success
+                    && t.title.contains(&port_b.get().to_string())
+        )));
+
+        // Scenario 2: Step 3 fails once with tun_apply_failed, succeeds on retry.
+        recorded_calls.lock().unwrap().clear();
+        fail_tun_enable_remaining.store(1, Ordering::Release);
+        handle_command(
+            UiCommand::SetMixedPort(port_c),
+            &dirs,
+            &store,
+            &mut sysproxy_coord,
+            &keychain,
+            &mut settings,
+            &mut active_port,
+            &mut mode,
+            &mut machine,
+            &mut managed_core,
+            &mut pending_under_helper,
+            &mut helper,
+            &mut client,
+            &mut streams,
+            &mut accounting,
+            &mut delay_cancel,
+            &mut backoff_deadline,
+            &internal_tx,
+            &mut app_updater,
+            &emit,
+        )
+        .await;
+        drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+
+        assert_eq!(
+            *recorded_calls.lock().unwrap(),
+            vec![
+                (port_b.get(), false),
+                (port_c.get(), false),
+                (port_c.get(), true),
+                (port_c.get(), true),
+            ]
+        );
+        assert_eq!(active_port, port_c);
+        assert_eq!(settings.mixed_port, port_c);
+        assert!(helper.tun_desired);
+        assert_eq!(helper.tun_status, TunStatus::Running);
+        let evs2 = drain_events(&ev_rx);
+        assert!(evs2.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::SystemProxy(SystemProxyState::Ours { port }) if *port == port_c.get()
+        )));
+
+        // Scenario 3: Step 3 fails permanently -> keep new port, degrade TUN to Off, sysproxy
+        // follows new port, and emit degradation toast without conflicting success toast.
+        recorded_calls.lock().unwrap().clear();
+        fail_tun_enable_remaining.store(10, Ordering::Release);
+        handle_command(
+            UiCommand::SetMixedPort(port_d),
+            &dirs,
+            &store,
+            &mut sysproxy_coord,
+            &keychain,
+            &mut settings,
+            &mut active_port,
+            &mut mode,
+            &mut machine,
+            &mut managed_core,
+            &mut pending_under_helper,
+            &mut helper,
+            &mut client,
+            &mut streams,
+            &mut accounting,
+            &mut delay_cancel,
+            &mut backoff_deadline,
+            &internal_tx,
+            &mut app_updater,
+            &emit,
+        )
+        .await;
+        drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+
+        assert_eq!(
+            *recorded_calls.lock().unwrap(),
+            vec![
+                (port_c.get(), false),
+                (port_d.get(), false),
+                (port_d.get(), true),
+                (port_d.get(), true),
+            ]
+        );
+        assert_eq!(
+            active_port, port_d,
+            "new port must be kept when TUN restore fails"
+        );
+        assert_eq!(settings.mixed_port, port_d);
+        assert!(!helper.tun_desired);
+        assert_eq!(helper.tun_status, TunStatus::Off);
+        let evs3 = drain_events(&ev_rx);
+        assert!(
+            evs3.iter()
+                .any(|ev| matches!(ev, BackendEvent::Tun(TunStatus::Off)))
+        );
+        assert!(evs3.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::SystemProxy(SystemProxyState::Ours { port }) if *port == port_d.get()
+        )));
+        assert!(evs3.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::Toast(t)
+                if t.level == ToastLevel::Error
+                    && t.title.contains("代理端口已切换，但恢复 TUN 模式失败")
+        )));
+        assert!(
+            !evs3.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::Toast(t) if t.level == ToastLevel::Success
+            )),
+            "must not emit conflicting success toast when TUN degraded"
+        );
+
+        server_cancel.cancel();
+        let _ = server_task.await;
     }
 }
