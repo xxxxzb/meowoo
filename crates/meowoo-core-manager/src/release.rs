@@ -8,9 +8,11 @@ use meowoo_model::format::redact_urls_in_text;
 use meowoo_model::{CoreUpdateInfo, CoreVersion, UpdateChannel};
 use serde::Deserialize;
 use thiserror::Error;
+use url::Url;
 
 use crate::config_gen::{DownloadErrorKind, classify_reqwest_error, format_reqwest_diagnostic};
 
+const GITHUB_WEB_BASE: &str = "https://github.com/meow-rs/meow-rs";
 const GITHUB_API_RELEASES: &str = "https://api.github.com/repos/meow-rs/meow-rs/releases";
 
 #[derive(Debug, Error)]
@@ -42,6 +44,9 @@ impl ReleaseError {
                 }
                 DownloadErrorKind::Tls => {
                     "与内核更新源建立安全连接（TLS）失败，请检查系统时间或证书配置。".into()
+                }
+                DownloadErrorKind::HttpStatus(code @ (403 | 429)) => {
+                    format!("内核更新源请求频率受限（HTTP {code}），请稍后重试或切换代理节点。")
                 }
                 DownloadErrorKind::HttpStatus(code) => {
                     format!("内核更新源返回异常状态（HTTP {code}），请稍后重试。")
@@ -80,6 +85,11 @@ pub struct ReleaseAsset {
 }
 
 #[derive(Deserialize)]
+struct WebLatestRelease {
+    tag_name: String,
+}
+
+#[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
     prerelease: bool,
@@ -87,7 +97,7 @@ struct GhRelease {
     assets: Vec<GhAsset>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct GhAsset {
     name: String,
     browser_download_url: String,
@@ -97,6 +107,8 @@ struct GhAsset {
 #[derive(Clone, Debug)]
 pub struct ReleaseClient {
     client: reqwest::Client,
+    web_base: String,
+    api_releases_url: String,
 }
 
 impl ReleaseClient {
@@ -112,6 +124,25 @@ impl ReleaseClient {
         }
         Ok(Self {
             client: builder.build()?,
+            web_base: GITHUB_WEB_BASE.to_string(),
+            api_releases_url: GITHUB_API_RELEASES.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_endpoints(
+        web_base: impl Into<String>,
+        api_releases_url: impl Into<String>,
+    ) -> Result<Self, ReleaseError> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("meowoo/", env!("CARGO_PKG_VERSION")))
+            .no_proxy()
+            .build()?;
+        Ok(Self {
+            client,
+            web_base: web_base.into(),
+            api_releases_url: api_releases_url.into(),
         })
     }
 
@@ -119,9 +150,76 @@ impl ReleaseClient {
         &self,
         channel: UpdateChannel,
     ) -> Result<ReleaseAsset, ReleaseError> {
+        match self.fetch_latest_asset_via_web(channel).await {
+            Ok(asset) => Ok(asset),
+            Err(web_err) => {
+                tracing::warn!(
+                    error = %web_err,
+                    ?channel,
+                    "GitHub web release lookup failed; falling back to GitHub API"
+                );
+                match self.fetch_latest_asset_via_api(channel).await {
+                    Ok(asset) => Ok(asset),
+                    Err(api_err) => Err(choose_release_error(web_err, api_err)),
+                }
+            }
+        }
+    }
+
+    async fn fetch_latest_asset_via_web(
+        &self,
+        channel: UpdateChannel,
+    ) -> Result<ReleaseAsset, ReleaseError> {
+        let web_base = self.web_base.trim_end_matches('/');
+        let tag = match channel {
+            UpdateChannel::Stable => {
+                let latest: WebLatestRelease = self
+                    .client
+                    .get(format!("{web_base}/releases/latest"))
+                    .header("Accept", "application/json")
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                latest.tag_name
+            }
+            UpdateChannel::Alpha => {
+                let xml = self
+                    .client
+                    .get(format!("{web_base}/releases.atom"))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                parse_atom_latest_tag(&xml)
+                    .ok_or_else(|| ReleaseError::InvalidTag("empty releases.atom".into()))?
+            }
+        };
+
+        validate_release_tag(&tag)?;
+
+        let html = self
+            .client
+            .get(format!("{web_base}/releases/expanded_assets/{tag}"))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+
+        let assets = parse_expanded_assets_html(&html, web_base, &tag);
+        select_release_asset(&tag, &assets, current_target_triple())
+    }
+
+    async fn fetch_latest_asset_via_api(
+        &self,
+        channel: UpdateChannel,
+    ) -> Result<ReleaseAsset, ReleaseError> {
         let releases: Vec<GhRelease> = self
             .client
-            .get(GITHUB_API_RELEASES)
+            .get(&self.api_releases_url)
             .header("Accept", "application/vnd.github+json")
             .send()
             .await?
@@ -141,34 +239,7 @@ impl ReleaseClient {
         });
 
         let rel = wanted.ok_or_else(|| ReleaseError::NoMatchingAsset(target.into()))?;
-        let version = rel.tag_name.trim_start_matches('v').to_string();
-        let archive_suffix = format!("{target}.tar.gz");
-        let asset = rel
-            .assets
-            .iter()
-            .find(|a| a.name.ends_with(&archive_suffix))
-            .ok_or_else(|| ReleaseError::NoMatchingAsset(target.into()))?;
-
-        let sha_name = format!("{}.sha256", asset.name);
-        let sha256_url = rel
-            .assets
-            .iter()
-            .find(|a| a.name == sha_name)
-            .map(|a| a.browser_download_url.clone());
-
-        let github_digest = asset
-            .digest
-            .as_deref()
-            .and_then(|d| d.strip_prefix("sha256:"))
-            .map(str::to_string);
-
-        Ok(ReleaseAsset {
-            version,
-            archive_name: asset.name.clone(),
-            download_url: asset.browser_download_url.clone(),
-            sha256_url,
-            github_digest,
-        })
+        select_release_asset(&rel.tag_name, &rel.assets, target)
     }
 
     pub async fn check_update(
@@ -251,5 +322,624 @@ pub fn current_target_triple() -> &'static str {
         ("linux", "aarch64") => "aarch64-unknown-linux-gnu",
         ("windows", "x86_64") => "x86_64-pc-windows-msvc",
         _ => "unknown",
+    }
+}
+
+fn choose_release_error(web_err: ReleaseError, api_err: ReleaseError) -> ReleaseError {
+    let api_rate_limited = matches!(
+        &api_err,
+        ReleaseError::Http(err)
+            if matches!(classify_reqwest_error(err), DownloadErrorKind::HttpStatus(403 | 429))
+    );
+    let web_connectivity_failure = matches!(
+        &web_err,
+        ReleaseError::Http(err)
+            if matches!(
+                classify_reqwest_error(err),
+                DownloadErrorKind::Timeout
+                    | DownloadErrorKind::DnsLookup
+                    | DownloadErrorKind::ConnectionRefused
+                    | DownloadErrorKind::Connection
+                    | DownloadErrorKind::Tls
+            )
+    );
+    if api_rate_limited && web_connectivity_failure {
+        web_err
+    } else {
+        api_err
+    }
+}
+
+fn validate_release_tag(tag: &str) -> Result<(), ReleaseError> {
+    if tag.is_empty()
+        || tag.contains('/')
+        || tag.contains("..")
+        || tag.contains('?')
+        || tag.contains('#')
+        || tag.chars().any(char::is_whitespace)
+    {
+        return Err(ReleaseError::InvalidTag(tag.to_string()));
+    }
+    Ok(())
+}
+
+fn parse_atom_latest_tag(xml: &str) -> Option<String> {
+    const MARKER: &str = "/releases/tag/";
+    let start = xml.find(MARKER)? + MARKER.len();
+    let rest = &xml[start..];
+    let end = rest
+        .find(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '?' | '#') || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let tag = rest[..end].trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn extract_sha256_digest(section: &str) -> Option<String> {
+    const PREFIX: &str = "sha256:";
+    let mut cursor = 0;
+    while let Some(rel) = section[cursor..].find(PREFIX) {
+        let hex_start = cursor + rel + PREFIX.len();
+        let rest = &section[hex_start..];
+        if rest.len() >= 64 {
+            let candidate = &rest[..64];
+            let next_is_hex = rest.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
+            if candidate.bytes().all(|b| b.is_ascii_hexdigit()) && !next_is_hex {
+                return Some(format!("{PREFIX}{}", candidate.to_ascii_lowercase()));
+            }
+        }
+        cursor = hex_start;
+    }
+    None
+}
+
+fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAsset> {
+    let origin = Url::parse(web_base)
+        .map(|u| u.origin().ascii_serialization())
+        .unwrap_or_else(|_| web_base.trim_end_matches('/').to_string());
+    let download_marker = format!("/releases/download/{tag}/");
+
+    let mut matches: Vec<(usize, String, String)> = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel_pos) = html[cursor..].find("href=\"") {
+        let href_start = cursor + rel_pos;
+        let val_start = href_start + "href=\"".len();
+        let Some(val_end_rel) = html[val_start..].find('"') else {
+            break;
+        };
+        let href_val = &html[val_start..val_start + val_end_rel];
+        cursor = val_start + val_end_rel + 1;
+
+        let Some(marker_pos) = href_val.find(&download_marker) else {
+            continue;
+        };
+        let raw_name = &href_val[marker_pos + download_marker.len()..];
+        let name = raw_name.split(['?', '#']).next().unwrap_or("");
+        if name.is_empty() || name.contains('/') {
+            continue;
+        }
+
+        let browser_download_url =
+            if href_val.starts_with("http://") || href_val.starts_with("https://") {
+                href_val.to_string()
+            } else if href_val.starts_with('/') {
+                format!("{origin}{href_val}")
+            } else {
+                format!("{origin}/{href_val}")
+            };
+
+        matches.push((href_start, name.to_string(), browser_download_url));
+    }
+
+    matches
+        .iter()
+        .enumerate()
+        .map(|(idx, (start, name, browser_download_url))| {
+            let end = matches
+                .get(idx + 1)
+                .map_or(html.len(), |(next_start, _, _)| *next_start);
+            let digest = extract_sha256_digest(&html[*start..end]);
+            GhAsset {
+                name: name.clone(),
+                browser_download_url: browser_download_url.clone(),
+                digest,
+            }
+        })
+        .collect()
+}
+
+fn select_release_asset(
+    tag_name: &str,
+    assets: &[GhAsset],
+    target: &str,
+) -> Result<ReleaseAsset, ReleaseError> {
+    let version = tag_name.trim_start_matches('v').to_string();
+    let archive_suffix = format!("{target}.tar.gz");
+    let asset = assets
+        .iter()
+        .find(|a| a.name.ends_with(&archive_suffix))
+        .ok_or_else(|| ReleaseError::NoMatchingAsset(target.into()))?;
+
+    let sha_name = format!("{}.sha256", asset.name);
+    let sha256_url = assets
+        .iter()
+        .find(|a| a.name == sha_name)
+        .map(|a| a.browser_download_url.clone());
+
+    let github_digest = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(str::to_string);
+
+    Ok(ReleaseAsset {
+        version,
+        archive_name: asset.name.clone(),
+        download_url: asset.browser_download_url.clone(),
+        sha256_url,
+        github_digest,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockResponse {
+        status: u16,
+        content_type: &'static str,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_mock_http_server(
+        routes: HashMap<String, MockResponse>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock listener");
+        let addr = listener.local_addr().expect("listener local addr");
+        let routes = Arc::new(routes);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let resp = routes.get(path).cloned().unwrap_or(MockResponse {
+                        status: 404,
+                        content_type: "text/plain",
+                        body: b"not found".to_vec(),
+                    });
+                    let reason = match resp.status {
+                        200 => "OK",
+                        403 => "Forbidden",
+                        429 => "Too Many Requests",
+                        500 => "Internal Server Error",
+                        _ => "Not Found",
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp.status,
+                        reason,
+                        resp.content_type,
+                        resp.body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&resp.body).await;
+                });
+            }
+        });
+
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn parse_atom_latest_tag_handles_alpha_stable_and_malformed() {
+        let alpha_atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <id>tag:github.com,2008:https://github.com/meow-rs/meow-rs/releases</id>
+  <link type="text/html" rel="alternate" href="https://github.com/meow-rs/meow-rs/releases"/>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/Prerelease-Alpha</id>
+    <link rel="alternate" type="text/html" href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/>
+    <title>Prerelease-Alpha</title>
+  </entry>
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/meow-rs/meow-rs/releases/tag/v0.30.0"/>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            parse_atom_latest_tag(alpha_atom).as_deref(),
+            Some("Prerelease-Alpha")
+        );
+
+        let stable_atom = r#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/v0.30.0"/></entry></feed>"#;
+        assert_eq!(
+            parse_atom_latest_tag(stable_atom).as_deref(),
+            Some("v0.30.0")
+        );
+
+        assert_eq!(parse_atom_latest_tag(""), None);
+        assert_eq!(parse_atom_latest_tag("<feed><entry></entry></feed>"), None);
+        assert_eq!(
+            parse_atom_latest_tag(
+                r#"<link href="https://github.com/meow-rs/meow-rs/releases/tag/"/>"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_release_tag_rejects_unsafe_characters() {
+        assert!(validate_release_tag("v0.30.0").is_ok());
+        assert!(validate_release_tag("Prerelease-Alpha").is_ok());
+
+        for bad in [
+            "",
+            "v0.30.0/extra",
+            "../secret",
+            "v1?foo=bar",
+            "v1#frag",
+            "v1 0",
+        ] {
+            assert!(
+                matches!(validate_release_tag(bad), Err(ReleaseError::InvalidTag(_))),
+                "expected InvalidTag for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_expanded_assets_html_extracts_urls_and_isolated_digests() {
+        let digest_a = "a".repeat(64);
+        let digest_b = "b".repeat(64);
+        let html = format!(
+            r#"<ul>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-x86_64-unknown-linux-gnu.tar.gz">linux</a>
+    <!-- intentionally no digest on first asset to ensure no bleed from next asset -->
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-aarch64-apple-darwin.tar.gz">macos</a>
+    <clipboard-copy value="sha256:{digest_a}">sha256:{digest_a}</clipboard-copy>
+  </li>
+  <li>
+    <a href="https://github.com/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-aarch64-apple-darwin.tar.gz.sha256">sha</a>
+    <span>sha256:{digest_b}</span>
+  </li>
+</ul>"#
+        );
+
+        let assets =
+            parse_expanded_assets_html(&html, "https://github.com/meow-rs/meow-rs", "v0.30.0");
+        assert_eq!(assets.len(), 3);
+        assert_eq!(
+            assets[0].name,
+            "meow-v0.30.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            assets[0].digest, None,
+            "digest from next asset must not bleed into previous asset"
+        );
+
+        assert_eq!(assets[1].name, "meow-v0.30.0-aarch64-apple-darwin.tar.gz");
+        assert_eq!(
+            assets[1].browser_download_url,
+            "https://github.com/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-aarch64-apple-darwin.tar.gz"
+        );
+        assert_eq!(
+            assets[1].digest.as_deref(),
+            Some(format!("sha256:{digest_a}").as_str())
+        );
+
+        assert_eq!(
+            assets[2].name,
+            "meow-v0.30.0-aarch64-apple-darwin.tar.gz.sha256"
+        );
+        assert_eq!(
+            assets[2].browser_download_url,
+            "https://github.com/meow-rs/meow-rs/releases/download/v0.30.0/meow-v0.30.0-aarch64-apple-darwin.tar.gz.sha256"
+        );
+        assert_eq!(
+            assets[2].digest.as_deref(),
+            Some(format!("sha256:{digest_b}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn web_primary_succeeds_for_stable_and_alpha_even_when_api_returns_403() {
+        let target = current_target_triple();
+        let stable_archive = format!("meow-v0.30.0-{target}.tar.gz");
+        let stable_payload = b"stable-meow-archive-bytes".to_vec();
+        let stable_digest = hex::encode(Sha256::digest(&stable_payload));
+
+        let alpha_archive = format!("meow-Prerelease-Alpha-{target}.tar.gz");
+        let alpha_payload = b"alpha-meow-archive-bytes".to_vec();
+        let alpha_digest = hex::encode(Sha256::digest(&alpha_payload));
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/repos/meow-rs/meow-rs/releases".to_string(),
+            MockResponse {
+                status: 403,
+                content_type: "application/json",
+                body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/latest".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: br#"{"tag_name":"v0.30.0"}"#.to_vec(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/v0.30.0".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<ul>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/v0.30.0/{stable_archive}">archive</a>
+    <span>sha256:{stable_digest}</span>
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/v0.30.0/{stable_archive}.sha256">sha</a>
+  </li>
+</ul>"#
+                )
+                .into_bytes(),
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/v0.30.0/{stable_archive}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: stable_payload.clone(),
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/v0.30.0/{stable_archive}.sha256"),
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: format!("{stable_digest}  {stable_archive}\n").into_bytes(),
+            },
+        );
+
+        routes.insert(
+            "/meow-rs/meow-rs/releases.atom".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/atom+xml",
+                body: br#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <link rel="alternate" type="text/html" href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/>
+  </entry>
+</feed>"#
+                    .to_vec(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/Prerelease-Alpha".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<ul>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}">archive</a>
+    <span>sha256:{alpha_digest}</span>
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256">sha</a>
+  </li>
+</ul>"#
+                )
+                .into_bytes(),
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: alpha_payload.clone(),
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256"),
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: format!("{alpha_digest}  {alpha_archive}\n").into_bytes(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let client = ReleaseClient::with_endpoints(
+            format!("{base_url}/meow-rs/meow-rs"),
+            format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("construct test client");
+
+        let stable = client
+            .fetch_latest_asset(UpdateChannel::Stable)
+            .await
+            .expect("stable web lookup should succeed despite API 403");
+        assert_eq!(stable.version, "0.30.0");
+        assert_eq!(stable.archive_name, stable_archive);
+        assert_eq!(
+            stable.github_digest.as_deref(),
+            Some(stable_digest.as_str())
+        );
+        assert!(stable.sha256_url.is_some());
+
+        let (bytes, verified_digest) = client
+            .download_verified_archive(&stable)
+            .await
+            .expect("stable archive verification should succeed");
+        assert_eq!(bytes, stable_payload);
+        assert_eq!(verified_digest, stable_digest);
+
+        let alpha = client
+            .fetch_latest_asset(UpdateChannel::Alpha)
+            .await
+            .expect("alpha web lookup should succeed despite API 403");
+        assert_eq!(alpha.version, "Prerelease-Alpha");
+        assert_eq!(alpha.archive_name, alpha_archive);
+        assert_eq!(alpha.github_digest.as_deref(), Some(alpha_digest.as_str()));
+        assert!(alpha.sha256_url.is_some());
+
+        let (alpha_bytes, alpha_verified) = client
+            .download_verified_archive(&alpha)
+            .await
+            .expect("alpha archive verification should succeed");
+        assert_eq!(alpha_bytes, alpha_payload);
+        assert_eq!(alpha_verified, alpha_digest);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_api_when_web_returns_500() {
+        let target = current_target_triple();
+        let archive_name = format!("meow-v0.31.0-{target}.tar.gz");
+        let digest = "c".repeat(64);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/meow-rs/meow-rs/releases/latest".to_string(),
+            MockResponse {
+                status: 500,
+                content_type: "text/plain",
+                body: b"internal server error".to_vec(),
+            },
+        );
+        routes.insert(
+            "/repos/meow-rs/meow-rs/releases".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::json!([
+                    {
+                        "tag_name": "v0.31.0",
+                        "prerelease": false,
+                        "draft": false,
+                        "assets": [
+                            {
+                                "name": archive_name,
+                                "browser_download_url": format!("https://example.invalid/{archive_name}"),
+                                "digest": format!("sha256:{digest}")
+                            },
+                            {
+                                "name": format!("{archive_name}.sha256"),
+                                "browser_download_url": format!("https://example.invalid/{archive_name}.sha256"),
+                                "digest": null
+                            }
+                        ]
+                    }
+                ])
+                .to_string()
+                .into_bytes(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let client = ReleaseClient::with_endpoints(
+            format!("{base_url}/meow-rs/meow-rs"),
+            format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("construct test client");
+
+        let asset = client
+            .fetch_latest_asset(UpdateChannel::Stable)
+            .await
+            .expect("API fallback should succeed when web returns 500");
+        assert_eq!(asset.version, "0.31.0");
+        assert_eq!(asset.archive_name, archive_name);
+        assert_eq!(asset.github_digest.as_deref(), Some(digest.as_str()));
+        assert!(asset.sha256_url.is_some());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn user_summary_zh_reports_rate_limit_for_403_and_429() {
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/status/403".to_string(),
+            MockResponse {
+                status: 403,
+                content_type: "text/plain",
+                body: b"rate limit exceeded".to_vec(),
+            },
+        );
+        routes.insert(
+            "/status/429".to_string(),
+            MockResponse {
+                status: 429,
+                content_type: "text/plain",
+                body: b"too many requests".to_vec(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build http client");
+
+        for code in [403u16, 429u16] {
+            let err = http
+                .get(format!("{base_url}/status/{code}"))
+                .send()
+                .await
+                .expect("request completes")
+                .error_for_status()
+                .expect_err("non-2xx returns error");
+            let release_err = ReleaseError::Http(err);
+            assert_eq!(
+                release_err.user_summary_zh(),
+                format!("内核更新源请求频率受限（HTTP {code}），请稍后重试或切换代理节点。")
+            );
+        }
+
+        server.abort();
     }
 }
