@@ -22,9 +22,9 @@ pub const STATUS_ICON_SCALE: f64 = 2.0;
 
 const ICON_HEIGHT_PX: u32 = 44;
 const INACTIVE_WIDTH_PX: u32 = 44;
-const ACTIVE_MIN_RATE_WIDTH_PX: u32 = 68;
-const ACTIVE_LEFT_BLOCK_PX: u32 = 36;
-const ACTIVE_RIGHT_PAD_PX: u32 = 4;
+const ACTIVE_RATE_WIDTH_PX: u32 = 62;
+const ACTIVE_LEFT_BLOCK_PX: u32 = 34;
+const ACTIVE_RIGHT_PAD_PX: u32 = 2;
 
 const SCREEN_MARGIN_PT: f64 = 8.0;
 const ANCHOR_GAP_PT: f64 = 6.0;
@@ -35,6 +35,7 @@ const RETINA_BAR_HEIGHT_THRESHOLD_PX: f64 = 42.0;
 
 const INACTIVE_ALPHA_SCALE: f32 = 0.55;
 const RATE_TEXT_ALPHA_SCALE: f32 = 0.92;
+const IDLE_RATE_TEXT_ALPHA_SCALE: f32 = 0.45;
 
 /// Global top-down logical bounds of a display (`CGDisplayBounds` points on macOS).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -324,16 +325,26 @@ pub enum StatusBarPresentation {
     /// Neither system proxy nor TUN is active: dimmed paw icon with no rate readout.
     Inactive,
     /// Taking over traffic: full-contrast paw icon + two stacked right-aligned rate lines.
-    Active { up: String, down: String },
+    Active {
+        up: String,
+        down: String,
+        idle: bool,
+    },
 }
 
 impl StatusBarPresentation {
     #[must_use]
     pub fn from_rates(taking_over: bool, up_bps: u64, down_bps: u64) -> Self {
+        Self::from_rates_with_idle(taking_over, up_bps, down_bps, false)
+    }
+
+    #[must_use]
+    pub fn from_rates_with_idle(taking_over: bool, up_bps: u64, down_bps: u64, idle: bool) -> Self {
         if taking_over {
             Self::Active {
                 up: format!("{}↑", format_rate_compact(up_bps)),
                 down: format!("{}↓", format_rate_compact(down_bps)),
+                idle,
             }
         } else {
             Self::Inactive
@@ -347,6 +358,153 @@ impl StatusBarPresentation {
             app.current_up_bps,
             app.current_down_bps,
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RateChannel {
+    ema: f64,
+    zero_streak: u8,
+}
+
+impl RateChannel {
+    fn update(&mut self, raw_bps: u64) -> u64 {
+        if raw_bps < StatusBarRateSmoother::NOISE_FLOOR_BPS {
+            self.zero_streak = self.zero_streak.saturating_add(1);
+            if self.zero_streak >= StatusBarRateSmoother::ZERO_SNAP_TICKS {
+                self.ema = 0.0;
+            } else {
+                self.ema *= 1.0 - StatusBarRateSmoother::FALL_ALPHA;
+                if self.ema < StatusBarRateSmoother::NOISE_FLOOR_BPS as f64 {
+                    self.ema = 0.0;
+                }
+            }
+        } else {
+            self.zero_streak = 0;
+            let sample = raw_bps as f64;
+            let alpha = if sample >= self.ema {
+                StatusBarRateSmoother::RISE_ALPHA
+            } else {
+                StatusBarRateSmoother::FALL_ALPHA
+            };
+            self.ema += alpha * (sample - self.ema);
+        }
+        self.bps()
+    }
+
+    fn bps(self) -> u64 {
+        self.ema.round().max(0.0) as u64
+    }
+}
+
+/// Pure, deterministic asymmetric EMA smoother for the macOS menu bar traffic readout.
+///
+/// Absorbs sub-1 KiB/s background noise and 1-second traffic gaps without polluting `AppState`
+/// raw rates or charts, snaps cleanly to `0K` on sustained drops, and dims the readout when idle.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StatusBarRateSmoother {
+    up: RateChannel,
+    down: RateChannel,
+    idle_streak: u8,
+    active: bool,
+}
+
+impl StatusBarRateSmoother {
+    /// Raw samples below 1 KiB/s are treated as zero noise.
+    pub const NOISE_FLOOR_BPS: u64 = 1_024;
+    /// Fast attack factor so new bursts appear immediately.
+    pub const RISE_ALPHA: f64 = 0.65;
+    /// Moderate decay factor so 1-second traffic gaps do not flash to `0K`.
+    pub const FALL_ALPHA: f64 = 0.45;
+    /// Consecutive zero/noise ticks before snapping a decaying channel cleanly to `0.0`.
+    pub const ZERO_SNAP_TICKS: u8 = 3;
+    /// Consecutive ticks displaying `0K` in both directions before dimming the rate text.
+    pub const IDLE_DIM_AFTER_TICKS: u8 = 3;
+
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            up: RateChannel {
+                ema: 0.0,
+                zero_streak: 0,
+            },
+            down: RateChannel {
+                ema: 0.0,
+                zero_streak: 0,
+            },
+            idle_streak: 0,
+            active: false,
+        }
+    }
+
+    /// Resets both directional channels and idle tracking to zero.
+    pub fn reset(&mut self) {
+        self.up = RateChannel::default();
+        self.down = RateChannel::default();
+        self.idle_streak = 0;
+        self.active = false;
+    }
+
+    /// Advances the smoother by one traffic tick and returns the resulting presentation.
+    #[must_use]
+    pub fn on_traffic_tick(
+        &mut self,
+        taking_over: bool,
+        up_bps: u64,
+        down_bps: u64,
+    ) -> StatusBarPresentation {
+        if !taking_over {
+            self.reset();
+            return StatusBarPresentation::Inactive;
+        }
+        self.active = true;
+        let smoothed_up = self.up.update(up_bps);
+        let smoothed_down = self.down.update(down_bps);
+        if smoothed_up < Self::NOISE_FLOOR_BPS && smoothed_down < Self::NOISE_FLOOR_BPS {
+            self.idle_streak = self.idle_streak.saturating_add(1);
+        } else {
+            self.idle_streak = 0;
+        }
+        StatusBarPresentation::from_rates_with_idle(
+            true,
+            smoothed_up,
+            smoothed_down,
+            self.idle_streak >= Self::IDLE_DIM_AFTER_TICKS,
+        )
+    }
+
+    /// Formats the current smoothed state without advancing ticks or mutating internal state.
+    #[must_use]
+    pub fn current_presentation(&self, taking_over: bool) -> StatusBarPresentation {
+        if !taking_over {
+            return StatusBarPresentation::Inactive;
+        }
+        StatusBarPresentation::from_rates_with_idle(
+            true,
+            self.up.bps(),
+            self.down.bps(),
+            self.idle_streak >= Self::IDLE_DIM_AFTER_TICKS,
+        )
+    }
+
+    /// Synchronizes presentation on non-traffic events (mode/proxy/takeover changes) without
+    /// advancing the EMA when already active.
+    #[must_use]
+    pub fn sync_non_traffic(
+        &mut self,
+        taking_over: bool,
+        up_bps: u64,
+        down_bps: u64,
+    ) -> StatusBarPresentation {
+        if !taking_over {
+            self.reset();
+            StatusBarPresentation::Inactive
+        } else if !self.active {
+            self.reset();
+            self.on_traffic_tick(true, up_bps, down_bps)
+        } else {
+            self.current_presentation(true)
+        }
     }
 }
 
@@ -599,18 +757,29 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
             draw_brand_paw(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
             canvas.into_template_bitmap()
         }
-        StatusBarPresentation::Active { up, down } => {
+        StatusBarPresentation::Active { up, down, idle } => {
             let up_w = measure_line(up);
             let down_w = measure_line(down);
-            let rate_col_w = up_w.max(down_w).max(ACTIVE_MIN_RATE_WIDTH_PX);
+            let rate_col_w = up_w.max(down_w).max(ACTIVE_RATE_WIDTH_PX);
             let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
 
             let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
             draw_brand_paw(&mut canvas, 0.0, 4.0, 36.0, 1.0);
 
+            let text_alpha = if *idle {
+                IDLE_RATE_TEXT_ALPHA_SCALE
+            } else {
+                RATE_TEXT_ALPHA_SCALE
+            };
             let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
-            draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0);
-            draw_rate_line(&mut canvas, down, right_edge - down_w as f32, 25.0);
+            draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0, text_alpha);
+            draw_rate_line(
+                &mut canvas,
+                down,
+                right_edge - down_w as f32,
+                25.0,
+                text_alpha,
+            );
 
             canvas.into_template_bitmap()
         }
@@ -908,10 +1077,10 @@ fn measure_line(text: &str) -> u32 {
     text.chars().map(glyph_advance).sum()
 }
 
-fn draw_rate_line(canvas: &mut AlphaCanvas, text: &str, start_x: f32, top_y: f32) {
+fn draw_rate_line(canvas: &mut AlphaCanvas, text: &str, start_x: f32, top_y: f32, opacity: f32) {
     let mut x = start_x;
     for ch in text.chars() {
-        draw_glyph(canvas, ch, x, top_y, RATE_TEXT_ALPHA_SCALE);
+        draw_glyph(canvas, ch, x, top_y, opacity);
         x += glyph_advance(ch) as f32;
     }
 }
@@ -1427,6 +1596,7 @@ mod tests {
             StatusBarPresentation::Active {
                 up: "826K↑".into(),
                 down: "12.4M↓".into(),
+                idle: false,
             }
         );
 
@@ -1549,6 +1719,7 @@ mod tests {
         let active_paw_only = rasterize_status_bar_icon(&StatusBarPresentation::Active {
             up: String::new(),
             down: String::new(),
+            idle: false,
         });
         assert_eq!(
             alpha_at(&active_paw_only, 18, 28),
@@ -1716,5 +1887,194 @@ mod tests {
         assert_eq!(p1, p2);
         let p3 = StatusBarPresentation::from_rates(true, 3_200_000, 2_500_020);
         assert_ne!(p1, p3);
+    }
+
+    #[test]
+    fn active_status_bar_bitmap_keeps_constant_width_across_compact_rates() {
+        const EXPECTED_WIDTH_PX: u32 =
+            ACTIVE_LEFT_BLOCK_PX + ACTIVE_RATE_WIDTH_PX + ACTIVE_RIGHT_PAD_PX;
+        assert_eq!(EXPECTED_WIDTH_PX, 98);
+
+        let samples: &[(u64, u64)] = &[
+            (0, 0),
+            (512, 512),
+            (845_824, 845_824),           // 826K
+            (13_002_342, 13_002_342),     // 12.4M
+            (104_794_685, 845_824),       // 99.9M / 826K
+            (134_217_728, 1_024),         // 128M / 1K
+            (1_288_490_189, 104_794_685), // 1.2G / 99.9M
+        ];
+
+        for &(up_bps, down_bps) in samples {
+            let pres = StatusBarPresentation::from_rates(true, up_bps, down_bps);
+            let bmp = rasterize_status_bar_icon(&pres);
+            assert_eq!(
+                bmp.width, EXPECTED_WIDTH_PX,
+                "width drifted for ({up_bps}, {down_bps}) -> {pres:?}"
+            );
+            assert_eq!(bmp.height, ICON_HEIGHT_PX);
+        }
+    }
+
+    #[test]
+    fn idle_status_bar_dims_rate_glyphs_while_keeping_paw_full_opacity_and_width() {
+        let active = rasterize_status_bar_icon(&StatusBarPresentation::from_rates_with_idle(
+            true, 0, 0, false,
+        ));
+        let idle = rasterize_status_bar_icon(&StatusBarPresentation::from_rates_with_idle(
+            true, 0, 0, true,
+        ));
+
+        assert_eq!(active.width, 98);
+        assert_eq!(idle.width, 98);
+
+        let alpha_at = |bmp: &StatusBarBitmap, x: u32, y: u32| -> u8 {
+            bmp.rgba[((y * bmp.width + x) * 4 + 3) as usize]
+        };
+        // Paw palm center remains full opacity (255) in both active and idle states.
+        assert_eq!(alpha_at(&active, 18, 28), 255);
+        assert_eq!(alpha_at(&idle, 18, 28), 255);
+
+        let max_rate_alpha = |bmp: &StatusBarBitmap| -> u8 {
+            let mut max_a = 0u8;
+            for y in 0..bmp.height {
+                for x in ACTIVE_LEFT_BLOCK_PX..bmp.width {
+                    max_a = max_a.max(alpha_at(bmp, x, y));
+                }
+            }
+            max_a
+        };
+
+        let active_rate_max = max_rate_alpha(&active);
+        let idle_rate_max = max_rate_alpha(&idle);
+        assert!(
+            (225..=240).contains(&active_rate_max),
+            "active rate alpha should be ~92% (got {active_rate_max})"
+        );
+        assert!(
+            (105..=125).contains(&idle_rate_max),
+            "idle rate alpha should be ~45% (got {idle_rate_max})"
+        );
+        assert!(idle_rate_max < active_rate_max);
+    }
+
+    #[test]
+    fn rate_smoother_filters_noise_bridges_gaps_snaps_drops_and_dims_when_idle() {
+        const KIB: u64 = 1_024;
+        const MIB: u64 = 1_048_576;
+
+        let mut smoother = StatusBarRateSmoother::default();
+
+        // 1. Sub-1 KiB/s noise stays 0K and dims after IDLE_DIM_AFTER_TICKS (3) ticks.
+        for (tick, (up, down)) in [(0, 0), (432, 0), (980, 512)].into_iter().enumerate() {
+            let pres = smoother.on_traffic_tick(true, up, down);
+            let want_idle = tick + 1 >= usize::from(StatusBarRateSmoother::IDLE_DIM_AFTER_TICKS);
+            assert_eq!(
+                pres,
+                StatusBarPresentation::Active {
+                    up: "0K↑".into(),
+                    down: "0K↓".into(),
+                    idle: want_idle,
+                },
+                "noise tick {tick}"
+            );
+        }
+
+        // 2. New traffic burst immediately clears idle and rises fast.
+        let burst = smoother.on_traffic_tick(true, 0, 320 * KIB);
+        match burst {
+            StatusBarPresentation::Active {
+                ref up,
+                ref down,
+                idle,
+            } => {
+                assert_eq!(up, "0K↑");
+                assert_ne!(down, "0K↓");
+                assert!(!idle, "burst must immediately clear idle");
+            }
+            StatusBarPresentation::Inactive => panic!("expected Active"),
+        }
+
+        // 3. 1-second gap during active transfer (320 KiB/s -> 0 -> 280 KiB/s) does NOT flash to 0K.
+        let gap = smoother.on_traffic_tick(true, 0, 0);
+        match gap {
+            StatusBarPresentation::Active { ref down, idle, .. } => {
+                assert_ne!(down, "0K↓", "1-second gap must not flash to 0K");
+                assert!(!idle);
+            }
+            StatusBarPresentation::Inactive => panic!("expected Active"),
+        }
+        let resumed = smoother.on_traffic_tick(true, 0, 280 * KIB);
+        match resumed {
+            StatusBarPresentation::Active { ref down, idle, .. } => {
+                assert_ne!(down, "0K↓");
+                assert!(!idle);
+            }
+            StatusBarPresentation::Inactive => panic!("expected Active"),
+        }
+
+        // 4. Sustained drop from 10 MiB/s to 0 snaps cleanly to 0K within ZERO_SNAP_TICKS (3),
+        //    then dims after IDLE_DIM_AFTER_TICKS consecutive 0K ticks.
+        let _ = smoother.on_traffic_tick(true, 0, 10 * MIB);
+        let z1 = smoother.on_traffic_tick(true, 0, 0);
+        let z2 = smoother.on_traffic_tick(true, 0, 0);
+        let z3 = smoother.on_traffic_tick(true, 0, 0);
+        assert!(matches!(
+            z1,
+            StatusBarPresentation::Active { ref down, idle: false, .. } if down != "0K↓"
+        ));
+        assert!(matches!(
+            z2,
+            StatusBarPresentation::Active { ref down, idle: false, .. } if down != "0K↓"
+        ));
+        assert_eq!(
+            z3,
+            StatusBarPresentation::Active {
+                up: "0K↑".into(),
+                down: "0K↓".into(),
+                idle: false,
+            }
+        );
+        // Two more zero ticks complete 3 consecutive 0K ticks -> dimmed.
+        let z4 = smoother.on_traffic_tick(true, 0, 0);
+        let z5 = smoother.on_traffic_tick(true, 0, 0);
+        assert_eq!(
+            z4,
+            StatusBarPresentation::Active {
+                up: "0K↑".into(),
+                down: "0K↓".into(),
+                idle: false,
+            }
+        );
+        assert_eq!(
+            z5,
+            StatusBarPresentation::Active {
+                up: "0K↑".into(),
+                down: "0K↓".into(),
+                idle: true,
+            }
+        );
+
+        // 5. Non-traffic sync while active preserves smoothed state without advancing ticks.
+        assert_eq!(smoother.sync_non_traffic(true, 99 * MIB, 99 * MIB), z5);
+
+        // 6. taking_over = false resets smoother and returns Inactive; re-enabling does not leak stale rates.
+        let _ = smoother.on_traffic_tick(true, 5 * MIB, 10 * MIB);
+        assert_eq!(
+            smoother.on_traffic_tick(false, 5 * MIB, 10 * MIB),
+            StatusBarPresentation::Inactive
+        );
+        assert_eq!(
+            smoother.current_presentation(false),
+            StatusBarPresentation::Inactive
+        );
+        assert_eq!(
+            smoother.sync_non_traffic(true, 0, 0),
+            StatusBarPresentation::Active {
+                up: "0K↑".into(),
+                down: "0K↓".into(),
+                idle: false,
+            }
+        );
     }
 }

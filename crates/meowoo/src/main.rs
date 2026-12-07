@@ -30,8 +30,8 @@ use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, P
 use meowoo_platform::helper::resolve_helper_endpoint_from_env;
 use meowoo_platform::resolve_system_proxy_policy_from_env;
 use meowoo_tray::{
-    NativeTrayEvent, StatusBarPresentation, dispatch_to_main, run_accessory_app_loop,
-    stop_accessory_app_loop,
+    NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, dispatch_to_main,
+    run_accessory_app_loop, stop_accessory_app_loop,
 };
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt as _;
@@ -335,6 +335,7 @@ struct TraySyncCoalescer {
     enabled: bool,
     scheduled: AtomicBool,
     force_checks: AtomicBool,
+    latest_presentation: Mutex<Option<StatusBarPresentation>>,
 }
 
 impl TraySyncCoalescer {
@@ -343,12 +344,23 @@ impl TraySyncCoalescer {
             enabled,
             scheduled: AtomicBool::new(false),
             force_checks: AtomicBool::new(false),
+            latest_presentation: Mutex::new(None),
         }
     }
 
-    fn schedule(self: &Arc<Self>, server: &Arc<IpcServerHandle>, force_checks: bool) {
+    fn schedule(
+        self: &Arc<Self>,
+        server: &Arc<IpcServerHandle>,
+        presentation: Option<StatusBarPresentation>,
+        force_checks: bool,
+    ) {
         if !self.enabled {
             return;
+        }
+        if let Some(pres) = presentation
+            && let Ok(mut guard) = self.latest_presentation.lock()
+        {
+            *guard = Some(pres);
         }
         if force_checks {
             self.force_checks.store(true, Ordering::Release);
@@ -362,7 +374,13 @@ impl TraySyncCoalescer {
             coalescer.scheduled.store(false, Ordering::Release);
             let force = coalescer.force_checks.swap(false, Ordering::AcqRel);
             let snapshot = server.state_snapshot();
-            meowoo_tray::sync(&snapshot, force);
+            let presentation = coalescer
+                .latest_presentation
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .unwrap_or_else(|| StatusBarPresentation::from_app(&snapshot));
+            meowoo_tray::sync(&snapshot, &presentation, force);
         });
     }
 }
@@ -489,7 +507,7 @@ fn main() {
                     let server_weak = Arc::downgrade(&ipc_server);
                     ipc_server.set_on_last_ui_disconnected(Arc::new(move || {
                         if let Some(server) = server_weak.upgrade() {
-                            tray_on_disconnect.schedule(&server, false);
+                            tray_on_disconnect.schedule(&server, None, false);
                         }
                     }));
                 }
@@ -508,6 +526,7 @@ fn main() {
                 let pump_handle = match std::thread::Builder::new()
                     .name("meowoo-ipc-event-pump".into())
                     .spawn(move || {
+                        let mut rate_smoother = StatusBarRateSmoother::default();
                         let mut last_traffic_presentation: Option<StatusBarPresentation> = None;
                         while let Ok(event) = ev_rx.recv() {
                             let is_takeover_prompt =
@@ -518,20 +537,33 @@ fn main() {
                             pump_server.publish_event(event);
                             let (now_taking_over, up_bps, down_bps) =
                                 pump_server.tray_traffic_snapshot();
-                            let next_presentation =
-                                StatusBarPresentation::from_rates(now_taking_over, up_bps, down_bps);
                             if is_traffic {
-                                // Skip main-queue dispatch & AppState clone whenever the formatted
-                                // status-bar speed strings did not change.
+                                let next_presentation = rate_smoother.on_traffic_tick(
+                                    now_taking_over,
+                                    up_bps,
+                                    down_bps,
+                                );
+                                // Skip main-queue dispatch & AppState clone whenever the smoothed
+                                // status-bar presentation did not change.
                                 if now_taking_over
-                                    && last_traffic_presentation.as_ref() != Some(&next_presentation)
+                                    && last_traffic_presentation.as_ref()
+                                        != Some(&next_presentation)
                                 {
-                                    last_traffic_presentation = Some(next_presentation);
-                                    pump_tray.schedule(&pump_server, false);
+                                    last_traffic_presentation = Some(next_presentation.clone());
+                                    pump_tray.schedule(
+                                        &pump_server,
+                                        Some(next_presentation),
+                                        false,
+                                    );
                                 }
                             } else if affects_tray || was_taking_over != now_taking_over {
-                                last_traffic_presentation = Some(next_presentation);
-                                pump_tray.schedule(&pump_server, false);
+                                let next_presentation = rate_smoother.sync_non_traffic(
+                                    now_taking_over,
+                                    up_bps,
+                                    down_bps,
+                                );
+                                last_traffic_presentation = Some(next_presentation.clone());
+                                pump_tray.schedule(&pump_server, Some(next_presentation), false);
                             }
                             if is_takeover_prompt && pump_server.connected_ui_count() == 0 {
                                 let _ = pump_server.request_open_main_window(Some(Page::Settings));
@@ -686,22 +718,22 @@ fn main() {
                 NativeTrayEvent::LeftClickDown(_) | NativeTrayEvent::RightClickDown => {}
                 NativeTrayEvent::ToggleSystemProxy => {
                     let _ = tray_cmd_tx.try_send(UiCommand::ToggleSystemProxy);
-                    tray_sync.schedule(&tray_server, true);
+                    tray_sync.schedule(&tray_server, None, true);
                 }
                 NativeTrayEvent::ToggleTun => {
                     let snap = tray_server.state_snapshot();
                     if !snap.tun_status.is_busy() && !snap.helper_service.is_busy() {
                         let _ = tray_cmd_tx.try_send(UiCommand::ToggleTun);
                     }
-                    tray_sync.schedule(&tray_server, true);
+                    tray_sync.schedule(&tray_server, None, true);
                 }
                 NativeTrayEvent::SetMode(mode) => {
                     let _ = tray_cmd_tx.try_send(UiCommand::SetMode(mode));
-                    tray_sync.schedule(&tray_server, true);
+                    tray_sync.schedule(&tray_server, None, true);
                 }
                 NativeTrayEvent::SelectProxy { group, node } => {
                     let _ = tray_cmd_tx.try_send(UiCommand::SelectProxy { group, node });
-                    tray_sync.schedule(&tray_server, true);
+                    tray_sync.schedule(&tray_server, None, true);
                 }
                 NativeTrayEvent::AppUpdateAction => match tray_server.state_snapshot().app_update {
                     AppUpdateStatus::ReadyToRestart { .. } => {

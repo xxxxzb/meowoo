@@ -28,21 +28,39 @@ pub fn format_rate_inline(bps: u64) -> String {
     format!("{v} {u}")
 }
 
-/// Compact two-line menu bar rate format such as `"8.49M"` or `"656K"`.
+/// Compact two-line menu bar rate format starting from `K` with at most 3 significant digits
+/// (e.g. `"0K"`, `"826K"`, `"12.4M"`, `"100M"`, `"1.0G"`).
 #[must_use]
 pub fn format_rate_compact(bps: u64) -> String {
-    if bps >= 1_048_576 {
-        let mb = bps as f64 / 1_048_576.0;
-        if mb >= 10.0 {
-            format!("{mb:.1}M")
-        } else {
-            format!("{mb:.2}M")
-        }
-    } else if bps >= 1_024 {
-        let kb = (bps as f64 / 1_024.0).round() as u64;
-        format!("{kb}K")
+    const KIB: f64 = 1_024.0;
+    const MIB: f64 = 1_048_576.0;
+    const GIB: f64 = 1_073_741_824.0;
+
+    if bps < 1_024 {
+        return "0K".into();
+    }
+
+    let kb = (bps as f64 / KIB).round() as u64;
+    if kb < 1_000 {
+        return format!("{kb}K");
+    }
+
+    let mb_tenths = ((bps as f64 / MIB) * 10.0).round() as u64;
+    if mb_tenths < 1_000 {
+        return format!("{}.{}M", mb_tenths / 10, mb_tenths % 10);
+    }
+
+    let mb = (bps as f64 / MIB).round() as u64;
+    if mb < 1_000 {
+        return format!("{mb}M");
+    }
+
+    let gb_tenths = ((bps as f64 / GIB) * 10.0).round() as u64;
+    if gb_tenths < 1_000 {
+        format!("{}.{}G", gb_tenths / 10, gb_tenths % 10)
     } else {
-        format!("{bps}B")
+        let gb = (bps as f64 / GIB).round() as u64;
+        format!("{gb}G")
     }
 }
 
@@ -525,6 +543,26 @@ mod tests {
         assert_eq!(format_count(1284), "1,284");
         assert_eq!(format_count(52341), "52,341");
         assert_eq!(format_uptime(3 * 3600 + 12 * 60 + 49), "03:12:49");
+    }
+
+    #[test]
+    fn formats_compact_rates_from_k_without_unit_overflow() {
+        const KIB: u64 = 1_024;
+        const MIB: u64 = 1_048_576;
+
+        assert_eq!(format_rate_compact(0), "0K");
+        assert_eq!(format_rate_compact(512), "0K");
+        assert_eq!(format_rate_compact(1_023), "0K");
+        assert_eq!(format_rate_compact(1_024), "1K");
+        assert_eq!(format_rate_compact(845_824), "826K");
+        assert_eq!(format_rate_compact(999 * KIB), "999K");
+        assert_eq!(format_rate_compact(999 * KIB + 512), "1.0M");
+        assert_eq!(format_rate_compact(MIB), "1.0M");
+        assert_eq!(format_rate_compact(13_002_342), "12.4M");
+        assert_eq!(format_rate_compact((99.94 * MIB as f64) as u64), "99.9M");
+        assert_eq!(format_rate_compact((99.96 * MIB as f64) as u64), "100M");
+        assert_eq!(format_rate_compact((999.4 * MIB as f64) as u64), "999M");
+        assert_eq!(format_rate_compact((999.6 * MIB as f64) as u64), "1.0G");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use meowoo_model::{AppState, OutboundMode};
 
-use crate::tray_logic::{DisplayBounds, RawTrayRect};
+use crate::tray_logic::{DisplayBounds, RawTrayRect, StatusBarPresentation};
 
 /// Actions routed from the native macOS menu bar icon and extended `NSMenu` back into the app.
 pub enum NativeTrayEvent {
@@ -319,7 +319,7 @@ mod imp {
         });
     }
 
-    pub fn sync(app: &AppState, force_checks: bool) {
+    pub fn sync(app: &AppState, presentation: &StatusBarPresentation, force_checks: bool) {
         // Drain Cocoa autoreleased objects (`NSImage` / `NSBitmapImageRep` created when the
         // formatted rate string changes) immediately on each GCD main-queue sync tick.
         autoreleasepool(|_| {
@@ -329,12 +329,11 @@ mod imp {
                     return;
                 };
 
-                let presentation = StatusBarPresentation::from_app(app);
-                if presentation != native.last_presentation
-                    && let Some(icon) = build_template_icon(&presentation)
+                if *presentation != native.last_presentation
+                    && let Some(icon) = build_template_icon(presentation)
                     && native.tray.set_icon_templated(Some(icon)).is_ok()
                 {
-                    native.last_presentation = presentation;
+                    native.last_presentation = presentation.clone();
                 }
 
                 let status_line = TrayStatusLine::from_app(app);
@@ -425,7 +424,7 @@ mod imp {
     use meowoo_model::AppState;
 
     use super::NativeTrayEvent;
-    use crate::tray_logic::DisplayBounds;
+    use crate::tray_logic::{DisplayBounds, StatusBarPresentation};
 
     pub fn install(
         _initial_app: &AppState,
@@ -433,7 +432,7 @@ mod imp {
     ) {
     }
 
-    pub fn sync(_app: &AppState, _force_checks: bool) {}
+    pub fn sync(_app: &AppState, _presentation: &StatusBarPresentation, _force_checks: bool) {}
 
     pub fn current_displays() -> Vec<DisplayBounds> {
         Vec::new()
@@ -448,8 +447,8 @@ pub fn install(initial_app: &AppState, on_event: impl Fn(NativeTrayEvent) + Send
 }
 
 /// Updates the status bar bitmap and extended menu items only when derived state changed.
-pub fn sync(app: &AppState, force_checks: bool) {
-    imp::sync(app, force_checks);
+pub fn sync(app: &AppState, presentation: &StatusBarPresentation, force_checks: bool) {
+    imp::sync(app, presentation, force_checks);
 }
 
 /// Queries live display bounds on the AppKit main thread (`NSScreen::screens`), returning an empty
