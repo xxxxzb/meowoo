@@ -502,7 +502,10 @@ impl HelperDaemon {
         let mut child =
             match ManagedCore::spawn_with_args(&binary, &self.dirs, &["--no-external-plugins"]) {
                 Ok(c) => c,
-                Err(e) => return err("spawn_failed", e.to_string()),
+                Err(e) => {
+                    warn!(?mixed_port, tun_enabled, error = %e, "helper failed to spawn meow core");
+                    return err("spawn_failed", e.to_string());
+                }
             };
 
         if let Err(msg) = wait_for_control_socket(
@@ -512,6 +515,7 @@ impl HelperDaemon {
         )
         .await
         {
+            warn!(?mixed_port, tun_enabled, error = %msg, "helper control socket wait failed after spawn");
             child.stop_gracefully().await;
             return err("spawn_failed", msg);
         }
@@ -536,6 +540,7 @@ impl HelperDaemon {
         let live_version = match ready_ver {
             Ok(v) => v,
             Err(msg) => {
+                warn!(?mixed_port, tun_enabled, error = %msg, "helper health check failed after spawn");
                 child.stop_gracefully().await;
                 return err("health_check_failed", msg);
             }
@@ -561,6 +566,13 @@ impl HelperDaemon {
             } else {
                 format!("内核已启动但 TUN 状态为 {effective_tun}，与预期关闭不符")
             };
+            warn!(
+                ?mixed_port,
+                tun_enabled,
+                effective_tun,
+                error = %msg,
+                "helper core started but TUN state did not match requested state"
+            );
             return err("tun_apply_failed", msg);
         }
 
