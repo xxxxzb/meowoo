@@ -48,8 +48,8 @@ use tracing::{debug, info, warn};
 const DEFAULT_SOCKET_PATH: &str = "/var/run/meowoo-helper.sock";
 const DEFAULT_ROOT_DIR: &str = "/Library/Application Support/MeowooHelper";
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
-const CONTROL_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+const CONTROL_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Strict top-level YAML allowlist matching `meowoo_core_manager::build_runtime_config`.
 /// Every unlisted key (including `geodata`, `geox-url`, `geo-auto-update`, `listeners`,

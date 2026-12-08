@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const APPLY_CORE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
@@ -55,7 +56,7 @@ impl HelperClientError {
 #[derive(Clone, Debug)]
 pub struct HelperClient {
     socket_path: PathBuf,
-    timeout: Duration,
+    custom_timeout: Option<Duration>,
 }
 
 impl HelperClient {
@@ -63,14 +64,18 @@ impl HelperClient {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
-            timeout: DEFAULT_TIMEOUT,
+            custom_timeout: None,
         }
     }
 
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.custom_timeout = Some(timeout);
         self
+    }
+
+    fn effective_timeout(&self, default_timeout: Duration) -> Duration {
+        self.custom_timeout.unwrap_or(default_timeout)
     }
 
     #[must_use]
@@ -84,7 +89,8 @@ impl HelperClient {
     /// Returns [`HelperClientError`] on socket absence, connect failure, timeout, I/O, or decode errors.
     pub async fn send(&self, request: HelperRequest) -> Result<HelperResponse, HelperClientError> {
         let bytes = encode_request(request)?;
-        self.send_encoded(bytes).await
+        self.send_encoded(bytes, self.effective_timeout(DEFAULT_TIMEOUT))
+            .await
     }
 
     /// Sends a request with an explicit `protocol_version` header (useful for version-mismatch tests).
@@ -97,15 +103,19 @@ impl HelperClient {
         request: HelperRequest,
     ) -> Result<HelperResponse, HelperClientError> {
         let bytes = encode_request_with_version(protocol_version, request)?;
-        self.send_encoded(bytes).await
+        self.send_encoded(bytes, self.effective_timeout(DEFAULT_TIMEOUT))
+            .await
     }
 
-    async fn send_encoded(&self, payload: Vec<u8>) -> Result<HelperResponse, HelperClientError> {
+    async fn send_encoded(
+        &self,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<HelperResponse, HelperClientError> {
         if !self.socket_path.exists() {
             return Err(HelperClientError::SocketMissing(self.socket_path.clone()));
         }
         let socket_path = self.socket_path.clone();
-        let timeout = self.timeout;
         tokio::time::timeout(timeout, async move {
             let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
@@ -159,10 +169,13 @@ impl HelperClient {
         config_yaml: String,
         tun_enabled: bool,
     ) -> Result<HelperStatus, HelperClientError> {
-        self.call_status(HelperRequest::ApplyCore {
-            config_yaml,
-            tun_enabled,
-        })
+        self.call_status_with_timeout(
+            HelperRequest::ApplyCore {
+                config_yaml,
+                tun_enabled,
+            },
+            self.effective_timeout(APPLY_CORE_TIMEOUT),
+        )
         .await
     }
 
@@ -203,7 +216,17 @@ impl HelperClient {
     }
 
     async fn call_status(&self, request: HelperRequest) -> Result<HelperStatus, HelperClientError> {
-        match self.send(request).await? {
+        self.call_status_with_timeout(request, self.effective_timeout(DEFAULT_TIMEOUT))
+            .await
+    }
+
+    async fn call_status_with_timeout(
+        &self,
+        request: HelperRequest,
+        timeout: Duration,
+    ) -> Result<HelperStatus, HelperClientError> {
+        let bytes = encode_request(request)?;
+        match self.send_encoded(bytes, timeout).await? {
             HelperResponse::Ok { status } => {
                 if status.protocol_version != PROTOCOL_VERSION {
                     return Err(HelperClientError::VersionMismatch {

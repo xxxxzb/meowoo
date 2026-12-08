@@ -13,12 +13,13 @@ use meowoo_helper_proto::HelperStatus;
 use meowoo_model::{HelperServiceState, TunStatus};
 use meowoo_platform::helper::{
     HelperClient, HelperClientError, HelperEndpointPolicy, HelperInstallError,
-    HelperInstallRequest, HelperServiceInstaller, current_effective_uid, locate_helper_binary,
+    HelperInstallRequest, HelperServiceInstaller, collect_seed_geodata_files,
+    current_effective_uid, locate_helper_binary,
 };
 use tokio::sync::mpsc as async_mpsc;
 
 const HELPER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const HELPER_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const HELPER_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug)]
 pub(crate) enum HelperOpError {
@@ -173,6 +174,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
             .clone()
             .or_else(locate_helper_binary);
         let core_bin = store.resolve_binary().ok();
+        let geodata_files = collect_seed_geodata_files(&dirs.home_dir);
         let log_file = dirs.logs_dir.join("helper-installer.log");
         let tx = self.tx.clone();
 
@@ -209,6 +211,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
             let req = HelperInstallRequest {
                 source_helper_binary,
                 source_core_binary: core_bin,
+                source_geodata_files: geodata_files,
                 allow_uid,
                 log_file: Some(log_file),
             };
@@ -255,7 +258,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
     }
 }
 
-async fn wait_for_helper_ready(
+pub(crate) async fn wait_for_helper_ready(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HelperStatus, HelperOpError> {

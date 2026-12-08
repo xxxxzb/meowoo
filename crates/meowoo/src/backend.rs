@@ -11,7 +11,9 @@ use crate::error_format::{
     format_io_error, format_keychain_error, format_login_item_error, format_release_error,
     format_sysproxy_error, format_text_error,
 };
-use crate::helper_bridge::{HelperAsyncMsg, HelperBridge, HelperOpError};
+use crate::helper_bridge::{
+    HELPER_STARTUP_WAIT_TIMEOUT, HelperAsyncMsg, HelperBridge, HelperOpError, wait_for_helper_ready,
+};
 use crate::traffic_accounting::{ACCOUNTING_RPC_TIMEOUT, TrafficAccountingRuntime};
 use meowoo_core_client::{ControlEndpoint, CoreClient, StreamHandle};
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private, atomic_write_public};
@@ -41,7 +43,9 @@ use meowoo_platform::app_update::{
     unpack_and_verify_app_bundle, verify_archive_file,
 };
 use meowoo_platform::helper::{
-    HelperClientError, HelperEndpointPolicy, HelperServiceInstaller, MacHelperInstaller,
+    HelperClientError, HelperEndpointPolicy, HelperInstallError, HelperInstallRequest,
+    HelperServiceInstaller, MacHelperInstaller, collect_seed_geodata_files, current_effective_uid,
+    locate_helper_binary,
 };
 use meowoo_platform::{
     CredentialStore, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
@@ -1878,14 +1882,61 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     accounting: &mut TrafficAccountingRuntime,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
 ) {
-    if helper.should_supervise_under_helper() {
-        let _ = internal_tx
-            .send(CoreEvent::UpgradeAborted {
-                reason: "当前内核由特权助手托管，为防止未验签提权已禁用静默替换；请卸载特权助手更新内核后重新安装，或通过完整应用更新同步内核".into(),
-            })
-            .await;
-        return;
-    }
+    let under_helper = helper.should_supervise_under_helper();
+    let helper_sync_ctx = if under_helper {
+        if !helper.can_run_installer() {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason:
+                        "当前隔离模式下无法执行管理员授权更新特权助手内核；请关闭隔离模式后重试"
+                            .into(),
+                })
+                .await;
+            return;
+        }
+        if helper.op_in_flight {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: "特权助手正在安装或卸载中，请等待完成后再升级内核".into(),
+                })
+                .await;
+            return;
+        }
+        let Some(helper_bin) = helper
+            .helper_binary_override
+            .clone()
+            .or_else(locate_helper_binary)
+        else {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: "未找到 meowoo-helper 可执行文件，无法同步新内核至特权助手".into(),
+                })
+                .await;
+            return;
+        };
+        let Some(socket_path) = helper.policy.socket_path().map(PathBuf::from) else {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: "特权助手套接字路径不可用，无法同步新内核".into(),
+                })
+                .await;
+            return;
+        };
+        let allow_uid = match current_effective_uid() {
+            Ok(uid) => uid,
+            Err(e) => {
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeAborted {
+                        reason: format!("无法获取当前用户 UID：{e}"),
+                    })
+                    .await;
+                return;
+            }
+        };
+        Some((helper_bin, socket_path, allow_uid))
+    } else {
+        None
+    };
 
     let channel = settings.update_channel;
     let rel_client = match ReleaseClient::new(Some(settings.mixed_port.get())) {
@@ -1977,6 +2028,29 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
         return;
     }
 
+    if let Some((source_helper_binary, socket_path, allow_uid)) = helper_sync_ctx {
+        sync_verified_core_to_helper(
+            dirs,
+            store,
+            settings,
+            mode,
+            &asset.version,
+            &expected_sha,
+            &staged_bin,
+            source_helper_binary,
+            socket_path,
+            allow_uid,
+            emit,
+            helper,
+            client,
+            streams,
+            accounting,
+            internal_tx,
+        )
+        .await;
+        return;
+    }
+
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
     accounting
         .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
@@ -2026,6 +2100,184 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
             let _ = internal_tx
                 .send(CoreEvent::UpgradeFailed {
                     reason: e.to_string(),
+                })
+                .await;
+        }
+    }
+}
+
+/// Syncs an already downloaded, SHA-256 + `-v` + `-t` verified core binary into `meowoo-helper`
+/// via one-time explicit macOS administrator authorization, keeping the previous helper & proxy
+/// alive if authorization is canceled or fails.
+#[allow(clippy::too_many_arguments)]
+async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    target_version: &str,
+    expected_sha: &str,
+    staged_bin: &Path,
+    source_helper_binary: PathBuf,
+    socket_path: PathBuf,
+    allow_uid: u32,
+    emit: &Arc<Emitter>,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+) {
+    emit.toast(
+        ToastLevel::Info,
+        format!("新内核 {target_version} 校验通过，等待管理员授权同步至特权助手"),
+        Some("授权期间不会卸载特权助手，完成后将自动恢复原有代理与 TUN 状态。".into()),
+    );
+    let installer = Arc::clone(&helper.installer);
+    let req = HelperInstallRequest {
+        source_helper_binary,
+        source_core_binary: Some(staged_bin.to_path_buf()),
+        source_geodata_files: collect_seed_geodata_files(&dirs.home_dir),
+        allow_uid,
+        log_file: Some(dirs.logs_dir.join("helper-installer.log")),
+    };
+    let install_res = tokio::task::spawn_blocking(move || installer.install(&req)).await;
+    match install_res {
+        Ok(Ok(())) => {}
+        Ok(Err(HelperInstallError::UserCanceled)) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: "已取消管理员授权，当前特权助手与内核继续运行".into(),
+                })
+                .await;
+            return;
+        }
+        Ok(Err(e)) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: format!("同步新内核至特权助手失败：{e}"),
+                })
+                .await;
+            return;
+        }
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeAborted {
+                    reason: format!("同步特权助手任务异常中断：{e}"),
+                })
+                .await;
+            return;
+        }
+    }
+
+    accounting
+        .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
+        .await;
+    streams.disconnect();
+
+    if let Err(e) = wait_for_helper_ready(&socket_path, HELPER_STARTUP_WAIT_TIMEOUT).await {
+        let reason = match e {
+            HelperOpError::UserCanceled => "已取消管理员授权".into(),
+            HelperOpError::VersionMismatch {
+                installed,
+                expected,
+            } => format!("特权助手协议版本不匹配（已安装 v{installed}，需要 v{expected}）"),
+            HelperOpError::Failed(detail) => format!("特权助手重启就绪超时：{detail}"),
+        };
+        let _ = internal_tx.send(CoreEvent::UpgradeFailed { reason }).await;
+        return;
+    }
+
+    let Some(hc) = helper.client() else {
+        let _ = internal_tx
+            .send(CoreEvent::UpgradeFailed {
+                reason: "特权助手客户端不可用".into(),
+            })
+            .await;
+        return;
+    };
+    let preserve_tun = helper.tun_desired;
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let yaml = match build_runtime_config(settings, mode, preserve_tun, active_sub_yaml.as_deref())
+    {
+        Ok(y) => y,
+        Err(e) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeFailed {
+                    reason: format!("生成运行时配置失败：{e}"),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let applied = match hc.apply_core(yaml.clone(), preserve_tun).await {
+        Ok(status) => Ok((status, yaml)),
+        Err(HelperClientError::Remote { code, message })
+            if preserve_tun && (code == "tun_blocked" || code == "tun_apply_failed") =>
+        {
+            helper.tun_desired = false;
+            helper.tun_status = if code == "tun_blocked" {
+                TunStatus::BlockedByOther {
+                    reason: message.clone(),
+                }
+            } else {
+                TunStatus::Off
+            };
+            emit.toast_formatted_error(
+                "内核已更新，但 TUN 模式未能重新开启",
+                format_text_error("已回退为普通代理模式以保持联网。", &message),
+            );
+            match build_runtime_config(settings, mode, false, active_sub_yaml.as_deref()) {
+                Ok(yaml_off) => hc
+                    .apply_core(yaml_off.clone(), false)
+                    .await
+                    .map(|st| (st, yaml_off))
+                    .map_err(|err| err.to_string()),
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        Err(err) => Err(err.to_string()),
+    };
+
+    match applied {
+        Ok((status, applied_yaml)) => {
+            let _ = atomic_write_private(&dirs.config_yaml, applied_yaml.as_bytes());
+            helper.service_state = HelperServiceState::Installed;
+            helper.core_pid = status.core_pid;
+            helper.tun_desired = status.tun_enabled;
+            helper.tun_status = if status.tun_enabled {
+                TunStatus::Running
+            } else {
+                TunStatus::Off
+            };
+            helper.consecutive_probe_failures = 0;
+            if let Ok(hc_client) = make_helper_core_client(&status) {
+                *client = Some(hc_client);
+            }
+            let ver = status
+                .core_version
+                .unwrap_or_else(|| target_version.to_string());
+            let _ = store.commit_version(target_version, expected_sha);
+            emit.send(BackendEvent::Tun(helper.tun_status.clone()));
+            emit.toast(
+                ToastLevel::Success,
+                format!("内核已升级至 {ver}（特权助手已同步）"),
+                None,
+            );
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeSucceeded {
+                    version: ver,
+                    pid: status.core_pid,
+                    started_at_unix: unix_now(),
+                    under_helper: true,
+                })
+                .await;
+        }
+        Err(reason) => {
+            let _ = internal_tx
+                .send(CoreEvent::UpgradeFailed {
+                    reason: format!("同步新内核至特权助手后启动失败：{reason}"),
                 })
                 .await;
         }
@@ -8877,45 +9129,6 @@ mod tests {
             "mixed port must remain open across TUN toggle"
         );
 
-        // 3a. StartCoreUpgrade while supervised under helper aborts pre-swap without dropping the core
-        cmd_tx
-            .send(UiCommand::StartCoreUpgrade {
-                version: "0.99.0".into(),
-                channel: UpdateChannel::Stable,
-            })
-            .expect("StartCoreUpgrade under helper");
-        let abort_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-        let mut saw_upgrading = false;
-        let mut restored_under_helper = false;
-        while tokio::time::Instant::now() < abort_deadline {
-            while let Ok(ev) = ev_rx.try_recv() {
-                match ev {
-                    BackendEvent::CoreStatus(CoreStatus::Upgrading { .. }) => saw_upgrading = true,
-                    BackendEvent::CoreStatus(CoreStatus::Running {
-                        under_helper: true,
-                        pid,
-                        ..
-                    }) if saw_upgrading && pid == Some(pid_under_helper) => {
-                        restored_under_helper = true;
-                    }
-                    _ => {}
-                }
-            }
-            if saw_upgrading && restored_under_helper {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-        assert!(
-            restored_under_helper,
-            "StartCoreUpgrade under helper must abort pre-swap and preserve live helper core"
-        );
-        assert_eq!(
-            state.core.lock().await.as_ref().and_then(ManagedCore::pid),
-            Some(pid_under_helper),
-            "aborted upgrade under helper must not kill or restart helper core PID"
-        );
-
         // 3b. Unexpected exit of helper-managed core triggers Backoff -> automatic recovery under helper
         if let Some(mut c) = state.core.lock().await.take() {
             c.stop_gracefully().await;
@@ -15265,6 +15478,222 @@ rules:
                 BackendEvent::Toast(t) if t.level == ToastLevel::Success
             )),
             "must not emit conflicting success toast when TUN degraded"
+        );
+
+        server_cancel.cancel();
+        let _ = server_task.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use meowoo_platform::helper::{HelperInstallError, HelperInstallRequest};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        struct RecordingInstaller {
+            captured: Arc<Mutex<Vec<HelperInstallRequest>>>,
+            cancel_auth: bool,
+        }
+        impl HelperServiceInstaller for RecordingInstaller {
+            fn install(&self, req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+                self.captured.lock().unwrap().push(req.clone());
+                if self.cancel_auth {
+                    return Err(HelperInstallError::UserCanceled);
+                }
+                Ok(())
+            }
+            fn uninstall(&self, _log: Option<&Path>) -> Result<(), HelperInstallError> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().join("app"));
+        dirs.ensure_layout().expect("layout");
+        let mmdb = dirs.home_dir.join("Country.mmdb");
+        std::fs::write(&mmdb, b"mmdb-seed").expect("write Country.mmdb");
+        let staged_bin = dirs.cores_dir.join("0.99.0").join("meow");
+        std::fs::create_dir_all(staged_bin.parent().unwrap()).expect("create cores dir");
+        std::fs::write(&staged_bin, b"staged-core").expect("write staged core");
+        let helper_bin = tmp.path().join("meowoo-helper");
+        std::fs::write(&helper_bin, b"helper-bin").expect("write helper bin");
+
+        let helper_sock = tmp.path().join("mock-helper.sock");
+        let applied_tun: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let server_cancel = CancellationToken::new();
+        let listener = tokio::net::UnixListener::bind(&helper_sock).expect("bind mock helper sock");
+        let srv_applied = Arc::clone(&applied_tun);
+        let srv_cancel = server_cancel.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let srv_applied = Arc::clone(&srv_applied);
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let resp = match decode_request(line.as_bytes()) {
+                                Ok(HelperRequest::Ping) => HelperResponse::Ok {
+                                    status: HelperStatus {
+                                        protocol_version: PROTOCOL_VERSION,
+                                        core_running: false,
+                                        core_version: Some("0.99.0".into()),
+                                        core_pid: None,
+                                        tun_enabled: false,
+                                        restart_count: 0,
+                                        gave_up: false,
+                                        control_socket_path: None,
+                                    },
+                                },
+                                Ok(HelperRequest::ApplyCore { tun_enabled, .. }) => {
+                                    srv_applied.lock().unwrap().push(tun_enabled);
+                                    HelperResponse::Ok {
+                                        status: HelperStatus {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            core_running: true,
+                                            core_version: Some("0.99.0".into()),
+                                            core_pid: Some(4242),
+                                            tun_enabled,
+                                            restart_count: 0,
+                                            gave_up: false,
+                                            control_socket_path: Some("/tmp/mock-api.sock".into()),
+                                        },
+                                    }
+                                }
+                                _ => HelperResponse::Error {
+                                    code: "bad_request".into(),
+                                    message: "unexpected".into(),
+                                },
+                            };
+                            let encoded = encode_response(&resp).unwrap();
+                            let _ = w.write_all(&encoded).await;
+                            let _ = w.flush().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let (emit, _ev_rx) = test_emitter();
+        let store = CoreStore::new(dirs.clone(), None);
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..AppSettings::default()
+        };
+
+        // 1. User cancels admin authorization -> aborts cleanly without touching current.json or applying core.
+        let captured_cancel = Arc::new(Mutex::new(Vec::new()));
+        let cancel_installer = Arc::new(RecordingInstaller {
+            captured: Arc::clone(&captured_cancel),
+            cancel_auth: true,
+        });
+        let mut helper_cancel = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
+            cancel_installer,
+            true,
+        );
+        helper_cancel.service_state = HelperServiceState::Installed;
+        helper_cancel.tun_desired = true;
+        helper_cancel.tun_status = TunStatus::Running;
+        let mut client = None;
+        let mut streams = StreamSupervisor::new();
+        let mut accounting =
+            TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+        let (internal_tx, mut internal_rx) = async_mpsc::channel(8);
+
+        sync_verified_core_to_helper(
+            &dirs,
+            &store,
+            &settings,
+            OutboundMode::Rule,
+            "0.99.0",
+            "deadbeef",
+            &staged_bin,
+            helper_bin.clone(),
+            helper_sock.clone(),
+            501,
+            &emit,
+            &mut helper_cancel,
+            &mut client,
+            &mut streams,
+            &mut accounting,
+            &internal_tx,
+        )
+        .await;
+
+        let ev = internal_rx.recv().await.expect("cancel event");
+        assert!(matches!(ev, CoreEvent::UpgradeAborted { .. }));
+        assert!(applied_tun.lock().unwrap().is_empty());
+        assert!(store.read_pointer().unwrap().is_none());
+
+        // 2. Authorized sync -> passes staged_bin + Country.mmdb, preserves TUN, commits pointer, emits UpgradeSucceeded.
+        let captured_ok = Arc::new(Mutex::new(Vec::new()));
+        let ok_installer = Arc::new(RecordingInstaller {
+            captured: Arc::clone(&captured_ok),
+            cancel_auth: false,
+        });
+        let mut helper_ok = HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
+            ok_installer,
+            true,
+        );
+        helper_ok.service_state = HelperServiceState::Installed;
+        helper_ok.tun_desired = true;
+        helper_ok.tun_status = TunStatus::Running;
+
+        sync_verified_core_to_helper(
+            &dirs,
+            &store,
+            &settings,
+            OutboundMode::Rule,
+            "0.99.0",
+            "deadbeef",
+            &staged_bin,
+            helper_bin,
+            helper_sock,
+            501,
+            &emit,
+            &mut helper_ok,
+            &mut client,
+            &mut streams,
+            &mut accounting,
+            &internal_tx,
+        )
+        .await;
+
+        let ev = internal_rx.recv().await.expect("success event");
+        assert!(matches!(
+            ev,
+            CoreEvent::UpgradeSucceeded {
+                version,
+                pid: Some(4242),
+                under_helper: true,
+                ..
+            } if version == "0.99.0"
+        ));
+        {
+            let reqs = captured_ok.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].source_core_binary.as_deref(),
+                Some(staged_bin.as_path())
+            );
+            assert_eq!(reqs[0].source_geodata_files, vec![mmdb]);
+        }
+        assert_eq!(*applied_tun.lock().unwrap(), vec![true]);
+        assert_eq!(
+            store.read_pointer().unwrap().map(|p| p.version),
+            Some("0.99.0".to_string())
         );
 
         server_cancel.cancel();
