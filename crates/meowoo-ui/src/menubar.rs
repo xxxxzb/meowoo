@@ -15,7 +15,7 @@ use rune::{Cursor, El, col, el, icon, row, text};
 use crate::chart::mini_sparkline;
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{FLYOUT_WIDTH, Palette, mono, sans};
+use crate::theme::{FLYOUT_WIDTH, Palette, mono, motion, sans};
 use crate::widgets::{
     brand_mark, button_primary, button_tonal, country_badge_box, pill, progress_bar, seg_container,
     seg_item, switch_control,
@@ -336,8 +336,11 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
             .padding(12.0)
             .gap(10.0)
             .radius(12.0)
+            .continuous_corners()
             .fill(p.pop_tile)
             .hover(p.pop_tile_hover)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.97)
             .border(
                 1.0,
                 match visual {
@@ -538,9 +541,12 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                 .h(34.0)
                 .px(8.0)
                 .radius(8.0)
+                .continuous_corners()
                 .gap(8.0)
                 .items_center()
                 .hover(p.nav_hover)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.98)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
                     st.dispatch(UiCommand::SelectProxy {
@@ -626,10 +632,13 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                     .px(8.0)
                     .gap(8.0)
                     .radius(7.0)
+                    .continuous_corners()
                     .items_center()
                     .justify_between()
                     .hover_group()
                     .hover(p.accent_fill)
+                    .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                    .press_scale(0.98)
                     .cursor(Cursor::Pointer)
                     .on_press(|st: &mut UiState| {
                         st.dispatch(UiCommand::RestartToApplyAppUpdate);
@@ -673,10 +682,13 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                     .px(8.0)
                     .gap(8.0)
                     .radius(7.0)
+                    .continuous_corners()
                     .items_center()
                     .justify_between()
                     .hover_group()
                     .hover(p.accent_fill)
+                    .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                    .press_scale(0.98)
                     .cursor(Cursor::Pointer)
                     .on_press(move |st: &mut UiState| {
                         st.dispatch(UiCommand::OpenAppReleasePage(url.clone()));

@@ -2,7 +2,7 @@
 
 use meowoo_model::format::{format_bytes, format_rate_inline, is_fake_ip};
 use meowoo_model::{ConnectionEntry, ConnectionFilter, UiCommand};
-use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, Edge, El, ScrollSpec, Transition, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
@@ -336,6 +336,8 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette
         .px(16.0)
         .gap(12.0)
         .items_center()
+        .hover_group()
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
             st.app.selected_conn_id = Some(select_id.clone());
@@ -390,7 +392,11 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette
             el().key(format!("conn-x-{}", c.id))
                 .size(24.0, 24.0)
                 .radius(6.0)
+                .continuous_corners()
+                .group_opacity(0.45, 1.0)
                 .hover(p.bad_soft)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.92)
                 .cursor(Cursor::Pointer)
                 .center()
                 .on_press(move |st: &mut UiState| {
@@ -588,10 +594,16 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
             .key("conn-drawer")
             .w(DRAWER_WIDTH)
             .h_full()
-            .fill(p.pop)
+            .backdrop_blur(14.0)
+            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
             .border_sides([0.0, 0.0, 0.0, 1.0], p.line2)
             .shadow(0.0, 40.0, p.shadow_color(if p.dark { 0.6 } else { 0.20 }))
             .motion(motion::SURFACE)
+            .transition(
+                Transition::move_edge(Edge::Trailing)
+                    .combined(Transition::opacity())
+                    .springs(motion::DRAWER_SPRINGS),
+            )
             .child(
                 row()
                     .w_full()
@@ -617,9 +629,12 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
                         el().key("drawer-close")
                             .size(28.0, 28.0)
                             .radius(7.0)
+                            .continuous_corners()
                             .fill(p.tag_bg)
                             .border(1.0, p.line2)
                             .hover(p.nav_active)
+                            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                            .press_scale(0.92)
                             .cursor(Cursor::Pointer)
                             .center()
                             .on_press(|st: &mut UiState| st.app.selected_conn_id = None)

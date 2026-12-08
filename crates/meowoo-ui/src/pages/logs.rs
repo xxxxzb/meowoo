@@ -1,11 +1,11 @@
 //! Logs page: level filter + search + pause + open log folder + newest-first monospace stream.
 
 use meowoo_model::{LogLevel, UiCommand};
-use rune::{El, ScrollSpec, col, el, row, text};
+use rune::{El, GrowthSpec, ScrollSpec, Transition, col, edge, el, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
+use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
     TableEmptyReason, button_ghost, button_tonal, card, quoted_search_filter, search_box,
     seg_container, seg_item, table_empty_state,
@@ -123,7 +123,8 @@ pub fn view(s: &UiState, p: Palette) -> El {
 
     let visible: Vec<_> = filtered.into_iter().take(150).collect();
     let row_count = visible.len();
-    let rows: Vec<El> = if visible.is_empty() {
+    let has_rows = !visible.is_empty();
+    let rows: Vec<El> = if !has_rows {
         let reason = if total_logs == 0 {
             TableEmptyReason::NoData("暂无日志输出")
         } else {
@@ -158,6 +159,12 @@ pub fn view(s: &UiState, p: Palette) -> El {
                     .px(16.0)
                     .gap(12.0)
                     .items_center()
+                    .arrives_whole()
+                    .transition(
+                        Transition::offset(0.0, -4.0)
+                            .combined(Transition::opacity())
+                            .springs(motion::OVERLAY_SPRINGS),
+                    )
                     .child(
                         text(if entry.timestamp.is_empty() {
                             "—"
@@ -201,6 +208,19 @@ pub fn view(s: &UiState, p: Palette) -> El {
             .collect()
     };
 
+    let mut inner_col = col()
+        .key("log-growth-stack")
+        .w_full()
+        .pt(LIST_FADE_TOP)
+        .pb(LIST_FADE_BOTTOM)
+        .children(rows);
+    if has_rows {
+        inner_col = inner_col.growth(GrowthSpec {
+            spring: motion::SURFACE,
+            edge: edge::FEATHER,
+        });
+    }
+
     let rows_scroll = col()
         .key("log-list-scroll")
         .w_full()
@@ -210,13 +230,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
             stick_bottom: false,
         })
         .clip_fade(0.0, LIST_FADE_TOP, 0.0, LIST_FADE_BOTTOM)
-        .child(
-            col()
-                .w_full()
-                .pt(LIST_FADE_TOP)
-                .pb(LIST_FADE_BOTTOM)
-                .children(rows),
-        );
+        .child(inner_col);
 
     col()
         .w_full()

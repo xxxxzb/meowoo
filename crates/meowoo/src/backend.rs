@@ -3653,6 +3653,7 @@ async fn handle_command<
         UiCommand::RevealConfigFile => reveal_in_file_manager(&dirs.config_yaml),
         UiCommand::SaveSettings(next) => {
             settings.theme = next.theme;
+            settings.window_material = next.window_material;
             settings.usage_estimates = next.usage_estimates;
             persist_and_sync_settings(dirs, settings, emit);
         }
@@ -13894,6 +13895,7 @@ rules:
         // SetUpdateChannel(Alpha), and SetLogLevel(Debug).
         let mut next_saved = ui_app.settings.clone();
         next_saved.theme = ThemePreference::Light;
+        next_saved.window_material = meowoo_model::WindowMaterial::Glass;
         next_saved.usage_estimates.insert(
             sub_id.clone(),
             StatsUsageConfig {
@@ -13906,6 +13908,7 @@ rules:
         // Apply optimistic UI mutations matching what the frontend does before sending commands.
         ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
         ui_app.settings.theme = next_saved.theme;
+        ui_app.settings.window_material = next_saved.window_material;
         ui_app.settings.usage_estimates = next_saved.usage_estimates.clone();
         ui_app.settings.auto_check_app_update = false;
         ui_app.settings.update_channel = UpdateChannel::Alpha;
@@ -13964,6 +13967,10 @@ rules:
             DnsConfigStrategy::Subscription
         );
         assert_eq!(ui_app.settings.theme, ThemePreference::Light);
+        assert_eq!(
+            ui_app.settings.window_material,
+            meowoo_model::WindowMaterial::Glass
+        );
         assert_eq!(ui_app.settings.usage_estimates, next_saved.usage_estimates);
         assert!(!ui_app.settings.auto_check_app_update);
         assert_eq!(ui_app.settings.update_channel, UpdateChannel::Alpha);
@@ -13973,6 +13980,7 @@ rules:
         // while a new SaveSettings + SetAutoCheckAppUpdate + SetUpdateChannel follow right behind.
         let mut next_saved_2 = ui_app.settings.clone();
         next_saved_2.theme = ThemePreference::System;
+        next_saved_2.window_material = meowoo_model::WindowMaterial::Solid;
 
         let mut phase2_rollback_toast = false;
         let mut phase2_settings_syncs = 0usize;
@@ -13997,6 +14005,7 @@ rules:
         }
 
         ui_app.settings.theme = next_saved_2.theme;
+        ui_app.settings.window_material = next_saved_2.window_material;
         ui_app.settings.auto_check_app_update = true;
         ui_app.settings.update_channel = UpdateChannel::Stable;
         cmd_tx
@@ -14044,6 +14053,10 @@ rules:
             DnsConfigStrategy::Subscription
         );
         assert_eq!(ui_app.settings.theme, ThemePreference::System);
+        assert_eq!(
+            ui_app.settings.window_material,
+            meowoo_model::WindowMaterial::Solid
+        );
         assert!(ui_app.settings.auto_check_app_update);
         assert_eq!(ui_app.settings.update_channel, UpdateChannel::Stable);
 

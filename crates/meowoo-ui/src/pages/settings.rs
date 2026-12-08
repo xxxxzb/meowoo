@@ -4,16 +4,16 @@ use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, DnsConfigStrategy, DnsMode, HelperServiceState, LogLevel,
     Port, SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
-    UsageSourceState,
+    UsageSourceState, WindowMaterial,
 };
-use rune::{Cursor, El, Shadow, col, el, icon, row, text};
+use rune::{Cursor, El, Shadow, Transition, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_primary, button_tonal, card, pill, progress_bar, progress_bar_fluid,
-    seg_container, seg_item, switch_control, tag, themed_text_input,
+    seg_container, seg_item, shimmer_bar, switch_control, tag, themed_text_input,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -97,10 +97,11 @@ fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: Palette)
         .child(
             col()
                 .grow(1.0)
+                .shrink()
                 .min_w(0.0)
                 .gap(3.0)
                 .child(text(title).font(sans(13.0, 500.0)).color(p.ink))
-                .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3)),
+                .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3).wrap()),
         )
         .child(control);
     if !last {
@@ -130,19 +131,18 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
             ThemePreference::System => (dark_p.win, light_p.win, dark_p.accent_fill, dark_p.seg_on),
         };
 
-        let preview = el()
+        let mut preview = el()
             .size(84.0, 56.0)
             .radius(8.0)
+            .continuous_corners()
             .padding(2.0)
-            .border(
-                if active { 2.0 } else { 1.0 },
-                if active { p.accent_fill } else { p.line2 },
-            )
+            .border(1.0, if active { p.accent_line } else { p.line2 })
             .child(
                 row()
                     .w_full()
                     .h_full()
                     .radius(6.0)
+                    .continuous_corners()
                     .fill(bg)
                     .child(
                         el().w(24.0)
@@ -162,11 +162,25 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                             .child(el().w_full().h(5.0).radius(2.0).fill(bar_bg)),
                     ),
             );
+        if active {
+            preview = preview.child(
+                el().key("settings-theme-ring")
+                    .matched("settings-theme-active")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(8.0)
+                    .continuous_corners()
+                    .border(2.0, p.accent_fill)
+                    .motion(motion::INDICATOR)
+                    .a11y_hidden(),
+            );
+        }
 
         col()
             .key(format!("theme-{label}"))
             .items_center()
             .gap(8.0)
+            .press_scale(0.97)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
                 st.app.settings.theme = pref;
@@ -187,6 +201,36 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
         .child(swatch(ThemePreference::Dark, "深色"))
         .child(swatch(ThemePreference::Light, "浅色"));
 
+    let mat = s.app.settings.window_material;
+    let material_seg = seg_container(
+        "set-window-material-seg",
+        p,
+        vec![
+            seg_item(
+                "mat-solid",
+                WindowMaterial::Solid.label(),
+                mat == WindowMaterial::Solid,
+                p,
+                |st| {
+                    st.app.settings.window_material = WindowMaterial::Solid;
+                    let cfg = st.app.settings.clone();
+                    st.dispatch(UiCommand::SaveSettings(cfg));
+                },
+            ),
+            seg_item(
+                "mat-glass",
+                WindowMaterial::Glass.label(),
+                mat == WindowMaterial::Glass,
+                p,
+                |st| {
+                    st.app.settings.window_material = WindowMaterial::Glass;
+                    let cfg = st.app.settings.clone();
+                    st.dispatch(UiCommand::SaveSettings(cfg));
+                },
+            ),
+        ],
+    );
+
     section(
         "外观",
         None,
@@ -197,6 +241,13 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                 "明暗模式",
                 "深色适合长时间盯着流量，浅色在白天更清爽",
                 mode_picker,
+                false,
+                p,
+            ))
+            .child(setting_row(
+                "窗口材质",
+                "开启后整窗透出 macOS 原生通透玻璃层次",
+                material_seg,
                 true,
                 p,
             ))
@@ -221,8 +272,10 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
             .shrink()
             .h(32.0)
             .radius(7.0)
+            .continuous_corners()
             .fill(p.field_bg)
             .border(1.0, if has_sub_err { p.bad } else { p.line2 })
+            .focus_within_ring(2.5, 1.0, p.focus_ring_color())
             .items_center()
             .child(
                 el().w_full()
@@ -264,6 +317,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
             .py(14.0)
             .gap(8.0)
             .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+            .transition(
+                Transition::offset(0.0, -8.0)
+                    .combined(Transition::opacity())
+                    .springs(motion::OVERLAY_SPRINGS),
+            )
             .child(
                 row()
                     .w_full()
@@ -274,9 +332,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                             .h(32.0)
                             .px(10.0)
                             .radius(7.0)
+                            .continuous_corners()
                             .clip_rounded(7.0)
                             .fill(p.field_bg)
                             .border(1.0, p.line2)
+                            .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                             .items_center()
                             .child(
                                 themed_text_input(&s.sub_name_edit, sans(12.0, 400.0), p)
@@ -310,6 +370,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     .min_w(0.0)
                     .items_center()
                     .gap(6.0)
+                    .transition(
+                        Transition::offset(0.0, -4.0)
+                            .combined(Transition::opacity())
+                            .springs(motion::OVERLAY_SPRINGS),
+                    )
                     .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
                     .child(
                         text(err)
@@ -471,9 +536,13 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 .py(15.0)
                 .gap(14.0)
                 .items_center()
+                .hover_group()
+                .hover(p.row_hover)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
                 .child(
                     el().size(36.0, 36.0)
                         .radius(9.0)
+                        .continuous_corners()
                         .fill(if active { p.accent_soft } else { p.tag_bg })
                         .border(1.0, if active { p.accent_line } else { p.line })
                         .center()
@@ -484,6 +553,7 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     row()
                         .items_center()
                         .gap(4.0)
+                        .group_opacity(0.60, 1.0)
                         .child(action_btn)
                         .child(delete_btn),
                 );
@@ -881,8 +951,10 @@ fn port_row(s: &UiState, p: Palette) -> El {
         .w(96.0)
         .h(28.0)
         .radius(7.0)
+        .continuous_corners()
         .fill(p.field_bg)
         .border(1.0, if has_err { p.bad } else { p.line2 })
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .items_center()
         .child(
             el().w_full()
@@ -1045,9 +1117,12 @@ fn dns_section(s: &UiState, p: Palette) -> El {
             .h(28.0)
             .px(10.0)
             .radius(7.0)
+            .continuous_corners()
             .fill(p.field_bg)
             .border(1.0, p.line2)
             .hover(p.nav_hover)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.97)
             .cursor(Cursor::Pointer)
             .center()
             .on_press(move |st: &mut UiState| {
@@ -1060,21 +1135,30 @@ fn dns_section(s: &UiState, p: Palette) -> El {
             })
             .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
 
-        card_el = card_el
-            .child(setting_row(
-                "解析方式",
-                "Fake-IP 更快；Redir-Host 兼容性更好",
-                mode_seg,
-                false,
-                p,
-            ))
-            .child(setting_row(
-                "上游服务器",
-                "加密 DNS，点击切换预设",
-                upstream_btn,
-                true,
-                p,
-            ));
+        card_el = card_el.child(
+            col()
+                .key("set-dns-override-panel")
+                .w_full()
+                .transition(
+                    Transition::offset(0.0, -8.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::OVERLAY_SPRINGS),
+                )
+                .child(setting_row(
+                    "解析方式",
+                    "Fake-IP 更快；Redir-Host 兼容性更好",
+                    mode_seg,
+                    false,
+                    p,
+                ))
+                .child(setting_row(
+                    "上游服务器",
+                    "加密 DNS，点击切换预设",
+                    upstream_btn,
+                    true,
+                    p,
+                )),
+        );
     }
 
     section("DNS", None, card_el.into_el(), p)
@@ -1093,7 +1177,15 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
             "离线 Ed25519 验签的应用更新通道，与代理内核版本独立管理".to_string(),
             p.ink3,
         ),
-        AppUpdateStatus::Checking { .. } => ("正在检查 Meowoo 新版本…".to_string(), p.ink2),
+        AppUpdateStatus::Checking { .. } => {
+            progress_el = Some(
+                el().key("app-update-progress")
+                    .w_full()
+                    .pt(4.0)
+                    .child(shimmer_bar("app-update-shimmer", p)),
+            );
+            ("正在检查 Meowoo 新版本…".to_string(), p.ink2)
+        }
         AppUpdateStatus::UpToDate { .. } => ("当前已是最新正式版".to_string(), p.good_ink),
         AppUpdateStatus::Downloading {
             version,
@@ -1120,10 +1212,18 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
                 p.ink2,
             )
         }
-        AppUpdateStatus::Verifying { version } => (
-            format!("正在离线校验 v{version} 的 SHA-256 与 Ed25519 签名…"),
-            p.ink2,
-        ),
+        AppUpdateStatus::Verifying { version } => {
+            progress_el = Some(
+                el().key("app-update-progress")
+                    .w_full()
+                    .pt(4.0)
+                    .child(shimmer_bar("app-update-shimmer", p)),
+            );
+            (
+                format!("正在离线校验 v{version} 的 SHA-256 与 Ed25519 签名…"),
+                p.ink2,
+            )
+        }
         AppUpdateStatus::ReadyToRestart { version, notes, .. } => {
             title_row = title_row.child(pill(
                 format!("v{version} 已就绪"),
@@ -1153,6 +1253,12 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
             )
         }
         AppUpdateStatus::Installing { version } => {
+            progress_el = Some(
+                el().key("app-update-progress")
+                    .w_full()
+                    .pt(4.0)
+                    .child(shimmer_bar("app-update-shimmer", p)),
+            );
             (format!("正在退出并切换至 v{version}…"), p.ink2)
         }
         AppUpdateStatus::Failed { stage, reason, .. } => {

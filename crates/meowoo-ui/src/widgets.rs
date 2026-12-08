@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use meowoo_model::ToastLevel;
 use rune::{
-    Color, Cursor, El, Icon, ImageCache, Pixels, Shadow, Span, TextEdit, TextStyle, col, el, icon,
-    row, text, text_input,
+    Color, Cursor, Easing, El, Icon, ImageCache, LoopSpec, Pixels, Shadow, Span, TextEdit,
+    TextStyle, Transition, col, el, icon, row, text, text_input,
 };
 
 use crate::icons;
@@ -63,6 +63,14 @@ impl Card {
         self
     }
 
+    /// Paints a subtle clipped radial glow across the card's interior surface.
+    pub fn ambient_glow(mut self, center: [f32; 2], radius: [f32; 2], color: Color) -> Self {
+        self.inner =
+            self.inner
+                .radial_gradient(center, radius, [(0.0, color), (1.0, color.alpha(0.0))]);
+        self
+    }
+
     pub fn padding(mut self, pad: f32) -> Self {
         self.inner = self.inner.padding(pad);
         self
@@ -107,17 +115,19 @@ impl From<Card> for El {
 
 #[must_use]
 pub fn card(p: Palette) -> Card {
+    let (card_top, card_bot) = p.card_surface_colors();
     let mut outer = col()
         .radius(R_LG)
-        .gradient(p.card_top, p.card_bot)
-        .border(1.0, p.line)
+        .continuous_corners()
+        .gradient(card_top, card_bot)
+        .border_gradient(1.0, p.card_top_border(), p.line)
         .border_layout()
         .box_shadow(Shadow {
             x: 0.0,
             y: 1.0,
             blur: 0.0,
             spread: 0.0,
-            color: p.hl,
+            color: p.card_top_highlight(),
             inset: true,
         });
     if let Some(sh) = p.card_shadow {
@@ -131,7 +141,8 @@ pub fn card(p: Palette) -> Card {
         .w_full()
         .h_full()
         .min_w(0.0)
-        .clip_rounded(inner_radius);
+        .clip_rounded(inner_radius)
+        .continuous_corners();
     Card { outer, inner }
 }
 
@@ -171,6 +182,7 @@ pub fn switch_control(
         .radius(h * 0.5)
         .fill(if on { p.accent_fill } else { p.switch_off })
         .motion(motion::CONTROL)
+        .press_scale(0.95)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
@@ -199,6 +211,7 @@ pub fn seg_container(scope: &str, p: Palette, items: Vec<SegItem>) -> El {
         .equal_columns(count)
         .padding(2.0)
         .radius(8.0)
+        .continuous_corners()
         .fill(p.seg_bg)
         .border(1.0, p.line);
     if let Some(sel) = active_idx {
@@ -209,9 +222,12 @@ pub fn seg_container(scope: &str, p: Palette, items: Vec<SegItem>) -> El {
                 .grid_cell(sel)
                 .h(26.0)
                 .radius(6.0)
+                .continuous_corners()
                 .fill(p.seg_on)
                 .shadow(1.0, 2.0, p.shadow_color(if p.dark { 0.35 } else { 0.14 }))
                 .motion(motion::CONTROL)
+                .lead(motion::LEAD_FAST, motion::CONTROL)
+                .width_leads()
                 .a11y_hidden(),
         );
     }
@@ -233,8 +249,11 @@ pub fn seg_item(
         .h(26.0)
         .px(12.0)
         .radius(6.0)
+        .continuous_corners()
         .center()
         .motion(motion::CONTROL)
+        .press_scale(0.97)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
@@ -306,8 +325,43 @@ pub fn button_primary(
         .h(28.0)
         .px(12.0)
         .radius(7.0)
+        .continuous_corners()
         .fill(p.accent_fill)
         .hover(p.accent_2)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(inner)
+}
+
+pub fn button_primary_busy(
+    key: impl Into<String>,
+    ic: &'static Icon,
+    label: &str,
+    busy: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut glyph = icon(ic, 14.0).color(p.accent_ink);
+    if busy {
+        glyph = glyph.looping(LoopSpec::rotation(0.95));
+    }
+    let inner = row()
+        .items_center()
+        .gap(6.0)
+        .child(glyph)
+        .child(text(label).font(sans(12.0, 500.0)).color(p.accent_ink));
+    el().key(key)
+        .h(28.0)
+        .px(12.0)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(p.accent_fill)
+        .hover(p.accent_2)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
         .cursor(Cursor::Pointer)
         .center()
         .on_press(on_press)
@@ -330,9 +384,45 @@ pub fn button_tonal(
         .h(28.0)
         .px(12.0)
         .radius(7.0)
+        .continuous_corners()
         .fill(p.tag_bg)
         .border(1.0, p.line2)
         .hover(p.nav_active)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press(on_press)
+        .child(inner)
+}
+
+pub fn button_tonal_busy(
+    key: impl Into<String>,
+    ic: &'static Icon,
+    label: &str,
+    busy: bool,
+    p: Palette,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut glyph = icon(ic, 14.0).color(p.ink2);
+    if busy {
+        glyph = glyph.looping(LoopSpec::rotation(0.95));
+    }
+    let inner = row()
+        .items_center()
+        .gap(6.0)
+        .child(glyph)
+        .child(text(label).font(sans(12.0, 500.0)).color(p.ink));
+    el().key(key)
+        .h(28.0)
+        .px(12.0)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(p.tag_bg)
+        .border(1.0, p.line2)
+        .hover(p.nav_active)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
         .cursor(Cursor::Pointer)
         .center()
         .on_press(on_press)
@@ -365,7 +455,10 @@ pub fn button_ghost(
         .h(28.0)
         .px(10.0)
         .radius(7.0)
+        .continuous_corners()
         .hover(p.nav_hover)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
         .cursor(Cursor::Pointer)
         .center()
         .on_press(on_press)
@@ -400,6 +493,7 @@ pub fn chip(
         .h(26.0)
         .px(10.0)
         .radius(13.0)
+        .continuous_corners()
         .fill(if active {
             p.chip_bg
         } else {
@@ -407,6 +501,8 @@ pub fn chip(
         })
         .border(1.0, if active { p.line3 } else { p.line2 })
         .hover(p.nav_hover)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.97)
         .cursor(Cursor::Pointer)
         .center()
         .on_press(on_press)
@@ -435,9 +531,11 @@ pub fn search_box(
         .w(width)
         .px(10.0)
         .radius(7.0)
+        .continuous_corners()
         .clip_rounded(7.0)
-        .fill(p.field_bg)
+        .fill(p.field_surface())
         .border(1.0, p.line)
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .items_center()
         .gap(8.0)
         .child(icon(&icons::SEARCH, 13.0).color(p.ink3))
@@ -567,11 +665,17 @@ pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
         .into_iter()
         .enumerate()
         .map(|(i, h)| {
-            el().size(3.0, h).radius(1.0).fill(if i < lit_bars {
+            let mut bar = el().size(3.0, h).radius(1.0).fill(if testing {
+                p.accent_fill
+            } else if i < lit_bars {
                 bar_color
             } else {
                 p.switch_off
-            })
+            });
+            if testing {
+                bar = bar.looping(LoopSpec::opacity(0.9, i as f64 * 0.14, 0.25, 1.0));
+            }
+            bar
         })
         .collect();
 
@@ -585,11 +689,15 @@ pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
 pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let fill_w = (width * clamped).max(if clamped > 0.0 { 2.0 } else { 0.0 });
-    let bar = el().size(fill_w, 4.0).radius(2.0).fill(if muted {
-        p.ink3.alpha(0.55)
-    } else {
-        p.accent_fill
-    });
+    let bar = el()
+        .size(fill_w, 4.0)
+        .radius(2.0)
+        .fill(if muted {
+            p.ink3.alpha(0.55)
+        } else {
+            p.accent_fill
+        })
+        .motion(motion::SURFACE);
     el().size(width, 4.0)
         .radius(2.0)
         .fill(p.bar_track)
@@ -609,7 +717,8 @@ pub fn progress_bar_fluid(ratio: f32, muted: bool, p: Palette) -> El {
                 p.ink3.alpha(0.55)
             } else {
                 p.accent_fill
-            });
+            })
+            .motion(motion::SURFACE);
         track = track.child(bar);
     }
     track
@@ -624,10 +733,28 @@ pub fn progress_bar_fluid_colored(ratio: f32, fill_color: Color, p: Palette) -> 
             el().w_frac(clamped.max(0.015))
                 .h(4.0)
                 .radius(2.0)
-                .fill(fill_color),
+                .fill(fill_color)
+                .motion(motion::SURFACE),
         );
     }
     track
+}
+
+/// Sleek 2pt indeterminate light-sweep bar for active background probes, syncs, and update checks.
+pub fn shimmer_bar(key: impl Into<String>, p: Palette) -> El {
+    el().key(key)
+        .w_full()
+        .h(2.0)
+        .radius(1.0)
+        .clip_rounded(1.0)
+        .fill(p.bar_track)
+        .child(
+            el().w_frac(0.36)
+                .h_full()
+                .radius(1.0)
+                .fill(p.accent_fill)
+                .looping(LoopSpec::slide(1.3, [-1.0, 0.0], [2.8, 0.0]).easing(Easing::LINEAR)),
+        )
 }
 
 pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: Palette) -> El {
@@ -657,9 +784,17 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
         .padding(14.0)
         .gap(8.0)
         .radius(R_MD)
-        .fill(p.pop)
+        .continuous_corners()
+        .backdrop_blur(14.0)
+        .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
         .border(1.0, p.line2)
         .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+        .dissolve()
+        .transition(
+            Transition::offset(0.0, 14.0)
+                .combined(Transition::opacity())
+                .springs(motion::OVERLAY_SPRINGS),
+        )
         .child(
             row()
                 .items_center()
@@ -707,7 +842,13 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                         .w_full()
                         .padding(8.0)
                         .radius(6.0)
+                        .continuous_corners()
                         .fill(p.field_bg)
+                        .transition(
+                            Transition::offset(0.0, -6.0)
+                                .combined(Transition::opacity())
+                                .springs(motion::OVERLAY_SPRINGS),
+                        )
                         .border(1.0, p.line)
                         .child(
                             text(detail)
@@ -791,9 +932,17 @@ pub fn sysproxy_takeover_card(s: &UiState, p: Palette) -> Option<El> {
             .padding(14.0)
             .gap(10.0)
             .radius(R_MD)
-            .fill(p.pop)
+            .continuous_corners()
+            .backdrop_blur(14.0)
+            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
             .border(1.0, p.warn.alpha(0.55))
             .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+            .dissolve()
+            .transition(
+                Transition::scale(0.96)
+                    .combined(Transition::opacity())
+                    .springs(motion::OVERLAY_SPRINGS),
+            )
             .child(
                 row()
                     .w_full()

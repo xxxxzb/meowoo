@@ -242,6 +242,28 @@ pub enum ThemePreference {
     Light,
 }
 
+/// Native macOS backdrop material applied across the main window surfaces.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMaterial {
+    /// Opaque theme-tinted obsidian/porcelain surfaces.
+    #[default]
+    Solid,
+    /// Native macOS translucent glass (`NSGlassEffectView` on macOS 26+, vibrancy on earlier macOS).
+    #[serde(alias = "popover")]
+    Glass,
+}
+
+impl WindowMaterial {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "纯色",
+            Self::Glass => "通透玻璃",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutboundMode {
@@ -394,6 +416,7 @@ pub enum ConnectionFilter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrafficWindow {
     #[default]
+    Wave,
     Seconds60,
     Minutes5,
 }
@@ -402,7 +425,7 @@ impl TrafficWindow {
     #[must_use]
     pub const fn sample_count(self) -> usize {
         match self {
-            Self::Seconds60 => 60,
+            Self::Wave | Self::Seconds60 => 60,
             Self::Minutes5 => 300,
         }
     }

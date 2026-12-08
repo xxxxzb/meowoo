@@ -6,11 +6,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::{format_count, format_relative_time, format_updated_at};
 use meowoo_model::{RuleEntry, UiCommand};
-use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
+use rune::{Cursor, El, ScrollSpec, Transition, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, sans};
+use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
     TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip, progress_bar,
     quoted_search_filter, search_box, switch_control, table_empty_state, tag, themed_text_input,
@@ -261,9 +261,11 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                                 .h(34.0)
                                 .px(12.0)
                                 .radius(8.0)
+                                .continuous_corners()
                                 .clip_rounded(8.0)
                                 .fill(p.field_bg)
                                 .border(1.0, p.line2)
+                                .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                                 .items_center()
                                 .child(
                                     themed_text_input(&s.add_rule_edit, mono(12.0, 400.0), p)
@@ -287,7 +289,12 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                             st.app.add_rule_open = false;
                         })),
                 )
-                .into_el(),
+                .into_el()
+                .transition(
+                    Transition::offset(0.0, -8.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::OVERLAY_SPRINGS),
+                ),
         );
     }
 
@@ -473,7 +480,11 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: Palette) -> El {
             .w(24.0)
             .h(24.0)
             .radius(5.0)
+            .continuous_corners()
+            .group_opacity(0.45, 1.0)
             .hover(p.nav_hover)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.92)
             .center()
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
@@ -499,7 +510,10 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: Palette) -> El {
         .px(16.0)
         .gap(10.0)
         .items_center()
+        .hover_group()
         .hover(p.row_hover)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .motion(motion::CONTROL)
         .child(reorder_btn)
         .child(
             text(format!("{:03}", idx + 1))
