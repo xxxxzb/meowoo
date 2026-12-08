@@ -10,11 +10,11 @@
 
 **简体中文** | [English](README_EN.md)
 
-![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-1e1e2e?style=flat-square&logo=apple&logoColor=cba6f7)
-![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-1e1e2e?style=flat-square&logo=rust&logoColor=cba6f7)
-![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-1e1e2e?style=flat-square&labelColor=1e1e2e&color=8839ef)
-![Theme Catppuccin](https://img.shields.io/badge/Theme-Catppuccin%20Mauve-1e1e2e?style=flat-square&labelColor=1e1e2e&color=cba6f7)
-![License MIT](https://img.shields.io/badge/License-MIT-1e1e2e?style=flat-square&color=8839ef)
+![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0c0e15?style=flat-square&logo=apple&logoColor=8d92ff)
+![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
+![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
+![Theme Obsidian Slate & Cool Porcelain](https://img.shields.io/badge/Theme-Obsidian%20Slate%20%2F%20Cool%20Porcelain-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
+![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
 
 [界面预览](#界面预览) · [为什么选 Meowoo](#为什么选-meowoo) · [实测内存占用](#实测内存占用) · [下载与安装](#下载与安装) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [参与贡献](#参与贡献与安全)
 
@@ -40,19 +40,19 @@
 
 ## 界面预览
 
-### Catppuccin 深浅双主题
+### 统一深浅双模主题
 
-Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色模式使用 **Mocha**，浅色模式使用 **Latte**，主色均为柔和的 **Mauve** 淡紫。界面跟随 macOS 系统外观自动切换，所有关键文本与按钮对比度都经过 WCAG 2.1 自动化回归测试把关。
+Meowoo 采用统一的深浅双模配色体系：深色模式为 **Obsidian Slate**（黑曜石板岩），浅色模式为 **Cool Porcelain**（冷瓷白），以 **鸢尾靛（Iris Indigo）** 为主强调色、**海盐青** 为直连辅色。界面跟随 macOS 系统外观自动切换，所有关键文本、三级文字阶梯与按钮对比度都经过 WCAG 2.1 AA 自动化回归测试把关。
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/overview-dark.png" alt="概览 - Catppuccin Mocha 深色" />
-      <br /><sub><b>Catppuccin Mocha · 概览</b></sub>
+      <img src="docs/screenshots/overview-dark.png" alt="概览 - Obsidian Slate 深色" />
+      <br /><sub><b>Obsidian Slate · 概览（深色）</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/overview-light.png" alt="概览 - Catppuccin Latte 浅色" />
-      <br /><sub><b>Catppuccin Latte · 概览</b></sub>
+      <img src="docs/screenshots/overview-light.png" alt="概览 - Cool Porcelain 浅色" />
+      <br /><sub><b>Cool Porcelain · 概览（浅色）</b></sub>
     </td>
   </tr>
 </table>
@@ -102,7 +102,7 @@ Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色�
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-dark.png" alt="系统与内核设置" />
-      <br /><sub><b>设置</b> · Catppuccin 外观切换、订阅管理、端口、局域网共享、DNS 与内核更新</sub>
+      <br /><sub><b>设置</b> · 深浅外观切换、订阅管理、端口、局域网共享、DNS 与内核更新</sub>
     </td>
   </tr>
 </table>
@@ -190,7 +190,7 @@ Meowoo 采用官方 [Catppuccin](https://catppuccin.com) 配色体系。深色�
 | `⌘,` / `⌘8` | 打开设置 |
 | `⌘F` | 聚焦当前页面搜索框（代理 / 连接 / 规则 / DNS / 日志） |
 | `⌘O` | 回到概览 |
-| `Esc` | 关闭连接详情抽屉 / 统计用量配置弹窗 / 主题预设弹层 / 系统代理接管提示 |
+| `Esc` | 关闭连接详情抽屉 / 统计用量配置弹窗 / 系统代理接管提示 |
 | `⌘W` | 关闭主窗口（`meowoo-window` 退出释放 100% GPU 内存，常驻 `meowoo` 与内核继续在菜单栏运行） |
 | `⌘Q` | 通过 `ui.sock` 通知常驻守护进程彻底退出 Meowoo，并清理内核进程与系统代理 |
 
@@ -225,7 +225,7 @@ MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev target/debug/m
 
 ### 打包 macOS `.app` / `.dmg` / `.zip`
 
-使用 [scripts/package-macos.sh](scripts/package-macos.sh) 可以一键编译 `meowoo` 与 `meowoo-window` Release 双二进制、渲染 Catppuccin Mauve `AppIcon.icns`、内置 `meow` 内核并完成签名与校验：
+使用 [scripts/package-macos.sh](scripts/package-macos.sh) 可以一键编译 `meowoo` 与 `meowoo-window` Release 双二进制、渲染 `AppIcon.icns`、内置 `meow` 内核并完成签名与校验：
 
 ```bash
 # 构建 dist/Meowoo.app 并安装到 /Applications/Meowoo.app
@@ -274,7 +274,7 @@ Meowoo.app/Contents/MacOS/
 │         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=1)
 │         ▼
 └── meowoo-window   (按需 GPU 渲染窗口进程 · 关窗即 exit(0) 100% 释放内存)
-    └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + Catppuccin 主题)
+    └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + 统一深浅双模主题)
 ```
 
 仓库按职责拆分为 **11 个独立 Rust crate**，由 [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs) 在测试期静态守护依赖边界：
@@ -283,7 +283,7 @@ Meowoo.app/Contents/MacOS/
 | :--- | :--- | :--- |
 | [`meowoo`](crates/meowoo) | 常驻 `Accessory` 守护进程、Tokio 后台 Actor、`ui.sock` IPC 服务端与 `flock` 单实例锁 | **禁止**直接或传递依赖 `rune` / `meowoo-ui`，零 GPU 框架链接 |
 | [`meowoo-window`](crates/meowoo-window) | 按需启动的薄 GPU 窗口二进制，经 `ui.sock` 桥接常驻守护进程，亦承载 Rune 无头场景工具链 | 仅依赖 `meowoo-ui` + `meowoo-ipc`，**禁止**依赖 `tokio` / `meowoo-tray` / 内核托管 crate |
-| [`meowoo-ui`](crates/meowoo-ui) | 全部 8 个主页面、4 套深浅主题（8 配色）、无头菜单栏预览卡片与 72 项 UI 单元及 Rune 无头回归测试 | **唯一**允许依赖 `rune` 的 crate；**禁止**依赖 `meowoo-tray` / `tray-icon` / `objc2` |
+| [`meowoo-ui`](crates/meowoo-ui) | 全部 8 个主页面、Obsidian Slate / Cool Porcelain 深浅双模主题、无头菜单栏预览卡片与 UI 单元及 Rune 无头回归测试 | **唯一**允许依赖 `rune` 的 crate；**禁止**依赖 `meowoo-tray` / `tray-icon` / `objc2` |
 | [`meowoo-tray`](crates/meowoo-tray) | 纯原生 macOS `NSStatusItem` 模板图标、统一 `NSMenu`（含动态策略组子菜单）与 `Accessory` AppKit 主循环 | 零 `rune` / `meowoo-ui` 依赖，仅由常驻 `meowoo` 宿主 |
 | [`meowoo-ipc`](crates/meowoo-ipc) | `meowoo` 与 `meowoo-window` 之间的版本化 IPC 协议、长度前缀帧编解码、短路径解析与同步客户端 | 纯协议 + std 客户端，零 `rune` / `tokio` / `meowoo-ui` / `meowoo-tray` 依赖 |
 | [`meowoo-model`](crates/meowoo-model) | 纯领域类型、宽容 API 模型、流量分流/用量估算引擎与内核监督状态机（`CoreMachine`） | 仅依赖 `serde`，零网络 / I/O / 异步 / UI 依赖 |

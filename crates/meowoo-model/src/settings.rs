@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rule_overlay::{BOOTSTRAP_RULE_SCOPE, RuleOverlay};
 use crate::stats::StatsUsageConfig;
-use crate::types::{ColorTheme, DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
+use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -104,7 +104,6 @@ const LEGACY_DEFAULT_DNS_UPSTREAM: &str = "https://1.1.1.1/dns-query";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
-    pub color_theme: ColorTheme,
     pub mixed_port: Port,
     pub allow_lan: bool,
     pub dns_strategy: DnsConfigStrategy,
@@ -138,7 +137,6 @@ where
 #[serde(default)]
 struct RawAppSettings {
     theme: ThemePreference,
-    color_theme: ColorTheme,
     mixed_port: Port,
     allow_lan: bool,
     #[serde(default, deserialize_with = "deserialize_present_dns_strategy")]
@@ -164,7 +162,6 @@ impl Default for RawAppSettings {
         let d = AppSettings::default();
         Self {
             theme: d.theme,
-            color_theme: d.color_theme,
             mixed_port: d.mixed_port,
             allow_lan: d.allow_lan,
             dns_strategy: None,
@@ -197,7 +194,6 @@ impl<'de> Deserialize<'de> for AppSettings {
             };
         Ok(Self {
             theme: raw.theme,
-            color_theme: raw.color_theme,
             mixed_port: raw.mixed_port,
             allow_lan: raw.allow_lan,
             dns_strategy: raw.dns_strategy.unwrap_or_default(),
@@ -220,7 +216,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Dark,
-            color_theme: ColorTheme::Catppuccin,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
             dns_strategy: DnsConfigStrategy::Subscription,
@@ -511,29 +506,21 @@ mod tests {
     fn settings_auto_check_app_update_defaults_to_true() {
         assert!(AppSettings::default().auto_check_app_update);
         assert!(default_auto_check_app_update());
-        assert_eq!(AppSettings::default().color_theme, ColorTheme::Catppuccin);
     }
 
     #[test]
-    fn legacy_settings_map_without_color_theme_defaults_to_catppuccin() {
-        use serde::de::value::{Error as DeError, MapDeserializer, StrDeserializer};
-        use serde::de::{Deserialize, IntoDeserializer};
+    fn legacy_settings_map_ignores_removed_color_theme_field() {
+        use serde::de::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
 
-        let legacy_entries: Vec<(&str, &str)> = vec![("theme", "light")];
+        let legacy_entries: Vec<(&str, &str)> =
+            vec![("theme", "light"), ("color_theme", "aurora-mist")];
         let de = MapDeserializer::<_, DeError>::new(legacy_entries.into_iter());
         let parsed = AppSettings::deserialize(de).expect("legacy map must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
-        assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
         assert_eq!(parsed.dns_strategy, DnsConfigStrategy::Subscription);
         assert!(!parsed.ipv6);
         assert_eq!(parsed.dns_upstream, "https://223.5.5.5/dns-query");
-
-        // Verify kebab-case serde names for all 4 presets.
-        for preset in ColorTheme::ALL {
-            let slug_de: StrDeserializer<'_, DeError> = preset.slug().into_deserializer();
-            let decoded = ColorTheme::deserialize(slug_de).expect("slug must deserialize");
-            assert_eq!(decoded, preset);
-        }
         assert!(parsed.rule_overlays.is_empty());
         assert!(parsed.usage_estimates.is_empty());
     }

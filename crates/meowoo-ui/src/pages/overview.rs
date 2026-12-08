@@ -54,12 +54,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
 
     let sample_n = s.app.traffic_window.sample_count();
     let history_hash = traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
-    let chart_version = (
-        s.app.traffic_window,
-        s.app.settings.color_theme,
-        p.dark,
-        history_hash,
-    );
+    let chart_version = (s.app.traffic_window, p.dark, history_hash);
     let chart_el = memo("ov-traffic-chart", chart_version, || {
         let proxy_slice: Vec<u64> = s
             .app
@@ -112,18 +107,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         ],
     );
 
-    let proxy_legend_swatch = if p.multi_pastel {
-        el().size(10.0, 6.0).radius(2.0).linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, p.chart_stops[0]),
-                (0.5, p.chart_stops[1]),
-                (1.0, p.chart_stops[2]),
-            ],
-        )
-    } else {
-        el().size(8.0, 8.0).radius(2.0).fill(p.accent_fill)
-    };
+    let proxy_legend_swatch = el().size(8.0, 8.0).radius(2.0).fill(p.accent_fill);
     let legend = row()
         .items_center()
         .gap(12.0)

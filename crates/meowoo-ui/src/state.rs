@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppState, BackendEvent, ColorTheme, CoreStatus, OutboundMode, Page, SystemProxyState,
-    ThemePreference, ToastLevel, ToastNotice, TrafficSample, USAGE_ALERT_THRESHOLDS, UiCommand,
-    UsageCalibration, UsageSourceState, evaluate_usage_alert,
+    AppState, BackendEvent, CoreStatus, OutboundMode, Page, SystemProxyState, ThemePreference,
+    ToastLevel, ToastNotice, TrafficSample, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration,
+    UsageSourceState, evaluate_usage_alert,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -70,11 +70,9 @@ pub struct UiState {
     pub(crate) quit_command_sent: bool,
     /// Renders the headless-only macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
     pub menubar_only: bool,
-    /// Whether the lightweight toolbar color-theme preset popover is currently open.
-    pub theme_popover_open: bool,
     /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
     pub toast_shown_at: Option<Instant>,
-    /// Deterministic headless scene traffic ticks (`overview-5m-live` / `overview-5m-aurora-live`).
+    /// Deterministic headless scene traffic ticks (`overview-5m-live`).
     pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
     /// Set when the backend has spawned the detached updater helper and requests clean window exit.
     pub(crate) pending_quit_for_update: bool,
@@ -203,7 +201,6 @@ impl UiState {
             exiting_window_only: false,
             quit_command_sent: false,
             menubar_only: false,
-            theme_popover_open: false,
             toast_shown_at: None,
             scene_rate_ticks: VecDeque::new(),
             pending_quit_for_update: false,
@@ -488,7 +485,6 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
-        self.theme_popover_open = false;
         if page != Page::Connections {
             self.app.selected_conn_id = None;
         }
@@ -852,13 +848,6 @@ impl UiState {
         } else {
             ThemePreference::Dark
         };
-        let settings = self.app.settings.clone();
-        self.dispatch(UiCommand::SaveSettings(settings));
-    }
-
-    pub fn set_color_theme(&mut self, color_theme: ColorTheme) {
-        self.app.settings.color_theme = color_theme;
-        self.theme_popover_open = false;
         let settings = self.app.settings.clone();
         self.dispatch(UiCommand::SaveSettings(settings));
     }

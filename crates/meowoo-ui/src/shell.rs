@@ -2,8 +2,8 @@
 
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
-    AppUpdateStatus, ColorTheme, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode,
-    Page, STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand,
+    AppUpdateStatus, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode, Page,
+    STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand,
 };
 use rune::{Cursor, Cx, El, MotionIntent, ScrollSpec, Spring, col, el, icon, row, text};
 
@@ -18,7 +18,7 @@ use crate::widgets::{
 
 pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let dark = s.resolve_dark(cx.system_dark());
-    let p = Palette::resolve(s.app.settings.color_theme, dark);
+    let p = Palette::for_mode(dark);
     cx.foreground(p.ink);
 
     if s.menubar_only {
@@ -81,53 +81,13 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             )
     };
 
-    let mut main_col = col().grow(1.0).h_full().min_w(0.0).min_h(0.0);
-    if p.multi_pastel {
-        // Restrained multi-pastel ambient glow behind the toolbar & upper canvas.
-        let top_a = if p.dark { 0.11 } else { 0.16 };
-        let side_a = if p.dark { 0.09 } else { 0.14 };
-        main_col = main_col
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
-                    .h(240.0)
-                    .radial_gradient(
-                        [0.16, 0.0],
-                        [460.0, 210.0],
-                        [
-                            (0.0, p.aura_stops[0].alpha(top_a)),
-                            (0.55, p.aura_stops[0].alpha(top_a * 0.35)),
-                            (1.0, p.aura_stops[0].alpha(0.0)),
-                        ],
-                    ),
-            )
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
-                    .h(240.0)
-                    .radial_gradient(
-                        [0.52, 0.0],
-                        [420.0, 190.0],
-                        [
-                            (0.0, p.aura_stops[1].alpha(side_a)),
-                            (0.55, p.aura_stops[1].alpha(side_a * 0.30)),
-                            (1.0, p.aura_stops[1].alpha(0.0)),
-                        ],
-                    ),
-            )
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), None)
-                    .h(260.0)
-                    .radial_gradient(
-                        [0.92, 0.05],
-                        [440.0, 230.0],
-                        [
-                            (0.0, p.aura_stops[2].alpha(top_a)),
-                            (0.55, p.aura_stops[2].alpha(top_a * 0.35)),
-                            (1.0, p.aura_stops[2].alpha(0.0)),
-                        ],
-                    ),
-            );
-    }
-    let main_col = main_col.child(toolbar(s, p, dark)).child(content_area);
+    let main_col = col()
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(toolbar(s, p, dark))
+        .child(content_area);
 
     let mut root = row()
         .key("window-root")
@@ -188,27 +148,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             el().pin(Some(SIDEBAR_WIDTH), None, Some(0.0), Some(20.0))
                 .child(row().w_full().justify_center().child(toast)),
         );
-    }
-
-    // Lightweight toolbar theme-preset popover (scrims avoid macOS traffic lights in top-left 84x46pt; Esc handled in on_key)
-    if s.theme_popover_open {
-        root = root
-            .child(
-                el().key("theme-popover-scrim")
-                    .pin(Some(0.0), Some(46.0), Some(0.0), Some(0.0))
-                    .on_press(|st: &mut UiState| {
-                        st.theme_popover_open = false;
-                    }),
-            )
-            .child(
-                el().key("theme-popover-scrim-top")
-                    .pin(Some(84.0), Some(0.0), Some(0.0), None)
-                    .h(46.0)
-                    .on_press(|st: &mut UiState| {
-                        st.theme_popover_open = false;
-                    }),
-            )
-            .child(theme_preset_popover(s, p, dark));
     }
 
     root
@@ -285,17 +224,13 @@ fn sidebar(s: &UiState, p: Palette) -> El {
     // Single persistent selection pill + accent bar painted under nav items so switching pages
     // glides smoothly on `motion::INDICATOR` without unmounting/remounting (`pop-in`/`pop-out`
     // or `appear-then-jump`) or detaching the bar from the active highlight.
-    let mut bar = el()
+    let bar = el()
         .key("nav-active-indicator")
         .size(NAV_INDICATOR_WIDTH, NAV_INDICATOR_HEIGHT)
         .radius(NAV_INDICATOR_WIDTH * 0.5)
+        .fill(p.accent_fill)
         .absolute(0.0, NAV_INDICATOR_TOP_OFFSET)
         .a11y_hidden();
-    bar = if p.multi_pastel {
-        bar.gradient(p.accent_grad_start, p.accent_grad_end)
-    } else {
-        bar.fill(p.accent_fill)
-    };
     let active_pill = el()
         .key("nav-active-bg")
         .w_full()
@@ -469,35 +404,6 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         .pb(12.0)
         .gradient(p.side_top, p.side_bot)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.line);
-    if p.multi_pastel {
-        let a_top = if p.dark { 0.12 } else { 0.18 };
-        let a_bot = if p.dark { 0.09 } else { 0.15 };
-        side = side
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radial_gradient(
-                        [0.20, 0.06],
-                        [240.0, 260.0],
-                        [
-                            (0.0, p.aura_stops[0].alpha(a_top)),
-                            (0.65, p.aura_stops[0].alpha(a_top * 0.25)),
-                            (1.0, p.aura_stops[0].alpha(0.0)),
-                        ],
-                    ),
-            )
-            .child(
-                el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radial_gradient(
-                        [0.25, 0.92],
-                        [220.0, 240.0],
-                        [
-                            (0.0, p.aura_stops[2].alpha(a_bot)),
-                            (0.65, p.aura_stops[2].alpha(a_bot * 0.25)),
-                            (1.0, p.aura_stops[2].alpha(0.0)),
-                        ],
-                    ),
-            );
-    }
     side = side
         .child(el().w_full().h(46.0).window_drag())
         .child(
@@ -710,31 +616,11 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .child(sysproxy_cluster)
         .child(tun_cluster);
 
-    let mut preset_btn = el()
-        .key("tb-theme-preset")
-        .size(28.0, 28.0)
-        .radius(7.0)
-        .hover(p.nav_active)
-        .cursor(Cursor::Pointer)
-        .center()
-        .on_press(|st: &mut UiState| {
-            st.theme_popover_open = !st.theme_popover_open;
-        })
-        .child(icon(&icons::PALETTE, 15.0).color(if s.theme_popover_open {
-            p.accent
-        } else {
-            p.ink2
-        }));
-    if s.theme_popover_open {
-        preset_btn = preset_btn.fill(p.accent_soft).border(1.0, p.accent_line);
-    }
-
     let appearance_cluster = row()
         .key("tb-appearance")
         .items_center()
         .gap(4.0)
         .motion(Spring::NONE)
-        .child(preset_btn)
         .child(
             el().key("tb-theme")
                 .size(28.0, 28.0)
@@ -773,7 +659,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         );
     }
 
-    let mut bar = row()
+    row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR_HEIGHT)
@@ -781,101 +667,11 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .gap(10.0)
         .items_center()
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .window_drag();
-    if p.multi_pastel {
-        let a = if p.dark { 0.12 } else { 0.18 };
-        bar = bar.linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, p.aura_stops[0].alpha(a)),
-                (0.5, p.aura_stops[1].alpha(a * 0.85)),
-                (1.0, p.aura_stops[2].alpha(a)),
-            ],
-        );
-    }
-    bar.child(header)
+        .window_drag()
+        .child(header)
         .child(mode_seg)
         .child(el().size(1.0, 20.0).fill(p.line2))
         .child(proxy_toggles)
         .child(el().size(1.0, 20.0).fill(p.line2))
         .child(appearance_cluster)
-}
-
-fn theme_preset_popover(s: &UiState, p: Palette, dark: bool) -> El {
-    let mode_label = if dark { "当前深色" } else { "当前浅色" };
-    let items: Vec<El> = ColorTheme::ALL
-        .into_iter()
-        .map(|preset| {
-            let active = s.app.settings.color_theme == preset;
-            let preview_p = Palette::resolve(preset, dark);
-            let dots = row().items_center().gap(4.0).children(
-                preview_p.preview_dots[0..3]
-                    .iter()
-                    .map(|&c| el().size(8.0, 8.0).radius(4.0).fill(c).border(1.0, p.line2)),
-            );
-            let mut item = row()
-                .key(format!("theme-preset-{}", preset.slug()))
-                .w_full()
-                .h(42.0)
-                .px(10.0)
-                .radius(8.0)
-                .gap(10.0)
-                .items_center()
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut UiState| st.set_color_theme(preset))
-                .child(dots)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(1.0)
-                        .child(
-                            text(preset.label())
-                                .font(sans(12.5, if active { 600.0 } else { 500.0 }))
-                                .color(if active { p.accent_text } else { p.ink })
-                                .truncate(),
-                        )
-                        .child(
-                            text(preset.subtitle())
-                                .font(sans(10.5, 400.0))
-                                .color(if active { p.ink2 } else { p.ink3 })
-                                .truncate(),
-                        ),
-                )
-                .child(el().w(14.0).center().child(if active {
-                    icon(&icons::CHECK, 13.0).color(p.accent_text)
-                } else {
-                    el()
-                }));
-            if active {
-                item = item.fill(p.accent_soft).border(1.0, p.accent_line);
-            } else {
-                item = item.hover(p.nav_hover);
-            }
-            item
-        })
-        .collect();
-
-    col()
-        .key("theme-popover")
-        .w(242.0)
-        .pin(None, Some(TOOLBAR_HEIGHT + 6.0), Some(20.0), None)
-        .padding(8.0)
-        .gap(4.0)
-        .radius(12.0)
-        .fill(if p.dark { p.pop } else { p.card_top })
-        .border(1.0, p.line2)
-        .shadow(12.0, 32.0, p.shadow_color(if p.dark { 0.55 } else { 0.18 }))
-        .on_press(|_: &mut UiState| {})
-        .child(
-            row()
-                .w_full()
-                .px(8.0)
-                .py(4.0)
-                .items_center()
-                .justify_between()
-                .child(text("配色风格").font(sans(11.0, 500.0)).color(p.ink2))
-                .child(text(mode_label).font(sans(10.5, 400.0)).color(p.ink3)),
-        )
-        .child(col().w_full().gap(2.0).children(items))
 }

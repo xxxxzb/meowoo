@@ -164,35 +164,25 @@ pub fn switch_control(
         (32.0, 18.0, 14.0)
     };
     let left = if on { w - knob - 2.0 } else { 2.0 };
-    let mut track = el()
-        .key(key)
+    el().key(key)
         .role("switch")
         .checked(on)
         .size(w, h)
         .radius(h * 0.5)
+        .fill(if on { p.accent_fill } else { p.switch_off })
         .motion(motion::CONTROL)
         .cursor(Cursor::Pointer)
-        .on_press(on_press);
-    track = if on && p.multi_pastel {
-        track
-            .linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [(0.0, p.accent_grad_start), (1.0, p.accent_grad_end)],
-            )
-            .border(1.0, p.accent_line)
-    } else {
-        track.fill(if on { p.accent_fill } else { p.switch_off })
-    };
-    track.child(
-        el().key("knob")
-            .size(knob, knob)
-            .radius(knob * 0.5)
-            .fill(if on { p.knob_on } else { p.knob })
-            .absolute(left, 2.0)
-            .shadow(1.0, 2.0, p.shadow_color(0.28))
-            .motion(motion::CONTROL)
-            .a11y_hidden(),
-    )
+        .on_press(on_press)
+        .child(
+            el().key("knob")
+                .size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(if on { p.knob_on } else { p.knob })
+                .absolute(left, 2.0)
+                .shadow(1.0, 2.0, p.shadow_color(0.28))
+                .motion(motion::CONTROL)
+                .a11y_hidden(),
+        )
 }
 
 /// A single option built by [`seg_item`] for [`seg_container`].
@@ -595,21 +585,11 @@ pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
 pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let fill_w = (width * clamped).max(if clamped > 0.0 { 2.0 } else { 0.0 });
-    let mut bar = el().size(fill_w, 4.0).radius(2.0);
-    bar = if muted {
-        bar.fill(p.ink3.alpha(0.55))
-    } else if p.multi_pastel {
-        bar.linear_gradient(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, p.chart_stops[0]),
-                (0.5, p.chart_stops[1]),
-                (1.0, p.chart_stops[2]),
-            ],
-        )
+    let bar = el().size(fill_w, 4.0).radius(2.0).fill(if muted {
+        p.ink3.alpha(0.55)
     } else {
-        bar.fill(p.accent_fill)
-    };
+        p.accent_fill
+    });
     el().size(width, 4.0)
         .radius(2.0)
         .fill(p.bar_track)
@@ -621,21 +601,15 @@ pub fn progress_bar_fluid(ratio: f32, muted: bool, p: Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
     if clamped > 0.0 {
-        let mut bar = el().w_frac(clamped.max(0.015)).h(4.0).radius(2.0);
-        bar = if muted {
-            bar.fill(p.ink3.alpha(0.55))
-        } else if p.multi_pastel {
-            bar.linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [
-                    (0.0, p.chart_stops[0]),
-                    (0.5, p.chart_stops[1]),
-                    (1.0, p.chart_stops[2]),
-                ],
-            )
-        } else {
-            bar.fill(p.accent_fill)
-        };
+        let bar = el()
+            .w_frac(clamped.max(0.015))
+            .h(4.0)
+            .radius(2.0)
+            .fill(if muted {
+                p.ink3.alpha(0.55)
+            } else {
+                p.accent_fill
+            });
         track = track.child(bar);
     }
     track

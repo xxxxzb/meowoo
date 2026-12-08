@@ -70,7 +70,6 @@ pub use traffic_stats::{
     local_date_from_hour, local_hour_from_unix, parse_node_multiplier,
 };
 pub use types::{
-    ColorTheme, CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel,
-    OutboundMode, Page, Port, ProxySort, RegionCode, RegionFilter, ThemePreference, TrafficWindow,
-    UpdateChannel,
+    CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
+    Port, ProxySort, RegionCode, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
 };

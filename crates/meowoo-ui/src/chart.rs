@@ -7,7 +7,7 @@ use meowoo_model::SplitBucket;
 use meowoo_model::format::{format_bytes_parts, format_rate};
 use rune::{Color, El, LineCap, Shape, canvas, col, el, row, text};
 
-use crate::theme::{Palette, mono, sample_tri_gradient, sans};
+use crate::theme::{Palette, mono, sans};
 
 /// Target polyline density across the 640pt Overview chart width for smooth stroke curves.
 /// At 60 samples (10.8pt spacing) this subdivides each cubic segment 3× (178 pts, ~3.6pt spacing);
@@ -23,16 +23,7 @@ const OVERVIEW_FILL_MAX_PTS: usize = 96;
 /// Base Ramer-Douglas-Peucker simplification tolerance (in viewBox points) for area-fill envelopes.
 const OVERVIEW_FILL_RDP_EPSILON: f32 = 0.75;
 
-/// Number of contiguous horizontal color buckets for `multi_pastel` 3-stop stroke sweeps.
-/// 32 buckets across 640pt (20pt/bucket) keeps color steps below 8-bit banding while avoiding
-/// per-segment `Op::Stroke` explosion.
-const TRI_STROKE_BUCKETS: usize = 32;
-
-/// Number of horizontal columns and vertical fade slices for `multi_pastel` area fills.
-const OVERVIEW_MULTI_COLS: usize = 20;
-const OVERVIEW_MULTI_V_SLICES: usize = 10;
-
-/// Number of vertical fade slices for single-color Catppuccin area fills.
+/// Number of vertical fade slices for single-color area fills.
 const OVERVIEW_SINGLE_V_SLICES: usize = 12;
 
 /// Minimum vertical height (in viewBox points) required before emitting a fade-band fill polygon.
@@ -170,53 +161,26 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: Palette) -
     let (band_total, band_proxy) =
         simplify_paired_curves(&curve_total, &curve_proxy, OVERVIEW_FILL_MAX_PTS);
 
-    // 1. Upper stacked layer (Direct): translucent band strictly between `total` and `proxy`.
-    let direct_fill = p.up.alpha(if p.dark { 0.24 } else { 0.26 });
+    // 1. Upper stacked layer (Direct): subtle translucent band strictly between `total` and `proxy`.
+    let direct_fill = p.up.alpha(if p.dark { 0.08 } else { 0.10 });
     shape = push_stacked_band_fills(shape, &band_total, &band_proxy, direct_fill);
 
-    // 2. Base layer (Proxy): smooth vertical fade (or 3-stop pastel sweep) down to baseline.
+    // 2. Base layer (Proxy): smooth vertical fade down to baseline.
     let y_min = fill_proxy.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-    if p.multi_pastel {
-        shape = fill_tri_gradient_area(
-            shape,
-            &fill_proxy,
-            vb_w,
-            y_min,
-            baseline,
-            p.chart_stops,
-            OVERVIEW_MULTI_COLS,
-            OVERVIEW_MULTI_V_SLICES,
-            if p.dark { 0.026 } else { 0.029 },
-        );
-        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
-        shape = stroke_tri_gradient_curve(
-            shape,
-            &curve_proxy,
-            vb_w,
-            1.9,
-            p.chart_stops,
-            TRI_STROKE_BUCKETS,
-        );
-    } else {
-        let slice_alpha = if p.dark { 0.012 } else { 0.020 };
-        let fill_color = p.accent_fill.alpha(slice_alpha);
-        for s in 1..=OVERVIEW_SINGLE_V_SLICES {
-            let t = s as f32 / OVERVIEW_SINGLE_V_SLICES as f32;
-            let y_cut = y_min + t * (baseline - y_min);
-            shape = push_fade_band_fills(shape, &fill_proxy, y_cut, fill_color);
-        }
-        shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
-        shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
+    let slice_alpha = if p.dark { 0.012 } else { 0.018 };
+    let fill_color = p.accent_fill.alpha(slice_alpha);
+    for s in 1..=OVERVIEW_SINGLE_V_SLICES {
+        let t = s as f32 / OVERVIEW_SINGLE_V_SLICES as f32;
+        let y_cut = y_min + t * (baseline - y_min);
+        shape = push_fade_band_fills(shape, &fill_proxy, y_cut, fill_color);
     }
+    shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
+    shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
 
     // 3. Active endpoint markers + vertical hairline.
     if let (Some(&last_p), Some(&last_t)) = (proxy_pts.last(), total_pts.last()) {
-        let (dot_core, dot_halo, hairline) = if p.multi_pastel {
-            let end_c = p.chart_stops[2];
-            (end_c, end_c.alpha(0.24), end_c.alpha(0.35))
-        } else {
-            (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35))
-        };
+        let (dot_core, dot_halo, hairline) =
+            (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35));
         let top_y = last_t[1].min(last_p[1]);
         shape = shape.line(
             [last_p[0], top_y],
@@ -452,33 +416,17 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
     let y_min = fill_d.iter().map(|pt| pt[1]).fold(baseline, f32::min);
     let mut shape = Shape::new().view_box(vb_w, vb_h);
 
-    if p.multi_pastel {
-        shape = fill_tri_gradient_area(
-            shape,
-            &fill_d,
-            vb_w,
-            y_min,
-            baseline,
-            p.chart_stops,
-            16,
-            6,
-            if p.dark { 0.042 } else { 0.048 },
-        );
-        shape = shape.stroke_with(dense_u, false, 1.15, LineCap::Round, p.up.alpha(0.88));
-        shape = stroke_tri_gradient_curve(shape, &dense_d, vb_w, 1.6, p.chart_stops, 20);
-    } else {
-        let slices = 6usize;
-        let slice_alpha = if p.dark { 0.020 } else { 0.035 };
-        let fill_color = p.accent_fill.alpha(slice_alpha);
-        for s in 1..=slices {
-            let t = s as f32 / slices as f32;
-            let y_cut = y_min + t * (baseline - y_min);
-            shape = push_fade_band_fills(shape, &fill_d, y_cut, fill_color);
-        }
-        shape = shape
-            .stroke_with(dense_u, false, 1.1, LineCap::Round, p.up.alpha(0.8))
-            .stroke_with(dense_d, false, 1.5, LineCap::Round, p.accent_fill);
+    let slices = 6usize;
+    let slice_alpha = if p.dark { 0.020 } else { 0.032 };
+    let fill_color = p.accent_fill.alpha(slice_alpha);
+    for s in 1..=slices {
+        let t = s as f32 / slices as f32;
+        let y_cut = y_min + t * (baseline - y_min);
+        shape = push_fade_band_fills(shape, &fill_d, y_cut, fill_color);
     }
+    shape = shape
+        .stroke_with(dense_u, false, 1.1, LineCap::Round, p.up.alpha(0.8))
+        .stroke_with(dense_d, false, 1.5, LineCap::Round, p.accent_fill);
 
     el().w_full().h(34.0).child(canvas(shape).w_full().h_full())
 }
@@ -491,83 +439,6 @@ fn adaptive_steps_per_seg(point_count: usize, target_pts: usize) -> usize {
         return 1;
     }
     (target_pts / segs).clamp(1, 4)
-}
-
-/// Fills a 2D gradient area under `fill_pts`: 3-stop horizontal pastel sweep combined with a
-/// smooth top-to-bottom vertical alpha fade down to `baseline`.
-///
-/// Slices `fill_pts` at uniform horizontal column boundaries (`x_left..x_right`) so RDP-simplified
-/// curves keep a uniform color sweep and adjacent columns share exact boundary vertices.
-#[allow(clippy::too_many_arguments)]
-fn fill_tri_gradient_area(
-    mut shape: Shape,
-    fill_pts: &[[f32; 2]],
-    vb_w: f32,
-    y_min: f32,
-    baseline: f32,
-    stops: [Color; 3],
-    columns: usize,
-    v_slices: usize,
-    slice_alpha: f32,
-) -> Shape {
-    if fill_pts.len() < 2 || columns == 0 || v_slices == 0 || vb_w <= 0.0 {
-        return shape;
-    }
-    let mut col_pts = Vec::with_capacity(16);
-    for c in 0..columns {
-        let x0 = (c as f32 / columns as f32) * vb_w;
-        let x1 = ((c + 1) as f32 / columns as f32) * vb_w;
-        slice_polyline_x(fill_pts, x0, x1, &mut col_pts);
-        if col_pts.len() < 2 {
-            continue;
-        }
-        let col_y_min = col_pts.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-        if col_y_min >= baseline - MIN_BAND_HEIGHT {
-            continue;
-        }
-        let t = ((x0 + x1) * 0.5 / vb_w).clamp(0.0, 1.0);
-        let col_color = sample_tri_gradient(stops, t).alpha(slice_alpha);
-        for s in 1..=v_slices {
-            let v_t = s as f32 / v_slices as f32;
-            let y_cut = y_min + v_t * (baseline - y_min);
-            if col_y_min >= y_cut - MIN_BAND_HEIGHT {
-                continue;
-            }
-            shape = push_fade_band_fills(shape, &col_pts, y_cut, col_color);
-        }
-    }
-    shape
-}
-
-/// Strokes a polyline with a smooth 3-stop horizontal color sweep using contiguous multi-point
-/// buckets instead of emitting one `Op::Stroke` per segment.
-fn stroke_tri_gradient_curve(
-    mut shape: Shape,
-    pts: &[[f32; 2]],
-    vb_w: f32,
-    width: f32,
-    stops: [Color; 3],
-    buckets: usize,
-) -> Shape {
-    let total_segs = pts.len().saturating_sub(1);
-    if total_segs == 0 || buckets == 0 {
-        return shape;
-    }
-    let inv_w = 1.0 / vb_w.max(1.0);
-    let count = buckets.min(total_segs);
-    for b in 0..count {
-        let start = (b * total_segs) / count;
-        let end = ((b + 1) * total_segs) / count;
-        if end <= start {
-            continue;
-        }
-        let sub = &pts[start..=end];
-        let mid_x = (sub[0][0] + sub[sub.len() - 1][0]) * 0.5;
-        let t = (mid_x * inv_w).clamp(0.0, 1.0);
-        let c = sample_tri_gradient(stops, t);
-        shape = shape.stroke_with(sub.to_vec(), false, width, LineCap::Round, c);
-    }
-    shape
 }
 
 /// Samples a Catmull-Rom-style cubic spline through `pts`.
@@ -694,43 +565,6 @@ fn point_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     let ex = p[0] - proj_x;
     let ey = p[1] - proj_y;
     ex * ex + ey * ey
-}
-
-/// Extracts the sub-polyline of an x-monotone curve clipped to `[x0, x1]`, linearly interpolating
-/// exact boundary points at `x0` and `x1`.
-fn slice_polyline_x(pts: &[[f32; 2]], x0: f32, x1: f32, out: &mut Vec<[f32; 2]>) {
-    out.clear();
-    if pts.len() < 2 || x1 <= x0 {
-        return;
-    }
-    let y_start = eval_y_at_x(pts, x0);
-    out.push([x0, y_start]);
-    for &pt in pts {
-        if pt[0] > x0 + 1e-3 && pt[0] < x1 - 1e-3 {
-            out.push(pt);
-        }
-    }
-    let y_end = eval_y_at_x(pts, x1);
-    out.push([x1, y_end]);
-}
-
-fn eval_y_at_x(pts: &[[f32; 2]], x: f32) -> f32 {
-    if x <= pts[0][0] {
-        return pts[0][1];
-    }
-    let last = pts[pts.len() - 1];
-    if x >= last[0] {
-        return last[1];
-    }
-    let idx = pts.partition_point(|pt| pt[0] < x);
-    let a = pts[idx.saturating_sub(1)];
-    let b = pts[idx];
-    let dx = b[0] - a[0];
-    if dx.abs() <= 1e-6 {
-        return a[1];
-    }
-    let t = ((x - a[0]) / dx).clamp(0.0, 1.0);
-    a[1] + (b[1] - a[1]) * t
 }
 
 /// Emits strictly simple, collinear-free polygons bounded above by `pts` (where `y < y_cut`) and
@@ -977,16 +811,7 @@ pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: Palette) -> El {
         let proxy_top = py(b.proxy_bytes);
         let total_top = py(b.proxy_bytes.saturating_add(b.direct_bytes));
 
-        let proxy_color = if p.multi_pastel {
-            let t = if n <= 1 {
-                0.5
-            } else {
-                idx as f32 / (n - 1) as f32
-            };
-            sample_tri_gradient(p.chart_stops, t)
-        } else {
-            p.accent_fill
-        };
+        let proxy_color = p.accent_fill;
 
         let has_direct = b.direct_bytes > 0 && (proxy_top - total_top) >= 0.8;
         if b.proxy_bytes > 0 && (baseline - proxy_top) >= 0.8 {
@@ -1241,29 +1066,14 @@ pub fn usage_projection_chart(
 
     let dense = sample_smooth_pts(&pts, 4);
     let y_min = dense.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-    if p.multi_pastel {
-        shape = fill_tri_gradient_area(
-            shape,
-            &dense,
-            vb_w,
-            y_min,
-            baseline,
-            p.chart_stops,
-            24,
-            12,
-            if p.dark { 0.020 } else { 0.022 },
-        );
-        shape = stroke_tri_gradient_curve(shape, &dense, vb_w, 2.0, p.chart_stops, 24);
-    } else {
-        let slices = 14usize;
-        let slice_alpha = if p.dark { 0.010 } else { 0.016 };
-        for s in 1..=slices {
-            let t = s as f32 / slices as f32;
-            let y_cut = y_min + t * (baseline - y_min);
-            shape = push_fade_band_fills(shape, &dense, y_cut, p.accent_fill.alpha(slice_alpha));
-        }
-        shape = shape.stroke(dense, 2.0, p.accent_fill);
+    let slices = 14usize;
+    let slice_alpha = if p.dark { 0.010 } else { 0.016 };
+    for s in 1..=slices {
+        let t = s as f32 / slices as f32;
+        let y_cut = y_min + t * (baseline - y_min);
+        shape = push_fade_band_fills(shape, &dense, y_cut, p.accent_fill.alpha(slice_alpha));
     }
+    shape = shape.stroke(dense, 2.0, p.accent_fill);
 
     // Dashed extrapolation from today through end of billing cycle
     if let Some(&last_actual) = pts.last() {
@@ -1380,14 +1190,8 @@ mod tests {
     }
 
     #[test]
-    fn slice_polyline_x_and_fade_band_skip_empty_regions() {
+    fn fade_band_skips_empty_regions() {
         let pts = vec![[0.0, 100.0], [100.0, 20.0], [200.0, 100.0]];
-        let mut sub = Vec::new();
-        slice_polyline_x(&pts, 50.0, 150.0, &mut sub);
-        assert_eq!(sub.len(), 3);
-        assert!((sub[0][0] - 50.0).abs() < 1e-3 && (sub[0][1] - 60.0).abs() < 1e-3);
-        assert!((sub[1][0] - 100.0).abs() < 1e-3 && (sub[1][1] - 20.0).abs() < 1e-3);
-        assert!((sub[2][0] - 150.0).abs() < 1e-3 && (sub[2][1] - 60.0).abs() < 1e-3);
 
         // Cut above the entire curve (smaller y in screen coordinates) emits zero fills.
         let empty = push_fade_band_fills(Shape::new(), &pts, 10.0, Color::WHITE);
@@ -1403,10 +1207,8 @@ mod tests {
 
     #[test]
     fn stacked_chart_and_usage_ring_handle_edge_series_and_pinch_points_safely() {
-        use meowoo_model::ColorTheme;
-
-        let dark = Palette::resolve(ColorTheme::Catppuccin, true);
-        let pastel = Palette::resolve(ColorTheme::AuroraMist, false);
+        let dark = Palette::dark();
+        let light = Palette::light();
 
         // Edge inputs: empty, single-point, all-zero, all-proxy, all-direct, alternating pinch points.
         let cases: &[(&str, Vec<u64>, Vec<u64>)] = &[
@@ -1436,7 +1238,7 @@ mod tests {
         ];
 
         for (label, proxy, direct) in cases {
-            for p in [dark, pastel] {
+            for p in [dark, light] {
                 let (shape, step) = build_proxy_direct_stacked_shape(proxy, direct, p);
                 assert!(
                     step.is_finite() && step > 0.0,

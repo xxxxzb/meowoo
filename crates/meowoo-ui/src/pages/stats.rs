@@ -243,12 +243,6 @@ fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
             .into_el()
     };
 
-    let blocked_color = if split.blocked_connections > 0 {
-        p.bad_ink
-    } else {
-        p.ink
-    };
-
     row()
         .key("stats-kpi-row")
         .w_full()
@@ -269,7 +263,7 @@ fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
             proxy_val,
             proxy_unit,
             format!("占比 {:.1}%", split.proxy_share_pct()),
-            p.accent_text,
+            p.ink,
             Some(p.accent_fill),
         ))
         .child(kpi_card(
@@ -278,7 +272,7 @@ fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
             direct_val,
             direct_unit,
             format!("占比 {:.1}%", split.direct_share_pct()),
-            p.up_ink,
+            p.ink,
             Some(p.up),
         ))
         .child(kpi_card(
@@ -287,7 +281,7 @@ fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
             blocked_val,
             "次",
             format!("占新建连接 {blocked_ratio:.1}%"),
-            blocked_color,
+            p.ink,
             Some(p.bad),
         ))
 }

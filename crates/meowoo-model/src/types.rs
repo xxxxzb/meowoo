@@ -242,59 +242,6 @@ pub enum ThemePreference {
     Light,
 }
 
-/// Color style preset orthogonal to [`ThemePreference`] (light/dark/system).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ColorTheme {
-    #[default]
-    Catppuccin,
-    AuroraMist,
-    CloudIris,
-    PastelPorcelain,
-}
-
-impl ColorTheme {
-    pub const ALL: [Self; 4] = [
-        Self::Catppuccin,
-        Self::AuroraMist,
-        Self::CloudIris,
-        Self::PastelPorcelain,
-    ];
-
-    /// Stable kebab-case identifier used for element keys and serialization parity.
-    #[must_use]
-    pub const fn slug(self) -> &'static str {
-        match self {
-            Self::Catppuccin => "catppuccin",
-            Self::AuroraMist => "aurora-mist",
-            Self::CloudIris => "cloud-iris",
-            Self::PastelPorcelain => "pastel-porcelain",
-        }
-    }
-
-    /// Concise display name shown in the toolbar popover and Settings appearance cards.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Catppuccin => "Catppuccin",
-            Self::AuroraMist => "晨曦极光",
-            Self::CloudIris => "晴空薄雾",
-            Self::PastelPorcelain => "拿铁柔彩",
-        }
-    }
-
-    /// Secondary descriptive tagline explaining the color mood in Chinese.
-    #[must_use]
-    pub const fn subtitle(self) -> &'static str {
-        match self {
-            Self::Catppuccin => "经典柔紫 · 默认",
-            Self::AuroraMist => "薰衣草蓝 · 晨曦粉",
-            Self::CloudIris => "冰川天蓝 · 鸢尾雾",
-            Self::PastelPorcelain => "奶油瓷白 · 玫瑰杏",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum OutboundMode {
