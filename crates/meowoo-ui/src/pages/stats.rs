@@ -12,15 +12,16 @@ use meowoo_model::{
     StatsRange, StatsRankDimension, StatsTab, USAGE_ALERT_THRESHOLDS, UsageAlertLevel,
     UsageSourceState,
 };
-use rune::{Cursor, El, Shadow, col, el, icon, row, text};
+use rune::{Cursor, El, Shadow, Transition, col, el, icon, row, text};
 
 use crate::chart::{split_donut_chart, split_stacked_bar_chart, usage_projection_chart};
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, R_MD, mono, sans};
+use crate::theme::{Palette, R_MD, mono, motion, sans};
 use crate::widgets::{
-    app_avatar, button_ghost, button_primary, button_tonal, card, chip, country_badge_box, pill,
-    progress_bar_fluid_colored, seg_container, seg_item, switch_control, tag, themed_text_input,
+    app_avatar, button_ghost, button_primary, button_tonal, button_tonal_busy, card, chip,
+    country_badge_box, pill, progress_bar_fluid_colored, seg_container, seg_item, shimmer_bar,
+    switch_control, tag, themed_text_input,
 };
 
 pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
@@ -124,10 +125,17 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         .child(tab_seg)
         .child(right_controls);
 
-    let body = match s.app.stats.tab {
-        StatsTab::Split => split_tab_view(s, p, content_w),
-        StatsTab::Usage => usage_tab_view(s, p, content_w),
-    };
+    let body = el()
+        .key(match s.app.stats.tab {
+            StatsTab::Split => "stats-body-split",
+            StatsTab::Usage => "stats-body-usage",
+        })
+        .w_full()
+        .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
+        .child(match s.app.stats.tab {
+            StatsTab::Split => split_tab_view(s, p, content_w),
+            StatsTab::Usage => usage_tab_view(s, p, content_w),
+        });
 
     col().w_full().gap(16.0).child(header_row).child(body)
 }
@@ -147,8 +155,8 @@ fn split_tab_view(s: &UiState, p: Palette, content_w: f32) -> El {
         .w_full()
         .gap(16.0)
         .child(kpi_row)
-        .child(charts_row)
-        .child(rank_card)
+        .child(charts_row.enter_delay(0.025))
+        .child(rank_card.enter_delay(0.050))
 }
 
 fn split_empty_view(range: StatsRange, p: Palette) -> El {
@@ -764,14 +772,15 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
             .key("stats-cal-controls-provider")
             .items_center()
             .gap(8.0)
-            .child(button_tonal(
+            .child(button_tonal_busy(
                 "stats-calibrate-btn",
-                Some(&icons::REFRESH),
+                &icons::REFRESH,
                 if is_syncing {
                     "同步中…"
                 } else {
                     "一键校准"
                 },
+                is_syncing,
                 p,
                 |st| st.submit_stats_calibration(),
             )),
@@ -780,8 +789,10 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                 .w(116.0)
                 .h(28.0)
                 .radius(7.0)
+                .continuous_corners()
                 .fill(p.field_bg)
                 .border(1.0, if has_cal_err { p.bad } else { p.line2 })
+                .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                 .items_center()
                 .child(
                     el().w_full()
@@ -826,14 +837,15 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                     |st| st.submit_stats_calibration(),
                 ));
             if resolved.can_remote_sync {
-                controls = controls.child(button_tonal(
+                controls = controls.child(button_tonal_busy(
                     "stats-resync-btn",
-                    Some(&icons::REFRESH),
+                    &icons::REFRESH,
                     if is_syncing {
                         "同步中…"
                     } else {
                         "重试同步"
                     },
+                    is_syncing,
                     p,
                     |st| st.retry_stats_provider_sync(),
                 ));
@@ -871,6 +883,9 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
                 )
                 .child(cal_controls),
         );
+    if is_syncing {
+        cal_block = cal_block.child(shimmer_bar("stats-sync-shimmer", p));
+    }
 
     if let Some(sync_err) = &resolved.sync_error {
         cal_block = cal_block.child(
@@ -1313,9 +1328,17 @@ pub fn usage_config_modal(s: &UiState, p: Palette) -> El {
         .padding(18.0)
         .gap(14.0)
         .radius(R_MD)
-        .fill(if p.dark { p.pop } else { p.card_top })
+        .continuous_corners()
+        .backdrop_blur(12.0)
+        .fill((if p.dark { p.pop } else { p.card_top }).alpha(0.94))
         .border(1.0, p.line2)
         .shadow(14.0, 36.0, p.shadow_color(if p.dark { 0.60 } else { 0.22 }))
+        .dissolve()
+        .transition(
+            Transition::scale(0.96)
+                .combined(Transition::opacity())
+                .springs(motion::OVERLAY_SPRINGS),
+        )
         .on_press(|_: &mut UiState| {})
         .child(
             row()
@@ -1352,8 +1375,10 @@ pub fn usage_config_modal(s: &UiState, p: Palette) -> El {
                         .h(32.0)
                         .px(10.0)
                         .radius(7.0)
+                        .continuous_corners()
                         .fill(p.field_bg)
                         .border(1.0, p.line2)
+                        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                         .items_center()
                         .gap(8.0)
                         .child(
@@ -1399,8 +1424,10 @@ pub fn usage_config_modal(s: &UiState, p: Palette) -> El {
                         .h(32.0)
                         .px(10.0)
                         .radius(7.0)
+                        .continuous_corners()
                         .fill(p.field_bg)
                         .border(1.0, p.line2)
+                        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                         .items_center()
                         .gap(6.0)
                         .child(

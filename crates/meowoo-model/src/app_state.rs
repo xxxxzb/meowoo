@@ -389,7 +389,7 @@ impl Default for AppState {
             up_history: VecDeque::from(vec![0; 60]),
             proxy_history: VecDeque::from(vec![0; 60]),
             direct_history: VecDeque::from(vec![0; 60]),
-            traffic_window: TrafficWindow::Seconds60,
+            traffic_window: TrafficWindow::Wave,
             traffic_accounting: TrafficAccountingSummary::default(),
             client_memory_bytes: None,
             core_memory_bytes: None,

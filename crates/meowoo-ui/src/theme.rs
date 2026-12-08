@@ -19,14 +19,31 @@ pub const LIST_FADE_BOTTOM: f32 = 10.0;
 /// Semantic critically damped (`bounce = 0.0`) motion springs tuned for macOS utility UI:
 /// crisp response, smooth velocity-preserving retargeting, zero overshoot, and zero idle redraws.
 pub mod motion {
-    use rune::Spring;
+    use rune::{Spring, SpringPair};
 
     /// Small interactive controls answering a click: segmented pills, switches, and active fills.
     pub const CONTROL: Spring = Spring::new(0.22, 0.0);
+    /// Faster leading-edge spring paired with `CONTROL` for liquid segmented-pill stretch.
+    pub const LEAD_FAST: Spring = Spring::new(0.16, 0.0);
     /// Active navigation indicator bar gliding smoothly between sidebar items.
     pub const INDICATOR: Spring = Spring::new(0.24, 0.0);
     /// Restrained surface/panel motion (drawer and panel-scale transitions).
     pub const SURFACE: Spring = Spring::new(0.26, 0.0);
+    /// Fast hover-in / gentle hover-out feel for tactile buttons and cards.
+    pub const HOVER_IN: Spring = Spring::new(0.14, 0.0);
+    pub const HOVER_OUT: Spring = Spring::new(0.22, 0.0);
+    /// Page content soft-blur crossfade springs (enter / exit).
+    pub const PAGE_SPRINGS: SpringPair =
+        SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.16, 0.0));
+    /// Slide-over drawer springs (composed entrance, crisp dismissal).
+    pub const DRAWER_SPRINGS: SpringPair =
+        SpringPair::new(Spring::new(0.26, 0.0), Spring::new(0.18, 0.0));
+    /// Modal, toast, and takeover notice springs.
+    pub const OVERLAY_SPRINGS: SpringPair =
+        SpringPair::new(Spring::new(0.24, 0.0), Spring::new(0.16, 0.0));
+    /// Vector chart/ring path-drawing entrance springs (crisp draw-on settling well within 1s).
+    pub const CHART_DRAW: SpringPair =
+        SpringPair::new(Spring::new(0.32, 0.0), Spring::new(0.16, 0.0));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +111,10 @@ pub struct Palette {
     shadow_base: (u8, u8, u8),
 
     pub card_shadow: Option<Shadow>,
+    /// True when native macOS behind-window translucency (`WindowMaterial::Glass`) is active.
+    pub translucent: bool,
+    /// True when the active palette matches macOS system appearance (controls veil density).
+    pub appearance_matched: bool,
 }
 
 fn srgb_u8_to_linear(v: u8) -> f32 {
@@ -238,6 +259,8 @@ impl Palette {
 
             shadow_base: crust,
             card_shadow: None,
+            translucent: false,
+            appearance_matched: true,
         }
     }
 
@@ -320,6 +343,8 @@ impl Palette {
                 color: overlay(ink_base, 0.08),
                 inset: false,
             }),
+            translucent: false,
+            appearance_matched: true,
         }
     }
 
@@ -400,6 +425,130 @@ impl Palette {
     #[must_use]
     pub fn input_selection(&self) -> Color {
         self.accent.alpha(if self.dark { 0.32 } else { 0.28 })
+    }
+
+    /// Soft accent outer focus ring for keyboard navigation and focused text inputs.
+    #[must_use]
+    pub fn focus_ring_color(&self) -> Color {
+        self.accent.alpha(if self.dark { 0.48 } else { 0.36 })
+    }
+
+    /// Configures palette surfaces for native behind-window translucency while preserving
+    /// legibility when a manual theme override opposes macOS system appearance.
+    #[must_use]
+    pub fn with_translucent(mut self, translucent: bool, appearance_matched: bool) -> Self {
+        self.translucent = translucent;
+        self.appearance_matched = appearance_matched;
+        self
+    }
+
+    #[must_use]
+    pub fn sidebar_veil_alpha(&self) -> f32 {
+        if self.appearance_matched {
+            if self.dark { 0.42 } else { 0.46 }
+        } else if self.dark {
+            0.78
+        } else {
+            0.82
+        }
+    }
+
+    #[must_use]
+    pub fn toolbar_alpha(&self) -> f32 {
+        if !self.translucent {
+            return if self.dark { 0.86 } else { 0.90 };
+        }
+        if self.appearance_matched {
+            if self.dark { 0.46 } else { 0.54 }
+        } else if self.dark {
+            0.84
+        } else {
+            0.88
+        }
+    }
+
+    #[must_use]
+    pub fn canvas_alpha(&self) -> f32 {
+        if self.appearance_matched {
+            if self.dark { 0.56 } else { 0.64 }
+        } else if self.dark {
+            0.88
+        } else {
+            0.90
+        }
+    }
+
+    #[must_use]
+    pub fn card_surface_colors(&self) -> (Color, Color) {
+        if !self.translucent {
+            return (self.card_top, self.card_bot);
+        }
+        let (top_a, bot_a) = if self.appearance_matched {
+            if self.dark {
+                (0.50, 0.38)
+            } else {
+                (0.66, 0.54)
+            }
+        } else if self.dark {
+            (0.90, 0.86)
+        } else {
+            (0.92, 0.88)
+        };
+        (self.card_top.alpha(top_a), self.card_bot.alpha(bot_a))
+    }
+
+    /// Luminous lifted-glass tile surface for the sidebar core status card so it blends
+    /// smoothly with the translucent sidebar instead of reading as an opaque dark patch.
+    #[must_use]
+    pub fn sidebar_card_surface_colors(&self) -> (Color, Color) {
+        if !self.translucent {
+            return (self.card_top, self.card_bot);
+        }
+        if !self.appearance_matched {
+            return (self.card_top.alpha(0.86), self.card_bot.alpha(0.82));
+        }
+        if self.dark {
+            (
+                overlay((0xf1, 0xf3, 0xfa), 0.055),
+                overlay((0xf1, 0xf3, 0xfa), 0.025),
+            )
+        } else {
+            (rgba(255, 255, 255, 0.56), rgba(255, 255, 255, 0.36))
+        }
+    }
+
+    #[must_use]
+    pub fn card_top_border(&self) -> Color {
+        if self.translucent {
+            self.line3
+        } else {
+            self.line2
+        }
+    }
+
+    #[must_use]
+    pub fn card_top_highlight(&self) -> Color {
+        if !self.translucent {
+            return self.hl;
+        }
+        if self.dark {
+            overlay((0xf1, 0xf3, 0xfa), 0.085)
+        } else {
+            rgba(255, 255, 255, 0.72)
+        }
+    }
+
+    #[must_use]
+    pub fn field_surface(&self) -> Color {
+        if !self.translucent {
+            return self.field_bg;
+        }
+        let a = if self.appearance_matched {
+            if self.dark { 0.54 } else { 0.68 }
+        } else {
+            0.90
+        };
+        self.field_bg.alpha(a)
     }
 }
 

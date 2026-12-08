@@ -10,14 +10,17 @@ use std::collections::VecDeque;
 
 use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_rate};
 use meowoo_model::{
-    Page, StatsTab, TrafficRoute, TrafficWindow, UsageAlertLevel, UsageSourceState,
+    CoreStatus, Page, StatsTab, TrafficRoute, TrafficWindow, UsageAlertLevel, UsageSourceState,
 };
-use rune::{Cursor, El, MotionIntent, col, el, icon, memo, row, text};
+use rune::{Cursor, El, MotionIntent, Transition, col, el, icon, memo, row, text};
 
-use crate::chart::{proxy_direct_stacked_chart, usage_ring_chart};
+use crate::chart::{
+    proxy_direct_stacked_chart, target_traffic_wave_amplitude, traffic_live_waveform,
+    usage_ring_chart,
+};
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_tonal, card, country_badge_box, pill, progress_bar_fluid_colored,
     seg_container, seg_item, tag,
@@ -52,44 +55,88 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let (proxy_num, proxy_unit) = format_rate(s.app.current_proxy_bps);
     let (direct_num, direct_unit) = format_rate(s.app.current_direct_bps);
 
-    let sample_n = s.app.traffic_window.sample_count();
-    let history_hash = traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
-    let chart_version = (s.app.traffic_window, p.dark, history_hash);
-    let chart_el = memo("ov-traffic-chart", chart_version, || {
-        let proxy_slice: Vec<u64> = s
-            .app
-            .proxy_history
-            .iter()
-            .rev()
-            .take(sample_n)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        let direct_slice: Vec<u64> = s
-            .app
-            .direct_history
-            .iter()
-            .rev()
-            .take(sample_n)
-            .copied()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+    let chart_el = if s.app.traffic_window == TrafficWindow::Wave {
+        let wave_active = matches!(s.app.core_status, CoreStatus::Running { .. });
+        let proxy_amp = if s.bridge.is_some() && wave_active {
+            s.traffic_wave_proxy_amp
+        } else {
+            target_traffic_wave_amplitude(s.app.current_proxy_bps, wave_active, 7.0)
+        };
+        let direct_amp = if s.bridge.is_some() && wave_active {
+            s.traffic_wave_direct_amp
+        } else {
+            target_traffic_wave_amplitude(s.app.current_direct_bps, wave_active, 2.5)
+        };
         el().key("ov-traffic-chart")
             .w_full()
-            .pl(12.0)
-            .pr(8.0)
+            .px(16.0)
             .pt(8.0)
-            .child(proxy_direct_stacked_chart(&proxy_slice, &direct_slice, p))
-    });
+            .child(traffic_live_waveform(
+                s.traffic_wave_phase,
+                proxy_amp,
+                direct_amp,
+                wave_active,
+                p,
+            ))
+    } else {
+        let sample_n = s.app.traffic_window.sample_count();
+        let history_hash =
+            traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
+        let chart_version = (s.app.traffic_window, p.dark, history_hash);
+        memo("ov-traffic-chart", chart_version, || {
+            let proxy_slice: Vec<u64> = s
+                .app
+                .proxy_history
+                .iter()
+                .rev()
+                .take(sample_n)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let direct_slice: Vec<u64> = s
+                .app
+                .direct_history
+                .iter()
+                .rev()
+                .take(sample_n)
+                .copied()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            el().key("ov-traffic-chart")
+                .w_full()
+                .pl(12.0)
+                .pr(8.0)
+                .pt(8.0)
+                .child(proxy_direct_stacked_chart(&proxy_slice, &direct_slice, p))
+        })
+    };
+
+    let stage_key = if s.app.traffic_window == TrafficWindow::Wave {
+        "ov-stage-wave"
+    } else {
+        "ov-stage-history"
+    };
+    let chart_stage = el()
+        .key(stage_key)
+        .w_full()
+        .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
+        .child(chart_el);
 
     let window_seg = seg_container(
         "overview:window-seg",
         p,
         vec![
+            seg_item(
+                "win-wave",
+                "波形",
+                s.app.traffic_window == TrafficWindow::Wave,
+                p,
+                |st| st.app.traffic_window = TrafficWindow::Wave,
+            ),
             seg_item(
                 "win-60s",
                 "60 秒",
@@ -220,7 +267,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
                         ),
                 ),
         )
-        .child(chart_el);
+        .child(chart_stage);
 
     let right_stats = col()
         .w(292.0)
@@ -233,6 +280,11 @@ pub fn view(s: &UiState, p: Palette) -> El {
     let traffic_card = card(p)
         .key("ov-traffic-card")
         .w_full()
+        .ambient_glow(
+            [0.24, 0.16],
+            [360.0, 200.0],
+            p.accent_fill.alpha(if p.dark { 0.11 } else { 0.06 }),
+        )
         .child(
             row()
                 .w_full()
@@ -262,8 +314,8 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .w_full()
         .gap(16.0)
         .child(traffic_card)
-        .child(mid_row)
-        .child(bottom_row)
+        .child(mid_row.enter_delay(0.025))
+        .child(bottom_row.enter_delay(0.050))
 }
 
 fn today_traffic_cell(s: &UiState, p: Palette) -> El {
@@ -656,6 +708,11 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         .key("ov-exit-card")
         .grow(1.08)
         .min_w(0.0)
+        .ambient_glow(
+            [0.88, 0.14],
+            [220.0, 140.0],
+            p.accent_fill.alpha(if p.dark { 0.08 } else { 0.045 }),
+        )
         .padding(18.0)
         .gap(12.0)
         .child(

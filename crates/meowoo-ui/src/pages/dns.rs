@@ -2,11 +2,11 @@
 
 use meowoo_model::UiCommand;
 use meowoo_model::format::{format_count, is_fake_ip};
-use rune::{Cursor, El, col, el, icon, row, text};
+use rune::{Cursor, El, Transition, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
     button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box, themed_text_input,
 };
@@ -192,9 +192,11 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
                 .h(40.0)
                 .px(14.0)
                 .radius(10.0)
+                .continuous_corners()
                 .clip_rounded(10.0)
                 .fill(p.field_bg)
                 .border(1.0, p.line2)
+                .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                 .items_center()
                 .gap(10.0)
                 .child(icon(&icons::SEARCH, 15.0).color(p.ink3))
@@ -214,8 +216,11 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
                 .h(40.0)
                 .px(18.0)
                 .radius(10.0)
+                .continuous_corners()
                 .fill(p.accent_fill)
                 .hover(p.accent_2)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.97)
                 .cursor(Cursor::Pointer)
                 .center()
                 .on_press(|st: &mut UiState| submit_dns_query(st))
@@ -235,6 +240,7 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
         let ttl_str = ans.ttl.map_or_else(|| "—".into(), |t| format!("{t}s"));
 
         row()
+            .key(format!("dns-answer-{}", ans.name))
             .w_full()
             .flex_wrap()
             .pt(18.0)
@@ -242,6 +248,11 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
             .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
             .items_end()
             .justify_between()
+            .transition(
+                Transition::offset(0.0, 6.0)
+                    .combined(Transition::opacity())
+                    .springs(motion::OVERLAY_SPRINGS),
+            )
             .child(
                 col()
                     .min_w(0.0)

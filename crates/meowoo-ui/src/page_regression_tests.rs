@@ -6811,3 +6811,258 @@ fn settings_and_dns_page_restore_switches_rows_and_copy_on_backend_settings_roll
     assert!(ov_texts.iter().any(|t| t.contains("Fake-IP · 加密上游")));
     assert!(!ov_texts.iter().any(|t| t.contains("跟随订阅 DNS")));
 }
+
+#[test]
+fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
+    crate::chart::reset_traffic_chart_build_count();
+    let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
+    rt.frame(0.0);
+
+    // Overview defaults to TrafficWindow::Wave and renders the 176pt waveform in the traffic stage.
+    assert_eq!(
+        rt.state.app.traffic_window,
+        meowoo_model::TrafficWindow::Wave
+    );
+    assert!(rt.find("win-wave").is_some());
+    assert!(rt.find("win-60s").is_some());
+    assert!(rt.find("win-5m").is_some());
+    assert!(
+        rt.presented("ov-exit-wave").is_none(),
+        "exit card should stay clean now that wave lives in the real-time traffic stage"
+    );
+
+    let (card_rect, _) = rt.presented("ov-traffic-card").expect("ov-traffic-card");
+    let (chart_rect, _) = rt.presented("ov-traffic-chart").expect("ov-traffic-chart");
+    assert!(
+        chart_rect[1] >= card_rect[1]
+            && chart_rect[1] + chart_rect[3] <= card_rect[1] + card_rect[3] + 0.5,
+        "ov-traffic-chart ({chart_rect:?}) must stay inside ov-traffic-card ({card_rect:?})"
+    );
+    assert!(
+        chart_rect[3] >= 176.0,
+        "live waveform stage should occupy the full 176pt chart area: {chart_rect:?}"
+    );
+    assert_eq!(
+        crate::chart::traffic_chart_build_count(),
+        0,
+        "Wave mode should render live waveform without building stacked history chart"
+    );
+
+    // Stepping 60fps wave animation keeps history chart untouched.
+    for step in 1..=10 {
+        let clock = step as f64 * (1.0 / 60.0);
+        rt.update(|s, _| {
+            s.advance_traffic_wave(clock);
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(crate::chart::traffic_chart_build_count(), 0);
+
+    // Clicking `60 秒` switches to the historical stacked area chart and builds it once.
+    click_key(&mut rt, "win-60s", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.app.traffic_window,
+        meowoo_model::TrafficWindow::Seconds60
+    );
+    assert_eq!(crate::chart::traffic_chart_build_count(), 1);
+
+    // Clicking `波形` switches back cleanly and settles at rest.
+    click_key(&mut rt, "win-wave", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(
+        rt.state.app.traffic_window,
+        meowoo_model::TrafficWindow::Wave
+    );
+    assert!(!rt.animating, "switching back to Wave must settle at rest");
+}
+
+#[test]
+fn matched_proxy_badge_drawer_and_modal_transitions_settle_cleanly_at_rest() {
+    // 1) Matched checkmark badge glides between selected nodes on Proxies and settles.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Proxies);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    let nodes: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.key)
+        .filter(|k| k.starts_with("node-"))
+        .collect();
+    assert!(nodes.len() >= 2, "expected multiple proxy nodes: {nodes:?}");
+    click_key(&mut rt, &nodes[1], 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        !rt.animating,
+        "matched proxy check badge transition must settle at rest"
+    );
+
+    // 2) Connection slide-over drawer opens and dismisses cleanly to rest.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "conn-c2", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("conn-drawer").is_some());
+    assert!(!rt.animating, "conn-drawer entrance must settle at rest");
+    click_key(&mut rt, "drawer-close", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("conn-drawer").is_none());
+    assert!(!rt.animating, "conn-drawer dismissal must settle at rest");
+}
+
+#[test]
+fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
+    // 1) Proxies matched group indicator + testing shimmer bar.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Proxies);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("px-group-indicator").is_some());
+    rt.update(|s, _| {
+        s.app.testing_group = s
+            .app
+            .selected_group
+            .clone()
+            .or_else(|| Some("自动选择".into()));
+    });
+    rt.frame(0.016);
+    assert!(rt.presented("px-test-shimmer").is_some());
+    rt.update(|s, _| {
+        s.app.testing_group = None;
+    });
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("px-test-shimmer").is_none());
+
+    // 2) Settings matched theme ring + checking shimmer + DNS override reveal.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("settings-theme-ring").is_some());
+    click_key(&mut rt, "theme-浅色", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!rt.animating, "settings theme ring must settle at rest");
+
+    rt.update(|s, _| {
+        s.app.app_update = AppUpdateStatus::Checking { manual: true };
+    });
+    rt.frame(0.016);
+    assert!(rt.presented("app-update-shimmer").is_some());
+
+    // 3) Stats sub-tab blur transition + sync shimmer.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("stats-body-split").is_some());
+    click_key(&mut rt, "stats-tab-usage", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("stats-body-usage").is_some());
+    assert!(!rt.animating, "stats sub-tab switch must settle at rest");
+
+    // 4) Rules add-form reveal transition settles cleanly.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    click_key(&mut rt, "rule-add-open", 0.016);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("rule-add-form").is_some());
+    assert!(!rt.animating, "rule-add-form reveal must settle at rest");
+
+    // 5) Logs growth stack mounts cleanly and settles when a new entry arrives.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Logs);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("log-growth-stack").is_some());
+    rt.update(|s, _| {
+        s.app.logs.push_front(meowoo_model::LogEntry {
+            id: 99_999,
+            timestamp: "18:00:00".into(),
+            level: meowoo_model::LogLevel::Info,
+            module: "proxy".into(),
+            message: "growth stack streaming test".into(),
+        });
+    });
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("log-99999").is_some());
+    assert!(
+        !rt.animating,
+        "new log row in growth stack must settle at rest"
+    );
+
+    // 6) Stats usage modal mounts above window-stage blur and settles cleanly.
+    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        s.app.stats.tab = StatsTab::Usage;
+        s.open_stats_usage_modal();
+    });
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("window-stage").is_some());
+    assert!(rt.presented("stats-usage-modal").is_some());
+    assert!(!rt.animating, "modal + stage blur must settle at rest");
+}
+
+#[test]
+fn window_material_selector_toggles_native_material_and_persists_settings() {
+    use meowoo_model::WindowMaterial;
+
+    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Solid);
+    assert!(rt.presented("sidebar-panel").is_some());
+    assert!(rt.presented("sidebar-material-veil").is_none());
+
+    click_key(&mut rt, "mat-glass", 0.016);
+    assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Glass);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("SaveSettings Glass dispatched"),
+        UiCommand::SaveSettings(ref cfg) if cfg.window_material == WindowMaterial::Glass
+    ));
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("sidebar-material-veil").is_some());
+    assert!(!rt.animating, "Glass switch must settle at rest");
+
+    click_key(&mut rt, "mat-solid", 0.016);
+    assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Solid);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("SaveSettings Solid dispatched"),
+        UiCommand::SaveSettings(ref cfg) if cfg.window_material == WindowMaterial::Solid
+    ));
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.presented("sidebar-material-veil").is_none());
+    assert!(!rt.animating, "Solid switch must settle at rest");
+}

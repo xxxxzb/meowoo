@@ -3,9 +3,12 @@
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode, Page,
-    STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand,
+    STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand, WindowMaterial,
 };
-use rune::{Cursor, Cx, El, MotionIntent, ScrollSpec, Spring, col, el, icon, row, text};
+use rune::{
+    Cursor, Cx, El, LoopSpec, MotionIntent, ScrollSpec, Spring, SystemMaterial, Transition, col,
+    el, icon, row, text,
+};
 
 use crate::icons;
 use crate::menubar;
@@ -17,9 +20,13 @@ use crate::widgets::{
 };
 
 pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
-    let dark = s.resolve_dark(cx.system_dark());
-    let p = Palette::for_mode(dark);
+    let system_dark = cx.system_dark();
+    let dark = s.resolve_dark(system_dark);
+    let window_material = s.app.settings.window_material;
+    let is_translucent = window_material != WindowMaterial::Solid;
+    let p = Palette::for_mode(dark).with_translucent(is_translucent, dark == system_dark);
     cx.foreground(p.ink);
+    cx.focus_ring(2.5, 1.0, p.focus_ring_color());
 
     if s.menubar_only {
         return el()
@@ -27,6 +34,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .w_full()
             .h_full()
             .fill(p.win)
+            .hover_motion_within(motion::HOVER_IN, motion::HOVER_OUT)
             .center()
             .child(menubar::flyout_card(s, p));
     }
@@ -62,6 +70,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .h_full()
                     .min_h(0.0)
                     .padding(24.0)
+                    .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
                     .child(page_body),
             )
     } else {
@@ -77,25 +86,56 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                 el().key(format!("page-{:?}", s.app.page))
                     .w_full()
                     .padding(24.0)
+                    .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
                     .child(page_body),
             )
     };
 
-    let main_col = col()
+    let modal_blur = s.app.page == Page::Stats && s.stats_config_modal_open;
+    let content_area = if is_translucent {
+        content_area.fill(p.win.alpha(p.canvas_alpha()))
+    } else {
+        content_area
+    };
+    let content_area = if modal_blur {
+        content_area.dim(if dark { 0.84 } else { 0.90 })
+    } else {
+        content_area
+    };
+
+    let mut main_col = col()
         .grow(1.0)
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .child(toolbar(s, p, dark))
         .child(content_area);
+    if !is_translucent {
+        main_col = main_col.fill(p.win);
+    }
 
+    let stage = row()
+        .key("window-stage")
+        .w_full()
+        .h_full()
+        .blur(if modal_blur { 4.0 } else { 0.0 })
+        .blur_motion(motion::SURFACE)
+        .child(sidebar(s, p))
+        .child(main_col);
+
+    // Full-window native material sits once behind the Metal layer (1 slot of MAX_NATIVE_MATERIALS),
+    // letting sidebar, toolbar, canvas, and cards compose a seamless four-tier translucent hierarchy.
     let mut root = row()
         .key("window-root")
         .w_full()
         .h_full()
         .fill(p.win)
-        .child(sidebar(s, p))
-        .child(main_col);
+        .hover_motion_within(motion::HOVER_IN, motion::HOVER_OUT);
+    root = match window_material {
+        WindowMaterial::Solid => root,
+        WindowMaterial::Glass => root.system_material(SystemMaterial::Glass),
+    };
+    root = root.child(stage);
 
     // Connection slide-over drawer with click-to-dismiss scrim
     if s.app.page == Page::Connections
@@ -191,9 +231,12 @@ fn sidebar(s: &UiState, p: Palette) -> El {
             .h(NAV_ITEM_HEIGHT)
             .px(10.0)
             .radius(6.0)
+            .continuous_corners()
             .items_center()
             .gap(10.0)
             .motion(motion::CONTROL)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.98)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| st.go(page))
             .child(icon(ic, 16.0).color(if active { p.accent } else { p.ink2 }))
@@ -236,6 +279,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         .w_full()
         .h(NAV_ITEM_HEIGHT)
         .radius(6.0)
+        .continuous_corners()
         .fill(p.nav_active)
         .absolute(0.0, nav_item_y(s.app.page))
         .motion(motion::INDICATOR)
@@ -284,19 +328,41 @@ fn sidebar(s: &UiState, p: Palette) -> El {
         CoreStatus::Stopped => p.ink3,
     };
 
+    let core_busy = matches!(
+        s.app.core_status,
+        CoreStatus::Starting { .. }
+            | CoreStatus::Backoff { .. }
+            | CoreStatus::Upgrading { .. }
+            | CoreStatus::RollingBack { .. }
+    );
+    let mut core_dot = el().size(6.0, 6.0).radius(3.0).fill(dot_color);
+    if core_busy {
+        core_dot = core_dot.looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0));
+    }
+
+    let (core_top, core_bot) = p.sidebar_card_surface_colors();
     let core_card = col()
         .w_full()
         .padding(12.0)
         .gap(10.0)
         .radius(10.0)
-        .fill(p.card_top)
-        .border(1.0, p.line)
+        .continuous_corners()
+        .gradient(core_top, core_bot)
+        .border_gradient(1.0, p.card_top_border(), p.line)
+        .box_shadow(rune::Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: p.card_top_highlight(),
+            inset: true,
+        })
         .child(
             row()
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
+                .child(core_dot)
                 .child(
                     text(s.app.core_status.status_label())
                         .font(sans(12.0, 400.0))
@@ -351,13 +417,26 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 .mb(8.0)
                 .gap(8.0)
                 .radius(8.0)
+                .continuous_corners()
                 .items_center()
                 .fill(p.accent_soft)
                 .border(1.0, p.accent_line)
                 .hover(p.nav_active)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.97)
+                .transition(
+                    Transition::offset(0.0, 8.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::OVERLAY_SPRINGS),
+                )
                 .cursor(Cursor::Pointer)
                 .on_press(|st: &mut UiState| st.go(Page::Settings))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent_fill))
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(p.accent_fill)
+                        .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0)),
+                )
                 .child(
                     text(format!("v{version} 更新就绪"))
                         .font(sans(12.0, 500.0))
@@ -398,12 +477,22 @@ fn sidebar(s: &UiState, p: Palette) -> El {
     };
 
     let mut side = col()
+        .key("sidebar-panel")
         .w(SIDEBAR_WIDTH)
         .h_full()
         .px(12.0)
         .pb(12.0)
-        .gradient(p.side_top, p.side_bot)
         .border_sides([0.0, 1.0, 0.0, 0.0], p.line);
+    if p.translucent {
+        side = side.child(
+            el().key("sidebar-material-veil")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(p.side_top.alpha(p.sidebar_veil_alpha()))
+                .a11y_hidden(),
+        );
+    } else {
+        side = side.gradient(p.side_top, p.side_bot);
+    }
     side = side
         .child(el().w_full().h(46.0).window_drag())
         .child(
@@ -585,6 +674,7 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
                     .size(6.0, 6.0)
                     .radius(3.0)
                     .fill(p.accent)
+                    .looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0))
                     .motion(Spring::NONE),
             );
         }
@@ -625,11 +715,25 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
             el().key("tb-theme")
                 .size(28.0, 28.0)
                 .radius(7.0)
+                .continuous_corners()
                 .hover(p.nav_active)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.92)
                 .cursor(Cursor::Pointer)
                 .center()
                 .on_press(move |st: &mut UiState| st.toggle_theme(dark))
-                .child(icon(if dark { &icons::SUN } else { &icons::MOON }, 15.0).color(p.ink2)),
+                .child(
+                    el().key(if dark { "tb-icon-sun" } else { "tb-icon-moon" })
+                        .center()
+                        .transition(
+                            Transition::scale(0.65)
+                                .combined(Transition::opacity())
+                                .springs(motion::OVERLAY_SPRINGS),
+                        )
+                        .child(
+                            icon(if dark { &icons::SUN } else { &icons::MOON }, 15.0).color(p.ink2),
+                        ),
+                ),
         );
 
     let mut header = row()
@@ -659,13 +763,14 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         );
     }
 
-    row()
+    let mut tb = row()
         .key("toolbar")
         .w_full()
         .h(TOOLBAR_HEIGHT)
         .px(24.0)
         .gap(10.0)
         .items_center()
+        .fill(p.win.alpha(p.toolbar_alpha()))
         .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
         .window_drag()
         .child(header)
@@ -673,5 +778,9 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .child(el().size(1.0, 20.0).fill(p.line2))
         .child(proxy_toggles)
         .child(el().size(1.0, 20.0).fill(p.line2))
-        .child(appearance_cluster)
+        .child(appearance_cluster);
+    if !p.translucent {
+        tb = tb.backdrop_blur(10.0);
+    }
+    tb
 }

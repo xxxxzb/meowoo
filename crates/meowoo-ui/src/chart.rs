@@ -5,9 +5,9 @@ use std::cell::Cell;
 
 use meowoo_model::SplitBucket;
 use meowoo_model::format::{format_bytes_parts, format_rate};
-use rune::{Color, El, LineCap, Shape, canvas, col, el, row, text};
+use rune::{Color, El, LineCap, MotionIntent, Shape, Transition, canvas, col, el, row, text};
 
-use crate::theme::{Palette, mono, sans};
+use crate::theme::{Palette, mono, motion, sans};
 
 /// Target polyline density across the 640pt Overview chart width for smooth stroke curves.
 /// At 60 samples (10.8pt spacing) this subdivides each cubic segment 3× (178 pts, ~3.6pt spacing);
@@ -359,7 +359,11 @@ pub fn usage_ring_chart(
 
     el().key("ov-usage-ring")
         .size(size, size)
-        .child(canvas(shape).size(size, size))
+        .child(
+            canvas(shape)
+                .size(size, size)
+                .transition(Transition::draw().springs(motion::CHART_DRAW)),
+        )
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
@@ -429,6 +433,226 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
         .stroke_with(dense_d, false, 1.5, LineCap::Round, p.accent_fill);
 
     el().w_full().h(34.0).child(canvas(shape).w_full().h_full())
+}
+
+/// Target amplitude (in viewBox points) for one channel of the 176pt Overview live waveform.
+///
+/// Maps real-time throughput logarithmically so light browsing feels gently alive, heavy transfers
+/// swell cleanly inside the 176pt stage without clipping, and stopped states settle to a calm line.
+#[must_use]
+pub fn target_traffic_wave_amplitude(throughput_bps: u64, active: bool, floor_amp: f32) -> f32 {
+    if !active {
+        return 0.7;
+    }
+    let floor = floor_amp.max(0.7);
+    if throughput_bps == 0 {
+        return floor;
+    }
+    let log_scale = (1.0 + throughput_bps as f64 / 4096.0).log10() as f32;
+    (floor + log_scale * 13.8).clamp(floor, 64.0)
+}
+
+/// Full 176pt Overview dual-channel kinetic horizon waveform (`代理` Iris Indigo + `直连` Mint).
+pub fn traffic_live_waveform(
+    phase: f32,
+    proxy_amp: f32,
+    direct_amp: f32,
+    active: bool,
+    p: Palette,
+) -> El {
+    let shape = build_traffic_live_waveform_shape(phase, proxy_amp, direct_amp, active, p);
+    el().w_full()
+        .h(176.0)
+        .instant_changes()
+        .motion_intent(MotionIntent::STEP)
+        .child(canvas(shape).w_full().h_full())
+}
+
+fn build_traffic_live_waveform_shape(
+    phase: f32,
+    proxy_amp: f32,
+    direct_amp: f32,
+    active: bool,
+    p: Palette,
+) -> Shape {
+    const VB_W: f32 = 640.0;
+    const VB_H: f32 = 176.0;
+    const SAMPLES: usize = 96;
+    let mid_y = VB_H * 0.52;
+    let p_amp = if proxy_amp.is_finite() {
+        proxy_amp.clamp(0.5, 66.0)
+    } else {
+        7.0
+    };
+    let d_amp = if direct_amp.is_finite() {
+        direct_amp.clamp(0.5, 58.0)
+    } else {
+        2.0
+    };
+
+    let mut proxy_pts = Vec::with_capacity(SAMPLES + 1);
+    let mut proxy_echo_pts = Vec::with_capacity(SAMPLES + 1);
+    let mut direct_pts = Vec::with_capacity(SAMPLES + 1);
+
+    for i in 0..=SAMPLES {
+        let norm = i as f32 / SAMPLES as f32;
+        let x = norm * VB_W;
+        let sin_env = (norm * std::f32::consts::PI).sin().max(0.0);
+        let env_p = sin_env.powf(0.85);
+        let env_d = sin_env.powf(0.95);
+
+        let y_proxy = mid_y
+            + ((norm * 7.6 + phase * 1.45).sin() * 0.70
+                + (norm * 14.8 - phase * 0.85).sin() * 0.24
+                + (norm * 3.8 + phase * 0.45).cos() * 0.14)
+                * p_amp
+                * env_p;
+
+        let y_echo = mid_y
+            + ((norm * 7.6 + phase * 1.45 - 0.55).sin() * 0.55
+                + (norm * 11.4 - phase * 0.70).cos() * 0.22)
+                * (p_amp * 0.68)
+                * sin_env;
+
+        let y_direct = mid_y
+            + ((norm * 9.8 - phase * 1.15).sin() * 0.68 + (norm * 5.2 + phase * 0.65).cos() * 0.30)
+                * d_amp
+                * env_d;
+
+        proxy_pts.push([x, y_proxy.clamp(10.0, VB_H - 10.0)]);
+        proxy_echo_pts.push([x, y_echo.clamp(10.0, VB_H - 10.0)]);
+        direct_pts.push([x, y_direct.clamp(10.0, VB_H - 10.0)]);
+    }
+
+    let guide_color = p.line.alpha(if p.dark { 0.45 } else { 0.55 });
+    let mut shape = Shape::new()
+        .view_box(VB_W, VB_H)
+        .line(
+            [0.0, mid_y - 46.0],
+            [VB_W, mid_y - 46.0],
+            1.0,
+            LineCap::Butt,
+            guide_color,
+        )
+        .line(
+            [0.0, mid_y + 46.0],
+            [VB_W, mid_y + 46.0],
+            1.0,
+            LineCap::Butt,
+            guide_color,
+        )
+        .line([0.0, mid_y], [VB_W, mid_y], 1.0, LineCap::Butt, p.line);
+
+    if active && d_amp > 2.0 {
+        let direct_wash = p.up.alpha(if p.dark { 0.10 } else { 0.08 });
+        shape = push_wave_lobe_fills(shape, &direct_pts, mid_y, direct_wash);
+    }
+
+    if active && p_amp > 1.5 {
+        let proxy_wash = p.accent_fill.alpha(if p.dark { 0.16 } else { 0.12 });
+        shape = push_wave_lobe_fills(shape, &proxy_pts, mid_y, proxy_wash);
+    }
+
+    let direct_color = if active {
+        p.up.alpha(if p.dark { 0.78 } else { 0.82 })
+    } else {
+        p.ink3.alpha(0.24)
+    };
+    let echo_color = if active {
+        p.accent_fill.alpha(if p.dark { 0.30 } else { 0.26 })
+    } else {
+        p.ink3.alpha(0.16)
+    };
+    let proxy_color = if active {
+        p.accent_fill
+    } else {
+        p.ink3.alpha(0.45)
+    };
+
+    shape
+        .stroke_with(direct_pts, false, 1.4, LineCap::Round, direct_color)
+        .stroke_with(proxy_echo_pts, false, 1.0, LineCap::Round, echo_color)
+        .stroke_with(proxy_pts, false, 2.0, LineCap::Round, proxy_color)
+}
+
+/// Splits a wave polyline at `mid_y` crossings so each filled lobe is a strictly simple polygon.
+fn push_wave_lobe_fills(mut shape: Shape, pts: &[[f32; 2]], mid_y: f32, color: Color) -> Shape {
+    if pts.len() < 2 {
+        return shape;
+    }
+    let mut lobe: Vec<[f32; 2]> = Vec::new();
+    let mut lobe_sign: i8 = 0;
+
+    let flush_lobe = |shape: Shape, lobe: &mut Vec<[f32; 2]>| -> Shape {
+        if lobe.len() >= 3 {
+            let first = lobe[0];
+            let last = lobe[lobe.len() - 1];
+            let mut poly = Vec::with_capacity(lobe.len() + 2);
+            if (first[1] - mid_y).abs() > 1e-3 {
+                poly.push([first[0], mid_y]);
+            }
+            poly.extend(lobe.iter().copied());
+            if (last[1] - mid_y).abs() > 1e-3 {
+                poly.push([last[0], mid_y]);
+            }
+            lobe.clear();
+            shape.fill(poly, color)
+        } else {
+            lobe.clear();
+            shape
+        }
+    };
+
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let da = a[1] - mid_y;
+        let db = b[1] - mid_y;
+        let sa: i8 = if da.abs() < 0.05 {
+            0
+        } else if da > 0.0 {
+            1
+        } else {
+            -1
+        };
+        let sb: i8 = if db.abs() < 0.05 {
+            0
+        } else if db > 0.0 {
+            1
+        } else {
+            -1
+        };
+
+        if sa != 0 && sb != 0 && sa != sb {
+            let t = da / (da - db);
+            let cross = [a[0] + t * (b[0] - a[0]), mid_y];
+            if lobe.is_empty() {
+                lobe.push(a);
+            }
+            lobe.push(cross);
+            shape = flush_lobe(shape, &mut lobe);
+            lobe.push(cross);
+            lobe.push(b);
+            lobe_sign = sb;
+        } else {
+            let active_s = if sa != 0 { sa } else { sb };
+            if active_s == 0 {
+                shape = flush_lobe(shape, &mut lobe);
+                lobe_sign = 0;
+                continue;
+            }
+            if lobe_sign != 0 && lobe_sign != active_s {
+                shape = flush_lobe(shape, &mut lobe);
+            }
+            if lobe.is_empty() {
+                lobe.push(a);
+            }
+            lobe.push(b);
+            lobe_sign = active_s;
+        }
+    }
+
+    flush_lobe(shape, &mut lobe)
 }
 
 /// Computes cubic subdivision steps per input segment to stay near `target_pts` without
@@ -958,7 +1182,11 @@ pub fn split_donut_chart(
 
     el().key("stats-split-donut-chart")
         .size(size, size)
-        .child(canvas(shape).size(size, size))
+        .child(
+            canvas(shape)
+                .size(size, size)
+                .transition(Transition::draw().springs(motion::CHART_DRAW)),
+        )
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center()
@@ -1129,7 +1357,13 @@ pub fn usage_projection_chart(
         .h(176.0)
         .gap(8.0)
         .items_stretch()
-        .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
+        .child(
+            canvas(shape)
+                .grow(1.0)
+                .h_full()
+                .min_w(0.0)
+                .transition(Transition::draw().springs(motion::CHART_DRAW)),
+        )
         .child(
             col()
                 .w(46.0)
@@ -1274,6 +1508,37 @@ mod tests {
         // Usage ring across None / 0% / 50% / 99.8% / 130% never panics.
         for pct in [None, Some(0.0), Some(50.0), Some(99.8), Some(130.0)] {
             let _el = usage_ring_chart(pct, dark.accent_fill, "50%".into(), "已用", dark);
+        }
+    }
+
+    #[test]
+    fn traffic_live_waveform_scales_with_throughput_and_handles_edge_inputs() {
+        let dark = Palette::dark();
+        let light = Palette::light();
+
+        let stopped = target_traffic_wave_amplitude(10_000_000, false, 7.0);
+        let idle = target_traffic_wave_amplitude(0, true, 7.0);
+        let light_flow = target_traffic_wave_amplitude(256 * 1024, true, 7.0);
+        let heavy_flow = target_traffic_wave_amplitude(64 * 1024 * 1024, true, 7.0);
+        assert!(stopped < idle);
+        assert!(idle < light_flow);
+        assert!(light_flow < heavy_flow);
+        assert!(heavy_flow <= 64.0);
+
+        for p in [dark, light] {
+            for (phase, p_amp, d_amp, active) in [
+                (0.0, 0.7, 0.7, false),
+                (1.25, idle, 2.0, true),
+                (3.7, heavy_flow, 42.0, true),
+                (0.0, f32::NAN, f32::INFINITY, true),
+            ] {
+                let shape = build_traffic_live_waveform_shape(phase, p_amp, d_amp, active, p);
+                assert!(
+                    !shape.is_empty(),
+                    "traffic wave must emit horizon guides and strokes"
+                );
+                let _el = traffic_live_waveform(phase, p_amp, d_amp, active, p);
+            }
         }
     }
 }

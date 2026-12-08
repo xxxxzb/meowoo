@@ -5,15 +5,16 @@ use std::path::Path;
 use meowoo_model::format::{classify_region, country_badge, redact_subscription_url};
 use meowoo_model::{ProxySort, RegionFilter, ToastLevel, UiCommand};
 use rune::{
-    Color, Cursor, El, FileDialogOptions, Icon, Shadow, Span, Tx, col, el, icon, row, text,
+    Color, Cursor, El, FileDialogOptions, Icon, LoopSpec, Shadow, Span, Tx, col, el, icon, row,
+    text,
 };
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, R_LG, R_MD, mono, sans};
+use crate::theme::{Palette, R_LG, R_MD, mono, motion, sans};
 use crate::widgets::{
-    button_ghost, button_primary, button_tonal, card, chip, country_badge_box, latency_meter,
-    search_box, tag, themed_text_input,
+    button_ghost, button_primary_busy, button_tonal, card, chip, country_badge_box, latency_meter,
+    search_box, shimmer_bar, tag, themed_text_input,
 };
 
 const PROXY_URI_SCHEMES: &[&str] = &[
@@ -58,8 +59,11 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                 .px(10.0)
                 .py(9.0)
                 .radius(8.0)
+                .continuous_corners()
                 .items_center()
                 .gap(10.0)
+                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+                .press_scale(0.98)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
                     st.app.selected_group = Some(name_clone.clone());
@@ -68,6 +72,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                 .child(
                     el().size(28.0, 28.0)
                         .radius(7.0)
+                        .continuous_corners()
                         .fill(if selected { p.accent_soft } else { p.tag_bg })
                         .center()
                         .child(icon(grp_icon, 14.0).color(if selected {
@@ -97,7 +102,16 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                 .child(text(&g.proxy_type).font(mono(10.0, 400.0)).color(p.ink3));
 
             if selected {
-                item = item.fill(p.nav_active).border(1.0, p.line);
+                item = item.fill(p.nav_active).border(1.0, p.line).child(
+                    el().key("px-group-indicator")
+                        .matched("px-group-active")
+                        .size(2.5, 18.0)
+                        .radius(1.25)
+                        .fill(p.accent_fill)
+                        .absolute(0.0, 15.0)
+                        .motion(motion::INDICATOR)
+                        .a11y_hidden(),
+                );
             } else {
                 item = item.hover(p.nav_hover);
             }
@@ -224,10 +238,15 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                         };
                     },
                 ))
-                .child(button_primary(
+                .child(button_primary_busy(
                     "px-test",
-                    Some(&icons::BOLT),
+                    if testing {
+                        &icons::REFRESH
+                    } else {
+                        &icons::BOLT
+                    },
                     if testing { "测速中" } else { "测速" },
+                    testing,
                     p,
                     move |st| {
                         let has_nodes = st
@@ -315,13 +334,16 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
         grid_rows.push(nodes_empty_box(s.app.proxy_region, trimmed_search, p));
     }
 
-    let right_panel = col()
+    let mut right_panel = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(16.0)
         .child(head)
-        .child(tools)
-        .child(col().w_full().gap(10.0).children(grid_rows));
+        .child(tools);
+    if testing {
+        right_panel = right_panel.child(shimmer_bar("px-test-shimmer", p));
+    }
+    let right_panel = right_panel.child(col().w_full().gap(10.0).children(grid_rows));
 
     row()
         .w_full()
@@ -421,8 +443,10 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
         .h(40.0)
         .px(14.0)
         .radius(10.0)
+        .continuous_corners()
         .fill(p.field_bg)
         .border(1.0, if has_err { p.bad } else { p.field_line })
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .items_center()
         .gap(10.0)
         .child(icon(&icons::LINK, 15.0).color(p.ink3))
@@ -482,14 +506,21 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
             inset: false,
         })
         .center()
+        .continuous_corners()
+        .press_scale(0.97)
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
         .child(
             row()
                 .items_center()
                 .gap(6.0)
-                .child(
-                    icon(if busy { &icons::REFRESH } else { &icons::PLUS }, 14.0)
-                        .color(p.accent_ink),
-                )
+                .child({
+                    let mut ic = icon(if busy { &icons::REFRESH } else { &icons::PLUS }, 14.0)
+                        .color(p.accent_ink);
+                    if busy {
+                        ic = ic.looping(LoopSpec::rotation(0.95));
+                    }
+                    ic
+                })
                 .child(
                     text(if busy {
                         "正在拉取…"
@@ -518,7 +549,9 @@ fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> 
         .child(add_btn);
 
     let mut msg_row = row().key("pe-msg").w_full().min_h(16.0).mt(6.0).pl(4.0);
-    if let Some(msg) = &s.app.empty_sub_error {
+    if busy {
+        msg_row = msg_row.child(shimmer_bar("pe-import-shimmer", p));
+    } else if let Some(msg) = &s.app.empty_sub_error {
         msg_row = msg_row.child(
             text(msg)
                 .font(sans(11.0, 400.0).lh(16.0))
@@ -857,10 +890,13 @@ fn node_card(
         );
     if selected {
         top = top.child(
-            el().size(16.0, 16.0)
+            el().key(format!("px-check-badge-{group_name}"))
+                .matched(format!("px-check-{group_name}"))
+                .size(16.0, 16.0)
                 .radius(8.0)
                 .fill(p.accent_fill)
                 .center()
+                .motion(motion::INDICATOR)
                 .child(icon(&icons::CHECK, 10.0).color(p.accent_ink)),
         );
     }
@@ -881,6 +917,9 @@ fn node_card(
         .pb(12.0)
         .gap(14.0)
         .radius(12.0)
+        .continuous_corners()
+        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+        .press_scale(0.98)
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
             st.dispatch(UiCommand::SelectProxy {

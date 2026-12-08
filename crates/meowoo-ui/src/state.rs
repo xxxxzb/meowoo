@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppState, BackendEvent, CoreStatus, OutboundMode, Page, SystemProxyState, ThemePreference,
-    ToastLevel, ToastNotice, TrafficSample, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration,
-    UsageSourceState, evaluate_usage_alert,
+    ToastLevel, ToastNotice, TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand,
+    UsageCalibration, UsageSourceState, evaluate_usage_alert,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -109,6 +109,12 @@ pub struct UiState {
     pub stats_calibrate_error: Option<String>,
     /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
     pub stats_syncing_sub_id: Option<String>,
+
+    // Overview real-time traffic waveform animation state (`TrafficWindow::Wave`).
+    pub(crate) traffic_wave_phase: f32,
+    pub(crate) traffic_wave_proxy_amp: f32,
+    pub(crate) traffic_wave_direct_amp: f32,
+    pub(crate) traffic_wave_last_clock: Option<f64>,
 }
 
 /// Applies optimistic local UI updates immediately on user command dispatch.
@@ -193,6 +199,11 @@ impl UiState {
     pub fn new(app: AppState, bridge: Option<UiBridge>) -> Self {
         let dns_query_edit = TextEdit::new(&app.dns_query_draft);
         let port_edit = TextEdit::new(&app.port_draft);
+        let wave_active = matches!(app.core_status, CoreStatus::Running { .. });
+        let traffic_wave_proxy_amp =
+            crate::chart::target_traffic_wave_amplitude(app.current_proxy_bps, wave_active, 7.0);
+        let traffic_wave_direct_amp =
+            crate::chart::target_traffic_wave_amplitude(app.current_direct_bps, wave_active, 2.5);
         Self {
             app,
             bridge,
@@ -229,6 +240,10 @@ impl UiState {
             stats_calibrate_edit: TextEdit::new(""),
             stats_calibrate_error: None,
             stats_syncing_sub_id: None,
+            traffic_wave_phase: 1.25,
+            traffic_wave_proxy_amp,
+            traffic_wave_direct_amp,
+            traffic_wave_last_clock: None,
         }
     }
 
@@ -353,6 +368,44 @@ impl UiState {
     #[must_use]
     pub fn should_schedule_poll_timer(&self) -> bool {
         self.bridge.is_some() || self.has_auto_dismissing_toast()
+    }
+
+    /// Returns true while the live main window is viewing Overview in `TrafficWindow::Wave` mode
+    /// with an active core so the 176pt live waveform updates smoothly at 60fps.
+    #[must_use]
+    pub fn should_animate_traffic_wave(&self) -> bool {
+        self.bridge.is_some()
+            && !self.menubar_only
+            && self.app.page == Page::Overview
+            && self.app.traffic_window == TrafficWindow::Wave
+            && matches!(self.app.core_status, CoreStatus::Running { .. })
+    }
+
+    /// Advances the Overview live traffic waveform phase and eases both Proxy/Direct amplitudes
+    /// toward real-time throughput using Rune's logical clock.
+    pub fn advance_traffic_wave(&mut self, clock: f64) -> bool {
+        let active = matches!(self.app.core_status, CoreStatus::Running { .. });
+        let target_proxy =
+            crate::chart::target_traffic_wave_amplitude(self.app.current_proxy_bps, active, 7.0);
+        let target_direct =
+            crate::chart::target_traffic_wave_amplitude(self.app.current_direct_bps, active, 2.5);
+
+        let dt = self
+            .traffic_wave_last_clock
+            .map(|prev| (clock - prev).clamp(0.0, 0.1) as f32)
+            .unwrap_or(1.0 / 60.0);
+        self.traffic_wave_last_clock = Some(clock);
+
+        if active {
+            let energy = (target_proxy.max(target_direct) / 64.0).clamp(0.0, 1.0);
+            let speed = 1.45 + energy * 1.15;
+            self.traffic_wave_phase =
+                (self.traffic_wave_phase + dt * speed) % (std::f32::consts::TAU * 100.0);
+        }
+        let blend = (dt * 6.5).clamp(0.05, 1.0);
+        self.traffic_wave_proxy_amp += (target_proxy - self.traffic_wave_proxy_amp) * blend;
+        self.traffic_wave_direct_amp += (target_direct - self.traffic_wave_direct_amp) * blend;
+        true
     }
 
     pub fn sync_live_uptime(&mut self) -> bool {
@@ -948,5 +1001,49 @@ mod tests {
             }));
         assert!(live.sync_live_uptime_at(10_420));
         assert_eq!(live.app.uptime_secs, 420);
+    }
+
+    #[test]
+    fn traffic_wave_animates_only_on_live_overview_wave_mode_with_running_core() {
+        let demo = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        assert!(
+            !demo.should_animate_traffic_wave(),
+            "headless demo scene without bridge must stay frozen at rest"
+        );
+
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut live = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(bridge),
+        );
+        assert_eq!(live.app.traffic_window, TrafficWindow::Wave);
+        assert!(live.should_animate_traffic_wave());
+
+        let phase0 = live.traffic_wave_phase;
+        assert!(live.advance_traffic_wave(1.0));
+        assert!(live.advance_traffic_wave(1.016));
+        assert!(
+            live.traffic_wave_phase > phase0,
+            "wave phase should advance smoothly with logical clock"
+        );
+
+        live.app.traffic_window = TrafficWindow::Seconds60;
+        assert!(!live.should_animate_traffic_wave());
+
+        live.app.traffic_window = TrafficWindow::Wave;
+        live.app.page = Page::Proxies;
+        assert!(!live.should_animate_traffic_wave());
+
+        live.app.page = Page::Overview;
+        live.app.core_status = CoreStatus::Stopped;
+        assert!(!live.should_animate_traffic_wave());
     }
 }

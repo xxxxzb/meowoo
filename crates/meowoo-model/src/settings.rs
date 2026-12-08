@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rule_overlay::{BOOTSTRAP_RULE_SCOPE, RuleOverlay};
 use crate::stats::StatsUsageConfig;
-use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel};
+use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel, WindowMaterial};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -104,6 +104,8 @@ const LEGACY_DEFAULT_DNS_UPSTREAM: &str = "https://1.1.1.1/dns-query";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
+    #[serde(default)]
+    pub window_material: WindowMaterial,
     pub mixed_port: Port,
     pub allow_lan: bool,
     pub dns_strategy: DnsConfigStrategy,
@@ -137,6 +139,8 @@ where
 #[serde(default)]
 struct RawAppSettings {
     theme: ThemePreference,
+    #[serde(default)]
+    window_material: WindowMaterial,
     mixed_port: Port,
     allow_lan: bool,
     #[serde(default, deserialize_with = "deserialize_present_dns_strategy")]
@@ -162,6 +166,7 @@ impl Default for RawAppSettings {
         let d = AppSettings::default();
         Self {
             theme: d.theme,
+            window_material: d.window_material,
             mixed_port: d.mixed_port,
             allow_lan: d.allow_lan,
             dns_strategy: None,
@@ -194,6 +199,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             };
         Ok(Self {
             theme: raw.theme,
+            window_material: raw.window_material,
             mixed_port: raw.mixed_port,
             allow_lan: raw.allow_lan,
             dns_strategy: raw.dns_strategy.unwrap_or_default(),
@@ -216,6 +222,7 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: ThemePreference::Dark,
+            window_material: WindowMaterial::Solid,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
             dns_strategy: DnsConfigStrategy::Subscription,
@@ -518,6 +525,7 @@ mod tests {
         let de = MapDeserializer::<_, DeError>::new(legacy_entries.into_iter());
         let parsed = AppSettings::deserialize(de).expect("legacy map must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
+        assert_eq!(parsed.window_material, WindowMaterial::Solid);
         assert_eq!(parsed.dns_strategy, DnsConfigStrategy::Subscription);
         assert!(!parsed.ipv6);
         assert_eq!(parsed.dns_upstream, "https://223.5.5.5/dns-query");
@@ -545,6 +553,28 @@ mod tests {
         let ov = DnsConfigStrategy::deserialize(ov_de).expect("override deserializes");
         assert_eq!(ov, DnsConfigStrategy::Override);
         assert!(ov.is_override());
+    }
+
+    #[test]
+    fn window_material_defaults_to_solid_and_deserializes_all_variants() {
+        use serde::de::value::{Error as DeError, StrDeserializer};
+        use serde::de::{Deserialize, IntoDeserializer};
+
+        assert_eq!(
+            AppSettings::default().window_material,
+            WindowMaterial::Solid
+        );
+        for (raw, expected) in [
+            ("solid", WindowMaterial::Solid),
+            ("popover", WindowMaterial::Glass),
+            ("glass", WindowMaterial::Glass),
+        ] {
+            let de: StrDeserializer<'_, DeError> = raw.into_deserializer();
+            assert_eq!(
+                WindowMaterial::deserialize(de).expect("window material deserializes"),
+                expected
+            );
+        }
     }
 
     #[test]

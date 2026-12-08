@@ -23,13 +23,17 @@ use meowoo_model::{
     ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, StatsTab, SystemProxyConflictKind,
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
 };
-use rune::{AnyWindowSpec, App, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker, WindowSpec};
+use rune::{
+    AnyWindowSpec, App, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker, WindowOptions,
+    WindowSpec,
+};
 
 use crate::state::{SceneRateTick, WindowHost};
 
 pub use state::{UiBridge, UiState, WindowControl};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
+const WAVE_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 type SceneSpec = (&'static str, fn(&mut UiState));
 
@@ -899,7 +903,14 @@ pub fn run_window_app_with_args(
                     UiState::new(initial_state, bridge).with_window_host(host, control_rx)
                 });
 
-            vec![WindowSpec::from_app("main", main_app).boxed()]
+            vec![
+                WindowSpec::from_app("main", main_app)
+                    .options(WindowOptions {
+                        transparent: true,
+                        ..Default::default()
+                    })
+                    .boxed(),
+            ]
         },
     );
 }
@@ -941,7 +952,13 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
     if s.maybe_auto_dismiss_toast() {
         changed = true;
     }
-    if s.should_schedule_poll_timer() {
+    if s.should_animate_traffic_wave() {
+        if s.advance_traffic_wave(clock) {
+            changed = true;
+        }
+        tx.wake_after(WAVE_POLL_INTERVAL);
+    } else if s.should_schedule_poll_timer() {
+        s.traffic_wave_last_clock = None;
         tx.wake_after(POLL_INTERVAL);
     }
     changed

@@ -72,4 +72,5 @@ pub use traffic_stats::{
 pub use types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
     Port, ProxySort, RegionCode, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
+    WindowMaterial,
 };
