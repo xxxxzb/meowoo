@@ -111,7 +111,7 @@ pub struct Palette {
     shadow_base: (u8, u8, u8),
 
     pub card_shadow: Option<Shadow>,
-    /// True when native macOS behind-window translucency (`WindowMaterial::Popover` / `Glass`) is active.
+    /// True when native macOS behind-window translucency (`WindowMaterial::Glass`) is active.
     pub translucent: bool,
     /// True when the active palette matches macOS system appearance (controls veil density).
     pub appearance_matched: bool,

@@ -585,12 +585,16 @@ fn push_wave_lobe_fills(mut shape: Shape, pts: &[[f32; 2]], mid_y: f32, color: C
 
     let flush_lobe = |shape: Shape, lobe: &mut Vec<[f32; 2]>| -> Shape {
         if lobe.len() >= 3 {
-            let first_x = lobe[0][0];
-            let last_x = lobe[lobe.len() - 1][0];
+            let first = lobe[0];
+            let last = lobe[lobe.len() - 1];
             let mut poly = Vec::with_capacity(lobe.len() + 2);
-            poly.push([first_x, mid_y]);
+            if (first[1] - mid_y).abs() > 1e-3 {
+                poly.push([first[0], mid_y]);
+            }
             poly.extend(lobe.iter().copied());
-            poly.push([last_x, mid_y]);
+            if (last[1] - mid_y).abs() > 1e-3 {
+                poly.push([last[0], mid_y]);
+            }
             lobe.clear();
             shape.fill(poly, color)
         } else {
