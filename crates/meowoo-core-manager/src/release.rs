@@ -14,6 +14,7 @@ use crate::config_gen::{DownloadErrorKind, classify_reqwest_error, format_reqwes
 
 const GITHUB_WEB_BASE: &str = "https://github.com/meow-rs/meow-rs";
 const GITHUB_API_RELEASES: &str = "https://api.github.com/repos/meow-rs/meow-rs/releases";
+const ARCHIVE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Error)]
 pub enum ReleaseError {
@@ -303,6 +304,7 @@ impl ReleaseClient {
         let bytes = self
             .client
             .get(&asset.download_url)
+            .timeout(ARCHIVE_DOWNLOAD_TIMEOUT)
             .send()
             .await?
             .error_for_status()?

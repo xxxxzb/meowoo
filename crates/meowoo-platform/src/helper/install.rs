@@ -334,11 +334,34 @@ impl HelperLaunchdSpec {
     }
 }
 
+/// Allowlisted GeoIP/GeoSite data files that may be seeded from the user's `home/` directory into
+/// `<helper_root>/home/` during one-time privileged helper installation so root `meow` starts
+/// immediately without needing an unproxied download when GEOIP/GEOSITE rules are active.
+pub const ALLOWED_SEED_GEODATA_FILES: &[&str] =
+    &["Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb"];
+
+/// Collects existing, non-symlink regular GeoIP/GeoSite data files from `home_dir`.
+#[must_use]
+pub fn collect_seed_geodata_files(home_dir: &Path) -> Vec<PathBuf> {
+    ALLOWED_SEED_GEODATA_FILES
+        .iter()
+        .filter_map(|name| {
+            let path = home_dir.join(name);
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return None;
+            }
+            Some(path)
+        })
+        .collect()
+}
+
 /// Full specification for generating the one-time privileged install script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperInstallSpec {
     pub source_helper_binary: PathBuf,
     pub source_core_binary: Option<PathBuf>,
+    pub source_geodata_files: Vec<PathBuf>,
     pub plist_path: PathBuf,
     pub launchd: HelperLaunchdSpec,
 }
@@ -534,8 +557,9 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         "umask 022".to_string(),
         "HELPER_TMP=''".to_string(),
         "CORE_TMP=''".to_string(),
+        "GEO_TMP=''".to_string(),
         "PLIST_TMP=''".to_string(),
-        "cleanup_tmp() { [ -n \"$HELPER_TMP\" ] && /bin/rm -f \"$HELPER_TMP\"; [ -n \"$CORE_TMP\" ] && /bin/rm -f \"$CORE_TMP\"; [ -n \"$PLIST_TMP\" ] && /bin/rm -f \"$PLIST_TMP\"; }".to_string(),
+        "cleanup_tmp() { [ -n \"$HELPER_TMP\" ] && /bin/rm -f \"$HELPER_TMP\"; [ -n \"$CORE_TMP\" ] && /bin/rm -f \"$CORE_TMP\"; [ -n \"$GEO_TMP\" ] && /bin/rm -f \"$GEO_TMP\"; [ -n \"$PLIST_TMP\" ] && /bin/rm -f \"$PLIST_TMP\"; }".to_string(),
         "trap cleanup_tmp EXIT".to_string(),
         format!("[ -f {q_src_helper} ]"),
         format!(
@@ -576,6 +600,46 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         lines.push("/usr/sbin/chown root:wheel \"$CORE_TMP\"".to_string());
         lines.push("/bin/chmod 0755 \"$CORE_TMP\"".to_string());
         lines.push(format!("/bin/mv -f \"$CORE_TMP\" {q_dst_core}"));
+    }
+
+    if !spec.source_geodata_files.is_empty() {
+        let helper_home = spec.launchd.root_dir.join("home");
+        let helper_home_str = validate_abs_path(&helper_home, "helper_home_dir")?;
+        let q_helper_home = shell_single_quote(helper_home_str)?;
+        lines.push(format!(
+            "/usr/bin/install -d -m 0700 -o root -g wheel {q_helper_home}"
+        ));
+        for src_geo in &spec.source_geodata_files {
+            let src_geo_str = validate_abs_path(src_geo, "source_geodata_file")?;
+            let file_name = src_geo
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    HelperInstallError::InvalidInput(format!(
+                        "source_geodata_file missing filename: {}",
+                        src_geo.display()
+                    ))
+                })?;
+            if !ALLOWED_SEED_GEODATA_FILES.contains(&file_name) {
+                return Err(HelperInstallError::InvalidInput(format!(
+                    "disallowed geodata seed filename '{file_name}'"
+                )));
+            }
+            let dst_geo = helper_home.join(file_name);
+            let dst_geo_str = validate_abs_path(&dst_geo, "dest_geodata_file")?;
+            let q_src_geo = shell_single_quote(src_geo_str)?;
+            let q_dst_geo = shell_single_quote(dst_geo_str)?;
+            lines.push(format!(
+                "if [ -f {q_src_geo} ] && [ ! -L {q_src_geo} ]; then"
+            ));
+            lines.push(format!("  GEO_TMP={q_dst_geo}\".tmp.$$\""));
+            lines.push(format!("  /bin/cp {q_src_geo} \"$GEO_TMP\""));
+            lines.push("  /usr/sbin/chown root:wheel \"$GEO_TMP\"".to_string());
+            lines.push("  /bin/chmod 0644 \"$GEO_TMP\"".to_string());
+            lines.push(format!("  /bin/mv -f \"$GEO_TMP\" {q_dst_geo}"));
+            lines.push("  GEO_TMP=''".to_string());
+            lines.push("fi".to_string());
+        }
     }
 
     lines.extend([
@@ -717,6 +781,7 @@ fn append_install_log(log_file: Option<&Path>, line: &str) {
 pub struct HelperInstallRequest {
     pub source_helper_binary: PathBuf,
     pub source_core_binary: Option<PathBuf>,
+    pub source_geodata_files: Vec<PathBuf>,
     pub allow_uid: u32,
     pub log_file: Option<PathBuf>,
 }
@@ -736,6 +801,7 @@ impl HelperServiceInstaller for MacHelperInstaller {
         let spec = HelperInstallSpec {
             source_helper_binary: req.source_helper_binary.clone(),
             source_core_binary: req.source_core_binary.clone(),
+            source_geodata_files: req.source_geodata_files.clone(),
             plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
             launchd: HelperLaunchdSpec::production(req.allow_uid, req.source_core_binary.is_some()),
         };
@@ -852,6 +918,7 @@ mod tests {
         let install_spec = HelperInstallSpec {
             source_helper_binary: PathBuf::from("/tmp/Meowoo's Build/meowoo-helper"),
             source_core_binary: Some(PathBuf::from("/tmp/Meowoo's Build/meow")),
+            source_geodata_files: vec![PathBuf::from("/tmp/Meowoo's Build/Country.mmdb")],
             plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
             launchd: HelperLaunchdSpec::production(501, true),
         };
@@ -859,11 +926,24 @@ mod tests {
         assert!(!install_script.contains("sudo"));
         assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/meowoo-helper'"));
         assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/meow'"));
+        assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/Country.mmdb'"));
+        assert!(
+            install_script
+                .contains("'/Library/Application Support/MeowooHelper/home/Country.mmdb'")
+        );
+        assert!(install_script.contains("[ ! -L '/tmp/Meowoo'\\''s Build/Country.mmdb' ]"));
         assert!(install_script.contains("/usr/bin/plutil -lint"));
         assert!(install_script.contains("/usr/sbin/chown root:wheel"));
         assert!(install_script.contains("/bin/launchctl bootstrap system"));
         assert!(install_script.contains("/bin/cp -L"));
         assert!(install_script.contains("trap cleanup_tmp EXIT"));
+
+        // Safety guard: reject non-allowlisted geodata filenames.
+        let bad_geo = HelperInstallSpec {
+            source_geodata_files: vec![PathBuf::from("/tmp/etc/passwd")],
+            ..install_spec
+        };
+        assert!(build_install_script(&bad_geo).is_err());
 
         let uninstall_script =
             build_uninstall_script(&HelperUninstallSpec::default()).expect("build uninstall");
@@ -898,5 +978,23 @@ mod tests {
         ));
         assert!(is_osascript_user_cancel("用户已取消。 (-128)"));
         assert!(!is_osascript_user_cancel("permission denied"));
+    }
+
+    #[test]
+    fn collect_seed_geodata_files_filters_allowlist_and_skips_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mmdb = dir.path().join("Country.mmdb");
+        let extra = dir.path().join("other.db");
+        fs::write(&mmdb, b"mmdb-bytes").expect("write mmdb");
+        fs::write(&extra, b"other-bytes").expect("write other");
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("geosite.dat");
+            std::os::unix::fs::symlink(&mmdb, &link).expect("symlink geosite.dat");
+        }
+
+        let collected = collect_seed_geodata_files(dir.path());
+        assert_eq!(collected, vec![mmdb]);
     }
 }
