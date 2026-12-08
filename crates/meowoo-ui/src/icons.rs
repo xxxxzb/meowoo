@@ -65,11 +65,6 @@ pub const MOON: Icon = stroke(
     r#"<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
-pub const PALETTE: Icon = stroke(
-    "palette",
-    r#"<path d="M12 3.5a8.5 8.5 0 1 0 0 17h1.4a2.1 2.1 0 0 0 1.5-3.6 1.9 1.9 0 0 1 1.4-3.2h1.2A3 3 0 0 0 20.5 10.7 8.5 8.5 0 0 0 12 3.5z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><circle cx="7.8" cy="10.2" r="1.1" fill="currentColor"/><circle cx="11" cy="7.6" r="1.1" fill="currentColor"/><circle cx="15" cy="8.4" r="1.1" fill="currentColor"/>"#,
-);
-
 pub const ARROW_DOWN: Icon = stroke(
     "arrow-down",
     r#"<path d="M12 5v14M6 13l6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,

@@ -3653,7 +3653,6 @@ async fn handle_command<
         UiCommand::RevealConfigFile => reveal_in_file_manager(&dirs.config_yaml),
         UiCommand::SaveSettings(next) => {
             settings.theme = next.theme;
-            settings.color_theme = next.color_theme;
             settings.usage_estimates = next.usage_estimates;
             persist_and_sync_settings(dirs, settings, emit);
         }
@@ -8401,12 +8400,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_json_legacy_fallback_and_color_theme_roundtrip() {
-        use meowoo_model::{ColorTheme, ThemePreference};
+    fn settings_json_legacy_fallback_and_theme_roundtrip() {
+        use meowoo_model::ThemePreference;
 
-        // Legacy JSON missing `color_theme` must deserialize cleanly and default to Catppuccin.
+        // Legacy JSON containing removed `color_theme` must deserialize cleanly.
         let legacy_json = r#"{
             "theme": "light",
+            "color_theme": "aurora-mist",
             "mixed_port": 7890,
             "allow_lan": false,
             "dns_mode": "fake-ip",
@@ -8416,7 +8416,6 @@ mod tests {
         let parsed: AppSettings =
             serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
         assert_eq!(parsed.theme, ThemePreference::Light);
-        assert_eq!(parsed.color_theme, ColorTheme::Catppuccin);
         assert_eq!(
             parsed.dns_strategy,
             meowoo_model::DnsConfigStrategy::Subscription
@@ -8437,7 +8436,7 @@ mod tests {
         );
         assert_eq!(explicit.dns_upstream, "https://1.1.1.1/dns-query");
 
-        // Orthogonal round-trip across disk save/load for all 3 ThemePreferences x 4 ColorThemes.
+        // Round-trip across disk save/load for all 3 ThemePreferences.
         let tmp = tempfile::tempdir().expect("tempdir");
         let dirs = AppDirs::from_root(tmp.path().to_path_buf());
         dirs.ensure_layout().expect("layout");
@@ -8446,18 +8445,14 @@ mod tests {
             ThemePreference::Dark,
             ThemePreference::Light,
         ] {
-            for color_theme in ColorTheme::ALL {
-                let expected = AppSettings {
-                    theme,
-                    color_theme,
-                    ..AppSettings::default()
-                };
-                save_settings(&dirs, &expected);
-                let reloaded = crate::load_settings_with_env(&dirs, false, None);
-                assert_eq!(reloaded.theme, theme);
-                assert_eq!(reloaded.color_theme, color_theme);
-                assert_eq!(reloaded, expected);
-            }
+            let expected = AppSettings {
+                theme,
+                ..AppSettings::default()
+            };
+            save_settings(&dirs, &expected);
+            let reloaded = crate::load_settings_with_env(&dirs, false, None);
+            assert_eq!(reloaded.theme, theme);
+            assert_eq!(reloaded, expected);
         }
     }
 
@@ -13770,7 +13765,6 @@ rules:
 
         let mut settings = AppSettings {
             theme: meowoo_model::ThemePreference::Light,
-            color_theme: meowoo_model::ColorTheme::AuroraMist,
             dns_strategy: DnsConfigStrategy::Override,
             ipv6: true,
             dns_upstream: "https://1.1.1.1/dns-query".into(),
@@ -13832,7 +13826,6 @@ rules:
         assert_eq!(migrated.dns_upstream, DEFAULT_DNS_UPSTREAM);
         assert_eq!(migrated.usage_estimates, settings.usage_estimates);
         assert_eq!(migrated.theme, settings.theme);
-        assert_eq!(migrated.color_theme, settings.color_theme);
         assert_eq!(
             migrated.auto_check_app_update,
             settings.auto_check_app_update
@@ -13843,7 +13836,7 @@ rules:
     #[tokio::test]
     async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutations() {
         use meowoo_model::{
-            AppState, ColorTheme, DnsConfigStrategy, LogLevel, StatsUsageConfig, ThemePreference,
+            AppState, DnsConfigStrategy, LogLevel, StatsUsageConfig, ThemePreference,
         };
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -13859,7 +13852,6 @@ rules:
         let initial_settings = AppSettings {
             mixed_port: pick_free_port(),
             theme: ThemePreference::Dark,
-            color_theme: ColorTheme::Catppuccin,
             dns_strategy: DnsConfigStrategy::Subscription,
             auto_check_app_update: true,
             update_channel: UpdateChannel::Stable,
@@ -13902,7 +13894,6 @@ rules:
         // SetUpdateChannel(Alpha), and SetLogLevel(Debug).
         let mut next_saved = ui_app.settings.clone();
         next_saved.theme = ThemePreference::Light;
-        next_saved.color_theme = ColorTheme::AuroraMist;
         next_saved.usage_estimates.insert(
             sub_id.clone(),
             StatsUsageConfig {
@@ -13915,7 +13906,6 @@ rules:
         // Apply optimistic UI mutations matching what the frontend does before sending commands.
         ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
         ui_app.settings.theme = next_saved.theme;
-        ui_app.settings.color_theme = next_saved.color_theme;
         ui_app.settings.usage_estimates = next_saved.usage_estimates.clone();
         ui_app.settings.auto_check_app_update = false;
         ui_app.settings.update_channel = UpdateChannel::Alpha;
@@ -13974,7 +13964,6 @@ rules:
             DnsConfigStrategy::Subscription
         );
         assert_eq!(ui_app.settings.theme, ThemePreference::Light);
-        assert_eq!(ui_app.settings.color_theme, ColorTheme::AuroraMist);
         assert_eq!(ui_app.settings.usage_estimates, next_saved.usage_estimates);
         assert!(!ui_app.settings.auto_check_app_update);
         assert_eq!(ui_app.settings.update_channel, UpdateChannel::Alpha);
@@ -13984,7 +13973,6 @@ rules:
         // while a new SaveSettings + SetAutoCheckAppUpdate + SetUpdateChannel follow right behind.
         let mut next_saved_2 = ui_app.settings.clone();
         next_saved_2.theme = ThemePreference::System;
-        next_saved_2.color_theme = ColorTheme::CloudIris;
 
         let mut phase2_rollback_toast = false;
         let mut phase2_settings_syncs = 0usize;
@@ -14009,7 +13997,6 @@ rules:
         }
 
         ui_app.settings.theme = next_saved_2.theme;
-        ui_app.settings.color_theme = next_saved_2.color_theme;
         ui_app.settings.auto_check_app_update = true;
         ui_app.settings.update_channel = UpdateChannel::Stable;
         cmd_tx
@@ -14057,7 +14044,6 @@ rules:
             DnsConfigStrategy::Subscription
         );
         assert_eq!(ui_app.settings.theme, ThemePreference::System);
-        assert_eq!(ui_app.settings.color_theme, ColorTheme::CloudIris);
         assert!(ui_app.settings.auto_check_app_update);
         assert_eq!(ui_app.settings.update_channel, UpdateChannel::Stable);
 

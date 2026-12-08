@@ -7,7 +7,7 @@
 use std::sync::mpsc;
 
 use meowoo_model::{
-    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme, ConnectionEntry,
+    AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionEntry,
     ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DelayHistoryEntry,
     DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
     PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode,
@@ -2223,219 +2223,102 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
 }
 
 #[test]
-fn toolbar_theme_popover_opens_dismisses_and_syncs_with_settings_and_mode() {
+fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     let (mut rt, cmd_rx) = make_runtime(Page::Overview);
     rt.on_key = Some(on_key);
 
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
-    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::Catppuccin);
-    assert!(rt.find("tb-theme-preset").is_some());
-    assert!(rt.find("theme-popover").is_none());
-
-    // 1. Open popover via toolbar palette button; verify all 4 preset items render.
-    click_key(&mut rt, "tb-theme-preset", 0.05);
-    assert!(rt.state.theme_popover_open);
-    assert!(rt.find("theme-popover").is_some());
-    for preset in ColorTheme::ALL {
-        let key = format!("theme-preset-{}", preset.slug());
-        assert!(rt.find(&key).is_some(), "missing popover item {key}");
-    }
-
-    // 2. Click outside scrim to dismiss without changing settings.
-    rt.pointer_down(320.0, 260.0);
-    rt.pointer_up(320.0, 260.0);
-    rt.frame(0.10);
-    assert!(!rt.state.theme_popover_open);
-    assert!(rt.find("theme-popover").is_none());
-    assert!(cmd_rx.try_recv().is_err());
-
-    // 3. Re-open and dismiss with Escape key; also verify Cmd+2 and Cmd+F close popover,
-    // and Escape closes theme_popover_open before dismissing a lower takeover prompt.
-    click_key(&mut rt, "tb-theme-preset", 0.15);
-    assert!(rt.find("theme-popover").is_some());
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
-    rt.frame(0.20);
-    assert!(!rt.state.theme_popover_open);
-    assert!(rt.find("theme-popover").is_none());
-
-    click_key(&mut rt, "tb-theme-preset", 0.21);
-    assert!(rt.state.theme_popover_open);
-    rt.key(KeyEvent {
-        key: Key::Command('2'),
-        mods: Mods::default(),
-    });
-    rt.frame(0.22);
-    assert_eq!(rt.state.app.page, Page::Proxies);
-    assert!(!rt.state.theme_popover_open);
-
-    click_key(&mut rt, "tb-theme-preset", 0.225);
-    assert!(rt.state.theme_popover_open);
-    rt.key(KeyEvent {
-        key: Key::Command('f'),
-        mods: Mods::default(),
-    });
-    rt.frame(0.23);
-    assert!(!rt.state.theme_popover_open);
-
-    rt.update(|s, _| {
-        s.go(Page::Overview);
-        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
-            endpoint: "127.0.0.1:7890".into(),
-            our_port: 17890,
-            kind: SystemProxyConflictKind::ActiveLocalProxy,
-        });
-        s.theme_popover_open = true;
-    });
-    rt.frame(0.235);
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
-    rt.frame(0.24);
-    assert!(!rt.state.theme_popover_open);
+    assert!(rt.find("tb-theme").is_some());
     assert!(
-        rt.state.app.sysproxy_takeover.is_some(),
-        "first Escape must close only theme popover before dismissing lower takeover prompt"
+        rt.find("tb-theme-preset").is_none(),
+        "toolbar color-preset picker must be removed under unified theme"
     );
-    rt.key(KeyEvent {
-        key: Key::Escape,
-        mods: Mods::default(),
-    });
-    rt.frame(0.245);
-    assert!(rt.state.app.sysproxy_takeover.is_none());
+    assert!(rt.find("theme-popover").is_none());
 
-    // 4. Select all 4 presets from the popover and confirm SaveSettings is dispatched each time.
-    let mut t = 0.25;
-    for preset in [
-        ColorTheme::AuroraMist,
-        ColorTheme::CloudIris,
-        ColorTheme::PastelPorcelain,
-        ColorTheme::Catppuccin,
-        ColorTheme::AuroraMist,
-    ] {
-        click_key(&mut rt, "tb-theme-preset", t);
-        t += 0.05;
-        let item_key = format!("theme-preset-{}", preset.slug());
-        click_key(&mut rt, &item_key, t);
-        t += 0.05;
-        assert!(
-            !rt.state.theme_popover_open,
-            "selecting preset closes popover"
-        );
-        assert_eq!(rt.state.app.settings.color_theme, preset);
-        assert!(matches!(
-            cmd_rx.try_recv().expect("SaveSettings dispatched for preset"),
-            UiCommand::SaveSettings(ref s) if s.color_theme == preset && s.theme == ThemePreference::Dark
-        ));
-    }
-
-    // 5. Orthogonal dark/light toggle preserves active color theme.
-    click_key(&mut rt, "tb-theme", t);
-    t += 0.05;
+    // 1. Toggle to Light via toolbar button.
+    click_key(&mut rt, "tb-theme", 0.05);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
-    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::AuroraMist);
     assert!(matches!(
         cmd_rx.try_recv().expect("SaveSettings dispatched for light toggle"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light && s.color_theme == ColorTheme::AuroraMist
+        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
     ));
 
-    // 6. Navigate to Settings and verify synced color-theme cards & orthogonal mode selection.
-    click_key(&mut rt, "nav-Settings", t);
-    t += 0.05;
+    // 2. Navigate to Settings: appearance card only shows Light/Dark/System, no multi-theme cards.
+    click_key(&mut rt, "nav-Settings", 0.10);
     assert!(rt.find("page-Settings").is_some());
-    for preset in ColorTheme::ALL {
-        let key = format!("set-color-theme-{}", preset.slug());
-        assert!(rt.find(&key).is_some(), "missing Settings color card {key}");
+    assert!(rt.find("theme-跟随系统").is_some());
+    assert!(rt.find("theme-深色").is_some());
+    assert!(rt.find("theme-浅色").is_some());
+    for removed in [
+        "set-color-theme-catppuccin",
+        "set-color-theme-aurora-mist",
+        "set-color-theme-cloud-iris",
+        "set-color-theme-pastel-porcelain",
+    ] {
+        assert!(
+            rt.find(removed).is_none(),
+            "removed multi-theme preset card {removed} must stay absent"
+        );
     }
 
-    click_key(&mut rt, "set-color-theme-cloud-iris", t);
-    t += 0.05;
-    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::CloudIris);
-    assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
-    assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings dispatched from Settings card"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light && s.color_theme == ColorTheme::CloudIris
-    ));
-
-    click_key(&mut rt, "theme-深色", t);
+    // 3. Switch back to Dark from Settings and confirm SaveSettings sync.
+    click_key(&mut rt, "theme-深色", 0.15);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
-    assert_eq!(rt.state.app.settings.color_theme, ColorTheme::CloudIris);
     assert!(matches!(
         cmd_rx.try_recv().expect("SaveSettings dispatched for dark mode"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Dark && s.color_theme == ColorTheme::CloudIris
+        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Dark
     ));
 }
 
 #[test]
-fn all_eight_palettes_render_all_seven_pages_and_menubar_without_overflow_or_panic() {
+fn dual_mode_palettes_render_all_pages_and_menubar_without_overflow_or_panic() {
     let win_sizes = [(1280.0, 820.0), (960.0, 640.0)];
 
-    for color_theme in ColorTheme::ALL {
-        for mode in [ThemePreference::Dark, ThemePreference::Light] {
-            let is_dark = mode == ThemePreference::Dark;
+    for mode in [ThemePreference::Dark, ThemePreference::Light] {
+        let is_dark = mode == ThemePreference::Dark;
 
-            // Main window: all 7 pages at both default and minimum window dimensions.
-            for (w, h) in win_sizes {
-                let mut app = AppState::demo_fixture(mode, false);
-                app.settings.color_theme = color_theme;
-                let mut rt = Runtime::new(
-                    UiState::new(app, None),
-                    shell::view,
-                    (w, h),
-                    Env::new(is_dark, 2.0),
-                );
-                for (idx, page) in Page::ALL.into_iter().enumerate() {
-                    rt.update(|s, _| s.go(page));
-                    rt.frame(idx as f64 * 0.05);
-                    let page_key = format!("page-{page:?}");
-                    let ([px, _py, pw, _ph], _) = rt.presented(&page_key).unwrap_or_else(|| {
-                        panic!("{color_theme:?} {mode:?} {w}x{h} {page:?}: missing {page_key}")
-                    });
-                    assert!(
-                        px + pw <= w + 0.5,
-                        "{color_theme:?} {mode:?} {w}x{h} {page:?}: page right edge ({}) overflows window width ({w})",
-                        px + pw
-                    );
-                }
-
-                // Also verify open theme popover stays strictly inside window bounds and clear of traffic lights.
-                rt.update(|s, _| {
-                    s.go(Page::Overview);
-                    s.theme_popover_open = true;
-                });
-                rt.frame(0.5);
-                let ([ox, oy, ow, oh], _) = rt
-                    .presented("theme-popover")
-                    .expect("theme-popover presented");
-                assert!(
-                    ox >= 0.0 && oy >= 46.0 && ox + ow <= w + 0.5 && oy + oh <= h + 0.5,
-                    "{color_theme:?} {mode:?} {w}x{h}: popover bounds [{ox}, {oy}, {ow}, {oh}] out of window"
-                );
-            }
-
-            // Menubar flyout scene preview at 340pt width.
-            let mut mb_app = AppState::demo_fixture(mode, false);
-            mb_app.settings.color_theme = color_theme;
-            let mut mb_state = UiState::new(mb_app, None);
-            mb_state.menubar_only = true;
-            let mut mb_rt = Runtime::new(
-                mb_state,
+        // Main window: all 8 pages at both default and minimum window dimensions.
+        for (w, h) in win_sizes {
+            let app = AppState::demo_fixture(mode, false);
+            let mut rt = Runtime::new(
+                UiState::new(app, None),
                 shell::view,
-                (340.0, 800.0),
+                (w, h),
                 Env::new(is_dark, 2.0),
             );
-            mb_rt.frame(0.0);
-            let ([mx, _my, mw, mh], _) = mb_rt
-                .presented("menubar-flyout")
-                .unwrap_or_else(|| panic!("{color_theme:?} {mode:?}: missing menubar-flyout"));
-            assert!(
-                mx >= -0.5 && mx + mw <= 340.5 && mh > 300.0,
-                "{color_theme:?} {mode:?}: menubar bounds [{mx}, {mw}, {mh}] invalid"
-            );
+            for (idx, page) in Page::ALL.into_iter().enumerate() {
+                rt.update(|s, _| s.go(page));
+                rt.frame(idx as f64 * 0.05);
+                let page_key = format!("page-{page:?}");
+                let ([px, _py, pw, _ph], _) = rt
+                    .presented(&page_key)
+                    .unwrap_or_else(|| panic!("{mode:?} {w}x{h} {page:?}: missing {page_key}"));
+                assert!(
+                    px + pw <= w + 0.5,
+                    "{mode:?} {w}x{h} {page:?}: page right edge ({}) overflows window width ({w})",
+                    px + pw
+                );
+            }
         }
+
+        // Menubar flyout scene preview at 340pt width.
+        let mb_app = AppState::demo_fixture(mode, false);
+        let mut mb_state = UiState::new(mb_app, None);
+        mb_state.menubar_only = true;
+        let mut mb_rt = Runtime::new(
+            mb_state,
+            shell::view,
+            (340.0, 800.0),
+            Env::new(is_dark, 2.0),
+        );
+        mb_rt.frame(0.0);
+        let ([mx, _my, mw, mh], _) = mb_rt
+            .presented("menubar-flyout")
+            .unwrap_or_else(|| panic!("{mode:?}: missing menubar-flyout"));
+        assert!(
+            mx >= -0.5 && mx + mw <= 340.5 && mh > 300.0,
+            "{mode:?}: menubar bounds [{mx}, {mw}, {mh}] invalid"
+        );
     }
 }
 
@@ -4118,33 +4001,29 @@ fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
         root.child(text("fg-probe").key("fg-probe"))
     }
 
-    for preset in ColorTheme::ALL {
-        for (pref, dark) in [
-            (ThemePreference::Dark, true),
-            (ThemePreference::Light, false),
-        ] {
-            let expected = Palette::resolve(preset, dark).ink;
+    for (pref, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let expected = Palette::for_mode(dark).ink;
 
-            // Main desktop window view + menubar_only scene preview branch in shell::view.
-            for menubar_only in [false, true] {
-                let mut app = AppState::demo_fixture(pref, false);
-                app.settings.color_theme = preset;
-                let mut ui = UiState::new(app, None);
-                ui.menubar_only = menubar_only;
-                let mut rt =
-                    Runtime::new(ui, probe_shell_view, (1280.0, 820.0), Env::new(dark, 2.0));
-                rt.frame(0.0);
-                let probe = rt
-                    .elements()
-                    .into_iter()
-                    .find(|el| el.key.as_deref() == Some("fg-probe"))
-                    .expect("shell fg-probe element rendered");
-                assert_eq!(
-                    probe.text_color,
-                    Some(expected),
-                    "shell::view (preset={preset:?}, dark={dark}, menubar_only={menubar_only}) must set cx.foreground(p.ink)"
-                );
-            }
+        // Main desktop window view + menubar_only scene preview branch in shell::view.
+        for menubar_only in [false, true] {
+            let app = AppState::demo_fixture(pref, false);
+            let mut ui = UiState::new(app, None);
+            ui.menubar_only = menubar_only;
+            let mut rt = Runtime::new(ui, probe_shell_view, (1280.0, 820.0), Env::new(dark, 2.0));
+            rt.frame(0.0);
+            let probe = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.key.as_deref() == Some("fg-probe"))
+                .expect("shell fg-probe element rendered");
+            assert_eq!(
+                probe.text_color,
+                Some(expected),
+                "shell::view (dark={dark}, menubar_only={menubar_only}) must set cx.foreground(p.ink)"
+            );
         }
     }
 }
@@ -4510,8 +4389,8 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
     let default_white_sel = Color::WHITE.alpha(0.2).premul(1.0);
 
     let assert_input_caret_and_selection_painted =
-        |rt: &mut Runtime<UiState>, key: &str, preset: ColorTheme, dark: bool, t_base: f64| {
-            let p = Palette::resolve(preset, dark);
+        |rt: &mut Runtime<UiState>, key: &str, dark: bool, t_base: f64| {
+            let p = Palette::for_mode(dark);
             let expected_caret = p.input_caret().premul(1.0);
             let expected_selection = p.input_selection().premul(1.0);
 
@@ -4529,7 +4408,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 has_themed_caret,
-                "'{key}' ({preset:?}, dark={dark}) must paint an accent-colored caret rect inside {rect:?}"
+                "'{key}' (dark={dark}) must paint an accent-colored caret rect inside {rect:?}"
             );
             let has_white_caret = rt.instances.iter().any(|inst| {
                 inst.params[1] == 0.0
@@ -4540,7 +4419,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 !has_white_caret,
-                "'{key}' ({preset:?}, dark={dark}) must never paint default white caret"
+                "'{key}' (dark={dark}) must never paint default white caret"
             );
 
             // Cmd+A selects all text and paints the themed translucent selection highlight.
@@ -4559,7 +4438,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 has_themed_selection,
-                "'{key}' ({preset:?}, dark={dark}) Cmd+A must paint themed selection highlight inside {rect:?}"
+                "'{key}' (dark={dark}) Cmd+A must paint themed selection highlight inside {rect:?}"
             );
             let has_default_white_sel = rt.instances.iter().any(|inst| {
                 inst.params[1] == 0.0
@@ -4569,35 +4448,32 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             });
             assert!(
                 !has_default_white_sel,
-                "'{key}' ({preset:?}, dark={dark}) must never fall back to WHITE@0.2 selection"
+                "'{key}' (dark={dark}) must never fall back to WHITE@0.2 selection"
             );
         };
 
-    // 1. All 4 ColorTheme::ALL presets in both Dark and Light modes on Settings inputs.
-    for preset in ColorTheme::ALL {
-        for (pref, dark) in [
-            (ThemePreference::Light, false),
-            (ThemePreference::Dark, true),
-        ] {
-            let mut app = AppState::demo_fixture(pref, false);
-            app.page = Page::Settings;
-            app.settings.color_theme = preset;
-            app.add_sub_open = true;
-            let mut ui = UiState::new(app, None);
-            ui.sub_name_edit.replace_text("星云机场");
-            ui.sub_source_edit
-                .replace_text("https://sub.example.com/profile");
-            let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(dark, scale));
-            rt.frame(0.0);
+    // 1. Both Dark and Light modes on Settings inputs.
+    for (pref, dark) in [
+        (ThemePreference::Light, false),
+        (ThemePreference::Dark, true),
+    ] {
+        let mut app = AppState::demo_fixture(pref, false);
+        app.page = Page::Settings;
+        app.add_sub_open = true;
+        let mut ui = UiState::new(app, None);
+        ui.sub_name_edit.replace_text("星云机场");
+        ui.sub_source_edit
+            .replace_text("https://sub.example.com/profile");
+        let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(dark, scale));
+        rt.frame(0.0);
 
-            assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", preset, dark, 0.05);
-            assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", preset, dark, 0.15);
+        assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", dark, 0.05);
+        assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", dark, 0.15);
 
-            // Scroll to bring `set-port-in` clearly into view.
-            rt.wheel(640.0, 400.0, -340.0);
-            rt.frame(0.25);
-            assert_input_caret_and_selection_painted(&mut rt, "set-port-in", preset, dark, 0.30);
-        }
+        // Scroll to bring `set-port-in` clearly into view.
+        rt.wheel(640.0, 400.0, -340.0);
+        rt.frame(0.25);
+        assert_input_caret_and_selection_painted(&mut rt, "set-port-in", dark, 0.30);
     }
 
     // 2. Shared search_box (`px-search`), Proxies empty input (`pe-url-in`), DNS (`dns-query-input`),
@@ -4609,13 +4485,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         ui.proxy_search_edit.replace_text("日本");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
-        assert_input_caret_and_selection_painted(
-            &mut rt,
-            "px-search",
-            ColorTheme::Catppuccin,
-            false,
-            0.05,
-        );
+        assert_input_caret_and_selection_painted(&mut rt, "px-search", false, 0.05);
     }
     {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
@@ -4626,13 +4496,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             .replace_text("https://sub.example.com/demo");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
-        assert_input_caret_and_selection_painted(
-            &mut rt,
-            "pe-url-in",
-            ColorTheme::Catppuccin,
-            false,
-            0.05,
-        );
+        assert_input_caret_and_selection_painted(&mut rt, "pe-url-in", false, 0.05);
     }
     {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
@@ -4641,13 +4505,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         ui.dns_query_edit.replace_text("chatgpt.com");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
-        assert_input_caret_and_selection_painted(
-            &mut rt,
-            "dns-query-input",
-            ColorTheme::Catppuccin,
-            false,
-            0.05,
-        );
+        assert_input_caret_and_selection_painted(&mut rt, "dns-query-input", false, 0.05);
     }
     {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
@@ -4658,13 +4516,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             .replace_text("DOMAIN-SUFFIX,example.com,节点选择");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
-        assert_input_caret_and_selection_painted(
-            &mut rt,
-            "add-rule-input",
-            ColorTheme::Catppuccin,
-            false,
-            0.05,
-        );
+        assert_input_caret_and_selection_painted(&mut rt, "add-rule-input", false, 0.05);
     }
 }
 
@@ -4994,190 +4846,180 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
         );
         let dt_60fps = 1.0_f64 / 60.0;
 
-        for color_theme in ColorTheme::ALL {
-            for pref in [ThemePreference::Dark, ThemePreference::Light] {
-                for (variant_name, tun_status, helper_service, expected_dot_key) in &tun_variants {
-                    for (page, empty_proxies) in pages {
-                        rt.update(|s, _| {
-                            s.app.settings.color_theme = color_theme;
-                            s.app.settings.theme = pref;
-                            s.app.page = page;
-                            s.app.tun_status = tun_status.clone();
-                            s.app.helper_service = *helper_service;
-                            s.app.proxies = if empty_proxies {
-                                ProxiesSnapshot::default()
-                            } else {
-                                full_proxies.clone()
-                            };
-                        });
-                        // Step at real 60fps dt so transient spring layout mismatches are caught.
-                        rt.frame(dt_60fps);
-
-                        let ctx = format!(
-                            "{win_w:.0}x{win_h:.0} {color_theme:?}/{pref:?} {variant_name} {page:?} (empty_proxies={empty_proxies})"
-                        );
-
-                        let (tb_rect, _) = rt
-                            .presented("toolbar")
-                            .unwrap_or_else(|| panic!("{ctx}: toolbar missing"));
-                        assert!(
-                            (tb_rect[0] - SIDEBAR_WIDTH).abs() < 0.5
-                                && tb_rect[1].abs() < 0.5
-                                && (tb_rect[2] - (win_w - SIDEBAR_WIDTH)).abs() < 0.5
-                                && (tb_rect[3] - TOOLBAR_HEIGHT).abs() < 0.5,
-                            "{ctx}: unexpected toolbar rect {tb_rect:?}"
-                        );
-
-                        let assert_inside_toolbar = |name: &str, r: [f32; 4]| {
-                            assert!(
-                                r[2] > 0.0 && r[3] > 0.0,
-                                "{ctx}: {name} collapsed to zero size: {r:?}"
-                            );
-                            assert!(
-                                r[0] >= tb_rect[0] - 0.5
-                                    && r[0] + r[2] <= tb_rect[0] + tb_rect[2] + 0.5
-                                    && r[0] + r[2] <= win_w + 0.5
-                                    && r[1] >= tb_rect[1] - 0.5
-                                    && r[1] + r[3] <= tb_rect[1] + tb_rect[3] + 0.5,
-                                "{ctx}: {name} overflows toolbar/window bounds: rect={r:?}, toolbar={tb_rect:?}"
-                            );
+        for pref in [ThemePreference::Dark, ThemePreference::Light] {
+            for (variant_name, tun_status, helper_service, expected_dot_key) in &tun_variants {
+                for (page, empty_proxies) in pages {
+                    rt.update(|s, _| {
+                        s.app.settings.theme = pref;
+                        s.app.page = page;
+                        s.app.tun_status = tun_status.clone();
+                        s.app.helper_service = *helper_service;
+                        s.app.proxies = if empty_proxies {
+                            ProxiesSnapshot::default()
+                        } else {
+                            full_proxies.clone()
                         };
+                    });
+                    // Step at real 60fps dt so transient spring layout mismatches are caught.
+                    rt.frame(dt_60fps);
 
-                        let (hdr_rect, _) = rt
-                            .presented("tb-header")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-header missing"));
-                        let (title_rect, _) = rt
-                            .presented("tb-title")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-title missing"));
-                        let (mode_rect, _) = rt
-                            .presented("main:mode-seg")
-                            .unwrap_or_else(|| panic!("{ctx}: main:mode-seg missing"));
-                        let (sys_cluster_rect, _) = rt
-                            .presented("tb-sysproxy-cluster")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy-cluster missing"));
-                        let (sys_dot_rect, _) = rt
-                            .presented("tb-sysproxy-conflict-dot")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy-conflict-dot missing"));
-                        let (sys_sw_rect, _) = rt
-                            .presented("tb-sysproxy")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy missing"));
-                        let (tun_cluster_rect, _) = rt
-                            .presented("tb-tun-cluster")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-tun-cluster missing"));
-                        let (tun_sw_rect, _) = rt
-                            .presented("tb-tun")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-tun missing"));
-                        let (app_rect, _) = rt
-                            .presented("tb-appearance")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-appearance missing"));
-                        let (preset_rect, _) = rt
-                            .presented("tb-theme-preset")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-theme-preset missing"));
-                        let (theme_rect, _) = rt
-                            .presented("tb-theme")
-                            .unwrap_or_else(|| panic!("{ctx}: tb-theme missing"));
+                    let ctx = format!(
+                        "{win_w:.0}x{win_h:.0} {pref:?} {variant_name} {page:?} (empty_proxies={empty_proxies})"
+                    );
 
-                        for (name, r) in [
-                            ("tb-header", hdr_rect),
-                            ("tb-title", title_rect),
-                            ("main:mode-seg", mode_rect),
-                            ("tb-sysproxy-cluster", sys_cluster_rect),
-                            ("tb-sysproxy-conflict-dot", sys_dot_rect),
-                            ("tb-sysproxy", sys_sw_rect),
-                            ("tb-tun-cluster", tun_cluster_rect),
-                            ("tb-tun", tun_sw_rect),
-                            ("tb-appearance", app_rect),
-                            ("tb-theme-preset", preset_rect),
-                            ("tb-theme", theme_rect),
-                        ] {
-                            assert_inside_toolbar(name, r);
-                        }
+                    let (tb_rect, _) = rt
+                        .presented("toolbar")
+                        .unwrap_or_else(|| panic!("{ctx}: toolbar missing"));
+                    assert!(
+                        (tb_rect[0] - SIDEBAR_WIDTH).abs() < 0.5
+                            && tb_rect[1].abs() < 0.5
+                            && (tb_rect[2] - (win_w - SIDEBAR_WIDTH)).abs() < 0.5
+                            && (tb_rect[3] - TOOLBAR_HEIGHT).abs() < 0.5,
+                        "{ctx}: unexpected toolbar rect {tb_rect:?}"
+                    );
 
-                        // Fixed interactive controls must never be squeezed below their canonical geometry.
+                    let assert_inside_toolbar = |name: &str, r: [f32; 4]| {
                         assert!(
-                            (sys_sw_rect[2] - 32.0).abs() < 0.5
-                                && (sys_sw_rect[3] - 18.0).abs() < 0.5,
-                            "{ctx}: tb-sysproxy squeezed: {sys_sw_rect:?}"
+                            r[2] > 0.0 && r[3] > 0.0,
+                            "{ctx}: {name} collapsed to zero size: {r:?}"
                         );
                         assert!(
-                            (tun_sw_rect[2] - 32.0).abs() < 0.5
-                                && (tun_sw_rect[3] - 18.0).abs() < 0.5,
-                            "{ctx}: tb-tun squeezed: {tun_sw_rect:?}"
+                            r[0] >= tb_rect[0] - 0.5
+                                && r[0] + r[2] <= tb_rect[0] + tb_rect[2] + 0.5
+                                && r[0] + r[2] <= win_w + 0.5
+                                && r[1] >= tb_rect[1] - 0.5
+                                && r[1] + r[3] <= tb_rect[1] + tb_rect[3] + 0.5,
+                            "{ctx}: {name} overflows toolbar/window bounds: rect={r:?}, toolbar={tb_rect:?}"
+                        );
+                    };
+
+                    let (hdr_rect, _) = rt
+                        .presented("tb-header")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-header missing"));
+                    let (title_rect, _) = rt
+                        .presented("tb-title")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-title missing"));
+                    let (mode_rect, _) = rt
+                        .presented("main:mode-seg")
+                        .unwrap_or_else(|| panic!("{ctx}: main:mode-seg missing"));
+                    let (sys_cluster_rect, _) = rt
+                        .presented("tb-sysproxy-cluster")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy-cluster missing"));
+                    let (sys_dot_rect, _) = rt
+                        .presented("tb-sysproxy-conflict-dot")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy-conflict-dot missing"));
+                    let (sys_sw_rect, _) = rt
+                        .presented("tb-sysproxy")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-sysproxy missing"));
+                    let (tun_cluster_rect, _) = rt
+                        .presented("tb-tun-cluster")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-tun-cluster missing"));
+                    let (tun_sw_rect, _) = rt
+                        .presented("tb-tun")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-tun missing"));
+                    let (app_rect, _) = rt
+                        .presented("tb-appearance")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-appearance missing"));
+                    let (theme_rect, _) = rt
+                        .presented("tb-theme")
+                        .unwrap_or_else(|| panic!("{ctx}: tb-theme missing"));
+
+                    for (name, r) in [
+                        ("tb-header", hdr_rect),
+                        ("tb-title", title_rect),
+                        ("main:mode-seg", mode_rect),
+                        ("tb-sysproxy-cluster", sys_cluster_rect),
+                        ("tb-sysproxy-conflict-dot", sys_dot_rect),
+                        ("tb-sysproxy", sys_sw_rect),
+                        ("tb-tun-cluster", tun_cluster_rect),
+                        ("tb-tun", tun_sw_rect),
+                        ("tb-appearance", app_rect),
+                        ("tb-theme", theme_rect),
+                    ] {
+                        assert_inside_toolbar(name, r);
+                    }
+
+                    // Fixed interactive controls must never be squeezed below their canonical geometry.
+                    assert!(
+                        (sys_sw_rect[2] - 32.0).abs() < 0.5 && (sys_sw_rect[3] - 18.0).abs() < 0.5,
+                        "{ctx}: tb-sysproxy squeezed: {sys_sw_rect:?}"
+                    );
+                    assert!(
+                        (tun_sw_rect[2] - 32.0).abs() < 0.5 && (tun_sw_rect[3] - 18.0).abs() < 0.5,
+                        "{ctx}: tb-tun squeezed: {tun_sw_rect:?}"
+                    );
+                    assert!(
+                        (theme_rect[2] - 28.0).abs() < 0.5,
+                        "{ctx}: appearance button squeezed: theme={theme_rect:?}"
+                    );
+                    assert!(
+                        title_rect[2] >= 24.0,
+                        "{ctx}: tb-title squeezed: {title_rect:?}"
+                    );
+
+                    // Subtitle must sit strictly to the right of title inside tb-header without overlap.
+                    if page != Page::Settings {
+                        let (sub_rect, _) = rt
+                            .presented("tb-subtitle")
+                            .unwrap_or_else(|| panic!("{ctx}: tb-subtitle missing"));
+                        assert_inside_toolbar("tb-subtitle", sub_rect);
+                        assert_eq!(
+                            rect_intersection_area(title_rect, sub_rect),
+                            0.0,
+                            "{ctx}: tb-title and tb-subtitle overlap: {title_rect:?} vs {sub_rect:?}"
                         );
                         assert!(
-                            (preset_rect[2] - 28.0).abs() < 0.5
-                                && (theme_rect[2] - 28.0).abs() < 0.5,
-                            "{ctx}: appearance buttons squeezed: preset={preset_rect:?}, theme={theme_rect:?}"
+                            title_rect[0] + title_rect[2] <= sub_rect[0] + 0.5,
+                            "{ctx}: tb-subtitle not to the right of tb-title: {title_rect:?} vs {sub_rect:?}"
                         );
                         assert!(
-                            title_rect[2] >= 24.0,
-                            "{ctx}: tb-title squeezed: {title_rect:?}"
+                            sub_rect[0] + sub_rect[2] <= hdr_rect[0] + hdr_rect[2] + 0.5,
+                            "{ctx}: tb-subtitle overflows tb-header: {sub_rect:?} vs {hdr_rect:?}"
                         );
-
-                        // Subtitle must sit strictly to the right of title inside tb-header without overlap.
-                        if page != Page::Settings {
-                            let (sub_rect, _) = rt
-                                .presented("tb-subtitle")
-                                .unwrap_or_else(|| panic!("{ctx}: tb-subtitle missing"));
-                            assert_inside_toolbar("tb-subtitle", sub_rect);
-                            assert_eq!(
-                                rect_intersection_area(title_rect, sub_rect),
-                                0.0,
-                                "{ctx}: tb-title and tb-subtitle overlap: {title_rect:?} vs {sub_rect:?}"
-                            );
+                        if page == Page::Rules {
                             assert!(
-                                title_rect[0] + title_rect[2] <= sub_rect[0] + 0.5,
-                                "{ctx}: tb-subtitle not to the right of tb-title: {title_rect:?} vs {sub_rect:?}"
-                            );
-                            assert!(
-                                sub_rect[0] + sub_rect[2] <= hdr_rect[0] + hdr_rect[2] + 0.5,
-                                "{ctx}: tb-subtitle overflows tb-header: {sub_rect:?} vs {hdr_rect:?}"
-                            );
-                            if page == Page::Rules {
-                                assert!(
-                                    sub_rect[2] >= 160.0,
-                                    "{ctx}: Rules longest subtitle squeezed too narrow: {sub_rect:?}"
-                                );
-                            }
-                        }
-
-                        // Optional TUN dot geometry & non-overlap with tb-tun switch.
-                        if let Some(dot_key) = expected_dot_key {
-                            let (dot_rect, _) = rt
-                                .presented(dot_key)
-                                .unwrap_or_else(|| panic!("{ctx}: {dot_key} missing"));
-                            assert_inside_toolbar(dot_key, dot_rect);
-                            assert!(
-                                (dot_rect[2] - 6.0).abs() < 0.5 && (dot_rect[3] - 6.0).abs() < 0.5,
-                                "{ctx}: {dot_key} not 6x6: {dot_rect:?}"
-                            );
-                            assert!(
-                                dot_rect[0] + dot_rect[2] < tun_sw_rect[0],
-                                "{ctx}: {dot_key} overlaps or sits right of tb-tun: {dot_rect:?} vs {tun_sw_rect:?}"
+                                sub_rect[2] >= 160.0,
+                                "{ctx}: Rules longest subtitle squeezed too narrow: {sub_rect:?}"
                             );
                         }
+                    }
 
-                        // Strictly left-to-right non-overlapping order across all major toolbar groups.
-                        let ordered_groups = [
-                            ("tb-header", hdr_rect),
-                            ("main:mode-seg", mode_rect),
-                            ("tb-sysproxy-cluster", sys_cluster_rect),
-                            ("tb-tun-cluster", tun_cluster_rect),
-                            ("tb-appearance", app_rect),
-                        ];
-                        for pair in ordered_groups.windows(2) {
-                            let (left_name, left_r) = pair[0];
-                            let (right_name, right_r) = pair[1];
-                            assert_eq!(
-                                rect_intersection_area(left_r, right_r),
-                                0.0,
-                                "{ctx}: {left_name} overlaps {right_name}: {left_r:?} vs {right_r:?}"
-                            );
-                            assert!(
-                                left_r[0] + left_r[2] <= right_r[0] + 0.5,
-                                "{ctx}: {left_name} intrudes into {right_name}: {left_r:?} vs {right_r:?}"
-                            );
-                        }
+                    // Optional TUN dot geometry & non-overlap with tb-tun switch.
+                    if let Some(dot_key) = expected_dot_key {
+                        let (dot_rect, _) = rt
+                            .presented(dot_key)
+                            .unwrap_or_else(|| panic!("{ctx}: {dot_key} missing"));
+                        assert_inside_toolbar(dot_key, dot_rect);
+                        assert!(
+                            (dot_rect[2] - 6.0).abs() < 0.5 && (dot_rect[3] - 6.0).abs() < 0.5,
+                            "{ctx}: {dot_key} not 6x6: {dot_rect:?}"
+                        );
+                        assert!(
+                            dot_rect[0] + dot_rect[2] < tun_sw_rect[0],
+                            "{ctx}: {dot_key} overlaps or sits right of tb-tun: {dot_rect:?} vs {tun_sw_rect:?}"
+                        );
+                    }
+
+                    // Strictly left-to-right non-overlapping order across all major toolbar groups.
+                    let ordered_groups = [
+                        ("tb-header", hdr_rect),
+                        ("main:mode-seg", mode_rect),
+                        ("tb-sysproxy-cluster", sys_cluster_rect),
+                        ("tb-tun-cluster", tun_cluster_rect),
+                        ("tb-appearance", app_rect),
+                    ];
+                    for pair in ordered_groups.windows(2) {
+                        let (left_name, left_r) = pair[0];
+                        let (right_name, right_r) = pair[1];
+                        assert_eq!(
+                            rect_intersection_area(left_r, right_r),
+                            0.0,
+                            "{ctx}: {left_name} overlaps {right_name}: {left_r:?} vs {right_r:?}"
+                        );
+                        assert!(
+                            left_r[0] + left_r[2] <= right_r[0] + 0.5,
+                            "{ctx}: {left_name} intrudes into {right_name}: {left_r:?} vs {right_r:?}"
+                        );
                     }
                 }
             }
@@ -5302,18 +5144,15 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
     const KIND_SEGMENT: f32 = 5.0;
     const KIND_TRIANGLE: f32 = 6.0;
 
-    for color_theme in [
-        ColorTheme::Catppuccin,
-        ColorTheme::AuroraMist,
-        ColorTheme::CloudIris,
-        ColorTheme::PastelPorcelain,
+    for (mode_label, pref, is_dark) in [
+        ("dark", ThemePreference::Dark, true),
+        ("light", ThemePreference::Light, false),
     ] {
         for (win_label, window) in [
             ("60s", meowoo_model::TrafficWindow::Seconds60),
             ("5m(300pts)", meowoo_model::TrafficWindow::Minutes5),
         ] {
-            let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
-            app.settings.color_theme = color_theme;
+            let mut app = AppState::demo_fixture(pref, false);
             app.traffic_window = window;
             assert_eq!(
                 app.down_history.len(),
@@ -5325,7 +5164,7 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
                 UiState::new(app, None),
                 shell::view,
                 (1280.0, 820.0),
-                Env::new(true, 2.0),
+                Env::new(is_dark, 2.0),
             );
             rt.frame(0.0);
 
@@ -5376,28 +5215,28 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
             }
             let max_frame_ms = frame_ms.iter().copied().fold(0.0_f64, f64::max);
             eprintln!(
-                "[AFTER] {color_theme:16?} | {win_label:10} | tris={tris:5} segs={segs:4} total_inst={total:5} | max_frame={max_frame_ms:6.3}ms anim_frames={anim_frames}"
+                "[AFTER] {mode_label:16} | {win_label:10} | tris={tris:5} segs={segs:4} total_inst={total:5} | max_frame={max_frame_ms:6.3}ms anim_frames={anim_frames}"
             );
 
             assert!(
                 tris > 40,
-                "{color_theme:?}/{win_label}: area fill must render triangles"
+                "{mode_label}/{win_label}: area fill must render triangles"
             );
             assert!(
                 segs > 40,
-                "{color_theme:?}/{win_label}: curves must render segments"
+                "{mode_label}/{win_label}: curves must render segments"
             );
             assert!(
                 tris <= 2_200,
-                "{color_theme:?}/{win_label}: triangle count {tris} regressed above budget (old baseline was ~13,085–13,356)"
+                "{mode_label}/{win_label}: triangle count {tris} regressed above budget (old baseline was ~13,085–13,356)"
             );
             assert!(
                 segs <= 900,
-                "{color_theme:?}/{win_label}: segment count {segs} regressed above budget (old baseline was ~2,204–2,856)"
+                "{mode_label}/{win_label}: segment count {segs} regressed above budget (old baseline was ~2,204–2,856)"
             );
             assert_eq!(
                 anim_frames, 0,
-                "{color_theme:?}/{win_label}: rate digit jump must not start layout-spring frames"
+                "{mode_label}/{win_label}: rate digit jump must not start layout-spring frames"
             );
         }
     }

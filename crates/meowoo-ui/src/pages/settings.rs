@@ -2,9 +2,9 @@
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppUpdateStatus, ColorTheme, CompatibilityStatus, DnsConfigStrategy, DnsMode,
-    HelperServiceState, LogLevel, Port, SubscriptionKind, SystemProxyState, ThemePreference,
-    TunStatus, UiCommand, UpdateChannel, UsageSourceState,
+    AppUpdateStatus, CompatibilityStatus, DnsConfigStrategy, DnsMode, HelperServiceState, LogLevel,
+    Port, SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
+    UsageSourceState,
 };
 use rune::{Cursor, El, Shadow, col, el, icon, row, text};
 
@@ -110,9 +110,8 @@ fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: Palette)
 }
 
 fn appearance_section(s: &UiState, p: Palette) -> El {
-    let active_preset = s.app.settings.color_theme;
-    let dark_p = Palette::resolve(active_preset, true);
-    let light_p = Palette::resolve(active_preset, false);
+    let dark_p = Palette::dark();
+    let light_p = Palette::light();
     let swatch = |pref: ThemePreference, label: &str| {
         let active = s.app.settings.theme == pref;
         let (bg, side_bg, accent_bar, bar_bg) = match pref {
@@ -188,146 +187,6 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
         .child(swatch(ThemePreference::Dark, "深色"))
         .child(swatch(ThemePreference::Light, "浅色"));
 
-    let preset_cards: Vec<El> = ColorTheme::ALL
-        .into_iter()
-        .map(|preset| {
-            let active = active_preset == preset;
-            let tp = Palette::resolve(preset, p.dark);
-
-            let mut wave_bar = el().w_full().h(5.0).radius(2.5);
-            wave_bar = if tp.multi_pastel {
-                wave_bar.linear_gradient(
-                    std::f32::consts::FRAC_PI_2,
-                    [
-                        (0.0, tp.chart_stops[0]),
-                        (0.5, tp.chart_stops[1]),
-                        (1.0, tp.chart_stops[2]),
-                    ],
-                )
-            } else {
-                wave_bar.fill(tp.accent_fill)
-            };
-
-            let mut banner = row()
-                .w_full()
-                .h(42.0)
-                .radius(7.0)
-                .clip_rounded(7.0)
-                .fill(tp.win)
-                .border(1.0, tp.line2);
-            if tp.multi_pastel {
-                let aura_a = if tp.dark { 0.22 } else { 0.28 };
-                banner = banner.child(
-                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .linear_gradient(
-                            std::f32::consts::FRAC_PI_2,
-                            [
-                                (0.0, tp.aura_stops[0].alpha(aura_a)),
-                                (0.5, tp.aura_stops[1].alpha(aura_a * 0.85)),
-                                (1.0, tp.aura_stops[2].alpha(aura_a)),
-                            ],
-                        ),
-                );
-            }
-            let banner = banner
-                .child(
-                    el().w(22.0)
-                        .h_full()
-                        .gradient(tp.side_top, tp.side_bot)
-                        .border_sides([0.0, 1.0, 0.0, 0.0], tp.line),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .h_full()
-                        .px(8.0)
-                        .py(8.0)
-                        .justify_between()
-                        .child(wave_bar)
-                        .child(
-                            row()
-                                .w_full()
-                                .items_center()
-                                .gap(4.0)
-                                .child(el().grow(1.0).h(4.0).radius(2.0).fill(tp.up.alpha(0.85)))
-                                .child(el().size(6.0, 6.0).radius(3.0).fill(tp.chart_stops[2])),
-                        ),
-                );
-
-            let dots = row().items_center().gap(4.0).children(
-                tp.preview_dots
-                    .iter()
-                    .map(|&c| el().size(7.0, 7.0).radius(3.5).fill(c).border(1.0, p.line2)),
-            );
-
-            let mut card_btn = col()
-                .key(format!("set-color-theme-{}", preset.slug()))
-                .grow(1.0)
-                .min_w(0.0)
-                .padding(10.0)
-                .gap(8.0)
-                .radius(10.0)
-                .border(
-                    if active { 1.5 } else { 1.0 },
-                    if active { p.accent_fill } else { p.line2 },
-                )
-                .cursor(Cursor::Pointer)
-                .on_press(move |st: &mut UiState| st.set_color_theme(preset))
-                .child(banner)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap(4.0)
-                        .child(
-                            text(preset.label())
-                                .font(sans(12.5, if active { 600.0 } else { 500.0 }))
-                                .color(if active { p.accent_text } else { p.ink })
-                                .truncate()
-                                .min_w(0.0),
-                        )
-                        .child(if active {
-                            icon(&icons::CHECK, 12.0).color(p.accent_text)
-                        } else {
-                            el()
-                        }),
-                )
-                .child(dots)
-                .child(
-                    text(preset.subtitle())
-                        .font(sans(10.5, 400.0))
-                        .color(if active { p.ink2 } else { p.ink3 })
-                        .truncate()
-                        .min_w(0.0),
-                );
-            if active {
-                card_btn = card_btn.fill(p.accent_soft);
-            } else {
-                card_btn = card_btn.hover(p.nav_hover);
-            }
-            card_btn
-        })
-        .collect();
-
-    let color_theme_block = col()
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(12.0)
-        .child(
-            col()
-                .w_full()
-                .gap(3.0)
-                .child(text("配色风格").font(sans(13.0, 500.0)).color(p.ink))
-                .child(
-                    text("与明暗模式独立组合，选择后立即生效")
-                        .font(sans(12.0, 400.0))
-                        .color(p.ink3),
-                ),
-        )
-        .child(row().w_full().gap(10.0).children(preset_cards));
-
     section(
         "外观",
         None,
@@ -338,10 +197,9 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                 "明暗模式",
                 "深色适合长时间盯着流量，浅色在白天更清爽",
                 mode_picker,
-                false,
+                true,
                 p,
             ))
-            .child(color_theme_block)
             .into_el(),
         p,
     )

@@ -19,7 +19,7 @@ use meowoo_ipc::{
     validate_welcome, write_frame,
 };
 use meowoo_model::{
-    AppSettings, AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ColorTheme,
+    AppSettings, AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent,
     CompatibilityStatus, ConnectionEntry, ConnectionFilter, ConnectionMetadata,
     ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot, CoreStatus, CoreUpdateInfo,
     DailyTrafficBucket, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy, DnsMode,
@@ -149,7 +149,6 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 fn all_ui_command_variants_roundtrip_through_ipc_framing() {
     let custom_settings = AppSettings {
         theme: ThemePreference::Light,
-        color_theme: ColorTheme::AuroraMist,
         mixed_port: Port::try_new(17890).unwrap(),
         allow_lan: true,
         dns_strategy: DnsConfigStrategy::Override,

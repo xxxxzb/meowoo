@@ -10,11 +10,11 @@
 
 [简体中文](README.md) | **English**
 
-![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-1e1e2e?style=flat-square&logo=apple&logoColor=cba6f7)
-![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-1e1e2e?style=flat-square&logo=rust&logoColor=cba6f7)
-![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-1e1e2e?style=flat-square&labelColor=1e1e2e&color=8839ef)
-![Theme Catppuccin](https://img.shields.io/badge/Theme-Catppuccin%20Mauve-1e1e2e?style=flat-square&labelColor=1e1e2e&color=cba6f7)
-![License MIT](https://img.shields.io/badge/License-MIT-1e1e2e?style=flat-square&color=8839ef)
+![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0c0e15?style=flat-square&logo=apple&logoColor=8d92ff)
+![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
+![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
+![Theme Obsidian Slate & Cool Porcelain](https://img.shields.io/badge/Theme-Obsidian%20Slate%20%2F%20Cool%20Porcelain-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
+![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
 
 [Screenshots](#screenshots) · [Why Meowoo](#why-meowoo) · [Measured memory](#measured-memory) · [Download and install](#download-and-install) · [Build from source](#build-from-source) · [Architecture](#architecture) · [Contributing](#contributing-and-security)
 
@@ -40,19 +40,19 @@ That's also how it's meant to feel on your Mac: like a quiet cat curled up in th
 
 ## Screenshots
 
-### Catppuccin dark and light themes
+### Unified dark and light themes
 
-Meowoo uses the official [Catppuccin](https://catppuccin.com) palette with **Mocha** in dark mode, **Latte** in light mode, and **Mauve** as the primary accent. The window follows your macOS appearance setting automatically, and automated WCAG 2.1 contrast tests verify readability across cards, sidebars, inputs, and buttons in both themes.
+Meowoo uses a unified dual-mode palette: **Obsidian Slate** in dark mode and **Cool Porcelain** in light mode, paired with **Iris Indigo** as the primary accent and **Sea-Salt Teal** for direct-traffic indicators. The window follows your macOS appearance setting automatically, and automated WCAG 2.1 AA contrast and typographic hierarchy tests verify readability across cards, sidebars, inputs, and buttons in both modes.
 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/screenshots/overview-dark.png" alt="Overview - Catppuccin Mocha Dark" />
-      <br /><sub><b>Catppuccin Mocha · Overview</b></sub>
+      <img src="docs/screenshots/overview-dark.png" alt="Overview - Obsidian Slate Dark" />
+      <br /><sub><b>Obsidian Slate · Overview (Dark)</b></sub>
     </td>
     <td align="center" width="50%">
-      <img src="docs/screenshots/overview-light.png" alt="Overview - Catppuccin Latte Light" />
-      <br /><sub><b>Catppuccin Latte · Overview</b></sub>
+      <img src="docs/screenshots/overview-light.png" alt="Overview - Cool Porcelain Light" />
+      <br /><sub><b>Cool Porcelain · Overview (Light)</b></sub>
     </td>
   </tr>
 </table>
@@ -102,7 +102,7 @@ The main desktop window runs on demand in the sibling `meowoo-window` process ac
     </td>
     <td align="center" width="50%">
       <img src="docs/screenshots/settings-dark.png" alt="Settings" />
-      <br /><sub><b>Settings</b> · Catppuccin appearance, subscriptions, mixed port, LAN sharing, DNS, and core updates</sub>
+      <br /><sub><b>Settings</b> · Dark/light appearance, subscriptions, mixed port, LAN sharing, DNS, and core updates</sub>
     </td>
   </tr>
 </table>
@@ -190,7 +190,7 @@ Open the `.dmg` and drag **Meowoo.app** into `Applications`.
 | `⌘,` or `⌘8` | Open Settings |
 | `⌘F` | Focus the search bar on the current page (Proxies / Connections / Rules / DNS / Logs) |
 | `⌘O` | Jump to Overview |
-| `Esc` | Dismiss the connection inspector drawer, stats usage modal, theme preset popover, or system-proxy takeover prompt |
+| `Esc` | Dismiss the connection inspector drawer, stats usage modal, or system-proxy takeover prompt |
 | `⌘W` | Close the main window (`meowoo-window` exits to reclaim 100% of GPU memory while resident `meowoo` and `meow` keep running in the menu bar) |
 | `⌘Q` | Forward `UiCommand::Quit` over `ui.sock` to quit Meowoo cleanly and tear down the supervised core and system proxy |
 
@@ -225,7 +225,7 @@ MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev target/debug/m
 
 ### Package macOS `.app`, `.dmg`, and `.zip`
 
-Run [scripts/package-macos.sh](scripts/package-macos.sh) to compile both `meowoo` and `meowoo-window` release binaries, render the Catppuccin Mauve `AppIcon.icns`, bundle `meow`, ad-hoc sign, and verify the bundle:
+Run [scripts/package-macos.sh](scripts/package-macos.sh) to compile both `meowoo` and `meowoo-window` release binaries, render `AppIcon.icns`, bundle `meow`, ad-hoc sign, and verify the bundle:
 
 ```bash
 # Build dist/Meowoo.app and install to /Applications/Meowoo.app
@@ -271,7 +271,7 @@ Meowoo.app/Contents/MacOS/
 │         │ length-prefixed JSON frames (PROTOCOL_VERSION=1)
 │         ▼
 └── meowoo-window   (on-demand GPU window binary · exits 0 on close, 100% memory reclaimed)
-    └── meowoo-ui   (only crate allowed to depend on rune · 8 pages + Catppuccin themes)
+    └── meowoo-ui   (only crate allowed to depend on rune · 8 pages + unified dark/light theme)
 ```
 
 The workspace is split into **11 crates** with dependency boundaries enforced by [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs):
@@ -280,7 +280,7 @@ The workspace is split into **11 crates** with dependency boundaries enforced by
 | :--- | :--- | :--- |
 | [`meowoo`](crates/meowoo) | Resident `Accessory` daemon, Tokio backend actor, `ui.sock` IPC server, and `flock` single-instance lock | Zero direct or transitive `rune` / `meowoo-ui` deps; zero GPU framework linkage |
 | [`meowoo-window`](crates/meowoo-window) | Thin on-demand GPU window binary bridging `meowoo-ui` over `ui.sock` and hosting Rune headless verification | Depends on `meowoo-ui` + `meowoo-ipc`; must not depend on `tokio`, `meowoo-tray`, or core crates |
-| [`meowoo-ui`](crates/meowoo-ui) | All 8 pages, 4 dual-mode color themes (8 palettes), headless menubar preview card, and 72 UI unit and headless Rune regression tests | **Only** crate allowed to depend on `rune`; must not depend on `meowoo-tray` / `tray-icon` / `objc2` |
+| [`meowoo-ui`](crates/meowoo-ui) | All 8 pages, Obsidian Slate / Cool Porcelain dual-mode theme, headless menubar preview card, and UI unit & headless Rune regression tests | **Only** crate allowed to depend on `rune`; must not depend on `meowoo-tray` / `tray-icon` / `objc2` |
 | [`meowoo-tray`](crates/meowoo-tray) | Pure native macOS `NSStatusItem` template icon, unified `NSMenu` (with dynamic proxy-group submenus), and `Accessory` AppKit loop | Zero `rune` / `meowoo-ui` deps; hosted strictly by resident `meowoo` |
 | [`meowoo-ipc`](crates/meowoo-ipc) | Versioned `ui.sock` protocol, length-prefixed JSON framing, macOS `sun_path` short-hash resolver, and sync client | Pure protocol + std client (zero `rune`, `tokio`, `meowoo-ui`, or `meowoo-tray` deps) |
 | [`meowoo-model`](crates/meowoo-model) | Pure domain types, lenient API schemas, traffic split/usage engine, and `CoreMachine` supervisor state machine | Depends only on `serde` (no I/O, async, or UI) |
