@@ -129,11 +129,15 @@ impl CoreStore {
         archive_bytes: &[u8],
         expected_sha256: &str,
     ) -> Result<PathBuf, StoreError> {
-        let parsed: CoreVersion = version
-            .parse()
-            .map_err(|_| StoreError::InvalidVersion(version.to_string()))?;
-        if parsed.compatibility() == CompatibilityStatus::BelowMinimum {
-            return Err(StoreError::BelowMinimum(version.to_string()));
+        match version.parse::<CoreVersion>() {
+            Ok(parsed) => {
+                if parsed.compatibility() == CompatibilityStatus::BelowMinimum {
+                    return Err(StoreError::BelowMinimum(version.to_string()));
+                }
+            }
+            // Alpha 通道使用滚动标签（如 `Prerelease-Alpha`），非 semver，仅要求目录名安全。
+            Err(_) if is_safe_release_tag(version) => {}
+            Err(_) => return Err(StoreError::InvalidVersion(version.to_string())),
         }
 
         let actual = compute_sha256_hex(archive_bytes);
@@ -255,6 +259,15 @@ pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn is_safe_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && !tag.starts_with('.')
+        && !tag.contains("..")
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
 fn sanitize_ver(version: &str) -> String {
@@ -412,6 +425,20 @@ mod tests {
             .stage_verified_archive("0.30.0", "meow.tar.gz", &good_tar, "deadbeef")
             .unwrap_err();
         assert!(matches!(err, StoreError::ChecksumMismatch { .. }));
+
+        // 1b. Rolling alpha tag is accepted, path-traversal-like tags are not
+        let sha_ok = compute_sha256_hex(&good_tar);
+        assert!(
+            store
+                .stage_verified_archive("Prerelease-Alpha", "meow.tar.gz", &good_tar, &sha_ok)
+                .is_ok()
+        );
+        assert!(matches!(
+            store
+                .stage_verified_archive("../evil", "meow.tar.gz", &good_tar, &sha_ok)
+                .unwrap_err(),
+            StoreError::InvalidVersion(_)
+        ));
 
         // 2. Symlink entry rejected
         let sym_tar = build_tar_gz(&[
