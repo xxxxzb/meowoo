@@ -3557,6 +3557,72 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
 }
 
 #[test]
+fn proxies_group_drag_cancel_or_unmount_leaves_no_stale_state() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Proxies);
+    let names = |rt: &Runtime<UiState>| -> Vec<String> {
+        rt.state
+            .app
+            .ordered_groups()
+            .iter()
+            .map(|g| g.name.clone())
+            .collect()
+    };
+    let before = names(&rt);
+    let first_key = format!("grp-{}", before[0]);
+    let drag_down = |rt: &mut Runtime<UiState>, t0: f64| -> (f32, f32) {
+        let (x, y) = rt.find(&first_key).expect("first group row");
+        rt.pointer_down(x, y);
+        rt.frame(t0);
+        for step in 1..=8 {
+            rt.pointer_move(x, y + 12.0 * step as f32);
+            rt.frame(t0 + f64::from(step) * 0.016);
+        }
+        assert!(rt.state.group_drag.is_some_and(|d| d.dragging));
+        (x, y + 96.0)
+    };
+
+    // Escape cancels: nothing moves or saves, and no later press is swallowed.
+    let (x, y) = drag_down(&mut rt, 0.05);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(0.3);
+    rt.pointer_up(x, y);
+    rt.frame(0.35);
+    assert!(rt.state.group_drag.is_none());
+    assert!(!rt.state.group_drop_swallows_press);
+    assert_eq!(names(&rt), before);
+    assert!(
+        !cmd_rx
+            .try_iter()
+            .any(|c| matches!(c, UiCommand::SaveSettings(_)))
+    );
+
+    // Leaving the page mid-drag (tray / IPC navigation) drops the drag, so the rows come back
+    // in their real order.
+    let (x, y) = drag_down(&mut rt, 0.5);
+    rt.update(|s, _| s.go(Page::Overview));
+    rt.frame(0.8);
+    rt.pointer_up(x, y);
+    rt.frame(0.85);
+    assert!(rt.state.group_drag.is_none());
+    rt.update(|s, _| s.go(Page::Proxies));
+    for i in 1..=40 {
+        rt.frame(0.9 + f64::from(i) / 60.0);
+    }
+    let ys: Vec<f32> = before
+        .iter()
+        .map(|n| rt.presented(&format!("grp-{n}")).expect("group row").0[1])
+        .collect();
+    assert!(
+        ys.windows(2).all(|w| w[0] < w[1]),
+        "rows must render in the unchanged order: {ys:?}"
+    );
+    assert_eq!(names(&rt), before);
+}
+
+#[test]
 fn proxies_groups_card_wraps_all_group_rows_across_sizes_themes_and_counts() {
     let sizes = [(960.0, 640.0), (1280.0, 820.0)];
     let themes = [ThemePreference::Dark, ThemePreference::Light];

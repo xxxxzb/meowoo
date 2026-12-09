@@ -124,7 +124,11 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                         }
                         Phase::Up => {
                             let drop = st.group_drag.take().filter(|drag| drag.dragging);
-                            st.group_drop_swallows_press = drop.is_some();
+                            // Rune queues this release's `on_press` only when it lands inside
+                            // the row, so only then is there a press to swallow.
+                            let inside = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
+                            st.group_drop_swallows_press =
+                                drop.is_some() && !d.cancelled() && inside;
                             if let Some(drag) = drop
                                 && !d.cancelled()
                             {

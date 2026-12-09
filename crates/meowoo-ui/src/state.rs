@@ -607,6 +607,13 @@ impl UiState {
             }
             changed = true;
         }
+        // A snapshot that empties the list or drops the held row unmounts it mid-drag, so its
+        // release never arrives.
+        if self.group_drag.is_some_and(|d| {
+            self.app.proxies.leaf_node_count() == 0 || d.from >= self.app.ordered_groups().len()
+        }) {
+            self.group_drag = None;
+        }
         if check_usage_alert {
             self.evaluate_live_usage_alerts();
         }
@@ -623,6 +630,9 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
+        // A row unmounted mid-drag never hears its release; drop the drag with it.
+        self.group_drag = None;
+        self.group_drop_swallows_press = false;
         if page != Page::Connections {
             self.app.selected_conn_id = None;
         }
