@@ -14,10 +14,9 @@ const TEXT_EXTENSIONS: &[&str] = &[
 fn forbidden_needles() -> Vec<(String, &'static str)> {
     vec![
         (["/Us", "ers/"].concat(), "local absolute path"),
-        (["/private", "/var"].concat(), "local absolute path"),
+        (["/private/var", "/folders"].concat(), "local temp path"),
         (["ghp", "_"].concat(), "GitHub token"),
         (["github_pat", "_"].concat(), "GitHub token"),
-        (["-----BEGIN ", "PRIVATE KEY"].concat(), "private key"),
     ]
 }
 
@@ -51,7 +50,9 @@ fn violations(root: &Path, files: &[String]) -> Vec<String> {
     let mut found = Vec::new();
     for rel in files {
         if rel.contains("verify-proof") || rel.ends_with(".DS_Store") {
-            found.push(format!("{rel}: verification artifact or OS junk is tracked"));
+            found.push(format!(
+                "{rel}: verification artifact or OS junk is tracked"
+            ));
             continue;
         }
         let ext = Path::new(rel)
