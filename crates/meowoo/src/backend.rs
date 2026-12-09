@@ -3103,6 +3103,7 @@ async fn handle_command<
                 total_bytes: res.userinfo.total_bytes,
                 expire_date: res.userinfo.expire_unix.and_then(format_unix_date_utc),
                 updated_label: Some("刚刚更新".into()),
+                updated_at_unix: Some(now),
                 userinfo_synced_at_unix: res.userinfo.used_bytes.map(|_| now),
                 usage_sync_error: None,
             };
@@ -3243,6 +3244,7 @@ async fn handle_command<
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("刚刚导入".into()),
+                updated_at_unix: Some(unix_now()),
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             };
@@ -3326,6 +3328,7 @@ async fn handle_command<
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("本地导入".into()),
+                updated_at_unix: Some(unix_now()),
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             };
@@ -3523,7 +3526,7 @@ async fn handle_command<
                             sub.expire_date =
                                 res.userinfo.expire_unix.and_then(format_unix_date_utc);
                         }
-                        sub.updated_label = Some("刚刚更新".into());
+                        sub.mark_updated("刚刚更新", now);
                     }
                     if let Some(used_bytes) = res.userinfo.used_bytes {
                         let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
@@ -3576,6 +3579,7 @@ async fn handle_command<
             settings.subscriptions.retain(|s| s.id != id);
             settings.rule_overlays.remove(&id);
             settings.usage_estimates.remove(&id);
+            settings.proxy_group_orders.remove(&id);
             accounting.remove_subscription(&id, unix_now());
             let _ = std::fs::remove_file(dirs.profile_path(&id));
             let _ = std::fs::remove_file(dirs.profile_source_path(&id));
@@ -3792,7 +3796,7 @@ async fn handle_command<
                             }
                             sub.userinfo_synced_at_unix = Some(sync_now);
                             sub.usage_sync_error = None;
-                            sub.updated_label = Some("刚刚校准".into());
+                            sub.mark_updated("刚刚校准", sync_now);
                         }
                         if let Some(cfg) = settings.usage_estimates.get_mut(&sub_id) {
                             cfg.calibration = None;
@@ -3907,6 +3911,7 @@ async fn handle_command<
             settings.theme = next.theme;
             settings.window_material = next.window_material;
             settings.usage_estimates = next.usage_estimates;
+            settings.proxy_group_orders = next.proxy_group_orders;
             persist_and_sync_settings(dirs, settings, emit);
         }
         UiCommand::SetUiVisibility {
@@ -5277,15 +5282,18 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
         return false;
     }
 
-    let prev_meta = settings
-        .subscriptions
-        .iter()
-        .find(|s| s.id == id)
-        .map(|s| (s.node_count, s.updated_label.clone(), s.has_local_source));
+    let prev_meta = settings.subscriptions.iter().find(|s| s.id == id).map(|s| {
+        (
+            s.node_count,
+            s.updated_label.clone(),
+            s.updated_at_unix,
+            s.has_local_source,
+        )
+    });
     if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
         sub.node_count = node_count;
         sub.has_local_source = true;
-        sub.updated_label = Some("刚刚同步".into());
+        sub.mark_updated("刚刚同步", unix_now());
     }
 
     let is_active = settings.active_subscription_id.as_deref() == Some(id);
@@ -5324,11 +5332,12 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             } else {
                 let _ = std::fs::remove_file(&profile_path);
             }
-            if let Some((prev_nodes, prev_updated, prev_has_source)) = prev_meta
+            if let Some((prev_nodes, prev_updated, prev_updated_at, prev_has_source)) = prev_meta
                 && let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id)
             {
                 sub.node_count = prev_nodes;
                 sub.updated_label = prev_updated;
+                sub.updated_at_unix = prev_updated_at;
                 sub.has_local_source = prev_has_source;
             }
             emit.send(BackendEvent::Subscriptions(

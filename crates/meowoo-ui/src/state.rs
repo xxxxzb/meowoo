@@ -110,6 +110,12 @@ pub struct UiState {
     /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
     pub stats_syncing_sub_id: Option<String>,
 
+    /// Proxies-page strategy group held by a press or being dragged into a new place.
+    pub group_drag: Option<GroupDrag>,
+    /// A group drag just dropped: the release's own `on_press` (queued after the drag's `Up`)
+    /// must not select the row. Cleared by the next press-down.
+    pub(crate) group_drop_swallows_press: bool,
+
     // Overview real-time traffic waveform animation state (`TrafficWindow::Wave`).
     pub(crate) traffic_wave_phase: f32,
     pub(crate) traffic_wave_proxy_amp: f32,
@@ -187,11 +193,69 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Points the pointer travels before a press on a group row becomes a drag.
+const GROUP_DRAG_SLOP: f32 = 4.0;
+
+/// A strategy group row held on the Proxies page: a press until it travels
+/// [`GROUP_DRAG_SLOP`], then a drag carrying it from index `from` to `to`, rows `pitch` apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupDrag {
+    pub from: usize,
+    pub to: usize,
+    pub dy: f32,
+    pub pitch: f32,
+    pub dragging: bool,
+}
+
+impl GroupDrag {
+    #[must_use]
+    pub fn press(index: usize) -> Self {
+        Self {
+            from: index,
+            to: index,
+            dy: 0.0,
+            pitch: 1.0,
+            dragging: false,
+        }
+    }
+
+    /// The pointer is `dy` from the press; rows are `row_h` tall with `gap` between them.
+    pub fn follow(&mut self, count: usize, dy: f32, row_h: f32, gap: f32) {
+        if !self.dragging {
+            if dy.abs() < GROUP_DRAG_SLOP {
+                return;
+            }
+            self.dragging = true;
+            self.pitch = (row_h + gap).max(1.0);
+        }
+        self.dy = dy;
+        let max = count.saturating_sub(1) as f32;
+        self.to = (self.from as f32 + (dy / self.pitch).round()).clamp(0.0, max) as usize;
+    }
+
+    /// How far row `index` sits from its place: the dragged row follows the pointer and the
+    /// rows between its place and the target step toward the gap it left.
+    #[must_use]
+    pub fn shift(&self, index: usize) -> f32 {
+        if !self.dragging {
+            0.0
+        } else if index == self.from {
+            self.dy
+        } else if self.from < index && index <= self.to {
+            -self.pitch
+        } else if self.to <= index && index < self.from {
+            self.pitch
+        } else {
+            0.0
+        }
+    }
 }
 
 impl UiState {
@@ -240,6 +304,8 @@ impl UiState {
             stats_calibrate_edit: TextEdit::new(""),
             stats_calibrate_error: None,
             stats_syncing_sub_id: None,
+            group_drag: None,
+            group_drop_swallows_press: false,
             traffic_wave_phase: 1.25,
             traffic_wave_proxy_amp,
             traffic_wave_direct_amp,
@@ -304,6 +370,25 @@ impl UiState {
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
         }
+    }
+
+    /// Moves the strategy group at `from` to `to` in the visible order and saves that order
+    /// for the active subscription.
+    pub fn move_proxy_group(&mut self, from: usize, to: usize) {
+        let mut names: Vec<String> = self
+            .app
+            .ordered_groups()
+            .iter()
+            .map(|g| g.name.clone())
+            .collect();
+        if from == to || from >= names.len() || to >= names.len() {
+            return;
+        }
+        let moved = names.remove(from);
+        names.insert(to, moved);
+        self.app.settings.set_proxy_group_order(names);
+        let cfg = self.app.settings.clone();
+        self.dispatch(UiCommand::SaveSettings(cfg));
     }
 
     /// Notifies the resident daemon that `meowoo-window` is visible so it upgrades telemetry
@@ -522,6 +607,13 @@ impl UiState {
             }
             changed = true;
         }
+        // A snapshot that empties the list or drops the held row unmounts it mid-drag, so its
+        // release never arrives.
+        if self.group_drag.is_some_and(|d| {
+            self.app.proxies.leaf_node_count() == 0 || d.from >= self.app.ordered_groups().len()
+        }) {
+            self.group_drag = None;
+        }
         if check_usage_alert {
             self.evaluate_live_usage_alerts();
         }
@@ -538,6 +630,9 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
+        // A row unmounted mid-drag never hears its release; drop the drag with it.
+        self.group_drag = None;
+        self.group_drop_swallows_press = false;
         if page != Page::Connections {
             self.app.selected_conn_id = None;
         }

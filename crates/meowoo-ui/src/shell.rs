@@ -2,12 +2,12 @@
 
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
-    AppUpdateStatus, CompatibilityStatus, CoreStatus, HelperServiceState, OutboundMode, Page,
-    STATS_RETENTION_DAYS, StatsTab, TunStatus, UiCommand, WindowMaterial,
+    AppUpdateStatus, CoreStatus, HelperServiceState, OutboundMode, Page, STATS_RETENTION_DAYS,
+    StatsTab, TunStatus, UiCommand, WindowMaterial,
 };
 use rune::{
-    Cursor, Cx, El, LoopSpec, MotionIntent, ScrollSpec, Spring, SystemMaterial, Transition, col,
-    el, icon, row, text,
+    Cursor, Cx, El, LoopSpec, MotionIntent, ScrollSpec, Spring, SystemMaterial, Transition, Tx,
+    col, el, icon, row, text,
 };
 
 use crate::icons;
@@ -216,13 +216,13 @@ fn nav_item_y(page: Page) -> f32 {
     slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
 }
 
-fn sidebar(s: &UiState, p: Palette) -> El {
-    let ver = s.app.core_version_display();
-    let ver_label = match s.app.core_compatibility {
-        CompatibilityStatus::UnverifiedHigher => format!("meow-rs {ver} · 未验证"),
-        _ => format!("meow-rs {ver}"),
-    };
+/// Opens Settings with the app-update section centred, so the sidebar pill lands on what it announced.
+fn open_app_update_settings(st: &mut UiState, tx: &mut Tx) {
+    st.go(Page::Settings);
+    tx.scroll_center(pages::settings::APP_UPDATE_SECTION_KEY);
+}
 
+fn sidebar(s: &UiState, p: Palette) -> El {
     let nav_btn = |page: Page, ic: &'static rune::Icon, badge: Option<String>| {
         let active = s.app.page == page;
         let mut r = row()
@@ -430,7 +430,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                         .springs(motion::OVERLAY_SPRINGS),
                 )
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut UiState| st.go(Page::Settings))
+                .on_press_tx(open_app_update_settings)
                 .child(
                     el().size(6.0, 6.0)
                         .radius(3.0)
@@ -461,7 +461,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 .border(1.0, p.warn.alpha(0.45))
                 .hover(p.nav_active)
                 .cursor(Cursor::Pointer)
-                .on_press(|st: &mut UiState| st.go(Page::Settings))
+                .on_press_tx(open_app_update_settings)
                 .child(el().size(6.0, 6.0).radius(3.0).fill(p.warn))
                 .child(
                     text(format!("发现新版本 v{version}"))
@@ -504,12 +504,7 @@ fn sidebar(s: &UiState, p: Palette) -> El {
                 .items_center()
                 .gap(10.0)
                 .child(brand_mark(p, 28.0))
-                .child(
-                    col()
-                        .gap(1.0)
-                        .child(text("Meowoo").font(sans(15.0, 600.0)).color(p.ink))
-                        .child(text(ver_label).font(sans(11.0, 400.0)).color(p.ink3)),
-                ),
+                .child(text("Meowoo").font(sans(15.0, 600.0)).color(p.ink)),
         )
         .child(nav_group)
         .child(el().grow(1.0));

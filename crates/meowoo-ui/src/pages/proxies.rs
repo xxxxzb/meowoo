@@ -5,12 +5,12 @@ use std::path::Path;
 use meowoo_model::format::{classify_region, country_badge, redact_subscription_url};
 use meowoo_model::{ProxySort, RegionFilter, ToastLevel, UiCommand};
 use rune::{
-    Color, Cursor, El, FileDialogOptions, Icon, LoopSpec, Shadow, Span, Tx, col, el, icon, row,
-    text,
+    Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LoopSpec, Phase, Shadow, Span, Tx, col,
+    el, icon, row, text,
 };
 
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{GroupDrag, UiState};
 use crate::theme::{Palette, R_LG, R_MD, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_primary_busy, button_tonal, card, chip, country_badge_box, latency_meter,
@@ -27,13 +27,17 @@ const PROXY_URI_SCHEMES: &[&str] = &[
     "anytls://",
 ];
 
+const GROUP_ROW_GAP: f32 = 2.0;
+
 pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
     if s.app.proxies.leaf_node_count() == 0 {
         return empty_state_view(s, p, content_w, content_h);
     }
 
     let narrow = content_w < 860.0;
-    let groups = s.app.proxies.visible_groups();
+    let groups = s.app.ordered_groups();
+    let group_count = groups.len();
+    let group_drag = s.group_drag.filter(|d| d.dragging);
     let active_group_name = s
         .app
         .selected_group
@@ -43,7 +47,8 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
 
     let group_rows: Vec<El> = groups
         .iter()
-        .map(|g| {
+        .enumerate()
+        .map(|(index, g)| {
             let selected = g.name == active_group_name;
             let name_clone = g.name.clone();
             let grp_icon = match g.proxy_type.as_str() {
@@ -66,6 +71,9 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                 .press_scale(0.98)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
+                    if std::mem::take(&mut st.group_drop_swallows_press) {
+                        return;
+                    }
                     st.app.selected_group = Some(name_clone.clone());
                     st.app.proxy_region = RegionFilter::All;
                 })
@@ -99,7 +107,52 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(text(&g.proxy_type).font(mono(10.0, 400.0)).color(p.ink3));
+                .child(text(&g.proxy_type).font(mono(10.0, 400.0)).color(p.ink3))
+                .position_in_set(index + 1, group_count)
+                .offset(0.0, group_drag.map_or(0.0, |d| d.shift(index)))
+                .on_drag(
+                    move |st: &mut UiState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                        Phase::Down => {
+                            st.group_drop_swallows_press = false;
+                            st.group_drag = Some(GroupDrag::press(index));
+                        }
+                        Phase::Move => {
+                            if let Some(drag) = st.group_drag.as_mut() {
+                                tx.animated();
+                                drag.follow(group_count, d.dy, d.h, GROUP_ROW_GAP);
+                            }
+                        }
+                        Phase::Up => {
+                            let drop = st.group_drag.take().filter(|drag| drag.dragging);
+                            // Rune queues this release's `on_press` only when it lands inside
+                            // the row, so only then is there a press to swallow.
+                            let inside = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
+                            st.group_drop_swallows_press =
+                                drop.is_some() && !d.cancelled() && inside;
+                            if let Some(drag) = drop
+                                && !d.cancelled()
+                            {
+                                st.move_proxy_group(drag.from, drag.to);
+                            }
+                        }
+                    },
+                );
+
+            let lifted = group_drag.is_some_and(|d| d.from == index);
+            if lifted {
+                // Follows the pointer exactly and paints over the rows it passes.
+                item = item
+                    .raise()
+                    .offset_motion(Anim::INSTANT)
+                    .box_shadow(Shadow {
+                        x: 0.0,
+                        y: 6.0,
+                        blur: 18.0,
+                        spread: 0.0,
+                        color: p.shadow_color(if p.dark { 0.45 } else { 0.16 }),
+                        inset: false,
+                    });
+            }
 
             if selected {
                 item = item.fill(p.nav_active).border(1.0, p.line).child(
@@ -112,6 +165,8 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                         .motion(motion::INDICATOR)
                         .a11y_hidden(),
                 );
+            } else if lifted {
+                item = item.fill(p.card_hover).border(1.0, p.line);
             } else {
                 item = item.hover(p.nav_hover);
             }
@@ -123,16 +178,27 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
         .key("px-groups-card")
         .w(if narrow { 196.0 } else { 248.0 })
         .padding(8.0)
-        .gap(2.0)
+        .gap(GROUP_ROW_GAP)
         .child(
             row()
                 .w_full()
                 .px(10.0)
                 .pt(8.0)
                 .pb(6.0)
-                .justify_between()
+                .gap(8.0)
                 .items_center()
-                .child(text("策略组").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(
+                    text("策略组")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3)
+                        .grow(1.0),
+                )
+                .child(
+                    text("拖动排序")
+                        .key("px-groups-reorder-hint")
+                        .font(sans(10.5, 400.0))
+                        .color(p.ink3.alpha(0.75)),
+                )
                 .child(
                     text(groups.len().to_string())
                         .font(mono(11.0, 400.0))
