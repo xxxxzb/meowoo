@@ -13,7 +13,7 @@ use meowoo_ipc::{
     ClientRole, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, IpcError, IpcMessage, WindowTarget,
     encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
 };
-use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
+use meowoo_model::{AppState, BackendEvent, Page, ToastLevel, UiCommand};
 use meowoo_platform::helper::current_effective_uid;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -142,13 +142,13 @@ struct HubState {
     main_visible: bool,
     popover_visible: bool,
     open_window: OpenWindowTracker,
-    /// When `state.toast` was raised with no window connected; the next window shows it once
-    /// if it connects within [`QUEUED_TOAST_TTL`].
+    /// When `state.toast` was raised without reaching any window; the next window shows it
+    /// once (an info/success toast only within [`QUEUED_TOAST_TTL`]).
     toast_queued_at: Option<Instant>,
 }
 
-/// How long a toast raised with no window open waits for the next window (covers the window
-/// the daemon spawns at launch).
+/// How long an info/success toast that reached no window waits for the next one (covers the
+/// window the daemon spawns at launch). Warnings and errors wait until a window shows them.
 const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 
 struct SharedServer {
@@ -173,16 +173,6 @@ impl SharedServer {
         let was_taking_over = hub.state.is_taking_over_traffic();
         let is_toast = matches!(event, BackendEvent::Toast(_));
         hub.state.apply_event(event.clone());
-        if is_toast {
-            // A toast is one-shot: windows that are connected get it now, and the snapshot
-            // keeps it only for a window that connects soon, never for every later open.
-            if hub.ui_clients.is_empty() {
-                hub.toast_queued_at = Some(Instant::now());
-            } else {
-                hub.state.toast = None;
-                hub.toast_queued_at = None;
-            }
-        }
         let now_taking_over = hub.state.is_taking_over_traffic();
         // When background takeover turns off with no visible UI or popover, clear transient rates
         // so stale speeds never flash if takeover is later re-enabled before the first /traffic tick.
@@ -193,18 +183,30 @@ impl SharedServer {
             hub.state.current_proxy_bps = 0;
             hub.state.current_direct_bps = 0;
         }
-        if hub.ui_clients.is_empty() {
-            return;
+        let mut delivered = false;
+        if !hub.ui_clients.is_empty() {
+            let msg = IpcMessage::event(event);
+            // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
+            // disconnect visibility downgrade cannot be raced or swallowed.
+            for (&client_id, tx) in &hub.ui_clients {
+                match tx.try_send(msg.clone()) {
+                    Ok(()) => delivered = true,
+                    Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
+                        client_id,
+                        "dropping ipc backend event for slow UI window client"
+                    ),
+                    Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            }
         }
-        let msg = IpcMessage::event(event);
-        // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
-        // disconnect visibility downgrade cannot be raced or swallowed.
-        for (&client_id, tx) in &hub.ui_clients {
-            if let Err(tokio_mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
-                warn!(
-                    client_id,
-                    "dropping ipc backend event for slow UI window client"
-                );
+        if is_toast {
+            // A toast is one-shot: once a window has it, later windows must not replay it.
+            // One that reached no window (none open, closing or backed up) waits for the next.
+            if delivered {
+                hub.state.toast = None;
+                hub.toast_queued_at = None;
+            } else {
+                hub.toast_queued_at = Some(Instant::now());
             }
         }
     }
@@ -246,10 +248,15 @@ impl SharedServer {
         {
             snapshot.page = page;
         }
+        let must_show = hub
+            .state
+            .toast
+            .as_ref()
+            .is_some_and(|t| matches!(t.level, ToastLevel::Warning | ToastLevel::Error));
         let toast_fresh = hub
             .toast_queued_at
             .take()
-            .is_some_and(|at| at.elapsed() < QUEUED_TOAST_TTL);
+            .is_some_and(|at| must_show || at.elapsed() < QUEUED_TOAST_TTL);
         if !toast_fresh {
             snapshot.toast = None;
         }

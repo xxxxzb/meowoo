@@ -49,7 +49,7 @@ static SCENES: &[SceneSpec] = &[
         s.app.toast = Some(meowoo_model::ToastNotice::new(
             meowoo_model::ToastLevel::Info,
             "端口 7890 已被占用",
-            Some("本地监听端口已被其他程序占用，Meowoo 本次临时使用端口 17890。".into()),
+            Some("已被其他程序占用，Meowoo 本次改用临时端口 17890。".into()),
             None,
         ));
     }),
