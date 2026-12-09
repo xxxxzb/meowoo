@@ -33,7 +33,12 @@ pub struct SubscriptionMeta {
     pub used_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub expire_date: Option<String>,
+    /// Last action, written as `"刚刚更新"` etc.; [`Self::updated_display`] turns the `刚刚`
+    /// prefix into a live relative time from `updated_at_unix`.
     pub updated_label: Option<String>,
+    /// Unix timestamp (seconds) of the action recorded in `updated_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_unix: Option<u64>,
     /// Unix timestamp (seconds) of the last successful `subscription-userinfo` header sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub userinfo_synced_at_unix: Option<u64>,
@@ -53,6 +58,27 @@ impl SubscriptionMeta {
             SubscriptionKind::LocalFile => self.has_local_source,
         }
     }
+
+    /// Records `label` (e.g. `"刚刚更新"`) as happening at `now_unix`.
+    pub fn mark_updated(&mut self, label: &str, now_unix: u64) {
+        self.updated_label = Some(label.to_string());
+        self.updated_at_unix = Some(now_unix);
+    }
+
+    /// The update label as of `now_unix`: `"刚刚更新"` ages into `"5 分钟前更新"`. Labels
+    /// saved before `updated_at_unix` existed fall back to the last usage sync, or are hidden
+    /// rather than claim a stale "刚刚".
+    #[must_use]
+    pub fn updated_display(&self, now_unix: u64) -> Option<String> {
+        let label = self.updated_label.as_deref()?;
+        let Some(action) = label.strip_prefix("刚刚") else {
+            return Some(label.to_string());
+        };
+        let at = self.updated_at_unix.or(self.userinfo_synced_at_unix)?;
+        let rel = crate::format::format_relative_unix(at, now_unix);
+        let sep = if rel.contains('-') { " " } else { "" };
+        Some(format!("{rel}{sep}{action}"))
+    }
 }
 
 impl Default for SubscriptionMeta {
@@ -68,6 +94,7 @@ impl Default for SubscriptionMeta {
             total_bytes: None,
             expire_date: None,
             updated_label: None,
+            updated_at_unix: None,
             userinfo_synced_at_unix: None,
             usage_sync_error: None,
         }
@@ -124,6 +151,10 @@ pub struct AppSettings {
     /// Per-subscription local quota estimation, billing reset day, node multiplier & alert configs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub usage_estimates: BTreeMap<String, StatsUsageConfig>,
+    /// Per-subscription (or bootstrap) strategy-group order the user dragged into place on the
+    /// Proxies page; groups not listed keep their default order after the listed ones.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub proxy_group_orders: BTreeMap<String, Vec<String>>,
 }
 
 fn deserialize_present_dns_strategy<'de, D>(
@@ -159,6 +190,8 @@ struct RawAppSettings {
     rule_overlays: BTreeMap<String, RuleOverlay>,
     #[serde(default)]
     usage_estimates: BTreeMap<String, StatsUsageConfig>,
+    #[serde(default)]
+    proxy_group_orders: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for RawAppSettings {
@@ -181,6 +214,7 @@ impl Default for RawAppSettings {
             subscriptions: d.subscriptions,
             rule_overlays: d.rule_overlays,
             usage_estimates: d.usage_estimates,
+            proxy_group_orders: d.proxy_group_orders,
         }
     }
 }
@@ -214,6 +248,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             subscriptions: raw.subscriptions,
             rule_overlays: raw.rule_overlays,
             usage_estimates: raw.usage_estimates,
+            proxy_group_orders: raw.proxy_group_orders,
         })
     }
 }
@@ -237,6 +272,7 @@ impl Default for AppSettings {
             subscriptions: Vec::new(),
             rule_overlays: BTreeMap::new(),
             usage_estimates: BTreeMap::new(),
+            proxy_group_orders: BTreeMap::new(),
         }
     }
 }
@@ -264,6 +300,23 @@ impl AppSettings {
     #[must_use]
     pub fn active_rule_overlay(&self) -> Option<&RuleOverlay> {
         self.rule_overlay_for(self.active_subscription_id.as_deref())
+    }
+
+    /// The active subscription's manual strategy-group order (empty when never reordered).
+    #[must_use]
+    pub fn proxy_group_order(&self) -> &[String] {
+        self.proxy_group_orders
+            .get(self.active_rule_scope_key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn set_proxy_group_order(&mut self, order: Vec<String>) {
+        let key = self.active_rule_scope_key().to_string();
+        if order.is_empty() {
+            self.proxy_group_orders.remove(&key);
+        } else {
+            self.proxy_group_orders.insert(key, order);
+        }
     }
 
     pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
@@ -458,6 +511,60 @@ impl HelperServiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_group_order_is_scoped_to_the_active_subscription() {
+        let mut settings = AppSettings {
+            active_subscription_id: Some("a".into()),
+            ..AppSettings::default()
+        };
+        settings.set_proxy_group_order(vec!["流媒体".into(), "节点选择".into()]);
+        assert_eq!(settings.proxy_group_order(), ["流媒体", "节点选择"]);
+        settings.active_subscription_id = Some("b".into());
+        assert!(settings.proxy_group_order().is_empty());
+        settings.active_subscription_id = Some("a".into());
+        settings.set_proxy_group_order(Vec::new());
+        assert!(settings.proxy_group_orders.is_empty());
+    }
+
+    #[test]
+    fn subscription_updated_label_ages_from_its_timestamp() {
+        let at = 1_796_304_000u64; // 2026-12-03T12:00:00Z
+        let mut sub = SubscriptionMeta::default();
+        sub.mark_updated("刚刚更新", at);
+        assert_eq!(sub.updated_display(at + 10).as_deref(), Some("刚刚更新"));
+        assert_eq!(
+            sub.updated_display(at + 5 * 60).as_deref(),
+            Some("5 分钟前更新")
+        );
+        assert_eq!(
+            sub.updated_display(at + 3 * 3_600).as_deref(),
+            Some("3 小时前更新")
+        );
+        assert_eq!(
+            sub.updated_display(at + 40 * 86_400).as_deref(),
+            Some("2026-12-03 更新")
+        );
+
+        // Legacy settings.json: stale "刚刚" without a timestamp falls back to the usage sync time,
+        // or hides instead of claiming it just happened.
+        let mut legacy = SubscriptionMeta {
+            updated_label: Some("刚刚更新".into()),
+            ..SubscriptionMeta::default()
+        };
+        assert_eq!(legacy.updated_display(at), None);
+        legacy.userinfo_synced_at_unix = Some(at);
+        assert_eq!(
+            legacy.updated_display(at + 2 * 86_400).as_deref(),
+            Some("2 天前更新")
+        );
+
+        let local = SubscriptionMeta {
+            updated_label: Some("本地导入".into()),
+            ..SubscriptionMeta::default()
+        };
+        assert_eq!(local.updated_display(at).as_deref(), Some("本地导入"));
+    }
 
     #[test]
     fn sysproxy_display_and_takeover_copy_distinguish_ports_and_localize_pac() {

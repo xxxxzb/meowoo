@@ -1116,8 +1116,25 @@ fn sidebar_app_update_pill_fits_960x640_and_navigates_to_settings() {
         "sb-app-update-pill out of sidebar bounds at 960x640: [{px}, {py}, {pw}, {ph}]"
     );
 
+    assert!(
+        texts_under_key(&rt, "sidebar-panel")
+            .iter()
+            .all(|t| !t.contains("meow-rs")),
+        "sidebar must not show the core version"
+    );
+
     click_key(&mut rt, "sb-app-update-pill", 0.05);
     assert_eq!(rt.state.app.page, Page::Settings);
+    for i in 1..=60 {
+        rt.frame(0.05 + f64::from(i) / 60.0);
+    }
+    let ([_, sy, _, sh], _) = rt
+        .presented("settings-app-update-section")
+        .expect("app-update section presented");
+    assert!(
+        sy >= TOOLBAR_HEIGHT - 1.0 && sy + sh <= 641.0,
+        "pill must scroll Settings to the app-update section, got y={sy} h={sh}"
+    );
 
     // Backend RequestAppQuitForUpdate sets pending_quit_for_update cleanly.
     ev_tx
@@ -3273,6 +3290,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("刚刚同步".into()),
+                updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             },
@@ -3287,6 +3305,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("本地导入".into()),
+                updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             },
@@ -3348,6 +3367,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         total_bytes: None,
         expire_date: None,
         updated_label: Some("刚刚同步".into()),
+        updated_at_unix: None,
         userinfo_synced_at_unix: None,
         usage_sync_error: None,
     }];
@@ -3443,6 +3463,97 @@ fn assert_card_bounds_invariant(
     );
 
     ([ox, oy, ow, oh], [ix, iy, iw, ih])
+}
+
+#[test]
+fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Proxies);
+    let before: Vec<String> = rt
+        .state
+        .app
+        .ordered_groups()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    assert!(before.len() >= 3, "demo fixture needs several groups");
+    let selected_before = rt.state.app.selected_group.clone();
+    assert!(rt.find("px-groups-reorder-hint").is_some());
+
+    // Drag the first group down two rows.
+    let first_key = format!("grp-{}", before[0]);
+    let ([_, y0, _, _], _) = rt.presented(&first_key).expect("first group row");
+    let ([_, y1, _, _], _) = rt
+        .presented(&format!("grp-{}", before[1]))
+        .expect("second group row");
+    let pitch = y1 - y0;
+    let (x, y) = rt.find(&first_key).expect("first group row hit point");
+    rt.pointer_down(x, y);
+    rt.frame(0.02);
+    for step in 1..=10 {
+        rt.pointer_move(x, y + pitch * 2.0 * step as f32 / 10.0);
+        rt.frame(0.02 + f64::from(step) * 0.016);
+    }
+    let drag = rt.state.group_drag.expect("drag in progress");
+    assert!(drag.dragging && drag.to == 2, "drag target: {drag:?}");
+    let ([_, lifted_y, _, _], _) = rt.presented(&first_key).expect("lifted row");
+    assert!(
+        (lifted_y - (y0 + pitch * 2.0)).abs() < 2.0,
+        "lifted row follows the pointer: {lifted_y} vs {}",
+        y0 + pitch * 2.0
+    );
+    rt.pointer_up(x, y + pitch * 2.0);
+    for i in 1..=40 {
+        rt.frame(0.3 + f64::from(i) / 60.0);
+    }
+
+    let mut expected = before;
+    let moved = expected.remove(0);
+    expected.insert(2, moved);
+    let after: Vec<String> = rt
+        .state
+        .app
+        .ordered_groups()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    assert_eq!(after, expected);
+    assert_eq!(
+        rt.state.app.selected_group, selected_before,
+        "a drag must not select the dragged group"
+    );
+    assert!(rt.state.group_drag.is_none());
+    let saved = cmd_rx
+        .try_iter()
+        .find_map(|c| match c {
+            UiCommand::SaveSettings(cfg) => Some(cfg),
+            _ => None,
+        })
+        .expect("reorder saves settings");
+    assert_eq!(saved.proxy_group_order(), expected.as_slice());
+
+    // Rows render in the new order once the drop settles.
+    let ys: Vec<f32> = expected
+        .iter()
+        .map(|n| rt.presented(&format!("grp-{n}")).expect("group row").0[1])
+        .collect();
+    assert!(
+        ys.windows(2).all(|w| w[0] < w[1]),
+        "rows must be laid out in the saved order: {ys:?}"
+    );
+
+    // A plain press still selects without reordering.
+    click_key(&mut rt, &format!("grp-{}", expected[1]), 1.2);
+    assert_eq!(
+        rt.state.app.selected_group.as_deref(),
+        Some(expected[1].as_str())
+    );
+    assert!(rt.state.group_drag.is_none());
+
+    // Escape-style cancel puts the row back.
+    let mut cancel = crate::state::GroupDrag::press(1);
+    cancel.follow(expected.len(), 200.0, 40.0, 2.0);
+    assert_eq!(cancel.shift(1), 200.0);
+    assert_eq!(cancel.shift(0), 0.0);
 }
 
 #[test]

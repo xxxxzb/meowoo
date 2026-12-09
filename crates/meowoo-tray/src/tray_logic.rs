@@ -691,7 +691,7 @@ impl TrayProxyGroupsSnapshot {
         {
             ordered.push(global);
         }
-        for group in app.proxies.visible_groups() {
+        for group in app.ordered_groups() {
             if group.is_selectable() {
                 ordered.push(group);
             }

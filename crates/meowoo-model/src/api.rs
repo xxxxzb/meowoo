@@ -262,6 +262,22 @@ impl ProxiesSnapshot {
         groups
     }
 
+    /// [`Self::visible_groups`] with the names in `order` first, in that order; the rest keep
+    /// their default order after them, so groups a subscription update adds still show.
+    #[must_use]
+    pub fn visible_groups_in(&self, order: &[String]) -> Vec<&ProxyNode> {
+        let mut groups = self.visible_groups();
+        if !order.is_empty() {
+            groups.sort_by_key(|g| {
+                order
+                    .iter()
+                    .position(|n| *n == g.name)
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        groups
+    }
+
     /// Counts non-group, non-builtin leaf proxy nodes.
     #[must_use]
     pub fn leaf_node_count(&self) -> usize {
@@ -575,6 +591,50 @@ pub struct DnsCacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visible_groups_in_puts_manual_order_first_and_keeps_new_groups() {
+        let mut snap = ProxiesSnapshot::default();
+        for (name, ty) in [
+            ("节点选择", "Selector"),
+            ("流媒体", "Selector"),
+            ("自动选择", "URLTest"),
+            ("新组", "Selector"),
+        ] {
+            snap.proxies.insert(
+                name.into(),
+                ProxyNode {
+                    name: name.into(),
+                    proxy_type: ty.into(),
+                    all: Some(vec!["DIRECT".into()]),
+                    ..ProxyNode::default()
+                },
+            );
+        }
+        let names = |order: &[String]| -> Vec<String> {
+            snap.visible_groups_in(order)
+                .iter()
+                .map(|g| g.name.clone())
+                .collect()
+        };
+        let default = names(&[]);
+        assert_eq!(
+            default,
+            snap.visible_groups()
+                .iter()
+                .map(|g| g.name.clone())
+                .collect::<Vec<_>>()
+        );
+        // A stale name is ignored; groups missing from the saved order follow in default order.
+        let order = vec!["自动选择".into(), "已删除".into(), "流媒体".into()];
+        let ordered = names(&order);
+        assert_eq!(&ordered[..2], ["自动选择", "流媒体"]);
+        let rest: Vec<&String> = default
+            .iter()
+            .filter(|n| *n != "自动选择" && *n != "流媒体")
+            .collect();
+        assert_eq!(ordered[2..].iter().collect::<Vec<_>>(), rest);
+    }
 
     /// Minimal zero-dependency JSON parser + `serde::Deserializer` for testing wire types
     /// inside `meowoo-model` while preserving its strict `serde`-only dependency boundary.

@@ -23,6 +23,8 @@ const UPSTREAM_PRESETS: &[&str] = &[
     "https://dns.google/dns-query",
 ];
 
+pub(crate) const APP_UPDATE_SECTION_KEY: &str = "settings-app-update-section";
+
 pub fn view(s: &UiState, p: Palette) -> El {
     let mut inner = col()
         .w_full()
@@ -489,7 +491,7 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                             .color(p.ink3),
                     );
             }
-            if let Some(upd) = &sub.updated_label {
+            if let Some(upd) = sub.updated_display(crate::state::unix_now()) {
                 l2 = l2
                     .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
                     .child(text(upd).font(sans(11.0, 400.0)).color(p.ink3));
@@ -1341,7 +1343,7 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
         ))
         .into_el();
 
-    section("应用（Meowoo）", None, body, p)
+    section("应用（Meowoo）", None, body, p).key(APP_UPDATE_SECTION_KEY)
 }
 
 fn core_section(s: &UiState, p: Palette) -> El {

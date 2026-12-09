@@ -525,7 +525,10 @@ impl AppState {
                     .as_deref()
                     .is_none_or(|g| !snap.proxies.contains_key(g))
                 {
-                    self.selected_group = snap.visible_groups().first().map(|g| g.name.clone());
+                    self.selected_group = snap
+                        .visible_groups_in(self.settings.proxy_group_order())
+                        .first()
+                        .map(|g| g.name.clone());
                 }
                 if snap.leaf_node_count() > 0 {
                     self.empty_sub_error = None;
@@ -1015,10 +1018,14 @@ impl AppState {
                 return Some(preferred.into());
             }
         }
+        self.ordered_groups().first().map(|g| g.name.clone())
+    }
+
+    /// Visible strategy groups in the user's manual order for the active subscription.
+    #[must_use]
+    pub fn ordered_groups(&self) -> Vec<&ProxyNode> {
         self.proxies
-            .visible_groups()
-            .first()
-            .map(|g| g.name.clone())
+            .visible_groups_in(self.settings.proxy_group_order())
     }
 
     /// Returns the top 5 fastest/preferred options inside the primary selector group for the menubar flyout.
@@ -1923,6 +1930,7 @@ impl AppState {
                 total_bytes: Some(214_748_364_800),
                 expire_date: Some("2027-03-18".into()),
                 updated_label: Some("12 分钟前更新".into()),
+                updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             },
@@ -1937,6 +1945,7 @@ impl AppState {
                 total_bytes: None,
                 expire_date: None,
                 updated_label: Some("已关联源文件".into()),
+                updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             },

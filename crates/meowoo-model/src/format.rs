@@ -378,8 +378,23 @@ pub fn format_relative_time(raw: &str, now_unix_secs: i64) -> String {
     if ts <= 0 {
         return "—".into();
     }
+    relative_within_month(ts, now_unix_secs)
+        .unwrap_or_else(|| trimmed.get(..10).unwrap_or(trimmed).to_string())
+}
+
+/// [`format_relative_time`] for a Unix timestamp; older than 30 days shows the UTC date.
+#[must_use]
+pub fn format_relative_unix(ts: u64, now_unix_secs: u64) -> String {
+    let ts_i = i64::try_from(ts).unwrap_or(i64::MAX);
+    let now_i = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
+    relative_within_month(ts_i, now_i)
+        .or_else(|| format_unix_date_utc(ts))
+        .unwrap_or_else(|| "—".into())
+}
+
+fn relative_within_month(ts: i64, now_unix_secs: i64) -> Option<String> {
     let delta = now_unix_secs.saturating_sub(ts);
-    if delta < 60 {
+    Some(if delta < 60 {
         "刚刚".into()
     } else if delta < 3_600 {
         format!("{} 分钟前", delta / 60)
@@ -390,8 +405,8 @@ pub fn format_relative_time(raw: &str, now_unix_secs: i64) -> String {
     } else if delta < 30 * 86_400 {
         format!("{} 天前", delta / 86_400)
     } else {
-        trimmed.get(..10).unwrap_or(trimmed).to_string()
-    }
+        return None;
+    })
 }
 
 /// Formats a rule-provider `updated_at` timestamp (e.g. `"2 小时前更新"`).
