@@ -25,6 +25,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Regression ratchet
+        if: github.event_name == 'pull_request'
+        run: bash scripts/check-regression-ratchet.sh "${{ github.event.pull_request.base.sha }}"
+
       - name: Classify changed files
         id: filter
         shell: bash
