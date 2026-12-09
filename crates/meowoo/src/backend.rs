@@ -7352,11 +7352,10 @@ async fn pick_startup_port_with_grace(
         {
             emit.toast(
                 ToastLevel::Info,
-                format!(
-                    "本地监听端口 {} 已被其他程序占用，Meowoo 本次临时使用端口 {candidate}",
-                    preferred.get()
-                ),
-                None,
+                format!("端口 {} 已被占用", preferred.get()),
+                Some(format!(
+                    "本地监听端口已被其他程序占用，Meowoo 本次临时使用端口 {candidate}。"
+                )),
             );
             return port;
         }

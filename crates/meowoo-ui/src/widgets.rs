@@ -797,15 +797,17 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
         )
         .child(
             row()
-                .items_center()
+                .items_start()
                 .gap(8.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(dot_color))
+                .child(el().size(7.0, 7.0).mt(5.5).radius(3.5).fill(dot_color))
                 .child(
                     text(&toast.title)
-                        .font(sans(13.0, 500.0))
+                        .key("toast-title")
+                        .font(sans(13.0, 500.0).lh(18.0))
                         .color(p.ink)
                         .grow(1.0)
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .wrap(),
                 )
                 .child(
                     el().key("toast-close")

@@ -142,7 +142,14 @@ struct HubState {
     main_visible: bool,
     popover_visible: bool,
     open_window: OpenWindowTracker,
+    /// When `state.toast` was raised with no window connected; the next window shows it once
+    /// if it connects within [`QUEUED_TOAST_TTL`].
+    toast_queued_at: Option<Instant>,
 }
+
+/// How long a toast raised with no window open waits for the next window (covers the window
+/// the daemon spawns at launch).
+const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 
 struct SharedServer {
     hub: Mutex<HubState>,
@@ -164,7 +171,18 @@ impl SharedServer {
             return;
         };
         let was_taking_over = hub.state.is_taking_over_traffic();
+        let is_toast = matches!(event, BackendEvent::Toast(_));
         hub.state.apply_event(event.clone());
+        if is_toast {
+            // A toast is one-shot: windows that are connected get it now, and the snapshot
+            // keeps it only for a window that connects soon, never for every later open.
+            if hub.ui_clients.is_empty() {
+                hub.toast_queued_at = Some(Instant::now());
+            } else {
+                hub.state.toast = None;
+                hub.toast_queued_at = None;
+            }
+        }
         let now_taking_over = hub.state.is_taking_over_traffic();
         // When background takeover turns off with no visible UI or popover, clear transient rates
         // so stale speeds never flash if takeover is later re-enabled before the first /traffic tick.
@@ -228,6 +246,14 @@ impl SharedServer {
         {
             snapshot.page = page;
         }
+        let toast_fresh = hub
+            .toast_queued_at
+            .take()
+            .is_some_and(|at| at.elapsed() < QUEUED_TOAST_TTL);
+        if !toast_fresh {
+            snapshot.toast = None;
+        }
+        hub.state.toast = None;
         // Enqueue `Welcome` inside the same critical section as client registration so the
         // client is guaranteed to receive `Welcome(snapshot)` strictly before any later `Event`.
         let _ = out_tx.try_send(IpcMessage::welcome(snapshot));
@@ -594,6 +620,7 @@ pub fn spawn_ipc_server(
             main_visible: false,
             popover_visible: false,
             open_window: OpenWindowTracker::new(),
+            toast_queued_at: None,
         }),
         backend_cmd_tx,
         on_open_main_window,

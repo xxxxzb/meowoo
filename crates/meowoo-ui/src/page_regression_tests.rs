@@ -3983,6 +3983,35 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
 }
 
 #[test]
+fn toast_long_title_wraps_inside_card_at_960x640() {
+    let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+    app.page = Page::Overview;
+    // The pre-fix port-fallback toast: one long title, no summary.
+    app.toast = Some(ToastNotice::new(
+        ToastLevel::Info,
+        "本地监听端口 7890 已被其他程序占用，Meowoo 本次临时使用端口 17890",
+        None,
+        None,
+    ));
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    for i in 0..=30 {
+        rt.frame(f64::from(i) / 60.0);
+    }
+    let ([cx, cy, cw, ch], _) = rt.presented("toast-card").expect("toast card");
+    let ([tx, ty, tw, th], _) = rt.presented("toast-title").expect("toast title");
+    assert!(
+        tx >= cx && ty >= cy && tx + tw <= cx + cw - 13.0 && ty + th <= cy + ch - 13.0,
+        "toast title [{tx}, {ty}, {tw}, {th}] must stay inside toast-card [{cx}, {cy}, {cw}, {ch}]"
+    );
+    assert!(th > 20.0, "long title must wrap onto a second line, h={th}");
+}
+
+#[test]
 fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
