@@ -117,6 +117,7 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::ExitIp { .. } => "ExitIp",
         BackendEvent::CoreUpdateChecked(_) => "CoreUpdateChecked",
         BackendEvent::CoreUpgradeProgress { .. } => "CoreUpgradeProgress",
+        BackendEvent::CoreUpgradeStage(_) => "CoreUpgradeStage",
         BackendEvent::AppUpdateStatus(_) => "AppUpdateStatus",
         BackendEvent::RequestAppQuitForUpdate => "RequestAppQuitForUpdate",
         BackendEvent::Subscriptions(_, _) => "Subscriptions",
@@ -553,6 +554,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             received_bytes: 8_400_000,
             total_bytes: 24_500_000,
         },
+        BackendEvent::CoreUpgradeStage(UpgradeStage::Validating),
         BackendEvent::AppUpdateStatus(AppUpdateStatus::ReadyToRestart {
             version: "0.6.0".into(),
             release_url: "https://github.com/xxxxzb/meowoo/releases/tag/v0.6.0".into(),
@@ -601,7 +603,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 30, "expected all 30 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 31, "expected all 31 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![

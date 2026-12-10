@@ -2039,13 +2039,9 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
         }
     };
 
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
 
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
     let staged_bin = match store.stage_verified_archive(
         &asset.version,
         &asset.archive_name,
@@ -2064,9 +2060,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     };
 
     // Step 3 & 4: verify `-v` and `-t` before stopping the running core.
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
     match validate_version(&staged_bin).await {
         Ok(v) if channel == UpdateChannel::Alpha || v.to_string() == asset.version => {}
         Ok(v) => {
@@ -2120,9 +2114,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     }
 
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
     accounting
         .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
@@ -2145,9 +2137,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     let pid = core.pid();
     *managed_core = Some(core);
 
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
 
     let Some(c) = client.as_ref() else {
         let _ = internal_tx
@@ -2221,9 +2211,7 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
         Ok(Ok(())) => {
             // Only now is the core actually being switched; a canceled authorization must not
             // report a Restarting stage.
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting))
-                .await;
+            emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
         }
         Ok(Err(HelperInstallError::UserCanceled)) => {
             let _ = internal_tx
@@ -2278,9 +2266,7 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
         return;
     };
     let preserve_tun = helper.tun_desired;
-    let _ = internal_tx
-        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking))
-        .await;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
     let active_sub_yaml = load_active_profile_yaml(dirs, settings);
     let yaml = match build_runtime_config(settings, mode, preserve_tun, active_sub_yaml.as_deref())
     {
@@ -2430,10 +2416,15 @@ async fn handle_command<
             }
         }
         UiCommand::ToggleSystemProxy => {
+            // Persist the intended state immediately: quitting before the OS write settles would
+            // otherwise leave a stale expectation on disk and flip the proxy back on at launch.
+            let intended = !sysproxy_coord.latest_expected_enabled();
             sysproxy_coord.request_toggle(active_port.get());
+            persist_session_proxy_expectation_value(settings, intended, dirs);
         }
         UiCommand::ForceTakeoverSystemProxy => {
             sysproxy_coord.request_force_takeover(active_port.get());
+            persist_session_proxy_expectation_value(settings, true, dirs);
         }
         UiCommand::ToggleTun => {
             handle_toggle_tun(
@@ -5147,7 +5138,17 @@ fn persist_session_proxy_expectation<B: SystemProxyBackend + 'static>(
     coord: &SysproxyCoordinator<B>,
     dirs: &AppDirs,
 ) {
-    let desired = Some(coord.known_state().is_ours());
+    persist_session_proxy_expectation_value(settings, coord.known_state().is_ours(), dirs);
+}
+
+/// Persists an explicit desired system-proxy state (used when the user toggles, before the OS
+/// write settles). Only writes when changed.
+fn persist_session_proxy_expectation_value(
+    settings: &mut AppSettings,
+    desired: bool,
+    dirs: &AppDirs,
+) {
+    let desired = Some(desired);
     if settings.last_session_sysproxy_enabled != desired {
         settings.last_session_sysproxy_enabled = desired;
         save_settings(dirs, settings);
@@ -16356,7 +16357,7 @@ rules:
             }
         });
 
-        let (emit, _ev_rx) = test_emitter();
+        let (emit, ev_rx) = test_emitter();
         let store = CoreStore::new(dirs.clone(), None);
         let settings = AppSettings {
             mixed_port: pick_free_port(),
@@ -16405,6 +16406,12 @@ rules:
 
         let ev = internal_rx.recv().await.expect("cancel event");
         assert!(matches!(ev, CoreEvent::UpgradeAborted { .. }));
+        assert!(
+            !drain_events(&ev_rx)
+                .iter()
+                .any(|e| matches!(e, BackendEvent::CoreUpgradeStage(_))),
+            "a canceled authorization must not report any upgrade stage"
+        );
         assert!(applied_tun.lock().unwrap().is_empty());
         assert!(store.read_pointer().unwrap().is_none());
 
@@ -16443,18 +16450,22 @@ rules:
         )
         .await;
 
-        // Authorized sync now reports the switch and health-check stages before the terminal
-        // event; assert the exact order so a lost or reordered stage cannot slip through.
-        let stage1 = internal_rx.recv().await.expect("restarting stage");
-        assert!(matches!(
-            stage1,
-            CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting)
-        ));
-        let stage2 = internal_rx.recv().await.expect("health-checking stage");
-        assert!(matches!(
-            stage2,
-            CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking)
-        ));
+        // Authorized sync reports the switch and health-check stages straight to the UI (they must
+        // not be queued on the actor loop, which is still awaiting this flow), then commits the
+        // terminal event on the internal channel.
+        let ui_events = drain_events(&ev_rx);
+        let stages: Vec<UpgradeStage> = ui_events
+            .iter()
+            .filter_map(|e| match e {
+                BackendEvent::CoreUpgradeStage(stage) => Some(*stage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stages,
+            vec![UpgradeStage::Restarting, UpgradeStage::HealthChecking],
+            "UI must see the stages live and in order: {ui_events:?}"
+        );
         let ev = internal_rx.recv().await.expect("success event");
         assert!(matches!(
             ev,

@@ -11,7 +11,7 @@ use crate::api::{
     RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
 use crate::app_update_machine::AppUpdateStatus;
-use crate::core_machine::CoreStatus;
+use crate::core_machine::{CoreStatus, UpgradeStage};
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
     AppSettings, DnsConfigStrategy, HelperServiceState, SubscriptionKind, SubscriptionMeta,
@@ -263,6 +263,10 @@ pub enum BackendEvent {
         received_bytes: u64,
         total_bytes: u64,
     },
+    /// Live upgrade stage, delivered straight to the UI while the upgrade flow is still running.
+    /// (The `CoreEvent::UpgradeStageChanged` path is consumed by the actor loop only after the
+    /// flow returns, so it cannot drive a live subtitle.)
+    CoreUpgradeStage(UpgradeStage),
     AppUpdateStatus(AppUpdateStatus),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
@@ -673,6 +677,11 @@ impl AppState {
                 total_bytes,
             } => {
                 self.core_upgrade_progress = Some((received_bytes, total_bytes));
+            }
+            BackendEvent::CoreUpgradeStage(stage) => {
+                if let CoreStatus::Upgrading { stage: current, .. } = &mut self.core_status {
+                    *current = stage;
+                }
             }
             BackendEvent::AppUpdateStatus(status) => {
                 self.app_update = status;

@@ -1144,16 +1144,19 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
 
         // Newer version found: 检查更新 stays on the same row as 升级内核.
         rt.update(|s, _| s.app.core_update = Some(newer.clone()));
+        // Settle the row's slide-in transition first, so the bounds below describe the resting
+        // layout rather than an intermediate animation frame.
         rt.frame(0.10);
+        rt.frame(1.20);
         for key in ["core-check-update", "core-upgrade"] {
             let ([bx, by, bw, bh], _) = rt
                 .presented(key)
                 .unwrap_or_else(|| panic!("{label}: {key} presented"));
             let ([rx, ry, rw, rh], _) = rt.presented("core-update-row").expect("row");
-            // `presented` reports the row's content box; controls may extend into the 18pt
-            // row padding but never past the card edge.
+            // `presented` reports the row's content box; on a settled frame every control must
+            // fit inside it, so a real horizontal overflow fails instead of hiding in a tolerance.
             assert!(
-                bx + bw <= rx + rw + 18.5,
+                bx + bw <= rx + rw + 0.5,
                 "{label}: {key} overflows row: btn=({bx},{by},{bw},{bh}) row=({rx},{ry},{rw},{rh})"
             );
             assert!(
