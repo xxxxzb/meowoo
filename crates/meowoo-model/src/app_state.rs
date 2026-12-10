@@ -2685,6 +2685,49 @@ mod tests {
     }
 
     #[test]
+    fn core_upgrade_stage_event_advances_the_live_subtitle_only_while_upgrading() {
+        let mut state = AppState::default();
+
+        // A stage event outside an upgrade must not resurrect an Upgrading status.
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+        assert_eq!(state.core_status, CoreStatus::Stopped);
+
+        state.core_status = CoreStatus::Upgrading {
+            from_version: "0.30.0".into(),
+            to_version: "0.31.0".into(),
+            stage: UpgradeStage::Downloading,
+        };
+        for stage in [
+            UpgradeStage::Verifying,
+            UpgradeStage::Extracting,
+            UpgradeStage::Validating,
+            UpgradeStage::Restarting,
+            UpgradeStage::HealthChecking,
+        ] {
+            state.apply_event(BackendEvent::CoreUpgradeStage(stage));
+            assert_eq!(
+                state.core_status,
+                CoreStatus::Upgrading {
+                    from_version: "0.30.0".into(),
+                    to_version: "0.31.0".into(),
+                    stage,
+                },
+                "applied stage must reach the status the Settings row renders"
+            );
+        }
+
+        // Landing in a running state clears the download progress that fed the bar.
+        state.core_upgrade_progress = Some((8, 16));
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.31.0".into(),
+            pid: Some(9),
+            started_at_unix: 1,
+            under_helper: false,
+        }));
+        assert_eq!(state.core_upgrade_progress, None);
+    }
+
+    #[test]
     fn backend_settings_event_restores_authoritative_settings_after_optimistic_mutation() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
         let original = state.settings.clone();

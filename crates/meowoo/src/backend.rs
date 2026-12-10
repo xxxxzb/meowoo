@@ -8542,6 +8542,129 @@ mod tests {
         Port::try_new(port).expect("ephemeral port >= 1024")
     }
 
+    /// OS proxy backend whose writes take far longer than the assertion window, so only the
+    /// *immediate* intent persistence can satisfy the check below.
+    struct SlowSystemProxy {
+        snapshot: Mutex<OsProxySnapshot>,
+        delay: Duration,
+    }
+
+    impl SystemProxyBackend for SlowSystemProxy {
+        fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+            Ok(self.snapshot.lock().expect("lock slow snapshot").clone())
+        }
+
+        fn set(&self, host: &str, port: u16, _bypass: &[&str]) -> Result<(), SystemProxyError> {
+            std::thread::sleep(self.delay);
+            let ep = ProxyEndpoint {
+                enabled: true,
+                host: host.into(),
+                port,
+            };
+            *self.snapshot.lock().expect("lock slow snapshot") = OsProxySnapshot {
+                http: ep.clone(),
+                https: ep.clone(),
+                socks: ep,
+                auto_config: false,
+            };
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<(), SystemProxyError> {
+            std::thread::sleep(self.delay);
+            *self.snapshot.lock().expect("lock slow snapshot") = OsProxySnapshot::default();
+            Ok(())
+        }
+
+        fn is_loopback_endpoint_alive(&self, _host: &str, _port: u16) -> bool {
+            false
+        }
+    }
+
+    /// Quitting right after toggling must not leave a stale expectation on disk: the intent is
+    /// persisted while handling the command, before the (slow) OS write settles.
+    #[tokio::test]
+    async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..AppSettings::default()
+        };
+        assert_eq!(settings.last_session_sysproxy_enabled, None);
+        save_settings(&dirs, &settings);
+
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+        let sysproxy = Arc::new(SystemProxyService::new(SlowSystemProxy {
+            snapshot: Mutex::new(OsProxySnapshot::default()),
+            delay: Duration::from_secs(2),
+        }));
+        let helper = HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "intent persistence test",
+            },
+            Arc::new(SessionMockInstaller {
+                installed: Arc::new(AtomicBool::new(false)),
+            }),
+            false,
+        );
+        let actor = tokio::spawn(run_backend_with_services(
+            dirs.clone(),
+            settings,
+            false,
+            cmd_rx,
+            ev_tx,
+            Arc::new(Mutex::new(None)),
+            sysproxy,
+            helper,
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let mut started = false;
+        while tokio::time::Instant::now() < deadline && !started {
+            while let Ok(ev) = ev_rx.try_recv() {
+                if matches!(ev, BackendEvent::ActivePort(_)) {
+                    started = true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(started, "backend must report its active port");
+
+        cmd_tx
+            .send(UiCommand::ToggleSystemProxy)
+            .expect("toggle system proxy");
+
+        // The OS write takes 2s; require the intent on disk well before that.
+        let mut persisted = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
+                && let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw)
+                && parsed.last_session_sysproxy_enabled == Some(true)
+            {
+                persisted = Some(true);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            persisted,
+            Some(true),
+            "toggling must persist the intent immediately, not only after the OS write settles"
+        );
+
+        cmd_tx.send(UiCommand::Quit).expect("quit");
+        tokio::time::timeout(Duration::from_secs(20), actor)
+            .await
+            .expect("shutdown timeout")
+            .expect("backend panic");
+    }
+
     #[test]
     fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup() {
         let stopped = sample_process_memory(false, Some(std::process::id()), Some(12_345_678));
