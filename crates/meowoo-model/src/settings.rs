@@ -143,6 +143,14 @@ pub struct AppSettings {
     pub launch_at_login: bool,
     pub auto_check_app_update: bool,
     pub update_channel: UpdateChannel,
+    /// Last session's desired TUN state, restored on startup/restart/upgrade-restart.
+    /// `None` on legacy settings.json written before this field existed (treated as off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_tun_enabled: Option<bool>,
+    /// Last session's desired system-proxy state, restored on startup/restart/upgrade-restart.
+    /// `None` on legacy settings.json written before this field existed (treated as off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_sysproxy_enabled: Option<bool>,
     pub active_subscription_id: Option<String>,
     pub subscriptions: Vec<SubscriptionMeta>,
     /// Per-subscription (or bootstrap) structured rule overlays (`add` / `reorder` / `disable`).
@@ -184,6 +192,10 @@ struct RawAppSettings {
     #[serde(default = "default_auto_check_app_update")]
     auto_check_app_update: bool,
     update_channel: UpdateChannel,
+    #[serde(default)]
+    last_session_tun_enabled: Option<bool>,
+    #[serde(default)]
+    last_session_sysproxy_enabled: Option<bool>,
     active_subscription_id: Option<String>,
     subscriptions: Vec<SubscriptionMeta>,
     #[serde(default)]
@@ -210,6 +222,8 @@ impl Default for RawAppSettings {
             launch_at_login: d.launch_at_login,
             auto_check_app_update: d.auto_check_app_update,
             update_channel: d.update_channel,
+            last_session_tun_enabled: d.last_session_tun_enabled,
+            last_session_sysproxy_enabled: d.last_session_sysproxy_enabled,
             active_subscription_id: d.active_subscription_id,
             subscriptions: d.subscriptions,
             rule_overlays: d.rule_overlays,
@@ -244,6 +258,8 @@ impl<'de> Deserialize<'de> for AppSettings {
             launch_at_login: raw.launch_at_login,
             auto_check_app_update: raw.auto_check_app_update,
             update_channel: raw.update_channel,
+            last_session_tun_enabled: raw.last_session_tun_enabled,
+            last_session_sysproxy_enabled: raw.last_session_sysproxy_enabled,
             active_subscription_id: raw.active_subscription_id,
             subscriptions: raw.subscriptions,
             rule_overlays: raw.rule_overlays,
@@ -268,6 +284,8 @@ impl Default for AppSettings {
             launch_at_login: false,
             auto_check_app_update: default_auto_check_app_update(),
             update_channel: UpdateChannel::Stable,
+            last_session_tun_enabled: None,
+            last_session_sysproxy_enabled: None,
             active_subscription_id: None,
             subscriptions: Vec::new(),
             rule_overlays: BTreeMap::new(),
@@ -620,6 +638,21 @@ mod tests {
     fn settings_auto_check_app_update_defaults_to_true() {
         assert!(AppSettings::default().auto_check_app_update);
         assert!(default_auto_check_app_update());
+    }
+
+    #[test]
+    fn legacy_settings_without_session_expectations_default_to_none() {
+        use serde::de::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        // Legacy settings.json predating the session-fidelity fields: both absent -> None.
+        let legacy_entries: Vec<(&str, &str)> = vec![("theme", "dark")];
+        let parsed = AppSettings::deserialize(MapDeserializer::<_, DeError>::new(
+            legacy_entries.into_iter(),
+        ))
+        .expect("legacy map must deserialize");
+        assert_eq!(parsed.last_session_tun_enabled, None);
+        assert_eq!(parsed.last_session_sysproxy_enabled, None);
     }
 
     #[test]

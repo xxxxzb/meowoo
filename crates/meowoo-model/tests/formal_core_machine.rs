@@ -83,12 +83,24 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
             },
         ),
         (
+            "UpgradeStage(Verifying)",
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying),
+        ),
+        (
+            "UpgradeStage(Extracting)",
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting),
+        ),
+        (
             "UpgradeStage(Validating)",
             CoreEvent::UpgradeStageChanged(UpgradeStage::Validating),
         ),
         (
             "UpgradeStage(Restarting)",
             CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting),
+        ),
+        (
+            "UpgradeStage(HealthChecking)",
+            CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking),
         ),
         (
             "UpgradeSucceeded(v2,user)",

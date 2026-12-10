@@ -2,9 +2,9 @@
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppUpdateStatus, CompatibilityStatus, DnsConfigStrategy, DnsMode, HelperServiceState, LogLevel,
-    Port, SubscriptionKind, SystemProxyState, ThemePreference, TunStatus, UiCommand, UpdateChannel,
-    UsageSourceState, WindowMaterial,
+    AppUpdateStatus, CompatibilityStatus, CoreStatus, DnsConfigStrategy, DnsMode,
+    HelperServiceState, LogLevel, Port, SubscriptionKind, SystemProxyState, ThemePreference,
+    TunStatus, UiCommand, UpdateChannel, UpgradeStage, UsageSourceState, WindowMaterial,
 };
 use rune::{Cursor, El, Shadow, Transition, col, el, icon, row, text};
 
@@ -1353,15 +1353,96 @@ fn core_section(s: &UiState, p: Palette) -> El {
         CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
         CompatibilityStatus::BelowMinimum => " · 低于最低支持版本",
     };
-    let ver_sub = match &s.app.core_update {
-        Some(info) if info.is_newer => {
-            format!("{ver}{compat_tag} · 发现新版本 {}", info.latest_version)
+
+    let upgrading = matches!(s.app.core_status, CoreStatus::Upgrading { .. });
+    let rolling_back = matches!(s.app.core_status, CoreStatus::RollingBack { .. });
+    let busy = upgrading || rolling_back;
+
+    let mut title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("meow-rs").font(sans(13.0, 500.0)).color(p.ink))
+        .child(tag(format!("v{ver}"), p));
+
+    let mut progress_el: Option<El> = None;
+    let (subtitle_text, subtitle_color) = if let CoreStatus::Upgrading {
+        to_version, stage, ..
+    } = &s.app.core_status
+    {
+        if matches!(stage, UpgradeStage::Downloading) {
+            if let Some((received, total)) = s.app.core_upgrade_progress {
+                let ratio = if total > 0 {
+                    received as f32 / total as f32
+                } else {
+                    0.0
+                };
+                progress_el = Some(el().key("core-upgrade-progress").w_full().pt(4.0).child(
+                    if total > 0 {
+                        progress_bar_fluid(ratio, false, p)
+                    } else {
+                        shimmer_bar("core-upgrade-shimmer", p)
+                    },
+                ));
+                let total_label = if total > 0 {
+                    format_bytes(total)
+                } else {
+                    "未知大小".to_string()
+                };
+                (
+                    format!(
+                        "正在下载新内核 v{to_version}（{} / {total_label}）",
+                        format_bytes(received)
+                    ),
+                    p.ink2,
+                )
+            } else {
+                progress_el = Some(
+                    el().key("core-upgrade-progress")
+                        .w_full()
+                        .pt(4.0)
+                        .child(shimmer_bar("core-upgrade-shimmer", p)),
+                );
+                (format!("正在下载新内核 v{to_version}…"), p.ink2)
+            }
+        } else {
+            progress_el = Some(
+                el().key("core-upgrade-progress")
+                    .w_full()
+                    .pt(4.0)
+                    .child(shimmer_bar("core-upgrade-shimmer", p)),
+            );
+            (format!("{} v{to_version}…", stage.label()), p.ink2)
         }
-        Some(_) => format!("{ver}{compat_tag} · 已是最新版本"),
-        None => format!("{ver}{compat_tag} · 独立版本化内核"),
+    } else if let CoreStatus::RollingBack { to_version, reason } = &s.app.core_status {
+        title_row = title_row.child(pill("正在回滚", p.warn_ink, p.warn_soft, false));
+        progress_el = Some(
+            el().key("core-upgrade-progress")
+                .w_full()
+                .pt(4.0)
+                .child(shimmer_bar("core-upgrade-shimmer", p)),
+        );
+        (
+            format!("升级失败，正在回滚至 v{to_version}：{reason}"),
+            p.warn_ink,
+        )
+    } else {
+        let base = match &s.app.core_update {
+            Some(info) if info.is_newer => {
+                title_row = title_row.child(pill(
+                    format!("发现 v{}", info.latest_version),
+                    p.good_ink,
+                    p.good_soft,
+                    false,
+                ));
+                format!("{ver}{compat_tag} · 发现新版本 {}", info.latest_version)
+            }
+            Some(_) => format!("{ver}{compat_tag} · 已是最新版本"),
+            None => format!("{ver}{compat_tag} · 独立版本化内核"),
+        };
+        (base, p.ink3)
     };
 
-    let mut core_actions = row().items_center().gap(8.0).child(seg_container(
+    let channel_seg = seg_container(
         "settings:update-channel-seg",
         p,
         vec![
@@ -1380,25 +1461,20 @@ fn core_section(s: &UiState, p: Palette) -> El {
                 |st| st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Alpha)),
             ),
         ],
-    ));
+    );
 
-    if let Some(info) = &s.app.core_update
-        && info.is_newer
-    {
-        let target = info.latest_version.clone();
-        let ch = info.channel;
-        core_actions = core_actions.child(button_primary(
-            "core-upgrade",
-            None,
-            "升级内核",
-            p,
-            move |st| {
-                st.dispatch(UiCommand::StartCoreUpgrade {
-                    version: target.clone(),
-                    channel: ch,
-                });
+    // 检查更新常驻，与升级按钮同排；通道分段在标题下方，动作区只留按钮。升级/回滚进行中
+    // 以 busy 标签替代动作按钮。
+    let mut core_actions = row().items_center().gap(8.0);
+    if busy {
+        core_actions = core_actions.child(el().key("core-upgrade-busy").child(tag(
+            if rolling_back {
+                "回滚中…"
+            } else {
+                "升级中…"
             },
-        ));
+            p,
+        )));
     } else {
         core_actions = core_actions.child(button_ghost(
             "core-check-update",
@@ -1409,7 +1485,50 @@ fn core_section(s: &UiState, p: Palette) -> El {
             p,
             |st| st.dispatch(UiCommand::CheckCoreUpdate),
         ));
+        if let Some(info) = &s.app.core_update
+            && info.is_newer
+        {
+            let target = info.latest_version.clone();
+            let ch = info.channel;
+            core_actions = core_actions.child(button_primary(
+                "core-upgrade",
+                None,
+                "升级内核",
+                p,
+                move |st| {
+                    st.dispatch(UiCommand::StartCoreUpgrade {
+                        version: target.clone(),
+                        channel: ch,
+                    });
+                },
+            ));
+        }
     }
+
+    let mut left_col = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
+        text(subtitle_text)
+            .font(sans(12.0, 400.0).lh(17.0))
+            .color(subtitle_color)
+            .w_full()
+            .min_w(0.0)
+            .wrap(),
+    );
+    if let Some(bar) = progress_el {
+        left_col = left_col.child(bar);
+    }
+    left_col = left_col.child(channel_seg).pt(4.0);
+
+    let core_update_row = row()
+        .key("core-update-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .child(left_col)
+        .child(core_actions);
 
     let lv_seg = seg_container(
         "settings:log-level-seg",
@@ -1457,7 +1576,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
     let body = card(p)
         .key("set-core-card")
         .w_full()
-        .child(setting_row("meow-rs", &ver_sub, core_actions, false, p))
+        .child(core_update_row)
         .child(setting_row(
             "配置文件",
             &s.app.config_path_display,

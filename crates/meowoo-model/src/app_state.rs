@@ -11,7 +11,7 @@ use crate::api::{
     RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
 use crate::app_update_machine::AppUpdateStatus;
-use crate::core_machine::CoreStatus;
+use crate::core_machine::{CoreStatus, UpgradeStage};
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::settings::{
     AppSettings, DnsConfigStrategy, HelperServiceState, SubscriptionKind, SubscriptionMeta,
@@ -257,6 +257,16 @@ pub enum BackendEvent {
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
+    /// Streaming byte progress of an in-flight core upgrade download.
+    /// `total_bytes == 0` means the release path published no size (indeterminate bar).
+    CoreUpgradeProgress {
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    /// Live upgrade stage, delivered straight to the UI while the upgrade flow is still running.
+    /// (The `CoreEvent::UpgradeStageChanged` path is consumed by the actor loop only after the
+    /// flow returns, so it cannot drive a live subtitle.)
+    CoreUpgradeStage(UpgradeStage),
     AppUpdateStatus(AppUpdateStatus),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
@@ -278,6 +288,8 @@ pub struct AppState {
     pub app_update: AppUpdateStatus,
     pub core_status: CoreStatus,
     pub core_compatibility: CompatibilityStatus,
+    /// Latest streaming byte progress of an in-flight core upgrade download.
+    pub core_upgrade_progress: Option<(u64, u64)>,
     pub capabilities: CoreCapabilities,
     pub dns_stats: Option<DnsCacheStats>,
     pub active_port: Option<Port>,
@@ -371,6 +383,7 @@ impl Default for AppState {
             app_update: AppUpdateStatus::Idle,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
+            core_upgrade_progress: None,
             capabilities: CoreCapabilities::default(),
             dns_stats: None,
             active_port: None,
@@ -457,6 +470,9 @@ impl AppState {
                     self.current_up_bps = 0;
                     self.current_proxy_bps = 0;
                     self.current_direct_bps = 0;
+                }
+                if !matches!(status, CoreStatus::Upgrading { .. }) {
+                    self.core_upgrade_progress = None;
                 }
                 self.core_status = status;
             }
@@ -655,6 +671,17 @@ impl AppState {
             }
             BackendEvent::CoreUpdateChecked(info) => {
                 self.core_update = Some(info);
+            }
+            BackendEvent::CoreUpgradeProgress {
+                received_bytes,
+                total_bytes,
+            } => {
+                self.core_upgrade_progress = Some((received_bytes, total_bytes));
+            }
+            BackendEvent::CoreUpgradeStage(stage) => {
+                if let CoreStatus::Upgrading { stage: current, .. } = &mut self.core_status {
+                    *current = stage;
+                }
             }
             BackendEvent::AppUpdateStatus(status) => {
                 self.app_update = status;
@@ -2655,6 +2682,49 @@ mod tests {
         let zero_rules = zero_live.today_top_rule_hits();
         assert_eq!(zero_rules.len(), 1);
         assert_eq!(zero_rules[0].route, TrafficRoute::Direct);
+    }
+
+    #[test]
+    fn core_upgrade_stage_event_advances_the_live_subtitle_only_while_upgrading() {
+        let mut state = AppState::default();
+
+        // A stage event outside an upgrade must not resurrect an Upgrading status.
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+        assert_eq!(state.core_status, CoreStatus::Stopped);
+
+        state.core_status = CoreStatus::Upgrading {
+            from_version: "0.30.0".into(),
+            to_version: "0.31.0".into(),
+            stage: UpgradeStage::Downloading,
+        };
+        for stage in [
+            UpgradeStage::Verifying,
+            UpgradeStage::Extracting,
+            UpgradeStage::Validating,
+            UpgradeStage::Restarting,
+            UpgradeStage::HealthChecking,
+        ] {
+            state.apply_event(BackendEvent::CoreUpgradeStage(stage));
+            assert_eq!(
+                state.core_status,
+                CoreStatus::Upgrading {
+                    from_version: "0.30.0".into(),
+                    to_version: "0.31.0".into(),
+                    stage,
+                },
+                "applied stage must reach the status the Settings row renders"
+            );
+        }
+
+        // Landing in a running state clears the download progress that fed the bar.
+        state.core_upgrade_progress = Some((8, 16));
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.31.0".into(),
+            pid: Some(9),
+            started_at_unix: 1,
+            under_helper: false,
+        }));
+        assert_eq!(state.core_upgrade_progress, None);
     }
 
     #[test]

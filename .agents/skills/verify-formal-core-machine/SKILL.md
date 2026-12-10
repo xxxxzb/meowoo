@@ -12,7 +12,7 @@ description: "Formally verify the Meowoo core-supervisor state machine (crates/m
 We run an **exhaustive finite-state BFS model checker directly in Rust** (`crates/meowoo-model/tests/formal_core_machine.rs`) against the real `CoreMachine::step` code instead of an external hand-translated TLA+ file:
 - Zero external binary setup required (runs in every local/CI environment via `cargo test` in < 10 ms).
 - True to the real compiled Rust code — no drift between a separate specification and the implementation.
-- Explores **every reachable state** (43 states, 860 transitions — clearing `pre_upgrade_running` on `StopRequested` eliminated unreachable ghost states, while expanding `Running` / `UpgradeSucceeded` / `RollbackSucceeded` / `SupervisionTransferred` across both user-mode and `under_helper: true` supervision) under canonical payloads and prints the **shortest concrete event trace** on any violation.
+- Explores **every reachable state** (61 states, 1403 transitions — clearing `pre_upgrade_running` on `StopRequested` eliminated unreachable ghost states, while expanding `Running` / `UpgradeSucceeded` / `RollbackSucceeded` / `SupervisionTransferred` across both user-mode and `under_helper: true` supervision, plus the five non-initial `UpgradeStage` values as canonical events) under canonical payloads and prints the **shortest concrete event trace** on any violation.
 
 ## Verified properties (plain words)
 

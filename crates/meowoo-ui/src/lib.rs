@@ -22,6 +22,7 @@ use meowoo_model::{
     HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
     ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, StatsTab, SystemProxyConflictKind,
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
+    UpgradeStage,
 };
 use rune::{
     AnyWindowSpec, App, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker, WindowOptions,
@@ -324,6 +325,53 @@ static SCENES: &[SceneSpec] = &[
             },
         )
     }),
+    ("settings-core-upgrade-downloading", |s| {
+        load_core_upgrade_scene(
+            s,
+            ThemePreference::Dark,
+            CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Downloading,
+            },
+            Some((8_400_000, 24_500_000)),
+        )
+    }),
+    ("settings-core-upgrade-unknown-size", |s| {
+        load_core_upgrade_scene(
+            s,
+            ThemePreference::Light,
+            CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Downloading,
+            },
+            Some((8_400_000, 0)),
+        )
+    }),
+    ("settings-core-upgrade-verifying", |s| {
+        load_core_upgrade_scene(
+            s,
+            ThemePreference::Dark,
+            CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Validating,
+            },
+            None,
+        )
+    }),
+    ("settings-core-rollback", |s| {
+        load_core_upgrade_scene(
+            s,
+            ThemePreference::Dark,
+            CoreStatus::RollingBack {
+                to_version: "0.30.0".into(),
+                reason: "新内核健康检查超时".into(),
+            },
+            None,
+        )
+    }),
     ("menubar", |s| {
         load_scene(s, Page::Overview, ThemePreference::Dark, false);
         s.menubar_only = true;
@@ -599,6 +647,17 @@ fn load_tun_scene(
             under_helper,
         };
     }
+}
+
+fn load_core_upgrade_scene(
+    s: &mut UiState,
+    theme: ThemePreference,
+    status: CoreStatus,
+    progress: Option<(u64, u64)>,
+) {
+    load_scene(s, Page::Settings, theme, false);
+    s.app.core_status = status;
+    s.app.core_upgrade_progress = progress;
 }
 
 fn load_app_update_scene(
