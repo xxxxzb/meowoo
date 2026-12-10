@@ -8583,6 +8583,7 @@ mod tests {
 
     /// Quitting right after toggling must not leave a stale expectation on disk: the intent is
     /// persisted while handling the command, before the (slow) OS write settles.
+    #[cfg(unix)]
     #[tokio::test]
     async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
         use std::sync::atomic::AtomicBool;
