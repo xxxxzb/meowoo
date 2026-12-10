@@ -24,7 +24,7 @@ use meowoo_ipc::{
 };
 use meowoo_model::{
     AppState, BackendEvent, CoreStatus, OutboundMode, Page, Port, ProxiesSnapshot, ProxyNode,
-    SystemProxyState, TrafficSample, UiCommand,
+    SystemProxyState, ToastLevel, ToastNotice, TrafficSample, UiCommand,
 };
 use meowoo_platform::helper::current_effective_uid;
 
@@ -1057,5 +1057,69 @@ async fn disconnect_preserves_live_rates_while_taking_over_and_zeros_when_hibern
     let _ = recv_cmd_timeout(&cmd_rx, Duration::from_secs(2));
     assert_eq!(server.tray_traffic_snapshot(), (false, 0, 0));
 
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toast_reaches_a_window_once_instead_of_replaying_on_every_open() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let server = Arc::new(
+        spawn_ipc_server(
+            IpcServerConfig::new(sock.clone()),
+            AppState::default(),
+            cmd_tx,
+            None,
+        )
+        .expect("spawn ipc server"),
+    );
+    let pump_thread = spawn_std_event_pump(ev_rx, Arc::clone(&server)).expect("spawn event pump");
+    let toast = |title: &str| ToastNotice::new(ToastLevel::Info, title, None, None);
+
+    // Raised with no window open (e.g. port fallback at launch): the next window shows it once.
+    ev_tx
+        .send(BackendEvent::Toast(toast("端口 7890 已被占用")))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || server
+        .state_snapshot()
+        .toast
+        .is_some()));
+    let conn = connect_ui_session(&sock).expect("first window");
+    assert_eq!(
+        conn.initial_state.toast.as_ref().map(|t| t.title.as_str()),
+        Some("端口 7890 已被占用")
+    );
+    conn.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || server
+        .connected_ui_count()
+        == 0));
+
+    let conn = connect_ui_session(&sock).expect("reopened window");
+    assert_eq!(
+        conn.initial_state.toast, None,
+        "a shown toast must not replay"
+    );
+
+    // Raised while a window is open: delivered live, then gone for later windows.
+    ev_tx
+        .send(BackendEvent::Toast(toast("TUN 模式已关闭")))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || matches!(
+        conn.event_rx.try_recv(),
+        Ok(BackendEvent::Toast(t)) if t.title == "TUN 模式已关闭"
+    )));
+    conn.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || server
+        .connected_ui_count()
+        == 0));
+    let conn = connect_ui_session(&sock).expect("window after live toast");
+    assert_eq!(conn.initial_state.toast, None);
+    assert_eq!(server.state_snapshot().toast, None);
+    conn.disconnect_and_join();
+
+    drop(ev_tx);
+    pump_thread.join().unwrap();
     server.shutdown().await;
 }

@@ -44,6 +44,24 @@ static SCENES: &[SceneSpec] = &[
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
     }),
+    ("toast-port-fallback-light", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Light, false);
+        s.app.toast = Some(meowoo_model::ToastNotice::new(
+            meowoo_model::ToastLevel::Info,
+            "端口 7890 已被占用",
+            Some("已被其他程序占用，Meowoo 本次改用临时端口 17890。".into()),
+            None,
+        ));
+    }),
+    ("toast-long-title-light", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Light, false);
+        s.app.toast = Some(meowoo_model::ToastNotice::new(
+            meowoo_model::ToastLevel::Info,
+            "本地监听端口 7890 已被其他程序占用，Meowoo 本次临时使用端口 17890",
+            None,
+            None,
+        ));
+    }),
     ("overview-usage-estimate", |s| {
         load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", false)
     }),

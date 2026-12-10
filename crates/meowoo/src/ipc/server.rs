@@ -13,7 +13,7 @@ use meowoo_ipc::{
     ClientRole, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, IpcError, IpcMessage, WindowTarget,
     encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
 };
-use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
+use meowoo_model::{AppState, BackendEvent, Page, ToastLevel, UiCommand};
 use meowoo_platform::helper::current_effective_uid;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -142,7 +142,14 @@ struct HubState {
     main_visible: bool,
     popover_visible: bool,
     open_window: OpenWindowTracker,
+    /// When `state.toast` was raised without reaching any window; the next window shows it
+    /// once (an info/success toast only within [`QUEUED_TOAST_TTL`]).
+    toast_queued_at: Option<Instant>,
 }
+
+/// How long an info/success toast that reached no window waits for the next one (covers the
+/// window the daemon spawns at launch). Warnings and errors wait until a window shows them.
+const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 
 struct SharedServer {
     hub: Mutex<HubState>,
@@ -164,6 +171,7 @@ impl SharedServer {
             return;
         };
         let was_taking_over = hub.state.is_taking_over_traffic();
+        let is_toast = matches!(event, BackendEvent::Toast(_));
         hub.state.apply_event(event.clone());
         let now_taking_over = hub.state.is_taking_over_traffic();
         // When background takeover turns off with no visible UI or popover, clear transient rates
@@ -175,18 +183,30 @@ impl SharedServer {
             hub.state.current_proxy_bps = 0;
             hub.state.current_direct_bps = 0;
         }
-        if hub.ui_clients.is_empty() {
-            return;
+        let mut delivered = false;
+        if !hub.ui_clients.is_empty() {
+            let msg = IpcMessage::event(event);
+            // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
+            // disconnect visibility downgrade cannot be raced or swallowed.
+            for (&client_id, tx) in &hub.ui_clients {
+                match tx.try_send(msg.clone()) {
+                    Ok(()) => delivered = true,
+                    Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
+                        client_id,
+                        "dropping ipc backend event for slow UI window client"
+                    ),
+                    Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
+                }
+            }
         }
-        let msg = IpcMessage::event(event);
-        // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
-        // disconnect visibility downgrade cannot be raced or swallowed.
-        for (&client_id, tx) in &hub.ui_clients {
-            if let Err(tokio_mpsc::error::TrySendError::Full(_)) = tx.try_send(msg.clone()) {
-                warn!(
-                    client_id,
-                    "dropping ipc backend event for slow UI window client"
-                );
+        if is_toast {
+            // A toast is one-shot: once a window has it, later windows must not replay it.
+            // One that reached no window (none open, closing or backed up) waits for the next.
+            if delivered {
+                hub.state.toast = None;
+                hub.toast_queued_at = None;
+            } else {
+                hub.toast_queued_at = Some(Instant::now());
             }
         }
     }
@@ -228,6 +248,19 @@ impl SharedServer {
         {
             snapshot.page = page;
         }
+        let must_show = hub
+            .state
+            .toast
+            .as_ref()
+            .is_some_and(|t| matches!(t.level, ToastLevel::Warning | ToastLevel::Error));
+        let toast_fresh = hub
+            .toast_queued_at
+            .take()
+            .is_some_and(|at| must_show || at.elapsed() < QUEUED_TOAST_TTL);
+        if !toast_fresh {
+            snapshot.toast = None;
+        }
+        hub.state.toast = None;
         // Enqueue `Welcome` inside the same critical section as client registration so the
         // client is guaranteed to receive `Welcome(snapshot)` strictly before any later `Event`.
         let _ = out_tx.try_send(IpcMessage::welcome(snapshot));
@@ -594,6 +627,7 @@ pub fn spawn_ipc_server(
             main_visible: false,
             popover_visible: false,
             open_window: OpenWindowTracker::new(),
+            toast_queued_at: None,
         }),
         backend_cmd_tx,
         on_open_main_window,
