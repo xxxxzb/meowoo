@@ -257,6 +257,12 @@ pub enum BackendEvent {
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
+    /// Streaming byte progress of an in-flight core upgrade download.
+    /// `total_bytes == 0` means the release path published no size (indeterminate bar).
+    CoreUpgradeProgress {
+        received_bytes: u64,
+        total_bytes: u64,
+    },
     AppUpdateStatus(AppUpdateStatus),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
@@ -278,6 +284,8 @@ pub struct AppState {
     pub app_update: AppUpdateStatus,
     pub core_status: CoreStatus,
     pub core_compatibility: CompatibilityStatus,
+    /// Latest streaming byte progress of an in-flight core upgrade download.
+    pub core_upgrade_progress: Option<(u64, u64)>,
     pub capabilities: CoreCapabilities,
     pub dns_stats: Option<DnsCacheStats>,
     pub active_port: Option<Port>,
@@ -371,6 +379,7 @@ impl Default for AppState {
             app_update: AppUpdateStatus::Idle,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
+            core_upgrade_progress: None,
             capabilities: CoreCapabilities::default(),
             dns_stats: None,
             active_port: None,
@@ -457,6 +466,9 @@ impl AppState {
                     self.current_up_bps = 0;
                     self.current_proxy_bps = 0;
                     self.current_direct_bps = 0;
+                }
+                if !matches!(status, CoreStatus::Upgrading { .. }) {
+                    self.core_upgrade_progress = None;
                 }
                 self.core_status = status;
             }
@@ -655,6 +667,12 @@ impl AppState {
             }
             BackendEvent::CoreUpdateChecked(info) => {
                 self.core_update = Some(info);
+            }
+            BackendEvent::CoreUpgradeProgress {
+                received_bytes,
+                total_bytes,
+            } => {
+                self.core_upgrade_progress = Some((received_bytes, total_bytes));
             }
             BackendEvent::AppUpdateStatus(status) => {
                 self.app_update = status;

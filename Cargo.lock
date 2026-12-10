@@ -2086,6 +2086,7 @@ version = "0.7.2"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "futures-util",
  "hex",
  "meowoo-core-client",
  "meowoo-helper-proto",

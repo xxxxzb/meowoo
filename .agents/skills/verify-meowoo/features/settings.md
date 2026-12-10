@@ -12,6 +12,7 @@ Settings let a user configure appearance (`跟随系统` / `深色` / `浅色`),
 - `settings-sysproxy-takeover` surfaces `OtherApp` system proxy state proactively (`set-sysproxy-other-badge`, `set-sysproxy-other-status`, `tb-sysproxy-conflict-dot`), rolls optimistic toggles cleanly back to the backend's authoritative `SystemProxyState` on conflict or OS failure, and drives the Chinese takeover confirmation card (`sysproxy-takeover-card`, `sysproxy-takeover-confirm`, `sysproxy-takeover-cancel`, `sysproxy-takeover-close`) for active local proxies, remote proxies, and PAC Auto-Config.
 - `settings-app-update` separates `应用（Meowoo）` from `代理内核（meow-rs）`, renders every `AppUpdateStatus` state (`app-update-row`, `app-check-update`, `app-update-busy`, `app-update-progress`, `app-restart-update`, `app-manual-download`, `app-retry-update`, `set-auto-app-update`), and shows the compact sidebar pill (`sb-app-update-pill`) only in `ReadyToRestart` and `ManualDownloadRequired`; clicking the pill opens Settings scrolled so `settings-app-update-section` is centred in view.
 - `settings-core-and-logs` switches update channel (`ch-stable`, `ch-alpha`), checks updates (`core-check-update`), reveals/reloads config (`set-reveal-cfg`, `set-reload-cfg`), and sets log level (`set-lv-dbg`..`set-lv-err`).
+- `settings-core-upgrade` renders the core update row (`core-update-row`) with the same row layout as the application update row: `meow-rs` title + version tag, a status subtitle, an inline progress element (`core-upgrade-progress`), and right-aligned actions. `core-check-update` stays permanently visible on the same row as `core-upgrade`; while an upgrade or rollback is in flight both are replaced by `core-upgrade-busy`. Byte progress uses a determinate bar when the release published a size and `core-upgrade-shimmer` when the total is unknown (`total_bytes == 0`) or the stage is not `Downloading`. Dedicated scenes: `settings-core-upgrade-downloading`, `settings-core-upgrade-unknown-size`, `settings-core-upgrade-verifying`, `settings-core-rollback`.
 
 ## How to get to it (user POV)
 
@@ -80,6 +81,12 @@ Preconditions:
 - **Verify real isolated settings path, live port, and linked local-file reload.**
   - Run `.agents/skills/verify-meowoo/scripts/verify-meowoo.sh live-e2e --run-id "$RUN_ID"` and inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` and `live-settings.tree.json` to confirm the isolated `MEOWOO_DATA_DIR` config path and real running core status (`内核运行中`) appear in Settings.
   - To prove linked local YAML sync end to end in the same isolated `RUN_ID`, import a temporary external YAML file via `sub-add-btn` -> `sub-name-in` / `sub-url-in` -> `sub-save`, confirm `nav-Proxies` renders V1 nodes and `sub-ref-local-*` appears in Settings, edit the external YAML to V2 and tap `set-reload-cfg` (or `sub-ref-local-*`) to confirm V2 replaces V1, then corrupt or delete the external YAML and tap `set-reload-cfg` to verify the Chinese rollback toast (`本地配置校验失败（已保留旧配置）` / `本地源文件不存在（已保留旧配置）`) while V2 stays active and `内核运行中`.
+
+- **Verify core upgrade row states (dark/light, 960x640 & 1280x820, progress & permanent check button).**
+  - Reuse `/tmp/meowoo-verify-$RUN_ID/scroll-settings.json` (`wheel dy: -720`) so the Core section is in view.
+  - Drive `--scene settings-core-upgrade-downloading`, `--scene settings-core-upgrade-unknown-size`, `--scene settings-core-upgrade-verifying`, and `--scene settings-core-rollback` with `--script "/tmp/meowoo-verify-$RUN_ID/scroll-settings.json" --at mark:end --chrome`.
+  - Assert `core-update-row` and `core-upgrade-progress` in all four; `core-upgrade-shimmer` present in unknown-size/verifying/rollback and **absent** in downloading (determinate bar); `core-upgrade-busy` present and both `core-check-update` / `core-upgrade` absent while busy. Visually inspect every PNG for zero overlap or clipping.
+  - Drive `--scene settings` and assert `core-check-update` is present with no `core-upgrade` before a check, then confirm after `CheckCoreUpdate` reports a newer version that `core-check-update` and `core-upgrade` are both present on `core-update-row` and inside the card bounds.
 
 ## Gotchas
 

@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use meowoo_model::format::redact_urls_in_text;
 use meowoo_model::{CoreUpdateInfo, CoreVersion, UpdateChannel};
 use serde::Deserialize;
@@ -15,6 +16,10 @@ use crate::config_gen::{DownloadErrorKind, classify_reqwest_error, format_reqwes
 const GITHUB_WEB_BASE: &str = "https://github.com/meow-rs/meow-rs";
 const GITHUB_API_RELEASES: &str = "https://api.github.com/repos/meow-rs/meow-rs/releases";
 const ARCHIVE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Byte-progress callback throttle, matching the app-update manifest download path.
+const PROGRESS_EMIT_STEP_BYTES: u64 = 128 * 1024;
+/// Hard cap mirroring `app_update::manifest::MAX_ARCHIVE_BYTES` (512 MiB).
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ReleaseError {
@@ -26,6 +31,8 @@ pub enum ReleaseError {
     MissingDigest(String),
     #[error("invalid version tag {0}")]
     InvalidTag(String),
+    #[error("archive stream exceeded {limit} bytes")]
+    ArchiveTooLarge { limit: u64 },
 }
 
 impl ReleaseError {
@@ -57,6 +64,7 @@ impl ReleaseError {
             Self::NoMatchingAsset(_) => "未找到适配当前系统架构的内核安装包。".into(),
             Self::MissingDigest(_) => "该内核版本缺少校验摘要信息，已取消下载以保障安全。".into(),
             Self::InvalidTag(_) => "获取到的内核版本号格式无效，请稍后重试。".into(),
+            Self::ArchiveTooLarge { .. } => "内核安装包体积异常，已取消下载以保障安全。".into(),
         }
     }
 
@@ -72,6 +80,7 @@ impl ReleaseError {
             Self::NoMatchingAsset(_) | Self::MissingDigest(_) | Self::InvalidTag(_) => {
                 redact_urls_in_text(&self.to_string())
             }
+            Self::ArchiveTooLarge { limit } => format!("limit: {limit} bytes"),
         }
     }
 }
@@ -83,6 +92,8 @@ pub struct ReleaseAsset {
     pub download_url: String,
     pub sha256_url: Option<String>,
     pub github_digest: Option<String>,
+    /// Published archive size in bytes when known (GitHub API `size`); `None` on the web path.
+    pub size: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +114,8 @@ struct GhAsset {
     name: String,
     browser_download_url: String,
     digest: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +286,22 @@ impl ReleaseClient {
         &self,
         asset: &ReleaseAsset,
     ) -> Result<(Vec<u8>, String), ReleaseError> {
+        self.download_verified_archive_with_progress(asset, |_, _| {})
+            .await
+    }
+
+    /// Streaming variant of [`Self::download_verified_archive`]: accumulates the body chunk by
+    /// chunk (same shape as `app_update::manifest::download_archive_to_file`) and reports byte
+    /// progress throttled to [`PROGRESS_EMIT_STEP_BYTES`]. `total_bytes` is `0` when the release
+    /// path published no size, so callers render an indeterminate bar.
+    pub async fn download_verified_archive_with_progress<F>(
+        &self,
+        asset: &ReleaseAsset,
+        mut on_progress: F,
+    ) -> Result<(Vec<u8>, String), ReleaseError>
+    where
+        F: FnMut(u64, u64),
+    {
         let expected_from_file = match &asset.sha256_url {
             Some(url) => {
                 let text = self
@@ -301,16 +330,44 @@ impl ReleaseClient {
             (None, None) => return Err(ReleaseError::MissingDigest(asset.version.clone())),
         };
 
-        let bytes = self
+        let resp = self
             .client
             .get(&asset.download_url)
             .timeout(ARCHIVE_DOWNLOAD_TIMEOUT)
             .send()
             .await?
-            .error_for_status()?
-            .bytes()
-            .await?
-            .to_vec();
+            .error_for_status()?;
+
+        let total_bytes = asset
+            .size
+            .filter(|&s| s > 0 && s <= MAX_ARCHIVE_BYTES)
+            .or_else(|| {
+                resp.content_length()
+                    .filter(|&s| s > 0 && s <= MAX_ARCHIVE_BYTES)
+            })
+            .unwrap_or(0);
+
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut received: u64 = 0;
+        let mut last_reported: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res?;
+            received = received.saturating_add(chunk.len() as u64);
+            if received > MAX_ARCHIVE_BYTES {
+                return Err(ReleaseError::ArchiveTooLarge {
+                    limit: MAX_ARCHIVE_BYTES,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+            if received.saturating_sub(last_reported) >= PROGRESS_EMIT_STEP_BYTES {
+                last_reported = received;
+                on_progress(received, total_bytes);
+            }
+        }
+        if received != last_reported {
+            on_progress(received, total_bytes);
+        }
 
         Ok((bytes, expected))
     }
@@ -448,6 +505,7 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
                 name: name.clone(),
                 browser_download_url: browser_download_url.clone(),
                 digest,
+                size: None,
             }
         })
         .collect()
@@ -483,6 +541,7 @@ fn select_release_asset(
         download_url: asset.browser_download_url.clone(),
         sha256_url,
         github_digest,
+        size: asset.size,
     })
 }
 

@@ -8,12 +8,12 @@ use std::sync::mpsc;
 
 use meowoo_model::{
     AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent, ConnectionEntry,
-    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, DelayHistoryEntry,
-    DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
+    ConnectionFilter, ConnectionMetadata, ConnectionsSnapshot, CoreStatus, CoreUpdateInfo,
+    DelayHistoryEntry, DnsMode, HelperServiceState, LogLevel, ManualUpdateReason, OutboundMode,
     PAC_AUTO_CONFIG_ENDPOINT, Page, Port, ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode,
     StatsRange, StatsRankDimension, StatsTab, SubscriptionKind, SubscriptionMeta,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference,
-    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UsageAlertLevel,
+    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage, UsageAlertLevel,
     UsageSourceState,
 };
 use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, motion_gate, text};
@@ -1079,6 +1079,191 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
             cmd_rx.try_recv().expect("CheckAppUpdate retry dispatched"),
             UiCommand::CheckAppUpdate
         );
+    }
+}
+
+#[test]
+fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible() {
+    let newer = CoreUpdateInfo {
+        latest_version: "0.31.0".into(),
+        channel: UpdateChannel::Stable,
+        compatibility: meowoo_model::CompatibilityStatus::Supported,
+        is_newer: true,
+    };
+
+    // `full` runs the whole state matrix once (theme-independent stages) on the default size;
+    // the second configuration only re-checks the layout-critical states at the minimum size so
+    // this test does not add enough parallel render load to skew wall-clock timing assertions
+    // in the rest of the suite.
+    for (theme, size, label, full) in [
+        (
+            ThemePreference::Dark,
+            (1280.0, 820.0),
+            "dark-1280x820",
+            true,
+        ),
+        (
+            ThemePreference::Light,
+            (960.0, 640.0),
+            "light-960x640",
+            false,
+        ),
+    ] {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+        let bridge = UiBridge {
+            command_tx: cmd_tx,
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Settings;
+        let mut rt = Runtime::new(
+            UiState::new(app, Some(bridge)),
+            shell::view,
+            size,
+            Env::new(theme == ThemePreference::Dark, 2.0),
+        );
+        rt.frame(0.0);
+        rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
+        rt.frame(0.05);
+
+        // Idle: title tag, persistent 检查更新, no upgrade button before a check.
+        assert!(
+            rt.find("core-update-row").is_some(),
+            "{label}: core-update-row"
+        );
+        assert!(
+            rt.find("core-check-update").is_some(),
+            "{label}: check button"
+        );
+        assert!(rt.find("core-upgrade").is_none(), "{label}: no upgrade yet");
+        assert!(rt.find("core-upgrade-progress").is_none());
+
+        // Newer version found: 检查更新 stays on the same row as 升级内核.
+        rt.update(|s, _| s.app.core_update = Some(newer.clone()));
+        rt.frame(0.10);
+        for key in ["core-check-update", "core-upgrade"] {
+            let ([bx, by, bw, bh], _) = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("{label}: {key} presented"));
+            let ([rx, ry, rw, rh], _) = rt.presented("core-update-row").expect("row");
+            // `presented` reports the row's content box; controls may extend into the 18pt
+            // row padding but never past the card edge.
+            assert!(
+                bx + bw <= rx + rw + 18.5,
+                "{label}: {key} overflows row: btn=({bx},{by},{bw},{bh}) row=({rx},{ry},{rw},{rh})"
+            );
+            assert!(
+                ry <= by && by + bh <= ry + rh + 0.5,
+                "{label}: {key} outside row"
+            );
+        }
+        if full {
+            click_key(&mut rt, "core-check-update", 0.10);
+            assert_eq!(
+                cmd_rx.try_recv().expect("CheckCoreUpdate dispatched"),
+                UiCommand::CheckCoreUpdate
+            );
+            click_key(&mut rt, "core-upgrade", 0.10);
+            assert_eq!(
+                cmd_rx.try_recv().expect("StartCoreUpgrade dispatched"),
+                UiCommand::StartCoreUpgrade {
+                    version: "0.31.0".into(),
+                    channel: UpdateChannel::Stable,
+                }
+            );
+        }
+
+        // Downloading with a known size: deterministic progress bar, busy tag replaces actions.
+        rt.update(|s, _| {
+            s.app.core_status = CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Downloading,
+            };
+            s.app.core_upgrade_progress = Some((8_400_000, 24_500_000));
+        });
+        rt.frame(0.20);
+        assert!(
+            rt.find("core-upgrade-progress").is_some(),
+            "{label}: progress"
+        );
+        assert!(
+            rt.find("core-upgrade-shimmer").is_none(),
+            "{label}: determinate"
+        );
+        assert!(rt.find("core-upgrade-busy").is_some(), "{label}: busy tag");
+        assert!(
+            rt.find("core-upgrade").is_none(),
+            "{label}: no upgrade while busy"
+        );
+
+        // Unknown total: shimmer instead of an empty bar.
+        rt.update(|s, _| s.app.core_upgrade_progress = Some((8_400_000, 0)));
+        rt.frame(0.25);
+        assert!(
+            rt.find("core-upgrade-shimmer").is_some(),
+            "{label}: shimmer"
+        );
+
+        // Later stages keep visible progress and clear it once the core is running again.
+        if full {
+            for stage in [
+                UpgradeStage::Verifying,
+                UpgradeStage::Extracting,
+                UpgradeStage::Validating,
+                UpgradeStage::Restarting,
+                UpgradeStage::HealthChecking,
+            ] {
+                rt.update(|s, _| {
+                    if let CoreStatus::Upgrading { stage: st, .. } = &mut s.app.core_status {
+                        *st = stage;
+                    }
+                    s.app.core_upgrade_progress = None;
+                });
+                rt.frame(0.10);
+                assert!(
+                    rt.find("core-upgrade-progress").is_some(),
+                    "{label}: progress in {stage:?}"
+                );
+            }
+        }
+        rt.update(|s, _| {
+            s.app.core_status = CoreStatus::Running {
+                version: "0.31.0".into(),
+                pid: Some(7),
+                started_at_unix: 1,
+                under_helper: false,
+            };
+            s.app.core_update = None;
+        });
+        rt.frame(0.10);
+        assert!(
+            rt.find("core-upgrade-progress").is_none(),
+            "{label}: settled"
+        );
+        assert!(
+            rt.find("core-check-update").is_some(),
+            "{label}: check back"
+        );
+
+        // Rolling back still reports progress instead of a dead button.
+        if full {
+            rt.update(|s, _| {
+                s.app.core_status = CoreStatus::RollingBack {
+                    to_version: "0.30.0".into(),
+                    reason: "timeout".into(),
+                };
+            });
+            rt.frame(0.10);
+            assert!(
+                rt.find("core-upgrade-progress").is_some(),
+                "{label}: rollback"
+            );
+        }
     }
 }
 
