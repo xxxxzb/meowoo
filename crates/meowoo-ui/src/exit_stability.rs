@@ -7,6 +7,8 @@ const WINDOW_SECS: u64 = 300;
 
 #[derive(Default)]
 pub(crate) struct ExitStability {
+    since: u64,
+    switching: bool,
     node: String,
     download: Option<(u64, u64)>,
     last_flow: Option<u64>,
@@ -21,10 +23,19 @@ pub(crate) enum Observation {
 }
 
 impl ExitStability {
+    pub(crate) fn reset(&mut self, since: u64, switching: bool) {
+        *self = Self {
+            since,
+            switching,
+            ..Self::default()
+        };
+    }
+
     fn track_exit(&mut self, name: &str) {
         if self.node != name {
             *self = Self {
                 node: name.to_owned(),
+                since: self.since,
                 ..Self::default()
             };
         }
@@ -33,18 +44,20 @@ impl ExitStability {
     pub(crate) fn observe(&mut self, app: &AppState, event: &BackendEvent, now: u64) {
         match event {
             BackendEvent::CoreStatus(status) if status != &app.core_status => {
-                *self = Self::default();
+                self.reset(now, false);
             }
             BackendEvent::Subscriptions(_, active)
-                if active != &app.settings.active_subscription_id =>
+                if self.switching || active != &app.settings.active_subscription_id =>
             {
-                *self = Self::default();
+                self.reset(now, false);
             }
             BackendEvent::Settings(settings)
-                if settings.active_subscription_id != app.settings.active_subscription_id =>
+                if self.switching
+                    || settings.active_subscription_id != app.settings.active_subscription_id =>
             {
-                *self = Self::default();
+                self.reset(now, false);
             }
+            _ if self.switching => {}
             BackendEvent::Statistics(stats) => {
                 let name = app.resolved_exit().name;
                 self.track_exit(&name);
@@ -54,7 +67,12 @@ impl ExitStability {
                     return;
                 }
                 let Some(total) = stats.proxies.get(&self.node) else {
-                    self.download.get_or_insert((now, 0));
+                    if self
+                        .download
+                        .is_none_or(|(sampled, previous)| previous == 0 || !recent(sampled, now))
+                    {
+                        self.download = Some((now, 0));
+                    }
                     return;
                 };
                 if let Some((sampled, previous)) = self.download
@@ -73,7 +91,11 @@ impl ExitStability {
                     };
                     let name = exit.get_or_insert_with(|| app.resolved_exit().name);
                     let second = log_second(&entry.timestamp, now);
-                    if node == name.as_str() && can_observe(app, name) && recent(second, now) {
+                    if node == name.as_str()
+                        && can_observe(app, name)
+                        && second >= self.since
+                        && recent(second, now)
+                    {
                         self.track_exit(name);
                         *self.failures.entry(second).or_default() += 1;
                     }
@@ -139,7 +161,8 @@ fn log_second(timestamp: &str, now: u64) -> u64 {
     if let Some(second) = parse_rfc3339_unix_secs(timestamp) {
         return second.max(0) as u64;
     }
-    let mut parts = timestamp.split(':').map(str::parse::<u64>);
+    let clock = timestamp.split('.').next().unwrap_or_default();
+    let mut parts = clock.split(':').map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(Ok(hour @ 0..24)), Some(Ok(minute @ 0..60)), Some(Ok(second @ 0..60)), None) => {
             let utc = hour * 3600 + minute * 60 + second;
@@ -157,12 +180,15 @@ fn failed_node<'a>(app: &AppState, entry: &'a LogEntry) -> Option<&'a str> {
     }
     let (_, detail) = entry.message.split_once(" dial error using ")?;
     let delimiter = " → ";
-    let candidates = detail
-        .match_indices(delimiter)
-        .map(|(at, _)| &detail[at + delimiter.len()..]);
-    for candidate in candidates.chain(std::iter::once(detail)) {
-        for (end, _) in candidate.rmatch_indices(": ") {
-            let name = &candidate[..end];
+    for (end, _) in detail.rmatch_indices(": ") {
+        let route = &detail[..end];
+        let suffixes = route
+            .match_indices(delimiter)
+            .map(|(at, _)| &route[at + delimiter.len()..]);
+        for name in std::iter::once(route).chain(suffixes) {
+            if name == "DIRECT" {
+                return None;
+            }
             if app
                 .proxies
                 .proxies

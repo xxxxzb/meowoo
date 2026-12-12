@@ -856,13 +856,14 @@ fn overview_exit_stability_uses_exact_routes_and_source_time_across_midnight() {
         failure("东京 03: 国内直连 → DIRECT", "core", "23:59:59"),
         failure("AI → 东京 03", "Session", "23:59:59"),
         failure("AI → 东京 03", "core", "2025-12-31T23:54:59Z"),
+        failure("AI → 东京 03", "core", "23:54:59.999"),
         failure(&format!("AI → {node}"), "core", "23:59:59"),
     ];
     monitor.observe(&app, &BackendEvent::LogsBatch(entries.clone()), midnight);
     assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Waiting));
     app.proxies.proxies.get_mut("节点选择").unwrap().now = Some(node.into());
     app.settings.log_level = LogLevel::Error;
-    entries.push(failure(&format!("AI → {node}"), "core", "00:00:01"));
+    entries.push(failure(node, "core", "00:00:01"));
     monitor.observe(&app, &BackendEvent::LogsBatch(entries), midnight + 1);
     assert_eq!(monitor.status(&app, node), Some(Observation::Failures(2)));
     monitor.expire(midnight);
@@ -899,6 +900,65 @@ fn overview_exit_stability_discards_old_baselines_and_optimistic_subscription_st
     assert_eq!(status(&state), Some(Observation::Flowing));
     state.dispatch(UiCommand::DeleteSubscription("backup-local".into()));
     assert_eq!(status(&state), Some(Observation::Waiting));
+
+    for second in (400..720).step_by(4) {
+        state.exit_stability.observe(
+            &state.app,
+            &BackendEvent::Statistics(StatisticsSnapshot::default()),
+            second,
+        );
+    }
+    state.exit_stability.observe(&state.app, &stats(60), 720);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+}
+
+#[test]
+fn overview_exit_stability_ignores_queued_samples_before_subscription_confirmation() {
+    use crate::exit_stability::Observation;
+    use meowoo_model::{LogEntry, StatisticsSnapshot};
+
+    let (command_tx, _commands) = mpsc::sync_channel(4);
+    let (events, event_rx) = mpsc::sync_channel(8);
+    let bridge = UiBridge {
+        command_tx,
+        event_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut state = UiState::new(
+        AppState::demo_fixture(ThemePreference::Dark, false),
+        Some(bridge),
+    );
+    let stats = |download| {
+        let mut snapshot = StatisticsSnapshot::default();
+        snapshot
+            .proxies
+            .entry("东京 03".into())
+            .or_default()
+            .download = download;
+        BackendEvent::Statistics(snapshot)
+    };
+    let failed = BackendEvent::LogsBatch(vec![LogEntry {
+        level: LogLevel::Warning,
+        message: "Tun example.org:443 dial error using AI → 东京 03: timed out".into(),
+        ..Default::default()
+    }]);
+    events.send(failed.clone()).unwrap();
+    events.send(stats(10)).unwrap();
+    state.dispatch(UiCommand::SwitchSubscription("backup-local".into()));
+    assert!(state.drain_backend_events());
+    events
+        .send(BackendEvent::Settings(Box::new(state.app.settings.clone())))
+        .unwrap();
+    events.send(stats(20)).unwrap();
+    events.send(stats(30)).unwrap();
+    assert!(state.drain_backend_events());
+    let status = |state: &UiState| state.exit_stability.status(&state.app, "东京 03");
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    events.send(failed).unwrap();
+    assert!(state.drain_backend_events());
+    assert_eq!(status(&state), Some(Observation::Failures(1)));
 }
 
 #[test]

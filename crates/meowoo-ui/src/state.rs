@@ -373,7 +373,7 @@ impl UiState {
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
                 if self.app.settings.active_subscription_id.as_ref() == Some(id))
         {
-            self.exit_stability = Default::default();
+            self.exit_stability.reset(unix_now(), self.bridge.is_some());
         }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
@@ -577,7 +577,10 @@ impl UiState {
                 events.push(ev);
             }
         }
-        for ev in events {
+        let latest_stats = events
+            .iter()
+            .rposition(|event| matches!(event, BackendEvent::Statistics(_)));
+        for (index, ev) in events.into_iter().enumerate() {
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
@@ -601,7 +604,9 @@ impl UiState {
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
                 self.pending_quit_for_update = true;
             }
-            self.exit_stability.observe(&self.app, &ev, unix_now());
+            if !matches!(&ev, BackendEvent::Statistics(_)) || latest_stats == Some(index) {
+                self.exit_stability.observe(&self.app, &ev, unix_now());
+            }
             self.app.apply_event(ev);
             if is_running_status {
                 self.sync_live_uptime();
