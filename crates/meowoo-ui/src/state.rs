@@ -61,6 +61,7 @@ enum VisibilitySync {
 /// Top-level Rune window state for `meowoo-window`.
 pub struct UiState {
     pub app: AppState,
+    pub(crate) exit_stability: crate::exit_stability::ExitStability,
     pub bridge: Option<UiBridge>,
     pub(crate) window_host: Option<WindowHost>,
     pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
@@ -270,6 +271,7 @@ impl UiState {
             crate::chart::target_traffic_wave_amplitude(app.current_direct_bps, wave_active, 2.5);
         Self {
             app,
+            exit_stability: Default::default(),
             bridge,
             window_host: None,
             window_control_rx: None,
@@ -501,7 +503,8 @@ impl UiState {
         if self.bridge.is_none() {
             return false;
         }
-        self.app.sync_uptime_at(now_unix)
+        let expired = self.exit_stability.expire(now_unix);
+        self.app.sync_uptime_at(now_unix) || expired
     }
 
     pub fn dismiss_sysproxy_takeover(&mut self) {
@@ -591,6 +594,7 @@ impl UiState {
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
                 self.pending_quit_for_update = true;
             }
+            self.exit_stability.observe(&self.app, &ev, unix_now());
             self.app.apply_event(ev);
             if is_running_status {
                 self.sync_live_uptime();

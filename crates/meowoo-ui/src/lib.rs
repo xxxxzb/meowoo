@@ -3,6 +3,7 @@
 //! This is the ONLY crate in the workspace allowed to depend on `rune`.
 
 mod chart;
+mod exit_stability;
 mod icons;
 mod menubar;
 #[cfg(test)]
@@ -44,6 +45,12 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
+    }),
+    ("overview-exit-flow", |s| {
+        load_exit_stability_scene(s, ThemePreference::Dark, false)
+    }),
+    ("overview-exit-failures", |s| {
+        load_exit_stability_scene(s, ThemePreference::Light, true)
     }),
     ("toast-port-fallback-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false);
@@ -685,6 +692,33 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.sub_form_error = None;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
+}
+
+fn load_exit_stability_scene(s: &mut UiState, theme: ThemePreference, failures: bool) {
+    use meowoo_model::{BackendEvent, LogEntry, StatisticsSnapshot};
+
+    load_scene(s, Page::Overview, theme, false);
+    let node = s.app.resolved_exit().name;
+    let mut stats = StatisticsSnapshot::default();
+    for download in [100, 300] {
+        stats.proxies.entry(node.clone()).or_default().download = download;
+        s.exit_stability
+            .observe(&s.app, &BackendEvent::Statistics(stats.clone()), 10);
+    }
+    if failures {
+        let entries = (1..=3)
+            .map(|id| LogEntry {
+                id,
+                level: LogLevel::Warning,
+                message: format!(
+                    "Tun example.org:443 dial error using Proxies → {node}: timed out"
+                ),
+                ..Default::default()
+            })
+            .collect();
+        s.exit_stability
+            .observe(&s.app, &BackendEvent::LogsBatch(entries), 15);
+    }
 }
 
 fn load_overview_5m_scene(s: &mut UiState, theme: ThemePreference, with_live_rate_jumps: bool) {
