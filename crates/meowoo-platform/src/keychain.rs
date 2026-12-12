@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use thiserror::Error;
 
 const SERVICE_NAME: &str = "app.meowoo";
+const ITEM_NOT_FOUND_EXIT_CODE: i32 = -25300i32 & 0xff;
 
 #[derive(Debug, Error)]
 pub enum KeychainError {
@@ -78,10 +79,17 @@ impl CredentialStore for PlatformKeychain {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
-        let _ = Command::new("/usr/bin/security")
+        let out = Command::new("/usr/bin/security")
             .args(["delete-generic-password", "-s", SERVICE_NAME, "-a", account])
-            .output();
-        Ok(())
+            .output()
+            .map_err(|err| KeychainError::Backend(err.to_string()))?;
+        if out.status.success() || out.status.code() == Some(ITEM_NOT_FOUND_EXIT_CODE) {
+            Ok(())
+        } else {
+            Err(KeychainError::Backend(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ))
+        }
     }
 }
 

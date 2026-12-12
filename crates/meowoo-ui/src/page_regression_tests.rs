@@ -1083,6 +1083,51 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
 }
 
 #[test]
+fn changing_core_channel_hides_old_upgrade_and_ignores_late_results() {
+    let (mut rt, commands) = make_runtime(Page::Settings);
+    let stable = CoreUpdateInfo {
+        latest_version: "0.31.0".into(),
+        channel: UpdateChannel::Stable,
+        compatibility: meowoo_model::CompatibilityStatus::Supported,
+        is_newer: true,
+    };
+    rt.update(|state, _| {
+        state
+            .app
+            .apply_event(BackendEvent::CoreUpdateChecked(stable.clone()))
+    });
+    rt.wheel(640.0, 400.0, -1000.0);
+    rt.frame(0.1);
+    rt.frame(1.2);
+    assert!(rt.find("core-upgrade").is_some());
+    click_key(&mut rt, "ch-alpha", 1.3);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SetUpdateChannel(UpdateChannel::Alpha)
+    );
+    assert!(rt.state.app.core_update.is_none());
+    rt.update(|state, _| {
+        state
+            .app
+            .apply_event(BackendEvent::CoreUpdateChecking(true));
+        state
+            .app
+            .apply_event(BackendEvent::CoreUpdateChecked(stable.clone()));
+    });
+    rt.frame(1.5);
+    assert!(rt.find("core-check-busy").is_some());
+    assert!(rt.find("core-upgrade").is_none());
+    rt.update(|state, _| {
+        state
+            .app
+            .apply_event(BackendEvent::Settings(Box::default()))
+    });
+    rt.frame(1.7);
+    assert!(rt.find("core-check-update").is_some());
+    assert!(rt.find("core-upgrade").is_none());
+}
+
+#[test]
 fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible() {
     let newer = CoreUpdateInfo {
         latest_version: "0.31.0".into(),

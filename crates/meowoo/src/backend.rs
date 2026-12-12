@@ -755,6 +755,7 @@ async fn run_backend_with_deps_and_hook<
 
     let mut mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
+    let mut core_updates = CoreUpdateJobs::default();
     let mut managed_core: Option<ManagedCore> = None;
     let mut pending_under_helper = false;
     let mut client: Option<CoreClient> = None;
@@ -945,6 +946,7 @@ async fn run_backend_with_deps_and_hook<
                         &mut backoff_deadline,
                         &internal_tx,
                         &mut app_updater,
+                        &mut core_updates,
                         &emit,
                     ).await;
                     streams.set_taking_over(
@@ -981,9 +983,47 @@ async fn run_backend_with_deps_and_hook<
                     );
                 }
             }
+            Some(result) = core_updates.checks.join_next() => {
+                match result {
+                    Ok(Ok(info)) if info.channel == settings.update_channel => {
+                        emit.send(BackendEvent::CoreUpdateChecked(info));
+                    }
+                    other => {
+                        emit.send(BackendEvent::CoreUpdateChecking(false));
+                        match other {
+                            Ok(Err(err)) => emit.toast_formatted_error("检查内核更新失败", format_release_error(&err)),
+                            Err(err) => emit.toast(ToastLevel::Error, "检查内核更新失败", Some(err.to_string())),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            Some(result) = core_updates.downloads.join_next() => {
+                let prepared = result.map_err(|err| err.to_string()).and_then(|result| result);
+                match prepared {
+                    Ok(prepared) if prepared.channel == settings.update_channel && machine.status.is_running() => {
+                        let effects = machine.step(CoreEvent::UpgradeRequested {
+                            target_version: prepared.version.clone(),
+                        });
+                        if let [CoreEffect::RunUpgrade { .. }] = effects.as_slice() {
+                            let eff = effective_settings(&settings, active_port);
+                            run_upgrade_flow(
+                                &dirs, &store, &eff, mode, prepared, &emit,
+                                &mut managed_core, &mut helper, &mut client, &mut streams,
+                                &mut accounting, &internal_tx,
+                            ).await;
+                        }
+                    }
+                    result => {
+                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                        let reason = result.err().unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
+                        emit.toast(ToastLevel::Error, "内核升级未执行", Some(reason));
+                    }
+                }
+            }
             Some(done) = sysproxy_coord.done_rx.recv() => {
                 sysproxy_coord.on_task_done(done, &emit);
-                persist_session_proxy_expectation(&mut settings, &sysproxy_coord, &dirs);
+                persist_session_proxy_expectation(&mut settings, &sysproxy_coord, &dirs, &emit);
                 streams.set_taking_over(
                     sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
                     client.as_ref(),
@@ -1260,7 +1300,7 @@ async fn run_backend_with_deps_and_hook<
                     &emit,
                 )
                 .await;
-                persist_session_tun_expectation(&mut settings, &helper, &dirs);
+                persist_session_tun_expectation(&mut settings, &helper, &dirs, &emit);
                 streams.set_taking_over(
                     sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
                     client.as_ref(),
@@ -1309,6 +1349,7 @@ async fn run_backend_with_deps_and_hook<
         }
     }
 
+    drop(core_updates);
     if !already_torn_down {
         // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
         teardown_core_and_proxy(
@@ -1616,22 +1657,12 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                     }
                 }
             }
-            CoreEffect::RunUpgrade { target_version } => {
-                run_upgrade_flow(
-                    dirs,
-                    store,
-                    settings,
-                    mode,
-                    &target_version,
-                    emit,
-                    managed_core,
-                    helper,
-                    client,
-                    streams,
-                    accounting,
-                    internal_tx,
-                )
-                .await;
+            CoreEffect::RunUpgrade { .. } => {
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeAborted {
+                        reason: "缺少已校验的升级包，请重新检查更新".into(),
+                    })
+                    .await;
             }
             CoreEffect::SpawnPreviousCore => {
                 if helper.should_supervise_under_helper() {
@@ -1645,13 +1676,8 @@ async fn execute_effects<H: HelperServiceInstaller + 'static>(
                             .await;
                         continue;
                     }
-                } else if let Err(err) = store.rollback() {
-                    let _ = internal_tx
-                        .send(CoreEvent::RollbackFailed {
-                            reason: err.to_string(),
-                        })
-                        .await;
-                    continue;
+                } else if let Some(mut candidate) = managed_core.take() {
+                    candidate.stop_gracefully().await;
                 }
                 match prepare_and_spawn_core(
                     dirs,
@@ -1725,7 +1751,7 @@ async fn prepare_and_spawn_core<H: HelperServiceInstaller + 'static>(
 ) -> Result<bool, String> {
     dirs.ensure_layout().map_err(|e| e.to_string())?;
     let secret = ensure_secret_file(dirs).map_err(|e| e.to_string())?;
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
 
     if helper.should_supervise_under_helper()
         && let Some(hc) = helper.client()
@@ -1916,13 +1942,78 @@ fn step_supervision_running(
     }
 }
 
+#[derive(Default)]
+struct CoreUpdateJobs {
+    checks: tokio::task::JoinSet<
+        Result<meowoo_model::CoreUpdateInfo, meowoo_core_manager::ReleaseError>,
+    >,
+    downloads: tokio::task::JoinSet<Result<PreparedCore, String>>,
+}
+
+struct PreparedCore {
+    channel: UpdateChannel,
+    version: String,
+    sha: String,
+    binary: PathBuf,
+}
+
+async fn prepare_core_update(
+    store: CoreStore,
+    port: u16,
+    channel: UpdateChannel,
+    version: String,
+    emit: Arc<Emitter>,
+) -> Result<PreparedCore, String> {
+    let describe = |err| format_release_error(&err).summary;
+    let client = ReleaseClient::new(Some(port)).map_err(describe)?;
+    let asset = client.fetch_latest_asset(channel).await.map_err(describe)?;
+    if asset.version != version {
+        return Err("可用内核版本已改变，请重新检查更新".into());
+    }
+    let (bytes, sha) = client
+        .download_verified_archive_with_progress(&asset, |received_bytes, total_bytes| {
+            emit.send(BackendEvent::CoreUpgradeProgress {
+                received_bytes,
+                total_bytes,
+            });
+        })
+        .await
+        .map_err(describe)?;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
+    let prepared = tokio::task::spawn_blocking(move || {
+        let binary = store
+            .stage_verified_archive(&version, &asset.archive_name, &bytes, &sha)
+            .map_err(|err| err.to_string())?;
+        Ok::<_, String>(PreparedCore {
+            channel,
+            version,
+            sha,
+            binary,
+        })
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
+    let actual = validate_version(&prepared.binary)
+        .await
+        .map_err(|err| err.to_string())?;
+    if channel != UpdateChannel::Alpha && actual.to_string() != prepared.version {
+        return Err(format!(
+            "版本不匹配：预期 {}，实际 {actual}",
+            prepared.version
+        ));
+    }
+    Ok(prepared)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
     mode: OutboundMode,
-    target_version: &str,
+    prepared: PreparedCore,
     emit: &Arc<Emitter>,
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
@@ -1987,98 +2078,15 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
         None
     };
 
-    let channel = settings.update_channel;
-    let rel_client = match ReleaseClient::new(Some(settings.mixed_port.get())) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: e.to_string(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    emit.toast(
-        ToastLevel::Info,
-        format!("开始升级内核到 {target_version}"),
-        Some(UpgradeStage::Downloading.label().into()),
-    );
-
-    let asset = match rel_client.fetch_latest_asset(channel).await {
-        Ok(a) => a,
-        Err(e) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: e.to_string(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    let progress_emit = Arc::clone(emit);
-    let download_res = rel_client
-        .download_verified_archive_with_progress(&asset, move |received_bytes, total_bytes| {
-            progress_emit.send(BackendEvent::CoreUpgradeProgress {
-                received_bytes,
-                total_bytes,
-            });
-        })
-        .await;
-    let (bytes, expected_sha) = match download_res {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: e.to_string(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
-
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
-    let staged_bin = match store.stage_verified_archive(
-        &asset.version,
-        &asset.archive_name,
-        &bytes,
-        &expected_sha,
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: e.to_string(),
-                })
-                .await;
-            return;
-        }
-    };
-
-    // Step 3 & 4: verify `-v` and `-t` before stopping the running core.
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
-    match validate_version(&staged_bin).await {
-        Ok(v) if channel == UpdateChannel::Alpha || v.to_string() == asset.version => {}
-        Ok(v) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: format!("版本不匹配：预期 {}，实际 {v}", asset.version),
-                })
-                .await;
-            return;
-        }
-        Err(e) => {
-            let _ = internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: e.to_string(),
-                })
-                .await;
-            return;
-        }
+    let PreparedCore {
+        version,
+        sha: expected_sha,
+        binary: staged_bin,
+        ..
+    } = prepared;
+    if let Err(reason) = load_active_profile_yaml(dirs, settings) {
+        let _ = internal_tx.send(CoreEvent::UpgradeAborted { reason }).await;
+        return;
     }
 
     if let Err(e) = validate_config(&staged_bin, &dirs.home_dir, &dirs.config_yaml).await {
@@ -2096,7 +2104,7 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
             store,
             settings,
             mode,
-            &asset.version,
+            &version,
             &expected_sha,
             &staged_bin,
             source_helper_binary,
@@ -2150,7 +2158,14 @@ async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
 
     match health_check(c, settings.mixed_port.get(), Duration::from_secs(5)).await {
         Ok(ver) => {
-            let _ = store.commit_version(&asset.version, &expected_sha);
+            if let Err(err) = store.commit_version(&version, &expected_sha) {
+                let _ = internal_tx
+                    .send(CoreEvent::UpgradeFailed {
+                        reason: format!("保存内核版本失败：{err}"),
+                    })
+                    .await;
+                return;
+            }
             emit.toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
             let _ = internal_tx
                 .send(CoreEvent::UpgradeSucceeded {
@@ -2267,7 +2282,13 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
     };
     let preserve_tun = helper.tun_desired;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let active_sub_yaml = match load_active_profile_yaml(dirs, settings) {
+        Ok(profile) => profile,
+        Err(reason) => {
+            let _ = internal_tx.send(CoreEvent::UpgradeFailed { reason }).await;
+            return;
+        }
+    };
     let yaml = match build_runtime_config(settings, mode, preserve_tun, active_sub_yaml.as_deref())
     {
         Ok(y) => y,
@@ -2328,13 +2349,19 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
             let ver = status
                 .core_version
                 .unwrap_or_else(|| target_version.to_string());
-            let _ = store.commit_version(target_version, expected_sha);
             emit.send(BackendEvent::Tun(helper.tun_status.clone()));
-            emit.toast(
-                ToastLevel::Success,
-                format!("内核已升级至 {ver}（特权助手已同步）"),
-                None,
-            );
+            match store.commit_version(target_version, expected_sha) {
+                Ok(_) => emit.toast(
+                    ToastLevel::Success,
+                    format!("内核已升级至 {ver}（特权助手已同步）"),
+                    None,
+                ),
+                Err(err) => emit.toast(
+                    ToastLevel::Error,
+                    "特权助手已升级，本地内核版本保存失败",
+                    Some(err.to_string()),
+                ),
+            }
             let _ = internal_tx
                 .send(CoreEvent::UpgradeSucceeded {
                     version: ver,
@@ -2379,6 +2406,7 @@ async fn handle_command<
     backoff_deadline: &mut Option<tokio::time::Instant>,
     internal_tx: &async_mpsc::Sender<CoreEvent>,
     app_updater: &mut AppUpdateRuntime,
+    core_updates: &mut CoreUpdateJobs,
     emit: &Arc<Emitter>,
 ) {
     match cmd {
@@ -2420,11 +2448,11 @@ async fn handle_command<
             // otherwise leave a stale expectation on disk and flip the proxy back on at launch.
             let intended = !sysproxy_coord.latest_expected_enabled();
             sysproxy_coord.request_toggle(active_port.get());
-            persist_session_proxy_expectation_value(settings, intended, dirs);
+            persist_session_proxy_expectation_value(settings, intended, dirs, emit);
         }
         UiCommand::ForceTakeoverSystemProxy => {
             sysproxy_coord.request_force_takeover(active_port.get());
-            persist_session_proxy_expectation_value(settings, true, dirs);
+            persist_session_proxy_expectation_value(settings, true, dirs, emit);
         }
         UiCommand::ToggleTun => {
             handle_toggle_tun(
@@ -2445,7 +2473,7 @@ async fn handle_command<
                 emit,
             )
             .await;
-            persist_session_tun_expectation(settings, helper, dirs);
+            persist_session_tun_expectation(settings, helper, dirs, emit);
         }
         UiCommand::InstallHelper => {
             handle_install_helper(
@@ -2469,7 +2497,7 @@ async fn handle_command<
         }
         UiCommand::UninstallHelper => {
             handle_uninstall_helper(dirs, machine, helper, emit);
-            persist_session_tun_expectation(settings, helper, dirs);
+            persist_session_tun_expectation(settings, helper, dirs, emit);
         }
         UiCommand::SelectProxy { group, node } => {
             if let Some(c) = client.as_ref() {
@@ -2515,7 +2543,9 @@ async fn handle_command<
         }
         UiCommand::ToggleRule { index, disabled } => {
             if let Some(c) = client.as_ref() {
-                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+                    return;
+                };
                 let resolved_before = resolve_runtime_rules(
                     active_sub_yaml.as_deref(),
                     settings.active_rule_overlay(),
@@ -2542,7 +2572,9 @@ async fn handle_command<
         }
         UiCommand::ReorderRule { from, to } => {
             if let Some(c) = client.as_ref() {
-                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+                    return;
+                };
                 let base_rules = extract_base_rules(active_sub_yaml.as_deref()).ok();
                 let resolved_before = resolve_runtime_rules(
                     active_sub_yaml.as_deref(),
@@ -2601,7 +2633,7 @@ async fn handle_command<
                     emit.toast_formatted_error("添加规则失败", format_client_error(&e));
                 } else {
                     settings.active_rule_overlay_mut().record_append(trimmed);
-                    persist_and_sync_settings(dirs, settings, emit);
+                    let saved = persist_and_sync_settings(dirs, settings, emit);
                     sync_runtime_config_on_disk(
                         dirs,
                         settings,
@@ -2610,7 +2642,9 @@ async fn handle_command<
                         machine,
                         helper,
                     );
-                    emit.toast(ToastLevel::Success, "已添加规则", None);
+                    if saved {
+                        emit.toast(ToastLevel::Success, "已添加规则", None);
+                    }
                     if let Ok(r) = c.rules().await {
                         emit.send(BackendEvent::Rules(r));
                     }
@@ -2747,7 +2781,7 @@ async fn handle_command<
                 Ok(outcome) => {
                     *active_port = new_port;
                     settings.mixed_port = new_port;
-                    persist_and_sync_settings(dirs, settings, emit);
+                    let saved = persist_and_sync_settings(dirs, settings, emit);
                     emit.send(BackendEvent::ActivePort(new_port));
                     sysproxy_coord
                         .settle_for_port_change(old_port.get(), new_port.get(), emit)
@@ -2759,7 +2793,7 @@ async fn handle_command<
                         let _ =
                             refresh_snapshots_for_visibility(c, streams.visibility(), emit).await;
                     }
-                    if !outcome.tun_degraded {
+                    if saved && !outcome.tun_degraded {
                         emit.toast(
                             ToastLevel::Success,
                             format!("代理端口已切换为 {}", new_port.get()),
@@ -2895,8 +2929,9 @@ async fn handle_command<
             }
         }
         UiCommand::SetLogLevel(level) => {
-            settings.log_level = level;
-            persist_and_sync_settings(dirs, settings, emit);
+            if !edit_settings(dirs, settings, emit, |next| next.log_level = level) {
+                return;
+            }
             if let Some(c) = client.as_ref() {
                 if let Err(e) = c.set_log_level(level).await {
                     emit.toast_formatted_error("切换日志级别失败", format_client_error(&e));
@@ -2922,9 +2957,11 @@ async fn handle_command<
             }
         },
         UiCommand::SetAutoCheckAppUpdate(enabled) => {
-            settings.auto_check_app_update = enabled;
-            app_updater.set_auto_check(enabled);
-            persist_and_sync_settings(dirs, settings, emit);
+            if edit_settings(dirs, settings, emit, |next| {
+                next.auto_check_app_update = enabled
+            }) {
+                app_updater.set_auto_check(enabled);
+            }
         }
         UiCommand::CheckAppUpdate => {
             let _ = step_app_update(
@@ -2986,10 +3023,22 @@ async fn handle_command<
             }
         }
         UiCommand::SetUpdateChannel(ch) => {
-            settings.update_channel = ch;
-            persist_and_sync_settings(dirs, settings, emit);
+            if ch != settings.update_channel
+                && edit_settings(dirs, settings, emit, |next| next.update_channel = ch)
+            {
+                core_updates.checks = tokio::task::JoinSet::new();
+                emit.send(BackendEvent::CoreUpdateChecking(false));
+                if !core_updates.downloads.is_empty() {
+                    core_updates.downloads.shutdown().await;
+                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    emit.toast(ToastLevel::Info, "更新通道已切换，已取消原通道升级", None);
+                }
+            }
         }
         UiCommand::CheckCoreUpdate => {
+            if !core_updates.checks.is_empty() || !core_updates.downloads.is_empty() {
+                return;
+            }
             let cur = machine
                 .status
                 .running_version()
@@ -2997,45 +3046,43 @@ async fn handle_command<
                 .to_string();
             let ch = settings.update_channel;
             let port = active_port.get();
-            let emit_c = Arc::clone(emit);
-            tokio::spawn(async move {
-                match ReleaseClient::new(Some(port)) {
-                    Ok(rc) => match rc.check_update(&cur, ch).await {
-                        Ok(info) => emit_c.send(BackendEvent::CoreUpdateChecked(info)),
-                        Err(e) => emit_c
-                            .toast_formatted_error("检查内核更新失败", format_release_error(&e)),
-                    },
-                    Err(e) => {
-                        emit_c.toast_formatted_error("检查内核更新失败", format_release_error(&e))
-                    }
-                }
-            });
+            emit.send(BackendEvent::CoreUpdateChecking(true));
+            core_updates
+                .checks
+                .spawn(async move { ReleaseClient::new(Some(port))?.check_update(&cur, ch).await });
         }
         UiCommand::StartCoreUpgrade { version, channel } => {
-            settings.update_channel = channel;
-            persist_and_sync_settings(dirs, settings, emit);
-            let fx = machine.step(CoreEvent::UpgradeRequested {
-                target_version: version,
-            });
-            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-            let eff = effective_settings(settings, *active_port);
-            execute_effects(
-                fx,
-                dirs,
-                store,
-                &eff,
-                *mode,
-                emit,
-                managed_core,
-                pending_under_helper,
-                helper,
-                client,
-                streams,
-                accounting,
-                backoff_deadline,
-                internal_tx,
-            )
-            .await;
+            if channel != settings.update_channel {
+                emit.toast(ToastLevel::Warning, "更新通道已改变，请重新检查更新", None);
+                return;
+            }
+            if !core_updates.downloads.is_empty() || !core_updates.checks.is_empty() {
+                return;
+            }
+            let CoreStatus::Running {
+                version: current, ..
+            } = &machine.status
+            else {
+                emit.toast(ToastLevel::Warning, "请等待内核运行后再升级", None);
+                return;
+            };
+            emit.send(BackendEvent::CoreStatus(CoreStatus::Upgrading {
+                from_version: current.clone(),
+                to_version: version.clone(),
+                stage: UpgradeStage::Downloading,
+            }));
+            emit.toast(
+                ToastLevel::Info,
+                format!("开始升级内核到 {version}"),
+                Some(UpgradeStage::Downloading.label().into()),
+            );
+            core_updates.downloads.spawn(prepare_core_update(
+                store.clone(),
+                active_port.get(),
+                channel,
+                version,
+                Arc::clone(emit),
+            ));
         }
         UiCommand::ReloadConfig => {
             let active_local_sync_id = settings
@@ -3435,18 +3482,23 @@ async fn handle_command<
                     .await;
             }
             let prev_active = settings.active_subscription_id.clone();
-            if let Ok(yaml) = std::fs::read_to_string(dirs.profile_path(&id))
-                && let Err(err) = validate_candidate_profile(
-                    dirs,
-                    store,
-                    settings,
-                    *active_port,
-                    *mode,
-                    &yaml,
-                    settings.rule_overlay_for(Some(&id)),
-                )
-                .await
-            {
+            let candidate = read_profile(dirs, &id);
+            let validation = match candidate {
+                Ok(yaml) => {
+                    validate_candidate_profile(
+                        dirs,
+                        store,
+                        settings,
+                        *active_port,
+                        *mode,
+                        &yaml,
+                        settings.rule_overlay_for(Some(&id)),
+                    )
+                    .await
+                }
+                Err(reason) => Err(reason),
+            };
+            if let Err(err) = validation {
                 let sanitized = sanitize_validation_error(&err, dirs);
                 emit.toast_formatted_error(
                     "切换订阅失败（配置无效）",
@@ -3652,29 +3704,23 @@ async fn handle_command<
             }
         }
         UiCommand::DeleteSubscription(id) => {
+            let Some(sub) = settings.subscriptions.iter().find(|sub| sub.id == id) else {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+                return;
+            };
+            let remote = sub.kind == SubscriptionKind::Remote;
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
-            settings.subscriptions.retain(|s| s.id != id);
-            settings.rule_overlays.remove(&id);
-            settings.usage_estimates.remove(&id);
-            settings.proxy_group_orders.remove(&id);
-            accounting.remove_subscription(&id, unix_now());
-            let _ = std::fs::remove_file(dirs.profile_path(&id));
-            let _ = std::fs::remove_file(dirs.profile_source_path(&id));
-            let _ = keychain.delete(&format!("subscription:{id}"));
-            if was_active {
-                settings.active_subscription_id =
-                    settings.subscriptions.first().map(|s| s.id.clone());
-            }
-            emit.send(BackendEvent::Subscriptions(
-                settings.subscriptions.clone(),
-                settings.active_subscription_id.clone(),
-            ));
-            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
-            if was_active {
-                if apply_settings_change(
+            let mut next = settings.clone();
+            next.subscriptions.retain(|s| s.id != id);
+            next.rule_overlays.remove(&id);
+            next.usage_estimates.remove(&id);
+            next.proxy_group_orders.remove(&id);
+            let committed = if was_active {
+                next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
+                apply_settings_change(
                     dirs,
                     store,
-                    settings,
+                    &next,
                     *active_port,
                     *mode,
                     machine,
@@ -3684,11 +3730,41 @@ async fn handle_command<
                     emit,
                 )
                 .await
-                {
-                    emit.toast(ToastLevel::Success, "已删除订阅", None);
-                }
             } else {
-                persist_and_sync_settings(dirs, settings, emit);
+                save_or_notify(dirs, &next, emit)
+            };
+            if !committed {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+                emit.send(BackendEvent::Subscriptions(
+                    settings.subscriptions.clone(),
+                    settings.active_subscription_id.clone(),
+                ));
+                return;
+            }
+            *settings = next;
+            if !was_active {
+                emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+            }
+            accounting.remove_subscription(&id, unix_now());
+            let mut cleanup_failed =
+                remote && keychain.delete(&format!("subscription:{id}")).is_err();
+            for path in [dirs.profile_path(&id), dirs.profile_source_path(&id)] {
+                if let Err(err) = std::fs::remove_file(path) {
+                    cleanup_failed |= err.kind() != std::io::ErrorKind::NotFound;
+                }
+            }
+            emit.send(BackendEvent::Subscriptions(
+                settings.subscriptions.clone(),
+                settings.active_subscription_id.clone(),
+            ));
+            emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
+            if cleanup_failed {
+                emit.toast(
+                    ToastLevel::Warning,
+                    "订阅已移除，部分本地文件或钥匙串记录未能清理",
+                    None,
+                );
+            } else {
                 emit.toast(ToastLevel::Success, "已删除订阅", None);
             }
         }
@@ -3881,12 +3957,15 @@ async fn handle_command<
                         let reset_day = settings.usage_estimate_for(Some(&sub_id)).reset_day;
                         accounting
                             .anchor_provider_subscription(&sub_id, used_bytes, reset_day, sync_now);
-                        persist_and_sync_settings(dirs, settings, emit);
+                        let saved = persist_and_sync_settings(dirs, settings, emit);
                         emit.send(BackendEvent::Subscriptions(
                             settings.subscriptions.clone(),
                             settings.active_subscription_id.clone(),
                         ));
                         emit_traffic_accounting(accounting, true, true, settings, emit);
+                        if !saved {
+                            return;
+                        }
                         emit.toast(
                             ToastLevel::Success,
                             "已同步机场最新用量",
@@ -3985,11 +4064,12 @@ async fn handle_command<
         UiCommand::OpenLogFolder => open_directory(&dirs.logs_dir),
         UiCommand::RevealConfigFile => reveal_in_file_manager(&dirs.config_yaml),
         UiCommand::SaveSettings(next) => {
-            settings.theme = next.theme;
-            settings.window_material = next.window_material;
-            settings.usage_estimates = next.usage_estimates;
-            settings.proxy_group_orders = next.proxy_group_orders;
-            persist_and_sync_settings(dirs, settings, emit);
+            edit_settings(dirs, settings, emit, |new| {
+                new.theme = next.theme;
+                new.window_material = next.window_material;
+                new.usage_estimates = next.usage_estimates;
+                new.proxy_group_orders = next.proxy_group_orders;
+            });
         }
         UiCommand::SetUiVisibility {
             main_visible,
@@ -5137,8 +5217,9 @@ fn persist_session_proxy_expectation<B: SystemProxyBackend + 'static>(
     settings: &mut AppSettings,
     coord: &SysproxyCoordinator<B>,
     dirs: &AppDirs,
+    emit: &Emitter,
 ) {
-    persist_session_proxy_expectation_value(settings, coord.known_state().is_ours(), dirs);
+    persist_session_proxy_expectation_value(settings, coord.known_state().is_ours(), dirs, emit);
 }
 
 /// Persists an explicit desired system-proxy state (used when the user toggles, before the OS
@@ -5147,11 +5228,15 @@ fn persist_session_proxy_expectation_value(
     settings: &mut AppSettings,
     desired: bool,
     dirs: &AppDirs,
+    emit: &Emitter,
 ) {
     let desired = Some(desired);
     if settings.last_session_sysproxy_enabled != desired {
+        let previous = settings.last_session_sysproxy_enabled;
         settings.last_session_sysproxy_enabled = desired;
-        save_settings(dirs, settings);
+        if !save_or_notify(dirs, settings, emit) {
+            settings.last_session_sysproxy_enabled = previous;
+        }
     }
 }
 
@@ -5160,11 +5245,15 @@ fn persist_session_tun_expectation<H: HelperServiceInstaller + 'static>(
     settings: &mut AppSettings,
     helper: &HelperBridge<H>,
     dirs: &AppDirs,
+    emit: &Emitter,
 ) {
     let desired = Some(helper.tun_desired || helper.tun_status.is_active());
     if settings.last_session_tun_enabled != desired {
+        let previous = settings.last_session_tun_enabled;
         settings.last_session_tun_enabled = desired;
-        save_settings(dirs, settings);
+        if !save_or_notify(dirs, settings, emit) {
+            settings.last_session_tun_enabled = previous;
+        }
     }
 }
 
@@ -5461,7 +5550,9 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             false
         }
     } else {
-        persist_and_sync_settings(dirs, settings, emit);
+        if !persist_and_sync_settings(dirs, settings, emit) {
+            return false;
+        }
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
             settings.active_subscription_id.clone(),
@@ -5639,7 +5730,7 @@ async fn restart_core_on_port<H: HelperServiceInstaller + 'static>(
     accounting: &mut TrafficAccountingRuntime,
     emit: &Arc<Emitter>,
 ) -> Result<PortChangeOutcome, String> {
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
     let eff_new = effective_settings(settings, new_port);
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
     let new_yaml = build_runtime_config(&eff_new, mode, tun_req, active_sub_yaml.as_deref())
@@ -5985,17 +6076,58 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
     visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
+    let previous = match std::fs::read_to_string(&dirs.config_yaml) {
+        Ok(yaml) => Some(yaml),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            emit.toast_formatted_error("读取当前配置失败", format_io_error("读取当前配置", &err));
+            return None;
+        }
+    };
     let eff = effective_settings(settings, active_port);
-    if let Err(err) = hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
-        let sanitized = sanitize_validation_error(&err, dirs);
-        emit.toast_formatted_error(
-            "应用配置失败（已保留旧配置）",
-            format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
-        );
+    let yaml = match hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
+        Ok(yaml) => yaml,
+        Err(err) => {
+            let sanitized = sanitize_validation_error(&err, dirs);
+            emit.toast_formatted_error(
+                "应用配置失败（已保留旧配置）",
+                format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
+            );
+            return None;
+        }
+    };
+    let commit = atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
+        .and_then(|()| save_settings(dirs, settings));
+    if let Err(err) = commit {
+        let restored = if let Some(yaml) = previous {
+            apply_live_yaml(&yaml, machine, helper, client)
+                .await
+                .and_then(|()| {
+                    atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
+                        .map_err(|err| err.to_string())
+                })
+        } else if client.is_none() && !machine.status.is_under_helper() {
+            let _ = std::fs::remove_file(&dirs.config_yaml);
+            Ok(())
+        } else {
+            Err("无可恢复的运行配置".to_owned())
+        };
+        match restored {
+            Ok(()) => emit.toast_formatted_error(
+                "保存设置失败，已撤销变更",
+                format_io_error("保存设置", &err),
+            ),
+            Err(reason) => emit.toast(
+                ToastLevel::Error,
+                "保存设置和恢复配置均失败",
+                Some(format!("{err}；{reason}")),
+            ),
+        }
         return None;
     }
-    persist_and_sync_settings(dirs, settings, emit);
+    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
     let proxies = if let Some(c) = client.as_ref() {
+        replay_active_disabled_rules(c, dirs, settings).await;
         refresh_snapshots_for_visibility(c, visibility, emit).await
     } else {
         None
@@ -6011,43 +6143,42 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
-) -> Result<(), String> {
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+) -> Result<String, String> {
+    let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
     let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
         .map_err(|e| e.to_string())?;
 
-    if machine.status.is_under_helper()
-        && let Some(hc) = helper.client()
-    {
-        let status = hc
-            .apply_core(yaml.clone(), tun_req)
-            .await
-            .map_err(|e| e.to_string())?;
-        helper.core_pid = status.core_pid;
-        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
-        if let Some(c) = client.as_ref() {
-            replay_active_disabled_rules(c, dirs, settings).await;
-        }
-        return Ok(());
-    }
-
-    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
-    let candidate_path = dirs.root.join("config.candidate.yaml");
-    atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
-    if let Err(e) = validate_config(&binary, &dirs.home_dir, &candidate_path).await {
+    if !machine.status.is_under_helper() {
+        let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+        let candidate_path = dirs.root.join("config.candidate.yaml");
+        atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        let validation = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
         let _ = std::fs::remove_file(&candidate_path);
-        return Err(e.to_string());
+        validation.map_err(|err| err.to_string())?;
     }
-    let _ = std::fs::remove_file(&candidate_path);
+    apply_live_yaml(&yaml, machine, helper, client).await?;
+    Ok(yaml)
+}
 
-    if let Some(c) = client.as_ref() {
-        c.reload_config_yaml(&yaml)
+async fn apply_live_yaml<H: HelperServiceInstaller + 'static>(
+    yaml: &str,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
+    client: &Option<CoreClient>,
+) -> Result<(), String> {
+    if machine.status.is_under_helper() {
+        let hc = helper.client().ok_or("特权助手客户端不可用")?;
+        let status = hc
+            .apply_core(yaml.to_owned(), helper.tun_desired)
+            .await
+            .map_err(|err| err.to_string())?;
+        helper.core_pid = status.core_pid;
+    } else if let Some(c) = client.as_ref() {
+        c.reload_config_yaml(yaml)
             .await
             .map_err(|e| e.to_string())?;
-        replay_active_disabled_rules(c, dirs, settings).await;
     }
-    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -6169,7 +6300,9 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
             return;
         };
         let eff = effective_settings(settings, active_port);
-        let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+        let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+            return;
+        };
         let yaml = match build_runtime_config(&eff, mode, false, active_sub_yaml.as_deref()) {
             Ok(y) => y,
             Err(e) => {
@@ -6261,7 +6394,9 @@ async fn handle_toggle_tun<H: HelperServiceInstaller + 'static>(
             if machine.status.is_under_helper() {
                 // Already supervised by helper: seamless hot-reload `tun.enable: true`.
                 let eff = effective_settings(settings, active_port);
-                let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+                let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+                    return;
+                };
                 let yaml = match build_runtime_config(&eff, mode, true, active_sub_yaml.as_deref())
                 {
                     Ok(y) => y,
@@ -6701,7 +6836,9 @@ async fn migrate_core_to_helper<H: HelperServiceInstaller + 'static>(
         return;
     };
     let eff = effective_settings(settings, active_port);
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+        return;
+    };
     let Ok(secret) = ensure_secret_file(dirs) else {
         emit.toast(
             ToastLevel::Error,
@@ -6900,7 +7037,9 @@ async fn migrate_core_to_user_mode<H: HelperServiceInstaller + 'static>(
     emit: &Arc<Emitter>,
 ) {
     let eff = effective_settings(settings, active_port);
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(active_sub_yaml) = profile_or_notify(dirs, settings, emit) else {
+        return;
+    };
     accounting
         .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
         .await;
@@ -7380,7 +7519,9 @@ async fn replay_active_disabled_rules(client: &CoreClient, dirs: &AppDirs, setti
     if overlay.disabled_rules.is_empty() {
         return;
     }
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(active_sub_yaml) = load_active_profile_yaml(dirs, settings) else {
+        return;
+    };
     let Ok(resolved) = resolve_runtime_rules(active_sub_yaml.as_deref(), Some(overlay)) else {
         return;
     };
@@ -7415,31 +7556,82 @@ fn sync_runtime_config_on_disk<H: HelperServiceInstaller + 'static>(
     helper: &HelperBridge<H>,
 ) {
     let eff = effective_settings(settings, active_port);
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings);
+    let Ok(active_sub_yaml) = load_active_profile_yaml(dirs, settings) else {
+        return;
+    };
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
     if let Ok(yaml) = build_runtime_config(&eff, mode, tun_req, active_sub_yaml.as_deref()) {
         let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
     }
 }
 
-fn load_active_profile_yaml(dirs: &AppDirs, settings: &AppSettings) -> Option<String> {
-    let id = settings.active_subscription_id.as_deref()?;
-    std::fs::read_to_string(dirs.profile_path(id)).ok()
-}
-
-fn save_settings(dirs: &AppDirs, settings: &AppSettings) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
-        let _ = atomic_write_public(&dirs.settings_json, &bytes);
+fn read_profile(dirs: &AppDirs, id: &str) -> Result<String, String> {
+    let yaml = std::fs::read_to_string(dirs.profile_path(id))
+        .map_err(|err| format!("无法读取订阅配置，请重新同步或导入订阅（{err}）"))?;
+    if yaml.trim().is_empty() {
+        return Err("订阅配置为空，请重新同步或导入订阅".into());
     }
+    Ok(yaml)
 }
 
-/// Persists `settings.json` and emits the authoritative `AppSettings` snapshot to the UI.
-/// Because backend commands execute strictly serially in FIFO order, every settings mutation
-/// (including non-reloading commands queued behind a failing rollback) emits an up-to-date
-/// snapshot after any earlier rollback event so UI and disk always converge identically.
-fn persist_and_sync_settings(dirs: &AppDirs, settings: &AppSettings, emit: &Arc<Emitter>) {
-    save_settings(dirs, settings);
+fn load_active_profile_yaml(
+    dirs: &AppDirs,
+    settings: &AppSettings,
+) -> Result<Option<String>, String> {
+    settings
+        .active_subscription_id
+        .as_deref()
+        .map(|id| read_profile(dirs, id))
+        .transpose()
+}
+
+fn profile_or_notify(
+    dirs: &AppDirs,
+    settings: &AppSettings,
+    emit: &Emitter,
+) -> Result<Option<String>, ()> {
+    load_active_profile_yaml(dirs, settings).map_err(|reason| {
+        emit.toast(ToastLevel::Error, "读取当前订阅失败", Some(reason));
+    })
+}
+
+fn save_settings(dirs: &AppDirs, settings: &AppSettings) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    atomic_write_public(&dirs.settings_json, &bytes)
+}
+
+fn save_or_notify(dirs: &AppDirs, settings: &AppSettings, emit: &Emitter) -> bool {
+    if let Err(err) = save_settings(dirs, settings) {
+        warn!(error = %err, "failed to save settings");
+        emit.toast_formatted_error(
+            "保存设置失败，变更未写入磁盘",
+            format_io_error("保存设置", &err),
+        );
+        return false;
+    }
+    true
+}
+
+fn edit_settings(
+    dirs: &AppDirs,
+    settings: &mut AppSettings,
+    emit: &Emitter,
+    edit: impl FnOnce(&mut AppSettings),
+) -> bool {
+    let mut next = settings.clone();
+    edit(&mut next);
+    let saved = save_or_notify(dirs, &next, emit);
+    if saved {
+        *settings = next;
+    }
     emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+    saved
+}
+
+fn persist_and_sync_settings(dirs: &AppDirs, settings: &AppSettings, emit: &Emitter) -> bool {
+    let saved = save_or_notify(dirs, settings, emit);
+    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+    saved
 }
 
 async fn pick_startup_port_with_grace(
@@ -7609,7 +7801,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear(&self) -> Result<(), SystemProxyError> {
+        fn clear(&self, _our_port: u16) -> Result<(), SystemProxyError> {
             self.begin_write()?;
             self.set_snapshot(OsProxySnapshot::default());
             Ok(())
@@ -7633,6 +7825,274 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
         let waker: SharedWaker = Arc::new(Mutex::new(None));
         (Arc::new(Emitter { tx: ev_tx, waker }), ev_rx)
+    }
+
+    fn isolated_helper() -> HelperBridge<MacHelperInstaller> {
+        HelperBridge::new(
+            HelperEndpointPolicy::DisabledForIsolation {
+                reason: "backend regression",
+            },
+            Arc::new(MacHelperInstaller),
+            false,
+        )
+    }
+
+    async fn dispatch_isolated(
+        cmd: UiCommand,
+        dirs: &AppDirs,
+        settings: &mut AppSettings,
+        credentials: &meowoo_platform::InMemoryCredentialStore,
+        jobs: &mut CoreUpdateJobs,
+        emit: &Arc<Emitter>,
+    ) {
+        let mut machine = CoreMachine::new();
+        let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
+        let mut port = settings.mixed_port;
+        let (tx, _rx) = async_mpsc::channel(8);
+        let service = Arc::new(SystemProxyService::new(
+            meowoo_platform::InMemorySystemProxy::new(),
+        ));
+        handle_command(
+            cmd,
+            dirs,
+            &CoreStore::new(dirs.clone(), None),
+            &mut SysproxyCoordinator::new(service, SystemProxyState::Off),
+            credentials,
+            settings,
+            &mut port,
+            &mut OutboundMode::Rule,
+            &mut machine,
+            &mut None,
+            &mut false,
+            &mut isolated_helper(),
+            &mut None,
+            &mut StreamSupervisor::new(),
+            &mut TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+            &mut None,
+            &mut None,
+            &tx,
+            &mut AppUpdateRuntime::new(dirs, false, false, emit),
+            jobs,
+            emit,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn failed_settings_save_restores_authoritative_snapshot_and_reports_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().into());
+        std::fs::create_dir(&dirs.settings_json).unwrap();
+        let (emit, events) = test_emitter();
+        let mut settings = AppSettings::default();
+        let original = settings.clone();
+        dispatch_isolated(
+            UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
+            &dirs,
+            &mut settings,
+            &Default::default(),
+            &mut CoreUpdateJobs::default(),
+            &emit,
+        )
+        .await;
+        assert_eq!(settings, original);
+        let events = drain_events(&events);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Settings(saved) if **saved == original))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Toast(notice)
+            if notice.level == ToastLevel::Error && notice.title.contains("保存设置失败")))
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_profile_never_becomes_direct_and_failed_delete_preserves_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().into());
+        dirs.ensure_layout().unwrap();
+        let (emit, events) = test_emitter();
+        let credentials = meowoo_platform::InMemoryCredentialStore::default();
+        credentials.store("subscription:old", "secret").unwrap();
+        let mut settings = AppSettings::default();
+        assert_eq!(load_active_profile_yaml(&dirs, &settings).unwrap(), None);
+        settings.active_subscription_id = Some("old".into());
+        settings.subscriptions = ["old", "next"]
+            .into_iter()
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        assert!(load_active_profile_yaml(&dirs, &settings).is_err());
+        std::fs::write(dirs.profile_path("old"), "  ").unwrap();
+        assert!(load_active_profile_yaml(&dirs, &settings).is_err());
+        std::fs::write(dirs.profile_path("old"), "proxies: []").unwrap();
+        std::fs::write(dirs.profile_source_path("old"), "source").unwrap();
+        std::fs::write(&dirs.config_yaml, "original").unwrap();
+        save_settings(&dirs, &settings).unwrap();
+        let original = settings.clone();
+        for command in [
+            UiCommand::SwitchSubscription("next".into()),
+            UiCommand::DeleteSubscription("old".into()),
+        ] {
+            dispatch_isolated(
+                command,
+                &dirs,
+                &mut settings,
+                &credentials,
+                &mut CoreUpdateJobs::default(),
+                &emit,
+            )
+            .await;
+            assert_eq!(settings, original);
+            assert_eq!(crate::load_settings_with_env(&dirs, false, None), original);
+            assert_eq!(
+                std::fs::read_to_string(&dirs.config_yaml).unwrap(),
+                "original"
+            );
+            assert!(dirs.profile_path("old").exists());
+            assert!(dirs.profile_source_path("old").exists());
+            assert_eq!(
+                credentials.load("subscription:old").unwrap().as_deref(),
+                Some("secret")
+            );
+            let emitted = drain_events(&events);
+            assert!(emitted.iter().any(|ev| matches!(ev, BackendEvent::Subscriptions(subs, Some(id)) if subs.len() == 2 && id == "old")));
+            assert!(!emitted.iter().any(|ev| matches!(ev, BackendEvent::Toast(notice) if notice.level == ToastLevel::Success)));
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_core_download_allows_channel_change_and_rejects_stale_upgrade() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().into());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let mut settings = AppSettings {
+            mixed_port: Port::try_new(listener.local_addr().unwrap().port()).unwrap(),
+            ..Default::default()
+        };
+        let (emit, events) = test_emitter();
+        let mut jobs = CoreUpdateJobs::default();
+        let credentials = meowoo_platform::InMemoryCredentialStore::default();
+        let start = UiCommand::StartCoreUpgrade {
+            version: "0.31.0".into(),
+            channel: UpdateChannel::Stable,
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            dispatch_isolated(
+                start.clone(),
+                &dirs,
+                &mut settings,
+                &credentials,
+                &mut jobs,
+                &emit,
+            )
+            .await;
+            let (_held, _) = listener.accept().await.unwrap();
+            assert_eq!(jobs.downloads.len(), 1);
+            dispatch_isolated(
+                UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
+                &dirs,
+                &mut settings,
+                &credentials,
+                &mut jobs,
+                &emit,
+            )
+            .await;
+            dispatch_isolated(start, &dirs, &mut settings, &credentials, &mut jobs, &emit).await;
+        })
+        .await
+        .expect("download blocked the command handler");
+        assert_eq!(settings.update_channel, UpdateChannel::Alpha);
+        assert!(jobs.downloads.is_empty());
+        assert!(
+            drain_events(&events)
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })))
+        );
+    }
+
+    #[tokio::test]
+    async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().into());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping rollback test: no meow binary installed");
+            return;
+        };
+        let settings = AppSettings {
+            mixed_port: pick_free_port(),
+            ..Default::default()
+        };
+        let (emit, _events) = test_emitter();
+        let (tx, mut rx) = async_mpsc::channel(8);
+        for version in ["0.30.0", "0.31.0"] {
+            let current = store.binary_path_for_version(version);
+            std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+            std::fs::copy(&binary, &current).unwrap();
+            let pointer = store.commit_version(version, "current").unwrap();
+            let mut machine = CoreMachine::new();
+            let _ = step_supervision_running(&mut machine, version.into(), Some(1), false);
+            machine.step(CoreEvent::UpgradeRequested {
+                target_version: "0.32.0".into(),
+            });
+            let effects = machine.step(CoreEvent::UpgradeFailed {
+                reason: "candidate failed".into(),
+            });
+            let mut managed = if pointer.previous.is_some() {
+                Some(ManagedCore::spawn(&binary, &dirs).unwrap())
+            } else {
+                None
+            };
+            let mut helper = isolated_helper();
+            let mut client = if managed.is_some() {
+                let candidate = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+                health_check(
+                    &candidate,
+                    settings.mixed_port.get(),
+                    Duration::from_secs(5),
+                )
+                .await
+                .unwrap();
+                Some(candidate)
+            } else {
+                None
+            };
+            execute_effects(
+                effects,
+                &dirs,
+                &store,
+                &settings,
+                OutboundMode::Rule,
+                &emit,
+                &mut managed,
+                &mut false,
+                &mut helper,
+                &mut client,
+                &mut StreamSupervisor::new(),
+                &mut TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+                &mut None,
+                &tx,
+            )
+            .await;
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                CoreEvent::RollbackSucceeded { .. }
+            ));
+            assert_eq!(store.read_pointer().unwrap().unwrap(), pointer);
+            let mut recovered = managed.unwrap();
+            assert_eq!(recovered.binary(), store.resolve_binary().unwrap());
+            recovered.stop_gracefully().await;
+        }
     }
 
     async fn drive_coord_until_idle<B: SystemProxyBackend + 'static>(
@@ -8570,7 +9030,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear(&self) -> Result<(), SystemProxyError> {
+        fn clear(&self, _our_port: u16) -> Result<(), SystemProxyError> {
             std::thread::sleep(self.delay);
             *self.snapshot.lock().expect("lock slow snapshot") = OsProxySnapshot::default();
             Ok(())
@@ -8596,7 +9056,7 @@ mod tests {
             ..AppSettings::default()
         };
         assert_eq!(settings.last_session_sysproxy_enabled, None);
-        save_settings(&dirs, &settings);
+        save_settings(&dirs, &settings).unwrap();
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
@@ -9023,6 +9483,40 @@ mod tests {
         let sub_id = imported_id.expect("valid trojan URI was not imported");
         assert!(saw_node, "imported node JP Test did not appear in /proxies");
 
+        let old_config = std::fs::read(&dirs.config_yaml).unwrap();
+        let old_settings = std::fs::read(&dirs.settings_json).unwrap();
+        let blocked = dirs.root.join("settings.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        cmd_tx
+            .send(UiCommand::DeleteSubscription(sub_id.clone()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if drain_events(&ev_rx).iter().any(|event| {
+                    matches!(event, BackendEvent::Toast(notice)
+                    if notice.level == ToastLevel::Error && notice.title.contains("已撤销变更"))
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("missing persistence failure");
+        assert!(dirs.profile_path(&sub_id).exists());
+        assert_eq!(std::fs::read(&dirs.settings_json).unwrap(), old_settings);
+        assert_eq!(std::fs::read(&dirs.config_yaml).unwrap(), old_config);
+        let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+        assert!(
+            client
+                .proxies()
+                .await
+                .unwrap()
+                .proxies
+                .contains_key("JP Test")
+        );
+        std::fs::remove_dir(blocked).unwrap();
+
         // 4. Delete subscription
         cmd_tx
             .send(UiCommand::DeleteSubscription(sub_id.clone()))
@@ -9178,7 +9672,7 @@ mod tests {
                 theme,
                 ..AppSettings::default()
             };
-            save_settings(&dirs, &expected);
+            save_settings(&dirs, &expected).unwrap();
             let reloaded = crate::load_settings_with_env(&dirs, false, None);
             assert_eq!(reloaded.theme, theme);
             assert_eq!(reloaded, expected);
@@ -9293,7 +9787,7 @@ mod tests {
             mixed_port: saved_port,
             ..AppSettings::default()
         };
-        save_settings(&dirs, &initial);
+        save_settings(&dirs, &initial).unwrap();
         let (port1, proxy1, tun1) = run_session(
             &dirs,
             reload(&dirs),
@@ -9364,7 +9858,7 @@ mod tests {
             last_session_sysproxy_enabled: Some(false),
             ..AppSettings::default()
         };
-        save_settings(&dirs, &with_expectations);
+        save_settings(&dirs, &with_expectations).unwrap();
         let reloaded = crate::load_settings_with_env(&dirs, false, None);
         assert_eq!(reloaded.last_session_tun_enabled, Some(true));
         assert_eq!(reloaded.last_session_sysproxy_enabled, Some(false));
@@ -9378,7 +9872,7 @@ mod tests {
         assert_eq!(legacy.last_session_sysproxy_enabled, None);
 
         // Defaults keep the fields off disk so untouched installs stay byte-compatible.
-        save_settings(&dirs, &AppSettings::default());
+        save_settings(&dirs, &AppSettings::default()).unwrap();
         let raw = std::fs::read_to_string(&dirs.settings_json).expect("read settings.json");
         assert!(!raw.contains("last_session_tun_enabled"));
         assert!(!raw.contains("last_session_sysproxy_enabled"));
@@ -10354,7 +10848,11 @@ EOF
             r#"#!/bin/sh
 printf 'networksetup %s\n' "$*" >> "$MEOWOO_SENTINEL_LOG"
 if [ "$1" = "-listallnetworkservices" ]; then
-  printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n'
+  printf 'An asterisk (*) denotes that a network service is disabled.\nWi-Fi\nEthernet\n'
+elif [ "$2" = "Ethernet" ] || [ "$1" = "-getsecurewebproxy" ]; then
+  printf 'Enabled: Yes\nServer: corp.example\nPort: 8080\n'
+else
+  printf 'Enabled: Yes\nServer: 127.0.0.1\nPort: %s\n' "$MEOWOO_SENTINEL_HOST_PORT"
 fi
 exit 0
 "#,
@@ -10431,6 +10929,10 @@ exit 1
                     && calls.contains("networksetup -setwebproxystate Wi-Fi off"),
                 "positive control did not intercept destructive networksetup clear: {calls:?}"
             );
+            assert!(calls.contains("networksetup -getwebproxy Ethernet"));
+            assert!(calls.contains("networksetup -setsocksfirewallproxystate Wi-Fi off"));
+            assert!(!calls.contains("Ethernet off"));
+            assert!(!calls.contains("networksetup -setsecurewebproxystate Wi-Fi off"));
         }
 
         // 2. Live-headless isolation: startup inspect, toggle, mixed-port rebind, 4s periodic
@@ -12363,8 +12865,8 @@ rules:
             fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
                 self.0.set(host, port, bypass)
             }
-            fn clear(&self) -> Result<(), SystemProxyError> {
-                self.0.clear()
+            fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
+                self.0.clear(our_port)
             }
             fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
                 self.0.is_loopback_endpoint_alive(host, port)
@@ -14748,7 +15250,7 @@ rules:
             active_subscription_id: Some(sub_id.clone()),
             ..AppSettings::default()
         };
-        save_settings(&dirs, &initial_settings);
+        save_settings(&dirs, &initial_settings).unwrap();
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
@@ -15919,7 +16421,7 @@ rules:
             last_session_sysproxy_enabled: Some(true),
             ..AppSettings::default()
         };
-        save_settings(&dirs, &settings);
+        save_settings(&dirs, &settings).unwrap();
 
         let (emit, ev_rx) = test_emitter();
         let active_port = pick_startup_port_with_grace(
@@ -16211,6 +16713,7 @@ rules:
         let mut backoff_deadline: Option<tokio::time::Instant> = None;
         let (internal_tx, _internal_rx) = async_mpsc::channel(8);
         let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
+        let mut core_updates = CoreUpdateJobs::default();
 
         // Scenario 1: Happy path 3-step sequence: (old, false) -> (new, false) -> (new, true).
         handle_command(
@@ -16233,6 +16736,7 @@ rules:
             &mut backoff_deadline,
             &internal_tx,
             &mut app_updater,
+            &mut core_updates,
             &emit,
         )
         .await;
@@ -16285,6 +16789,7 @@ rules:
             &mut backoff_deadline,
             &internal_tx,
             &mut app_updater,
+            &mut core_updates,
             &emit,
         )
         .await;
@@ -16333,6 +16838,7 @@ rules:
             &mut backoff_deadline,
             &internal_tx,
             &mut app_updater,
+            &mut core_updates,
             &emit,
         )
         .await;

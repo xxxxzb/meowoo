@@ -116,6 +116,7 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::HelperService(_) => "HelperService",
         BackendEvent::ExitIp { .. } => "ExitIp",
         BackendEvent::CoreUpdateChecked(_) => "CoreUpdateChecked",
+        BackendEvent::CoreUpdateChecking(_) => "CoreUpdateChecking",
         BackendEvent::CoreUpgradeProgress { .. } => "CoreUpgradeProgress",
         BackendEvent::CoreUpgradeStage(_) => "CoreUpgradeStage",
         BackendEvent::AppUpdateStatus(_) => "AppUpdateStatus",
@@ -550,6 +551,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             compatibility: CompatibilityStatus::Supported,
             is_newer: true,
         }),
+        BackendEvent::CoreUpdateChecking(true),
         BackendEvent::CoreUpgradeProgress {
             received_bytes: 8_400_000,
             total_bytes: 24_500_000,
@@ -603,10 +605,11 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 31, "expected all 31 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 32, "expected all 32 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
+        BackendEvent::CoreUpdateChecking(false),
         BackendEvent::CoreStatus(CoreStatus::Stopped),
         BackendEvent::CoreStatus(CoreStatus::Starting { attempt: 2 }),
         BackendEvent::CoreStatus(CoreStatus::Backoff {
