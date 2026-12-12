@@ -18,6 +18,7 @@ use crate::chart::{
     proxy_direct_stacked_chart, target_traffic_wave_amplitude, traffic_live_waveform,
     usage_ring_chart,
 };
+use crate::exit_stability::Observation;
 use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, motion, sans};
@@ -593,6 +594,16 @@ fn compact_memory_cell(s: &UiState, p: Palette) -> El {
 
 fn exit_card(s: &UiState, p: Palette) -> El {
     let exit = s.app.resolved_exit();
+    let observed = s.exit_stability.status(&s.app, &exit.name);
+    let (label, value, color) = match (observed, exit.stability) {
+        (Some(Observation::Failures(count)), _) => {
+            ("稳定性 · 5 分钟", format!("失败 {count} 次"), p.warn_ink)
+        }
+        (Some(Observation::Flowing), _) => ("稳定性 · 5 分钟", "通畅".into(), p.good_ink),
+        (_, Some(rate)) => ("稳定性 · 测速", rate, p.ink),
+        (Some(Observation::Waiting), None) => ("稳定性", "观察中".into(), p.ink3),
+        (None, None) => ("稳定性", "—".into(), p.ink3),
+    };
     let delay_pill = exit.delay_ms.map(|ms| {
         let (fg, bg) = if ms < 100 {
             (p.good_ink, p.good_soft)
@@ -694,13 +705,15 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         .child(
             col()
                 .key("ov-exit-stability")
-                .w(64.0)
+                .w(84.0)
                 .gap(3.0)
-                .child(text("稳定性").font(sans(10.5, 400.0)).color(p.ink3))
+                .child(text(label).font(sans(10.5, 400.0)).color(p.ink3))
                 .child(
-                    text(exit.stability.as_deref().unwrap_or("—"))
-                        .font(mono(12.5, 400.0))
-                        .color(p.ink),
+                    text(value)
+                        .font(sans(12.5, 500.0))
+                        .color(color)
+                        .truncate()
+                        .min_w(0.0),
                 ),
         );
 

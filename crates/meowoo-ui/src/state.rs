@@ -61,6 +61,7 @@ enum VisibilitySync {
 /// Top-level Rune window state for `meowoo-window`.
 pub struct UiState {
     pub app: AppState,
+    pub(crate) exit_stability: crate::exit_stability::ExitStability,
     pub bridge: Option<UiBridge>,
     pub(crate) window_host: Option<WindowHost>,
     pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
@@ -270,6 +271,7 @@ impl UiState {
             crate::chart::target_traffic_wave_amplitude(app.current_direct_bps, wave_active, 2.5);
         Self {
             app,
+            exit_stability: Default::default(),
             bridge,
             window_host: None,
             window_control_rx: None,
@@ -366,6 +368,13 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) {
+        if matches!(&cmd, UiCommand::SwitchSubscription(id)
+            if self.app.settings.active_subscription_id.as_ref() != Some(id))
+            || matches!(&cmd, UiCommand::DeleteSubscription(id)
+                if self.app.settings.active_subscription_id.as_ref() == Some(id))
+        {
+            self.exit_stability.reset(unix_now(), self.bridge.is_some());
+        }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);
@@ -501,7 +510,8 @@ impl UiState {
         if self.bridge.is_none() {
             return false;
         }
-        self.app.sync_uptime_at(now_unix)
+        let expired = self.exit_stability.expire(now_unix);
+        self.app.sync_uptime_at(now_unix) || expired
     }
 
     pub fn dismiss_sysproxy_takeover(&mut self) {
@@ -567,7 +577,10 @@ impl UiState {
                 events.push(ev);
             }
         }
-        for ev in events {
+        let latest_stats = events
+            .iter()
+            .rposition(|event| matches!(event, BackendEvent::Statistics(_)));
+        for (index, ev) in events.into_iter().enumerate() {
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
@@ -590,6 +603,9 @@ impl UiState {
             }
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
                 self.pending_quit_for_update = true;
+            }
+            if !matches!(&ev, BackendEvent::Statistics(_)) || latest_stats == Some(index) {
+                self.exit_stability.observe(&self.app, &ev, unix_now());
             }
             self.app.apply_event(ev);
             if is_running_status {

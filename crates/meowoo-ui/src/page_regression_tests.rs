@@ -609,7 +609,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
         "rule hits card must use real session scope rather than fabricated 1-hour window"
     );
 
-    // 2. Real core starts with 0 traffic and an untested proxy exit node: stability stays "—".
+    // 2. Real core starts with 0 traffic and an untested proxy exit node.
     let mut snap = ProxiesSnapshot::default();
     snap.proxies.insert(
         "DIRECT".into(),
@@ -659,7 +659,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
 
     assert_eq!(
         texts_under_key(&rt, "ov-exit-stability"),
-        vec!["稳定性", "—"]
+        vec!["稳定性", "观察中"]
     );
     assert!(
         !rt.elements()
@@ -703,7 +703,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     );
     assert_eq!(
         texts_under_key(&rt, "ov-exit-stability"),
-        vec!["稳定性", "75%"]
+        vec!["稳定性 · 测速", "75%"]
     );
 
     // 4. Switching primary selector to built-in DIRECT resets stability back to "—".
@@ -722,6 +722,243 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
         texts_under_key(&rt, "ov-exit-stability"),
         vec!["稳定性", "—"]
     );
+}
+
+#[test]
+fn overview_exit_stability_tracks_current_node_traffic_and_dial_failures_only() {
+    use meowoo_model::{LogEntry, StatisticsSnapshot};
+
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+    app.log_paused = true;
+    let mut proxies = app.proxies.clone();
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    rt.frame(0.0);
+    let mut stats = StatisticsSnapshot::default();
+    let mut send = |event, time, expected: [&str; 2]| {
+        ev_tx.send(event).expect("send backend event");
+        rt.update(|state, _| assert!(state.drain_backend_events()));
+        rt.frame(time);
+        assert_eq!(texts_under_key(&rt, "ov-exit-stability"), expected);
+    };
+    let history = ["稳定性 · 测速", "100%"];
+    let flowing = ["稳定性 · 5 分钟", "通畅"];
+    stats.proxies.entry("东京 03".into()).or_default().download = 1024;
+    send(BackendEvent::Statistics(stats.clone()), 0.1, history);
+    stats.proxies.entry("DIRECT".into()).or_default().download = 2048;
+    send(BackendEvent::Statistics(stats.clone()), 0.2, history);
+    stats.proxies.entry("东京 03".into()).or_default().download += 1;
+    send(BackendEvent::Statistics(stats), 0.3, flowing);
+    let warning = |message: &str| LogEntry {
+        level: LogLevel::Warning,
+        message: message.into(),
+        ..Default::default()
+    };
+    send(
+        BackendEvent::LogsBatch(vec![
+            warning("Tun example.org:443 dial error using Direct → DIRECT: timed out"),
+            warning("Tun example.org:443 dial error using AI → 东京 030: timed out"),
+            warning("recv_loop task error: Connection reset by peer"),
+            warning("No SYNACK within 3s of open_stream – closing session"),
+        ]),
+        0.4,
+        flowing,
+    );
+    send(
+        BackendEvent::LogsBatch(vec![
+            warning("HTTPS example.org:443 dial error using AI → 东京 03: IO error: timed out"),
+            warning("Socks5 example.org:443 dial error using Final → 东京 03: timed out"),
+        ]),
+        0.5,
+        ["稳定性 · 5 分钟", "失败 2 次"],
+    );
+    proxies.proxies.get_mut("节点选择").unwrap().now = Some("DIRECT".into());
+    send(BackendEvent::Proxies(proxies), 0.6, ["稳定性", "—"]);
+}
+
+#[test]
+fn overview_exit_stability_expires_samples_and_resets_on_core_or_subscription_changes() {
+    use crate::exit_stability::{ExitStability, Observation};
+    use meowoo_model::{LogEntry, StatisticsSnapshot};
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut monitor = ExitStability::default();
+    let failure = BackendEvent::LogsBatch(vec![LogEntry {
+        level: LogLevel::Warning,
+        message: "Tun example.org:443 dial error using AI → 东京 03: timed out".into(),
+        ..Default::default()
+    }]);
+    monitor.observe(&app, &failure, 10);
+    monitor.observe(&app, &failure, 10);
+    let mut stats = StatisticsSnapshot::default();
+    monitor.observe(&app, &BackendEvent::Statistics(stats.clone()), 18);
+    stats.proxies.entry("东京 03".into()).or_default().download = 2;
+    monitor.observe(&app, &BackendEvent::Statistics(stats), 20);
+    assert!(!monitor.expire(309));
+    assert_eq!(
+        monitor.status(&app, "东京 03"),
+        Some(Observation::Failures(2))
+    );
+    assert!(monitor.expire(310));
+    assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Flowing));
+    assert!(monitor.expire(320));
+    assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Waiting));
+    for event in [
+        BackendEvent::CoreStatus(CoreStatus::Stopped),
+        BackendEvent::Subscriptions(Vec::new(), Some("other".into())),
+    ] {
+        monitor.observe(&app, &failure, 330);
+        monitor.observe(&app, &event, 331);
+        assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Waiting));
+    }
+    app.settings.log_level = LogLevel::Error;
+    assert_eq!(monitor.status(&app, "东京 03"), None);
+}
+
+#[test]
+fn overview_exit_stability_uses_exact_routes_and_source_time_across_midnight() {
+    use crate::exit_stability::{ExitStability, Observation};
+    use meowoo_model::LogEntry;
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut monitor = ExitStability::default();
+    let node = "中转 → 东京 03: 专线";
+    app.proxies.proxies.insert(
+        node.into(),
+        ProxyNode {
+            name: node.into(),
+            proxy_type: "Trojan".into(),
+            ..Default::default()
+        },
+    );
+    let failure = |route: &str, module: &str, timestamp: &str| LogEntry {
+        level: LogLevel::Error,
+        timestamp: timestamp.into(),
+        module: module.into(),
+        message: format!("Tun example.org:443 dial error using {route}: IO error: timed out"),
+        ..Default::default()
+    };
+    let midnight = 1_767_225_600;
+    let mut entries = vec![
+        failure("东京 03: 国内直连 → DIRECT", "core", "23:59:59"),
+        failure("AI → 东京 03", "Session", "23:59:59"),
+        failure("AI → 东京 03", "core", "2025-12-31T23:54:59Z"),
+        failure("AI → 东京 03", "core", "23:54:59.999"),
+        failure(&format!("AI → {node}"), "core", "23:59:59"),
+    ];
+    monitor.observe(&app, &BackendEvent::LogsBatch(entries.clone()), midnight);
+    assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Waiting));
+    app.proxies.proxies.get_mut("节点选择").unwrap().now = Some(node.into());
+    app.settings.log_level = LogLevel::Error;
+    entries.push(failure(node, "core", "00:00:01"));
+    monitor.observe(&app, &BackendEvent::LogsBatch(entries), midnight + 1);
+    assert_eq!(monitor.status(&app, node), Some(Observation::Failures(2)));
+    monitor.expire(midnight);
+    assert_eq!(monitor.status(&app, node), Some(Observation::Failures(1)));
+    monitor.expire(midnight + 299);
+    assert_eq!(monitor.status(&app, node), None);
+}
+
+#[test]
+fn overview_exit_stability_discards_old_baselines_and_optimistic_subscription_state() {
+    use crate::exit_stability::Observation;
+    use meowoo_model::StatisticsSnapshot;
+
+    let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Light, false), None);
+    let stats = |download| {
+        let mut snapshot = StatisticsSnapshot::default();
+        snapshot
+            .proxies
+            .entry("东京 03".into())
+            .or_default()
+            .download = download;
+        BackendEvent::Statistics(snapshot)
+    };
+    let status = |state: &UiState| state.exit_stability.status(&state.app, "东京 03");
+    state.exit_stability.observe(&state.app, &stats(10), 0);
+    state.exit_stability.observe(&state.app, &stats(20), 301);
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    state.exit_stability.observe(&state.app, &stats(30), 302);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+    state.dispatch(UiCommand::SwitchSubscription("backup-local".into()));
+    state.exit_stability.observe(&state.app, &stats(40), 303);
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    state.exit_stability.observe(&state.app, &stats(50), 304);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+    state.dispatch(UiCommand::DeleteSubscription("backup-local".into()));
+    assert_eq!(status(&state), Some(Observation::Waiting));
+
+    for second in (400..720).step_by(4) {
+        state.exit_stability.observe(
+            &state.app,
+            &BackendEvent::Statistics(StatisticsSnapshot::default()),
+            second,
+        );
+    }
+    state.exit_stability.observe(&state.app, &stats(60), 720);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+}
+
+#[test]
+fn overview_exit_stability_ignores_queued_samples_before_subscription_confirmation() {
+    use crate::exit_stability::Observation;
+    use meowoo_model::{LogEntry, StatisticsSnapshot};
+
+    let (command_tx, _commands) = mpsc::sync_channel(4);
+    let (events, event_rx) = mpsc::sync_channel(8);
+    let bridge = UiBridge {
+        command_tx,
+        event_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut state = UiState::new(
+        AppState::demo_fixture(ThemePreference::Dark, false),
+        Some(bridge),
+    );
+    let stats = |download| {
+        let mut snapshot = StatisticsSnapshot::default();
+        snapshot
+            .proxies
+            .entry("东京 03".into())
+            .or_default()
+            .download = download;
+        BackendEvent::Statistics(snapshot)
+    };
+    let failed = BackendEvent::LogsBatch(vec![LogEntry {
+        level: LogLevel::Warning,
+        message: "Tun example.org:443 dial error using AI → 东京 03: timed out".into(),
+        ..Default::default()
+    }]);
+    events.send(failed.clone()).unwrap();
+    events.send(stats(10)).unwrap();
+    state.dispatch(UiCommand::SwitchSubscription("backup-local".into()));
+    assert!(state.drain_backend_events());
+    events
+        .send(BackendEvent::Settings(Box::new(state.app.settings.clone())))
+        .unwrap();
+    events.send(stats(20)).unwrap();
+    events.send(stats(30)).unwrap();
+    assert!(state.drain_backend_events());
+    let status = |state: &UiState| state.exit_stability.status(&state.app, "东京 03");
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    events.send(failed).unwrap();
+    assert!(state.drain_backend_events());
+    assert_eq!(status(&state), Some(Observation::Failures(1)));
 }
 
 #[test]
