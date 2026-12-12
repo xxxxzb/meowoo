@@ -829,6 +829,79 @@ fn overview_exit_stability_expires_samples_and_resets_on_core_or_subscription_ch
 }
 
 #[test]
+fn overview_exit_stability_uses_exact_routes_and_source_time_across_midnight() {
+    use crate::exit_stability::{ExitStability, Observation};
+    use meowoo_model::LogEntry;
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let mut monitor = ExitStability::default();
+    let node = "中转 → 东京 03: 专线";
+    app.proxies.proxies.insert(
+        node.into(),
+        ProxyNode {
+            name: node.into(),
+            proxy_type: "Trojan".into(),
+            ..Default::default()
+        },
+    );
+    let failure = |route: &str, module: &str, timestamp: &str| LogEntry {
+        level: LogLevel::Error,
+        timestamp: timestamp.into(),
+        module: module.into(),
+        message: format!("Tun example.org:443 dial error using {route}: IO error: timed out"),
+        ..Default::default()
+    };
+    let midnight = 1_767_225_600;
+    let mut entries = vec![
+        failure("东京 03: 国内直连 → DIRECT", "core", "23:59:59"),
+        failure("AI → 东京 03", "Session", "23:59:59"),
+        failure("AI → 东京 03", "core", "2025-12-31T23:54:59Z"),
+        failure(&format!("AI → {node}"), "core", "23:59:59"),
+    ];
+    monitor.observe(&app, &BackendEvent::LogsBatch(entries.clone()), midnight);
+    assert_eq!(monitor.status(&app, "东京 03"), Some(Observation::Waiting));
+    app.proxies.proxies.get_mut("节点选择").unwrap().now = Some(node.into());
+    app.settings.log_level = LogLevel::Error;
+    entries.push(failure(&format!("AI → {node}"), "core", "00:00:01"));
+    monitor.observe(&app, &BackendEvent::LogsBatch(entries), midnight + 1);
+    assert_eq!(monitor.status(&app, node), Some(Observation::Failures(2)));
+    monitor.expire(midnight);
+    assert_eq!(monitor.status(&app, node), Some(Observation::Failures(1)));
+    monitor.expire(midnight + 299);
+    assert_eq!(monitor.status(&app, node), None);
+}
+
+#[test]
+fn overview_exit_stability_discards_old_baselines_and_optimistic_subscription_state() {
+    use crate::exit_stability::Observation;
+    use meowoo_model::StatisticsSnapshot;
+
+    let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Light, false), None);
+    let stats = |download| {
+        let mut snapshot = StatisticsSnapshot::default();
+        snapshot
+            .proxies
+            .entry("东京 03".into())
+            .or_default()
+            .download = download;
+        BackendEvent::Statistics(snapshot)
+    };
+    let status = |state: &UiState| state.exit_stability.status(&state.app, "东京 03");
+    state.exit_stability.observe(&state.app, &stats(10), 0);
+    state.exit_stability.observe(&state.app, &stats(20), 301);
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    state.exit_stability.observe(&state.app, &stats(30), 302);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+    state.dispatch(UiCommand::SwitchSubscription("backup-local".into()));
+    state.exit_stability.observe(&state.app, &stats(40), 303);
+    assert_eq!(status(&state), Some(Observation::Waiting));
+    state.exit_stability.observe(&state.app, &stats(50), 304);
+    assert_eq!(status(&state), Some(Observation::Flowing));
+    state.dispatch(UiCommand::DeleteSubscription("backup-local".into()));
+    assert_eq!(status(&state), Some(Observation::Waiting));
+}
+
+#[test]
 fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);

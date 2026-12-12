@@ -368,6 +368,13 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) {
+        if matches!(&cmd, UiCommand::SwitchSubscription(id)
+            if self.app.settings.active_subscription_id.as_ref() != Some(id))
+            || matches!(&cmd, UiCommand::DeleteSubscription(id)
+                if self.app.settings.active_subscription_id.as_ref() == Some(id))
+        {
+            self.exit_stability = Default::default();
+        }
         apply_optimistic_command(&mut self.app, &cmd);
         if let Some(bridge) = &self.bridge {
             let _ = bridge.command_tx.try_send(cmd);

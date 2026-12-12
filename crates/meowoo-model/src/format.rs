@@ -434,7 +434,8 @@ fn is_zero_timestamp(s: &str) -> bool {
 }
 
 /// Parses RFC 3339 / ISO-8601 timestamps like `2026-12-02T09:51:27Z` or `2026-12-02T17:51:27.123+08:00`.
-fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
+#[must_use]
+pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
     let bytes = s.as_bytes();
     if bytes.len() < 20 {
         return None;
