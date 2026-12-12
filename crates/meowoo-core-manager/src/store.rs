@@ -40,6 +40,8 @@ pub enum StoreError {
     NoCoreBinaryFound,
     #[error("no previous version available for rollback")]
     NoPreviousVersion,
+    #[error("该内核已在使用中，无需重复安装")]
+    AlreadyActive,
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 }
@@ -149,7 +151,15 @@ impl CoreStore {
             });
         }
 
-        let ver_dir = self.dirs.cores_dir.join(sanitize_ver(version));
+        let storage_version = storage_version(version, &actual);
+        let bin_dst = self.binary_path_for_version(&storage_version);
+        if let Some(current) = self.read_pointer()?
+            && self.binary_path_for_version(&current.version) == bin_dst
+            && bin_dst.is_file()
+        {
+            return Err(StoreError::AlreadyActive);
+        }
+        let ver_dir = self.dirs.cores_dir.join(sanitize_ver(&storage_version));
         fs::create_dir_all(&ver_dir)?;
 
         // Keep the original archive beside the unpacked binary for privileged helper verification.
@@ -160,7 +170,6 @@ impl CoreStore {
         let archive_dst = ver_dir.join(safe_archive_name);
         fs::write(&archive_dst, archive_bytes)?;
 
-        let bin_dst = self.binary_path_for_version(version);
         extract_meow_binary_safely(archive_bytes, &bin_dst)?;
         Ok(bin_dst)
     }
@@ -172,18 +181,22 @@ impl CoreStore {
         version: &str,
         sha256: &str,
     ) -> Result<CurrentCorePointer, StoreError> {
-        let previous = self
-            .read_pointer()?
-            .map(|p| p.version)
-            .filter(|prev| prev != version);
+        let sha256 = sha256.trim().to_ascii_lowercase();
+        let version = storage_version(version, &sha256);
+        let previous = match self.read_pointer()? {
+            Some(current) if current.version == version => current.previous,
+            current => current.map(|ptr| ptr.version),
+        };
         let next = CurrentCorePointer {
-            version: version.to_string(),
-            sha256: sha256.trim().to_ascii_lowercase(),
+            version,
+            sha256,
             previous,
         };
         let bytes = serde_json::to_vec_pretty(&next)?;
         atomic_write_public(&self.dirs.current_json, &bytes)?;
-        self.prune_old_versions(&next.version, next.previous.as_deref())?;
+        if let Err(err) = self.prune_old_versions(&next.version, next.previous.as_deref()) {
+            tracing::warn!(error = %err, "failed to prune old core versions");
+        }
         Ok(next)
     }
 
@@ -259,6 +272,14 @@ pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+fn storage_version(version: &str, digest: &str) -> String {
+    if version.parse::<CoreVersion>().is_ok() {
+        version.to_owned()
+    } else {
+        format!("{version}-{digest}")
+    }
 }
 
 fn is_safe_release_tag(tag: &str) -> bool {
@@ -410,6 +431,30 @@ mod tests {
             builder.finish().unwrap();
         }
         enc.finish().unwrap()
+    }
+
+    #[test]
+    fn rolling_releases_keep_the_active_binary_until_commit_and_support_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let tag = "Prerelease-Alpha";
+        let stage = |body: &[u8]| {
+            let archive = build_tar_gz(&[("meow", EntryType::Regular, body)]);
+            let sha = compute_sha256_hex(&archive);
+            let path = store
+                .stage_verified_archive(tag, "meow.tar.gz", &archive, &sha)
+                .unwrap();
+            (path, sha)
+        };
+        let (old, first) = stage(b"first");
+        let active = store.commit_version(tag, &first).unwrap();
+        let (new, second) = stage(b"second");
+        assert_ne!(old, new);
+        assert_eq!(fs::read(&old).unwrap(), b"first");
+        assert_eq!(store.read_pointer().unwrap().unwrap(), active);
+        assert_eq!(store.binary_path_for_version(&active.version), old);
+        store.commit_version(tag, &second).unwrap();
+        assert_eq!(store.rollback().unwrap(), old);
     }
 
     #[test]

@@ -231,7 +231,7 @@ pub enum ToggleSystemProxyOutcome {
 pub trait SystemProxyBackend: Send + Sync {
     fn current(&self) -> Result<OsProxySnapshot, SystemProxyError>;
     fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError>;
-    fn clear(&self) -> Result<(), SystemProxyError>;
+    fn clear(&self, our_port: u16) -> Result<(), SystemProxyError>;
 
     /// Returns whether a local loopback `host:port` is actively accepting TCP connections.
     fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
@@ -265,7 +265,7 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
     pub fn toggle(&self, our_port: u16) -> Result<ToggleSystemProxyOutcome, SystemProxyError> {
         let snapshot = self.backend.current()?;
         if snapshot.classify(our_port).is_ours() {
-            self.backend.clear()?;
+            self.backend.clear(our_port)?;
             return Ok(ToggleSystemProxyOutcome::Disabled(SystemProxyState::Off));
         }
         match self.enable_from_snapshot(&snapshot, our_port)? {
@@ -296,7 +296,7 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
     pub fn disable_if_ours(&self, our_port: u16) -> Result<SystemProxyState, SystemProxyError> {
         let state = self.inspect(our_port)?;
         if state.is_ours() {
-            self.backend.clear()?;
+            self.backend.clear(our_port)?;
             Ok(SystemProxyState::Off)
         } else {
             Ok(state)
@@ -604,14 +604,14 @@ impl MacSystemProxy {
             Ok(out) => {
                 debug!(
                     stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "plutil failed to read preferences.plist; falling back to full networksetup commands"
+                    "plutil failed to read preferences.plist"
                 );
                 return HashMap::new();
             }
             Err(err) => {
                 debug!(
                     error = %err,
-                    "failed to spawn plutil; falling back to full networksetup commands"
+                    "failed to spawn plutil"
                 );
                 return HashMap::new();
             }
@@ -727,46 +727,60 @@ impl MacSystemProxy {
         cmds
     }
 
-    fn build_clear_commands(svc: &str) -> Vec<Vec<String>> {
-        vec![
-            vec![
-                "-setwebproxystate".to_string(),
-                svc.to_string(),
-                "off".to_string(),
-            ],
-            vec![
-                "-setsecurewebproxystate".to_string(),
-                svc.to_string(),
-                "off".to_string(),
-            ],
-            vec![
-                "-setsocksfirewallproxystate".to_string(),
-                svc.to_string(),
-                "off".to_string(),
-            ],
-        ]
+    fn read_service_endpoints(svc: &str) -> Option<ServiceProxySnapshot> {
+        let read = |flag: &str| {
+            let out = Command::new("networksetup")
+                .args([flag, svc])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8(out.stdout).ok()?;
+            let field = |name: &str| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(name))
+                    .map(str::trim)
+            };
+            match field("Enabled:")? {
+                "No" => Some(ProxyEndpoint::default()),
+                "Yes" => Some(ProxyEndpoint {
+                    enabled: true,
+                    host: field("Server:")?.to_owned(),
+                    port: field("Port:")?.parse().ok()?,
+                }),
+                _ => None,
+            }
+        };
+        Some(ServiceProxySnapshot {
+            http: read("-getwebproxy")?,
+            https: read("-getsecurewebproxy")?,
+            socks: read("-getsocksfirewallproxy")?,
+            ..Default::default()
+        })
     }
 
-    fn plan_clear_commands(svc: &str, current: Option<&ServiceProxySnapshot>) -> Vec<Vec<String>> {
-        let Some(cur) = current else {
-            return Self::build_clear_commands(svc);
-        };
+    fn plan_clear_commands(
+        svc: &str,
+        cur: &ServiceProxySnapshot,
+        our_port: u16,
+    ) -> Vec<Vec<String>> {
         let mut cmds = Vec::with_capacity(3);
-        if cur.http.enabled {
+        if is_our_endpoint(&cur.http, our_port) {
             cmds.push(vec![
                 "-setwebproxystate".to_string(),
                 svc.to_string(),
                 "off".to_string(),
             ]);
         }
-        if cur.https.enabled {
+        if is_our_endpoint(&cur.https, our_port) {
             cmds.push(vec![
                 "-setsecurewebproxystate".to_string(),
                 svc.to_string(),
                 "off".to_string(),
             ]);
         }
-        if cur.socks.enabled {
+        if is_our_endpoint(&cur.socks, our_port) {
             cmds.push(vec![
                 "-setsocksfirewallproxystate".to_string(),
                 svc.to_string(),
@@ -816,7 +830,7 @@ impl SystemProxyBackend for MacSystemProxy {
         res
     }
 
-    fn clear(&self) -> Result<(), SystemProxyError> {
+    fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
         if !cfg!(target_os = "macos") {
             return Ok(());
         }
@@ -824,9 +838,21 @@ impl SystemProxyBackend for MacSystemProxy {
         let (services, snapshots) = Self::load_services_and_snapshots()?;
         let plans: Vec<Vec<Vec<String>>> = services
             .iter()
-            .map(|svc| Self::plan_clear_commands(svc, snapshots.get(svc)))
+            .filter_map(|svc| {
+                let snapshot = snapshots
+                    .get(svc)
+                    .cloned()
+                    .or_else(|| Self::read_service_endpoints(svc))?;
+                Some(Self::plan_clear_commands(svc, &snapshot, our_port))
+            })
             .collect();
+        let incomplete = plans.len() != services.len();
         let total_cmds: usize = plans.iter().map(Vec::len).sum();
+        if total_cmds == 0 {
+            return Err(SystemProxyError::Command(
+                "无法确认网络服务的代理归属，已跳过清理".into(),
+            ));
+        }
         let res = execute_service_command_plans(plans, &Self::run_networksetup);
         debug!(
             services = services.len(),
@@ -835,7 +861,13 @@ impl SystemProxyBackend for MacSystemProxy {
             ok = res.is_ok(),
             "MacSystemProxy::clear completed"
         );
-        res
+        res?;
+        if incomplete {
+            return Err(SystemProxyError::Command(
+                "部分网络服务的代理归属未知，已跳过这些服务".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -951,12 +983,14 @@ impl SystemProxyBackend for InMemorySystemProxy {
         Ok(())
     }
 
-    fn clear(&self) -> Result<(), SystemProxyError> {
-        *self
+    fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
+        let mut snapshot = self
             .snapshot
             .lock()
-            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))? =
-            OsProxySnapshot::default();
+            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))?;
+        if snapshot.classify(our_port).is_ours() {
+            *snapshot = OsProxySnapshot::default();
+        }
         Ok(())
     }
 
@@ -1006,10 +1040,10 @@ impl SystemProxyBackend for PolicySystemProxy {
         }
     }
 
-    fn clear(&self) -> Result<(), SystemProxyError> {
+    fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
         match self {
-            Self::Mac(mac) => mac.clear(),
-            Self::Isolated(mem) => mem.clear(),
+            Self::Mac(mac) => mac.clear(our_port),
+            Self::Isolated(mem) => mem.clear(our_port),
         }
     }
 
@@ -1074,7 +1108,7 @@ mod tests {
             Ok(())
         }
 
-        fn clear(&self) -> Result<(), SystemProxyError> {
+        fn clear(&self, _our_port: u16) -> Result<(), SystemProxyError> {
             self.set_snapshot(OsProxySnapshot::default());
             Ok(())
         }
@@ -1526,13 +1560,10 @@ mod tests {
 
     #[test]
     fn plan_set_and_clear_commands_skip_matching_state_and_preserve_pac_first_order() {
-        // Fallback when snapshot is missing emits all 5 set commands & all 3 clear commands.
         let full_set =
             MacSystemProxy::plan_set_commands("Wi-Fi", "127.0.0.1", 17890, BYPASS_DOMAINS, None);
         assert_eq!(full_set.len(), 5);
         assert_eq!(full_set[0][0], "-setautoproxystate");
-        let full_clear = MacSystemProxy::plan_clear_commands("Wi-Fi", None);
-        assert_eq!(full_clear.len(), 3);
 
         // Already matching everything -> 0 commands.
         let ep = ProxyEndpoint {
@@ -1594,7 +1625,7 @@ mod tests {
             ]
         );
         assert!(
-            MacSystemProxy::plan_clear_commands("Wi-Fi", Some(&off_same_bypass)).is_empty(),
+            MacSystemProxy::plan_clear_commands("Wi-Fi", &off_same_bypass, 17890).is_empty(),
             "already-off service must skip all clear commands"
         );
 
@@ -1634,13 +1665,40 @@ mod tests {
             ]
         );
 
-        let clear_partial = MacSystemProxy::plan_clear_commands("Wi-Fi", Some(&partial_pac));
+        let clear_partial = MacSystemProxy::plan_clear_commands("Wi-Fi", &partial_pac, 17890);
         assert_eq!(
             clear_partial
                 .iter()
                 .map(|c| c[0].as_str())
                 .collect::<Vec<_>>(),
             vec!["-setwebproxystate", "-setsocksfirewallproxystate"]
+        );
+    }
+
+    #[test]
+    fn clear_preserves_foreign_services_and_other_loopback_ports() {
+        let mut snapshot = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "corp.example".into(),
+                port: 17890,
+            },
+            https: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 8080,
+            },
+            ..Default::default()
+        };
+        assert!(MacSystemProxy::plan_clear_commands("Ethernet", &snapshot, 17890).is_empty());
+        snapshot.socks = ProxyEndpoint {
+            enabled: true,
+            host: "localhost".into(),
+            port: 17890,
+        };
+        assert_eq!(
+            MacSystemProxy::plan_clear_commands("Wi-Fi", &snapshot, 17890),
+            vec![vec!["-setsocksfirewallproxystate", "Wi-Fi", "off"]]
         );
     }
 

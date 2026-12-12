@@ -257,6 +257,8 @@ pub enum BackendEvent {
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
+    /// A core update check started (`true`) or ended without a result (`false`, e.g. failure).
+    CoreUpdateChecking(bool),
     /// Streaming byte progress of an in-flight core upgrade download.
     /// `total_bytes == 0` means the release path published no size (indeterminate bar).
     CoreUpgradeProgress {
@@ -290,6 +292,8 @@ pub struct AppState {
     pub core_compatibility: CompatibilityStatus,
     /// Latest streaming byte progress of an in-flight core upgrade download.
     pub core_upgrade_progress: Option<(u64, u64)>,
+    /// A core update check is in flight.
+    pub core_update_checking: bool,
     pub capabilities: CoreCapabilities,
     pub dns_stats: Option<DnsCacheStats>,
     pub active_port: Option<Port>,
@@ -384,6 +388,7 @@ impl Default for AppState {
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             core_upgrade_progress: None,
+            core_update_checking: false,
             capabilities: CoreCapabilities::default(),
             dns_stats: None,
             active_port: None,
@@ -453,6 +458,14 @@ impl Default for AppState {
 }
 
 impl AppState {
+    pub fn select_update_channel(&mut self, channel: UpdateChannel) {
+        if self.settings.update_channel != channel {
+            self.settings.update_channel = channel;
+            self.core_update = None;
+            self.core_update_checking = false;
+        }
+    }
+
     /// Applies a backend event to UI state on the UI thread.
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
@@ -473,6 +486,9 @@ impl AppState {
                 }
                 if !matches!(status, CoreStatus::Upgrading { .. }) {
                     self.core_upgrade_progress = None;
+                } else {
+                    self.core_update = None;
+                    self.core_update_checking = false;
                 }
                 self.core_status = status;
             }
@@ -620,6 +636,7 @@ impl AppState {
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
             BackendEvent::Settings(settings) => {
+                self.select_update_channel(settings.update_channel);
                 self.settings = *settings;
             }
             BackendEvent::ActivePort(port) => {
@@ -670,7 +687,16 @@ impl AppState {
                 self.exit_location = location;
             }
             BackendEvent::CoreUpdateChecked(info) => {
-                self.core_update = Some(info);
+                if info.channel == self.settings.update_channel {
+                    self.core_update = Some(info);
+                    self.core_update_checking = false;
+                }
+            }
+            BackendEvent::CoreUpdateChecking(on) => {
+                if on {
+                    self.core_update = None;
+                }
+                self.core_update_checking = on;
             }
             BackendEvent::CoreUpgradeProgress {
                 received_bytes,

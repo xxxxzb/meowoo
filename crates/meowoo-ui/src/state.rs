@@ -177,7 +177,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         UiCommand::SetLogLevel(l) => app.settings.log_level = *l,
         UiCommand::SetLaunchAtLogin(v) => app.settings.launch_at_login = *v,
         UiCommand::SetAutoCheckAppUpdate(v) => app.settings.auto_check_app_update = *v,
-        UiCommand::SetUpdateChannel(ch) => app.settings.update_channel = *ch,
+        UiCommand::SetUpdateChannel(ch) => app.select_update_channel(*ch),
         UiCommand::SwitchSubscription(id) => {
             app.settings.active_subscription_id = Some(id.clone());
         }

@@ -1356,6 +1356,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
 
     let upgrading = matches!(s.app.core_status, CoreStatus::Upgrading { .. });
     let rolling_back = matches!(s.app.core_status, CoreStatus::RollingBack { .. });
+    let checking = s.app.core_update_checking;
     let busy = upgrading || rolling_back;
 
     let mut title_row = row()
@@ -1425,6 +1426,14 @@ fn core_section(s: &UiState, p: Palette) -> El {
             format!("升级失败，正在回滚至 v{to_version}：{reason}"),
             p.warn_ink,
         )
+    } else if checking {
+        progress_el = Some(
+            el().key("core-upgrade-progress")
+                .w_full()
+                .pt(4.0)
+                .child(shimmer_bar("core-upgrade-shimmer", p)),
+        );
+        ("正在检查 meow-rs 新版本…".to_string(), p.ink2)
     } else {
         let base = match &s.app.core_update {
             Some(info) if info.is_newer => {
@@ -1475,6 +1484,8 @@ fn core_section(s: &UiState, p: Palette) -> El {
             },
             p,
         )));
+    } else if checking {
+        core_actions = core_actions.child(el().key("core-check-busy").child(tag("检查中…", p)));
     } else {
         core_actions = core_actions.child(button_ghost(
             "core-check-update",
