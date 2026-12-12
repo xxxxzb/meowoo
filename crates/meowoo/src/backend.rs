@@ -16134,6 +16134,10 @@ rules:
                                 }
                             }).await.ok().flatten();
                             let Some(head_end) = head_end else { return; };
+                            let expected_tunnel = format!("CONNECT proxy-sink.test:{sink_port} ");
+                            if !head.starts_with(expected_tunnel.as_bytes()) {
+                                return;
+                            }
                             if let Ok(mut target) = tokio::net::TcpStream::connect(("127.0.0.1", sink_port)).await {
                                 let _ = client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await;
                                 if head.len() > head_end {
@@ -16275,6 +16279,7 @@ rules:
             let sub_id = app.settings.subscriptions[0].id.clone();
             let initial_view = app.resolved_active_subscription_usage();
             assert_eq!(initial_view.source_state, UsageSourceState::ProviderData);
+            assert_eq!(initial_view.anchor_baseline_bytes, Some(40 * GIB));
             assert_eq!(initial_view.used_bytes, 40 * GIB);
             assert_eq!(initial_view.quota_bytes, Some(200 * GIB));
 
@@ -16314,6 +16319,7 @@ rules:
             let degraded = app.resolved_active_subscription_usage();
             assert_eq!(degraded.source_state, UsageSourceState::LocalEstimate);
             assert!(degraded.is_sync_degraded());
+            assert_eq!(degraded.anchor_baseline_bytes, Some(40 * GIB));
             assert_eq!(degraded.used_bytes, 40 * GIB);
             assert_eq!(degraded.quota_bytes, Some(200 * GIB));
 
@@ -16335,7 +16341,11 @@ rules:
                 for ev in drain_events(&ev_rx) {
                     app.apply_event(ev);
                 }
-                if app.resolved_active_subscription_usage().used_bytes > 40 * GIB {
+                if app
+                    .resolved_active_subscription_usage()
+                    .post_anchor_delta_bytes
+                    >= 20_000
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(40)).await;
