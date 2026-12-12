@@ -3198,7 +3198,7 @@ async fn handle_command<
             }
             let profile_path = dirs.profile_path(&id);
             if let Err(e) = atomic_write_private(&profile_path, res.body.as_bytes()) {
-                let _ = keychain.delete(&format!("subscription:{id}"));
+                remove_import_credential(keychain, &id, emit);
                 let formatted = format_io_error("保存订阅文件", &e);
                 let inline_err = formatted.summary.clone();
                 emit.toast_formatted_error("保存订阅失败", formatted);
@@ -3231,11 +3231,7 @@ async fn handle_command<
                 userinfo_synced_at_unix: res.userinfo.used_bytes.map(|_| now),
                 usage_sync_error: None,
             };
-            if let Some(used_bytes) = res.userinfo.used_bytes {
-                let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
-                accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
-            }
-            commit_new_subscription(
+            let committed = commit_new_subscription(
                 meta,
                 dirs,
                 store,
@@ -3250,6 +3246,14 @@ async fn handle_command<
                 emit,
             )
             .await;
+            if !committed {
+                remove_import_credential(keychain, &id, emit);
+                return;
+            }
+            if let Some(used_bytes) = res.userinfo.used_bytes {
+                let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
+                accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
+            }
             emit_traffic_accounting(accounting, streams.is_main_visible(), true, settings, emit);
         }
         UiCommand::AddLocalProfile { name, path } => {
@@ -3546,12 +3550,16 @@ async fn handle_command<
             }
         }
         UiCommand::RefreshSubscription(id) => {
-            let kind = settings
+            let Some(kind) = settings
                 .subscriptions
                 .iter()
                 .find(|s| s.id == id)
-                .map(|s| s.kind);
-            if kind == Some(SubscriptionKind::LocalFile) {
+                .map(|s| s.kind)
+            else {
+                emit.toast(ToastLevel::Error, "未找到对应订阅", None);
+                return;
+            };
+            if kind == SubscriptionKind::LocalFile {
                 sync_local_profile_from_source(
                     &id,
                     LocalSyncTrigger::RefreshCard,
@@ -3610,15 +3618,6 @@ async fn handle_command<
                         );
                         return;
                     }
-                    if let Err(e) =
-                        atomic_write_private(&dirs.profile_path(&id), res.body.as_bytes())
-                    {
-                        emit.toast_formatted_error(
-                            "写入订阅文件失败",
-                            format_io_error("写入订阅文件", &e),
-                        );
-                        return;
-                    }
                     if machine.status.is_running()
                         && let Some(c) = client.as_ref()
                     {
@@ -3633,57 +3632,33 @@ async fn handle_command<
                             .await;
                     }
                     let now = unix_now();
-                    let had_prev_provider_usage = settings
-                        .subscriptions
-                        .iter()
-                        .find(|s| s.id == id)
-                        .is_some_and(|s| s.used_bytes.is_some());
-                    if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
-                        sub.node_count = res.node_count;
-                        if let Some(used_bytes) = res.userinfo.used_bytes {
-                            sub.used_bytes = Some(used_bytes);
-                            if res.userinfo.total_bytes.is_some() {
-                                sub.total_bytes = res.userinfo.total_bytes;
-                            }
-                            sub.userinfo_synced_at_unix = Some(now);
-                            sub.usage_sync_error = None;
-                        } else if !had_prev_provider_usage {
-                            sub.used_bytes = None;
-                            sub.total_bytes = res.userinfo.total_bytes;
-                        }
-                        if res.userinfo.expire_unix.is_some() {
-                            sub.expire_date =
-                                res.userinfo.expire_unix.and_then(format_unix_date_utc);
-                        }
-                        sub.mark_updated("刚刚更新", now);
+                    let mut next = settings.clone();
+                    let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                        return;
+                    };
+                    let had_prev_provider_usage = sub.used_bytes.is_some();
+                    sub.node_count = res.node_count;
+                    sub.mark_updated("刚刚更新", now);
+                    if res.userinfo.expire_unix.is_some() {
+                        sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
                     }
                     if let Some(used_bytes) = res.userinfo.used_bytes {
-                        let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
-                        if let Some(cfg) = settings.usage_estimates.get_mut(&id) {
+                        sub.used_bytes = Some(used_bytes);
+                        sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
+                        sub.userinfo_synced_at_unix = Some(now);
+                        sub.usage_sync_error = None;
+                        if let Some(cfg) = next.usage_estimates.get_mut(&id) {
                             cfg.calibration = None;
                         }
-                        accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
                     } else if had_prev_provider_usage {
-                        degrade_subscription_usage_to_local(
-                            &id,
-                            "订阅响应未返回流量信息",
-                            settings,
-                            accounting,
-                            now,
-                        );
+                        prepare_local_usage(&id, "订阅响应未返回流量信息", &mut next);
+                    } else {
+                        sub.total_bytes = res.userinfo.total_bytes;
                     }
-                    emit.send(BackendEvent::Subscriptions(
-                        settings.subscriptions.clone(),
-                        settings.active_subscription_id.clone(),
-                    ));
-                    emit_traffic_accounting(
-                        accounting,
-                        streams.is_main_visible(),
-                        true,
-                        settings,
-                        emit,
-                    );
-                    if apply_settings_change(
+                    if !commit_profile_refresh(
+                        &id,
+                        &res.body,
+                        next,
                         dirs,
                         store,
                         settings,
@@ -3697,8 +3672,22 @@ async fn handle_command<
                     )
                     .await
                     {
-                        emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        return;
                     }
+                    if let Some(used_bytes) = res.userinfo.used_bytes {
+                        let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
+                        accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
+                    } else if had_prev_provider_usage {
+                        apply_local_usage(&id, settings, accounting, now);
+                    }
+                    emit_traffic_accounting(
+                        accounting,
+                        streams.is_main_visible(),
+                        true,
+                        settings,
+                        emit,
+                    );
+                    emit.toast(ToastLevel::Success, "订阅已更新", None);
                 }
                 Err(e) => emit.toast_formatted_error("更新订阅失败", format_config_gen_error(&e)),
             }
@@ -3799,13 +3788,19 @@ async fn handle_command<
                     .await;
             }
             let now = unix_now();
-            accounting.calibrate_subscription(sub_id, used_bytes, now);
-            if let Some(cfg) = settings.usage_estimates.get_mut(sub_id)
-                && cfg.calibration.is_some()
+            if settings
+                .usage_estimates
+                .get(sub_id)
+                .is_some_and(|cfg| cfg.calibration.is_some())
+                && !edit_settings(dirs, settings, emit, |next| {
+                    if let Some(cfg) = next.usage_estimates.get_mut(sub_id) {
+                        cfg.calibration = None;
+                    }
+                })
             {
-                cfg.calibration = None;
-                persist_and_sync_settings(dirs, settings, emit);
+                return;
             }
+            accounting.calibrate_subscription(sub_id, used_bytes, now);
             emit_traffic_accounting(accounting, true, true, settings, emit);
         }
         UiCommand::SyncSubscriptionUsage(id) => {
@@ -3845,19 +3840,17 @@ async fn handle_command<
             let url = match keychain.load(&format!("subscription:{sub_id}")) {
                 Ok(Some(url)) => url,
                 Ok(None) => {
-                    degrade_subscription_usage_to_local(
+                    if !degrade_subscription_usage_to_local(
                         &sub_id,
                         "未找到订阅链接",
                         settings,
                         accounting,
                         now,
-                    );
-                    persist_and_sync_settings(dirs, settings, emit);
-                    emit.send(BackendEvent::Subscriptions(
-                        settings.subscriptions.clone(),
-                        settings.active_subscription_id.clone(),
-                    ));
-                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                        dirs,
+                        emit,
+                    ) {
+                        return;
+                    }
                     emit.toast(
                         ToastLevel::Error,
                         "订阅用量同步失败，已转为本地估算",
@@ -3867,19 +3860,17 @@ async fn handle_command<
                 }
                 Err(e) => {
                     let formatted = format_keychain_error(&e);
-                    degrade_subscription_usage_to_local(
+                    if !degrade_subscription_usage_to_local(
                         &sub_id,
                         "无法读取订阅链接",
                         settings,
                         accounting,
                         now,
-                    );
-                    persist_and_sync_settings(dirs, settings, emit);
-                    emit.send(BackendEvent::Subscriptions(
-                        settings.subscriptions.clone(),
-                        settings.active_subscription_id.clone(),
-                    ));
-                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                        dirs,
+                        emit,
+                    ) {
+                        return;
+                    }
                     emit.toast_formatted_error(
                         "订阅用量同步失败，已转为本地估算",
                         FormattedError::with_detail(
@@ -3898,19 +3889,17 @@ async fn handle_command<
                 Ok(f) => f,
                 Err(e) => {
                     let formatted = format_config_gen_error(&e);
-                    degrade_subscription_usage_to_local(
+                    if !degrade_subscription_usage_to_local(
                         &sub_id,
                         "初始化同步请求失败",
                         settings,
                         accounting,
                         now,
-                    );
-                    persist_and_sync_settings(dirs, settings, emit);
-                    emit.send(BackendEvent::Subscriptions(
-                        settings.subscriptions.clone(),
-                        settings.active_subscription_id.clone(),
-                    ));
-                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                        dirs,
+                        emit,
+                    ) {
+                        return;
+                    }
                     emit.toast_formatted_error("订阅用量同步失败，已转为本地估算", formatted);
                     return;
                 }
@@ -3939,33 +3928,35 @@ async fn handle_command<
                                 .await;
                         }
                         let sync_now = unix_now();
-                        if let Some(sub) =
-                            settings.subscriptions.iter_mut().find(|s| s.id == sub_id)
-                        {
-                            sub.used_bytes = Some(used_bytes);
-                            sub.total_bytes = Some(total_bytes);
-                            if let Some(exp) = userinfo.expire_unix.and_then(format_unix_date_utc) {
-                                sub.expire_date = Some(exp);
+                        if !edit_settings(dirs, settings, emit, |next| {
+                            if let Some(sub) =
+                                next.subscriptions.iter_mut().find(|s| s.id == sub_id)
+                            {
+                                sub.used_bytes = Some(used_bytes);
+                                sub.total_bytes = Some(total_bytes);
+                                if let Some(exp) =
+                                    userinfo.expire_unix.and_then(format_unix_date_utc)
+                                {
+                                    sub.expire_date = Some(exp);
+                                }
+                                sub.userinfo_synced_at_unix = Some(sync_now);
+                                sub.usage_sync_error = None;
+                                sub.mark_updated("刚刚校准", sync_now);
                             }
-                            sub.userinfo_synced_at_unix = Some(sync_now);
-                            sub.usage_sync_error = None;
-                            sub.mark_updated("刚刚校准", sync_now);
-                        }
-                        if let Some(cfg) = settings.usage_estimates.get_mut(&sub_id) {
-                            cfg.calibration = None;
+                            if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
+                                cfg.calibration = None;
+                            }
+                        }) {
+                            return;
                         }
                         let reset_day = settings.usage_estimate_for(Some(&sub_id)).reset_day;
                         accounting
                             .anchor_provider_subscription(&sub_id, used_bytes, reset_day, sync_now);
-                        let saved = persist_and_sync_settings(dirs, settings, emit);
                         emit.send(BackendEvent::Subscriptions(
                             settings.subscriptions.clone(),
                             settings.active_subscription_id.clone(),
                         ));
                         emit_traffic_accounting(accounting, true, true, settings, emit);
-                        if !saved {
-                            return;
-                        }
                         emit.toast(
                             ToastLevel::Success,
                             "已同步机场最新用量",
@@ -3977,19 +3968,17 @@ async fn handle_command<
                         );
                     } else {
                         let sync_now = unix_now();
-                        degrade_subscription_usage_to_local(
+                        if !degrade_subscription_usage_to_local(
                             &sub_id,
                             "订阅响应未返回流量信息",
                             settings,
                             accounting,
                             sync_now,
-                        );
-                        persist_and_sync_settings(dirs, settings, emit);
-                        emit.send(BackendEvent::Subscriptions(
-                            settings.subscriptions.clone(),
-                            settings.active_subscription_id.clone(),
-                        ));
-                        emit_traffic_accounting(accounting, true, true, settings, emit);
+                            dirs,
+                            emit,
+                        ) {
+                            return;
+                        }
                         emit.toast(
                             ToastLevel::Error,
                             "订阅未返回用量信息，已转为本地估算",
@@ -4013,19 +4002,17 @@ async fn handle_command<
                         } => "订阅服务器连接超时".into(),
                         _ => "订阅链接无法访问".into(),
                     };
-                    degrade_subscription_usage_to_local(
+                    if !degrade_subscription_usage_to_local(
                         &sub_id,
                         &short_reason,
                         settings,
                         accounting,
                         sync_now,
-                    );
-                    persist_and_sync_settings(dirs, settings, emit);
-                    emit.send(BackendEvent::Subscriptions(
-                        settings.subscriptions.clone(),
-                        settings.active_subscription_id.clone(),
-                    ));
-                    emit_traffic_accounting(accounting, true, true, settings, emit);
+                        dirs,
+                        emit,
+                    ) {
+                        return;
+                    }
                     emit.toast_formatted_error(
                         "订阅用量同步失败，已转为本地估算",
                         FormattedError {
@@ -5475,36 +5462,78 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
         return false;
     }
 
-    let profile_path = dirs.profile_path(id);
-    let prev_profile_bytes = std::fs::read(&profile_path).ok();
-    if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-        emit.toast_formatted_error(
-            "保存本地配置副本失败（已保留旧配置）",
-            format_io_error("保存本地配置副本", &e),
-        );
+    let mut next = settings.clone();
+    let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+        return false;
+    };
+    sub.node_count = node_count;
+    sub.has_local_source = true;
+    sub.mark_updated("刚刚同步", unix_now());
+    if !commit_profile_refresh(
+        id,
+        &normalized,
+        next,
+        dirs,
+        store,
+        settings,
+        active_port,
+        mode,
+        machine,
+        helper,
+        client,
+        visibility,
+        emit,
+    )
+    .await
+    {
+        return false;
+    }
+    let title = match trigger {
+        LocalSyncTrigger::ReloadConfig => {
+            format!("已从本地源文件重新载入配置（{node_count} 个节点）")
+        }
+        LocalSyncTrigger::RefreshCard => format!("本地配置已同步更新（{node_count} 个节点）"),
+    };
+    emit.toast(ToastLevel::Success, title, None);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_profile_refresh<H: HelperServiceInstaller + 'static>(
+    id: &str,
+    body: &str,
+    next: AppSettings,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &mut AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &CoreMachine,
+    helper: &mut HelperBridge<H>,
+    client: &Option<CoreClient>,
+    visibility: UiVisibility,
+    emit: &Arc<Emitter>,
+) -> bool {
+    let path = dirs.profile_path(id);
+    let previous = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => {
+            emit.toast_formatted_error("读取原订阅失败", format_io_error("读取订阅文件", &err));
+            return false;
+        }
+    };
+    if let Err(err) = atomic_write_private(&path, body.as_bytes()) {
+        emit.toast_formatted_error("写入订阅文件失败", format_io_error("写入订阅文件", &err));
         return false;
     }
 
-    let prev_meta = settings.subscriptions.iter().find(|s| s.id == id).map(|s| {
-        (
-            s.node_count,
-            s.updated_label.clone(),
-            s.updated_at_unix,
-            s.has_local_source,
-        )
-    });
-    if let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id) {
-        sub.node_count = node_count;
-        sub.has_local_source = true;
-        sub.mark_updated("刚刚同步", unix_now());
-    }
-
     let is_active = settings.active_subscription_id.as_deref() == Some(id);
-    if is_active {
-        if apply_settings_change(
+    let committed = if is_active {
+        apply_settings_change(
             dirs,
             store,
-            settings,
+            &next,
             active_port,
             mode,
             machine,
@@ -5514,56 +5543,28 @@ async fn sync_local_profile_from_source<H: HelperServiceInstaller + 'static>(
             emit,
         )
         .await
-        {
-            emit.send(BackendEvent::Subscriptions(
-                settings.subscriptions.clone(),
-                settings.active_subscription_id.clone(),
-            ));
-            let title = match trigger {
-                LocalSyncTrigger::ReloadConfig => {
-                    format!("已从本地源文件重新载入配置（{node_count} 个节点）")
-                }
-                LocalSyncTrigger::RefreshCard => {
-                    format!("本地配置已同步更新（{node_count} 个节点）")
-                }
-            };
-            emit.toast(ToastLevel::Success, title, None);
-            true
-        } else {
-            if let Some(prev_bytes) = prev_profile_bytes {
-                let _ = atomic_write_private(&profile_path, &prev_bytes);
-            } else {
-                let _ = std::fs::remove_file(&profile_path);
-            }
-            if let Some((prev_nodes, prev_updated, prev_updated_at, prev_has_source)) = prev_meta
-                && let Some(sub) = settings.subscriptions.iter_mut().find(|s| s.id == id)
-            {
-                sub.node_count = prev_nodes;
-                sub.updated_label = prev_updated;
-                sub.updated_at_unix = prev_updated_at;
-                sub.has_local_source = prev_has_source;
-            }
-            emit.send(BackendEvent::Subscriptions(
-                settings.subscriptions.clone(),
-                settings.active_subscription_id.clone(),
-            ));
-            false
-        }
     } else {
-        if !persist_and_sync_settings(dirs, settings, emit) {
-            return false;
+        save_or_notify(dirs, &next, emit)
+    };
+    if committed {
+        *settings = next;
+    } else {
+        let restored = match previous {
+            Some(bytes) => atomic_write_private(&path, &bytes),
+            None => std::fs::remove_file(&path),
+        };
+        if let Err(err) = restored {
+            emit.toast_formatted_error("恢复原订阅失败", format_io_error("恢复订阅文件", &err));
         }
-        emit.send(BackendEvent::Subscriptions(
-            settings.subscriptions.clone(),
-            settings.active_subscription_id.clone(),
-        ));
-        emit.toast(
-            ToastLevel::Success,
-            format!("本地配置已同步更新（{node_count} 个节点）"),
-            None,
-        );
-        true
     }
+    if !is_active || !committed {
+        emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+    }
+    emit.send(BackendEvent::Subscriptions(
+        settings.subscriptions.clone(),
+        settings.active_subscription_id.clone(),
+    ));
+    committed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5611,6 +5612,12 @@ fn spawn_group_delay_test(
     }
 }
 
+fn remove_import_credential(keychain: &impl CredentialStore, id: &str, emit: &Emitter) {
+    if let Err(err) = keychain.delete(&format!("subscription:{id}")) {
+        emit.toast_formatted_error("清理订阅钥匙串记录失败", format_keychain_error(&err));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
     meta: SubscriptionMeta,
@@ -5625,7 +5632,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
     delay_cancel: &mut Option<CancellationToken>,
     visibility: UiVisibility,
     emit: &Arc<Emitter>,
-) {
+) -> bool {
     let id = meta.id.clone();
     let count = meta.node_count;
     let prev_active = settings.active_subscription_id.clone();
@@ -5671,12 +5678,13 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
                 DelayTestOrigin::Auto,
             );
         }
+        true
     } else {
         settings.subscriptions.retain(|s| s.id != id);
         settings.active_subscription_id = prev_active;
         let _ = std::fs::remove_file(dirs.profile_path(&id));
         let _ = std::fs::remove_file(dirs.profile_source_path(&id));
-        persist_and_sync_settings(dirs, settings, emit);
+        emit.send(BackendEvent::Settings(Box::new(settings.clone())));
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
             settings.active_subscription_id.clone(),
@@ -5685,6 +5693,7 @@ async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
             ok: false,
             error: Some("应用订阅配置失败".into()),
         });
+        false
     }
 }
 
@@ -7224,37 +7233,62 @@ fn degrade_subscription_usage_to_local(
     settings: &mut AppSettings,
     accounting: &mut TrafficAccountingRuntime,
     now_unix: u64,
-) {
-    let mut last_used = None;
-    let mut last_total = None;
-    let mut synced_at = None;
-    if let Some(sub) = settings
+    dirs: &AppDirs,
+    emit: &Emitter,
+) -> bool {
+    if !edit_settings(dirs, settings, emit, |next| {
+        prepare_local_usage(subscription_id, reason, next);
+    }) {
+        return false;
+    }
+    apply_local_usage(subscription_id, settings, accounting, now_unix);
+    emit.send(BackendEvent::Subscriptions(
+        settings.subscriptions.clone(),
+        settings.active_subscription_id.clone(),
+    ));
+    emit_traffic_accounting(accounting, true, true, settings, emit);
+    true
+}
+
+fn prepare_local_usage(subscription_id: &str, reason: &str, settings: &mut AppSettings) {
+    let Some(sub) = settings
         .subscriptions
         .iter_mut()
         .find(|s| s.id == subscription_id)
-    {
-        sub.usage_sync_error = Some(reason.to_string());
-        last_used = sub.used_bytes;
-        last_total = sub.total_bytes.filter(|&t| t > 0);
-        synced_at = sub.userinfo_synced_at_unix;
-    }
-
-    let (reset_day, ledger_cfg) = {
-        let cfg = settings.usage_estimate_mut(Some(subscription_id));
-        if cfg.quota_bytes.is_none()
-            && let Some(total) = last_total
-        {
-            cfg.quota_bytes = Some(total);
-        }
-        (cfg.reset_day, cfg.to_ledger_config())
+    else {
+        return;
     };
-    accounting.configure_subscription(subscription_id, ledger_cfg, now_unix);
+    sub.usage_sync_error = Some(reason.to_string());
+    let last_total = sub.total_bytes.filter(|&total| total > 0);
+    let cfg = settings.usage_estimate_mut(Some(subscription_id));
+    if cfg.quota_bytes.is_none() {
+        cfg.quota_bytes = last_total;
+    }
+}
+
+fn apply_local_usage(
+    subscription_id: &str,
+    settings: &AppSettings,
+    accounting: &mut TrafficAccountingRuntime,
+    now_unix: u64,
+) {
+    let Some(sub) = settings
+        .subscriptions
+        .iter()
+        .find(|s| s.id == subscription_id)
+    else {
+        return;
+    };
+    let cfg = settings.usage_estimate_for(Some(subscription_id));
+    let reset_day = cfg.reset_day;
+    accounting.configure_subscription(subscription_id, cfg.to_ledger_config(), now_unix);
 
     if !accounting.has_current_cycle_anchor(subscription_id, reset_day, now_unix)
-        && let Some(used) = last_used
+        && let Some(used) = sub.used_bytes
     {
         let current_cycle = meowoo_model::billing_cycle_key_utc(now_unix, reset_day);
-        let in_current_cycle = synced_at
+        let in_current_cycle = sub
+            .userinfo_synced_at_unix
             .is_none_or(|ts| meowoo_model::billing_cycle_key_utc(ts, reset_day) == current_cycle);
         if in_current_cycle {
             accounting.calibrate_subscription(subscription_id, used, now_unix);
@@ -7983,6 +8017,124 @@ mod tests {
             let emitted = drain_events(&events);
             assert!(emitted.iter().any(|ev| matches!(ev, BackendEvent::Subscriptions(subs, Some(id)) if subs.len() == 2 && id == "old")));
             assert!(!emitted.iter().any(|ev| matches!(ev, BackendEvent::Toast(notice) if notice.level == ToastLevel::Success)));
+        }
+    }
+
+    #[tokio::test]
+    async fn live_backend_failed_refresh_preserves_profile_metadata_and_usage() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().into());
+        dirs.ensure_layout().unwrap();
+        if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+            eprintln!("skipping refresh test: no meow binary installed");
+            return;
+        }
+        let (emit, events) = test_emitter();
+        let credentials = meowoo_platform::InMemoryCredentialStore::default();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}/profile", listener.local_addr().unwrap());
+        credentials.store("subscription:remote", &url).unwrap();
+        let body = "proxies:\n  - {name: Updated, type: http, server: 127.0.0.1, port: 18080}\nrules:\n  - MATCH,DIRECT\n";
+        let source = dirs.root.join("source.yaml");
+        std::fs::write(&source, body).unwrap();
+        write_local_profile_source(&dirs, "local", &source).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut connection, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                let size = connection.read(&mut request).await.unwrap();
+                assert!(size > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nSubscription-Userinfo: upload=10; download=20; total=100\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                connection.write_all(response.as_bytes()).await.unwrap();
+                connection.shutdown().await.unwrap();
+            }
+        });
+        let original = AppSettings {
+            active_subscription_id: Some("remote".into()),
+            subscriptions: vec![
+                SubscriptionMeta {
+                    id: "local".into(),
+                    kind: SubscriptionKind::LocalFile,
+                    has_local_source: true,
+                    node_count: 2,
+                    ..Default::default()
+                },
+                SubscriptionMeta {
+                    id: "remote".into(),
+                    kind: SubscriptionKind::Remote,
+                    used_bytes: Some(5),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        save_settings(&dirs, &original).unwrap();
+        std::fs::create_dir(dirs.root.join("settings.json.tmp")).unwrap();
+        for sub in &original.subscriptions {
+            std::fs::write(dirs.profile_path(&sub.id), "original").unwrap();
+        }
+        let mut settings = original.clone();
+        let started = unix_now();
+        for command in [
+            UiCommand::RefreshSubscription("local".into()),
+            UiCommand::RefreshSubscription("remote".into()),
+            UiCommand::SyncSubscriptionUsage("remote".into()),
+            UiCommand::AddRemoteSubscription {
+                name: "new".into(),
+                url,
+            },
+        ] {
+            dispatch_isolated(
+                command,
+                &dirs,
+                &mut settings,
+                &credentials,
+                &mut CoreUpdateJobs::default(),
+                &emit,
+            )
+            .await;
+            let emitted = drain_events(&events);
+            assert!(
+                emitted
+                    .iter()
+                    .any(|event| matches!(event, BackendEvent::Toast(notice)
+                if notice.title.contains("保存设置失败"))),
+                "{emitted:?}"
+            );
+            assert_eq!(settings, original);
+            assert_eq!(crate::load_settings_with_env(&dirs, false, None), original);
+            for sub in &original.subscriptions {
+                assert_eq!(
+                    std::fs::read_to_string(dirs.profile_path(&sub.id)).unwrap(),
+                    "original"
+                );
+            }
+            assert!(!dirs.traffic_ledger_json.exists());
+            for event in emitted {
+                match event {
+                    BackendEvent::Settings(saved) => assert_eq!(*saved, original),
+                    BackendEvent::Subscriptions(subs, _) => {
+                        assert_eq!(subs, original.subscriptions)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        server.await.unwrap();
+        for timestamp in started..=unix_now() {
+            let id = format!("sub-{timestamp}");
+            assert_eq!(
+                credentials.load(&format!("subscription:{id}")).unwrap(),
+                None
+            );
+            assert!(!dirs.profile_path(&id).exists());
         }
     }
 
