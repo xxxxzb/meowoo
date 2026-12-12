@@ -6085,27 +6085,34 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
         }
     };
     let eff = effective_settings(settings, active_port);
-    let yaml = match hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
-        Ok(yaml) => yaml,
-        Err(err) => {
-            let sanitized = sanitize_validation_error(&err, dirs);
-            emit.toast_formatted_error(
-                "应用配置失败（已保留旧配置）",
-                format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
-            );
-            return None;
-        }
-    };
+    let (yaml, disabled) =
+        match hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
+            Ok(applied) => applied,
+            Err(err) => {
+                let sanitized = sanitize_validation_error(&err, dirs);
+                emit.toast_formatted_error(
+                    "应用配置失败（已保留旧配置）",
+                    format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
+                );
+                return None;
+            }
+        };
     let commit = atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
         .and_then(|()| save_settings(dirs, settings));
     if let Err(err) = commit {
         let restored = if let Some(yaml) = previous {
-            apply_live_yaml(&yaml, machine, helper, client)
-                .await
-                .and_then(|()| {
-                    atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
-                        .map_err(|err| err.to_string())
-                })
+            let disk = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
+            let live = async {
+                apply_live_yaml(&yaml, machine, helper, client).await?;
+                if let Some(core) = client {
+                    core.set_rules_disabled(&disabled)
+                        .await
+                        .map_err(|err| err.to_string())?;
+                }
+                Ok::<(), String>(())
+            }
+            .await;
+            live.and(disk.map_err(|err| err.to_string()))
         } else if client.is_none() && !machine.status.is_under_helper() {
             let _ = std::fs::remove_file(&dirs.config_yaml);
             Ok(())
@@ -6143,7 +6150,7 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
-) -> Result<String, String> {
+) -> Result<(String, Vec<(usize, bool)>), String> {
     let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
     let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
@@ -6157,8 +6164,20 @@ async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
         let _ = std::fs::remove_file(&candidate_path);
         validation.map_err(|err| err.to_string())?;
     }
+    let disabled = if let Some(core) = client {
+        core.rules()
+            .await
+            .map_err(|err| format!("读取现有规则状态失败：{err}"))?
+            .rules
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, rule)| rule.extra.disabled.then_some((index, true)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     apply_live_yaml(&yaml, machine, helper, client).await?;
-    Ok(yaml)
+    Ok((yaml, disabled))
 }
 
 async fn apply_live_yaml<H: HelperServiceInstaller + 'static>(
@@ -9483,6 +9502,36 @@ mod tests {
         let sub_id = imported_id.expect("valid trojan URI was not imported");
         assert!(saw_node, "imported node JP Test did not appear in /proxies");
 
+        cmd_tx
+            .send(UiCommand::AppendRule {
+                rule: "DOMAIN,rollback.test,DIRECT".into(),
+            })
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::ReorderRule { from: 1, to: 0 })
+            .unwrap();
+        cmd_tx
+            .send(UiCommand::ToggleRule {
+                index: 0,
+                disabled: true,
+            })
+            .unwrap();
+        let old_rules = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                for event in drain_events(&ev_rx) {
+                    if let BackendEvent::Rules(snapshot) = event
+                        && snapshot.rules.first().is_some_and(|rule| {
+                            rule.payload == "rollback.test" && rule.extra.disabled
+                        })
+                    {
+                        return rule_summary(&snapshot);
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("rule was not disabled before delete");
         let old_config = std::fs::read(&dirs.config_yaml).unwrap();
         let old_settings = std::fs::read(&dirs.settings_json).unwrap();
         let blocked = dirs.root.join("settings.json.tmp");
@@ -9507,6 +9556,7 @@ mod tests {
         assert_eq!(std::fs::read(&dirs.settings_json).unwrap(), old_settings);
         assert_eq!(std::fs::read(&dirs.config_yaml).unwrap(), old_config);
         let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+        assert_eq!(rule_summary(&client.rules().await.unwrap()), old_rules);
         assert!(
             client
                 .proxies()
