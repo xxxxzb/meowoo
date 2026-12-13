@@ -3,6 +3,142 @@ use meowoo_model::LogLevel;
 use meowoo_platform::{InMemoryCredentialStore, InMemorySystemProxy};
 
 #[tokio::test]
+async fn deferred_restore_accepts_explicit_enable_then_cancel_before_retry() {
+    let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
+    let mut coordinator = SysproxyCoordinator::new(Arc::clone(&service), SystemProxyState::Off);
+    let (emit, _events) = test_emitter();
+    coordinator.restore_when_ready = true;
+    assert!(coordinator.toggle_for_core(false, 17890, &emit));
+    assert!(!coordinator.is_busy());
+    assert!(!coordinator.toggle_for_core(false, 17890, &emit));
+    let mut machine = CoreMachine::new();
+    step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
+    coordinator
+        .reconcile_core(&machine.status, 17890, &emit)
+        .await;
+    assert!(!coordinator.is_busy());
+    assert_eq!(service.inspect(17890).unwrap(), SystemProxyState::Off);
+}
+
+#[tokio::test]
+async fn independent_imports_finish_without_overriding_a_later_choice() {
+    let mut jobs = SubscriptionJobs::default();
+    let (emit, _events) = test_emitter();
+    for name in ["first", "second"] {
+        jobs.start(SubscriptionRequest::Import, async move {
+            Download::Import {
+                name: name.into(),
+                url: String::new(),
+                result: Err(meowoo_core_manager::ConfigGenError::NotAMapping),
+            }
+        });
+    }
+    jobs.preserve_selection();
+    let mut names = Vec::new();
+    while let Some(result) = jobs.tasks.join_next_with_id().await {
+        let completed = jobs.complete(result, &emit).unwrap();
+        assert!(!completed.activate);
+        if let Download::Import { name, .. } = completed.download {
+            names.push(name);
+        }
+    }
+    names.sort();
+    assert_eq!(names, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn explicit_usage_sync_supersedes_headers_without_cancelling_profile_refresh() {
+    let (emit, _events) = test_emitter();
+    for usage_first in [true, false] {
+        let mut jobs = SubscriptionJobs::default();
+        for sync in [usage_first, !usage_first] {
+            if sync {
+                jobs.cancel_usage("active");
+                jobs.start(SubscriptionRequest::Usage("active".into()), async {
+                    Download::Usage {
+                        id: "active".into(),
+                        result: Ok(Default::default()),
+                    }
+                });
+            } else {
+                jobs.cancel_refresh("active");
+                jobs.start(SubscriptionRequest::Refresh("active".into()), async {
+                    Download::Refresh {
+                        id: "active".into(),
+                        result: Err(meowoo_core_manager::ConfigGenError::NotAMapping),
+                    }
+                });
+            }
+        }
+        let mut count = 0;
+        while let Some(result) = jobs.tasks.join_next_with_id().await {
+            let completed = jobs.complete(result, &emit).unwrap();
+            assert_eq!(
+                completed.update_usage,
+                matches!(completed.download, Download::Usage { .. })
+            );
+            count += 1;
+        }
+        assert_eq!(count, 2);
+    }
+}
+
+#[tokio::test]
+async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_new_profile() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let temp = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let server = tokio::spawn(async move {
+        for (status, total) in [(200, 100), (503, 600), (200, 600), (200, 650)] {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0; 2048];
+            assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            let body = format!(
+                r#"{{"downloadTotal":{total},"connections":[{{"id":"test","chains":["proxy"],"download":{total}}}]}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let now = unix_now();
+    let mut runtime = TrafficAccountingRuntime::load(temp.path().join("ledger.json"), now);
+    let mut settings = AppSettings {
+        active_subscription_id: Some("first".into()),
+        ..Default::default()
+    };
+    let mode = OutboundMode::Rule;
+    runtime
+        .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+        .await;
+    runtime
+        .finish_subscription_interval(&client, mode, &settings, now)
+        .await;
+    settings.active_subscription_id = Some("second".into());
+    for _ in 0..2 {
+        runtime
+            .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .await;
+    }
+    server.await.unwrap();
+    let summary = runtime
+        .next_summary_to_emit(true, true, now, &settings)
+        .unwrap();
+    assert_eq!(summary.today.proxy_down, 650);
+    assert_eq!(
+        summary.subscription_usages["first"].cycle_weighted_proxy_bytes,
+        100
+    );
+    assert_eq!(
+        summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+        50
+    );
+}
+
+#[tokio::test]
 async fn missing_profile_does_not_redirect_traffic_during_startup() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(temp.path().into());
@@ -161,15 +297,14 @@ async fn pending_subscription_never_delays_quit() {
 async fn cancelled_subscription_result_cannot_reappear_after_delete() {
     let mut jobs = SubscriptionJobs::default();
     let (emit, _events) = test_emitter();
-    let key = Some("gone".to_string());
-    jobs.start(key.clone(), async {
+    jobs.start(SubscriptionRequest::Usage("gone".to_string()), async {
         Download::Usage {
             id: "gone".into(),
             result: Ok(Default::default()),
         }
     });
     let completed = jobs.tasks.join_next_with_id().await.unwrap();
-    jobs.cancel(key);
+    jobs.cancel_usage("gone");
     assert!(jobs.complete(completed, &emit).is_none());
 }
 

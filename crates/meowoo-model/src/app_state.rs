@@ -477,6 +477,13 @@ impl AppState {
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::CoreStatus(status) => {
+                if status.is_running()
+                    && (!self.core_status.is_running()
+                        || status.running_pid() != self.core_status.running_pid())
+                {
+                    self.session_down_bytes = 0;
+                    self.session_up_bytes = 0;
+                }
                 if let Some(v) = status
                     .running_version()
                     .and_then(CoreVersion::parse_api_version)
@@ -550,12 +557,8 @@ impl AppState {
                 self.update_memory_peak();
             }
             BackendEvent::Statistics(stats) => {
-                if stats.download_total > 0 {
-                    self.session_down_bytes = stats.download_total;
-                }
-                if stats.upload_total > 0 {
-                    self.session_up_bytes = stats.upload_total;
-                }
+                self.session_down_bytes = self.session_down_bytes.max(stats.download_total);
+                self.session_up_bytes = self.session_up_bytes.max(stats.upload_total);
                 self.statistics = stats;
             }
             BackendEvent::Proxies(snap) => {
@@ -855,15 +858,26 @@ impl AppState {
             || !self.traffic_accounting.daily_history.is_empty()
             || !self.traffic_accounting.subscription_usages.is_empty())
         .then_some(&self.traffic_accounting);
-        let conn_nodes = if sub_id != self.active_subscription().map(|active| active.id.as_str()) {
-            None
-        } else if !self.connections.connections.is_empty() {
-            Some(aggregate_connection_node_bytes(&self.connections))
-        } else if !self.popover_node_raw_bytes.is_empty() {
-            Some(self.popover_node_raw_bytes.clone())
-        } else {
-            None
-        };
+        let mut conn_nodes =
+            if sub_id != self.active_subscription().map(|active| active.id.as_str()) {
+                None
+            } else if !self.connections.connections.is_empty() {
+                Some(aggregate_connection_node_bytes(&self.connections))
+            } else if !self.popover_node_raw_bytes.is_empty() {
+                Some(self.popover_node_raw_bytes.clone())
+            } else {
+                None
+            };
+        if let Some(nodes) = &mut conn_nodes
+            && sub_id.is_some_and(|id| {
+                self.traffic_accounting
+                    .subscription_daily_history
+                    .contains_key(id)
+            })
+            && !self.proxies.proxies.is_empty()
+        {
+            nodes.retain(|(name, _)| self.proxies.proxies.contains_key(name));
+        }
         resolve_usage_view_with_node_bytes(sub, &cfg, tel, accounting, conn_nodes.as_deref())
     }
 
@@ -2506,6 +2520,32 @@ mod tests {
 
         assert!(!state.connections.connections.is_empty());
         assert!(!state.logs.is_empty());
+    }
+
+    #[test]
+    fn delayed_statistics_do_not_rewind_live_session_totals() {
+        let mut state = AppState::default();
+        state.apply_event(BackendEvent::Traffic(TrafficSample {
+            up_total: 450,
+            down_total: 600,
+            ..Default::default()
+        }));
+        state.apply_event(BackendEvent::Statistics(StatisticsSnapshot {
+            upload_total: 50,
+            download_total: 100,
+            ..Default::default()
+        }));
+        assert_eq!(
+            (state.session_up_bytes, state.session_down_bytes),
+            (450, 600)
+        );
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(42),
+            started_at_unix: 100,
+            under_helper: false,
+        }));
+        assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
     }
 
     #[test]

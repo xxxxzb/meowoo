@@ -24,6 +24,7 @@ pub(super) async fn apply_settings_change<H: HelperServiceInstaller + 'static>(
         client,
         visibility,
         emit,
+        None,
     )
     .await
     .is_some()
@@ -41,6 +42,7 @@ pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'sta
     client: &Option<CoreClient>,
     visibility: UiVisibility,
     emit: &Arc<Emitter>,
+    transition: Option<(&mut TrafficAccountingRuntime, &AppSettings)>,
 ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
     let previous = match std::fs::read_to_string(&dirs.config_yaml) {
         Ok(yaml) => Some(yaml),
@@ -51,18 +53,22 @@ pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'sta
         }
     };
     let eff = effective_settings(settings, active_port);
-    let (yaml, disabled) =
-        match hot_apply_config(dirs, store, &eff, mode, machine, helper, client).await {
-            Ok(applied) => applied,
-            Err(err) => {
-                let sanitized = sanitize_validation_error(&err, dirs);
-                emit.toast_formatted_error(
-                    "应用配置失败（已保留旧配置）",
-                    format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
-                );
-                return None;
-            }
-        };
+    let changing_subscription = transition.is_some();
+    let (yaml, disabled) = match hot_apply_config(
+        dirs, store, &eff, mode, machine, helper, client, transition,
+    )
+    .await
+    {
+        Ok(applied) => applied,
+        Err(err) => {
+            let sanitized = sanitize_validation_error(&err, dirs);
+            emit.toast_formatted_error(
+                "应用配置失败（已保留旧配置）",
+                format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
+            );
+            return None;
+        }
+    };
     let commit = atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
         .and_then(|()| save_settings(dirs, settings));
     if let Err(err) = commit {
@@ -101,6 +107,11 @@ pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'sta
     emit.send(BackendEvent::Settings(Box::new(settings.clone())));
     let proxies = if let Some(c) = client.as_ref() {
         replay_active_disabled_rules(c, dirs, settings).await;
+        let visibility = if changing_subscription {
+            visibility.with_tray()
+        } else {
+            visibility
+        };
         refresh_snapshots_for_visibility(c, visibility, emit).await
     } else {
         None
@@ -108,7 +119,8 @@ pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'sta
     Some(proxies)
 }
 
-pub(super) async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
+#[allow(clippy::too_many_arguments)]
+async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     store: &CoreStore,
     settings: &AppSettings,
@@ -116,6 +128,7 @@ pub(super) async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     machine: &CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &Option<CoreClient>,
+    transition: Option<(&mut TrafficAccountingRuntime, &AppSettings)>,
 ) -> Result<(String, Vec<(usize, bool)>), String> {
     let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
     let tun_req = machine.status.is_under_helper() && helper.tun_desired;
@@ -142,6 +155,13 @@ pub(super) async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
     } else {
         Vec::new()
     };
+    if let Some((accounting, previous)) = transition
+        && let Some(core) = client
+    {
+        accounting
+            .finish_subscription_interval(core, mode, previous, unix_now())
+            .await;
+    }
     apply_live_yaml(&yaml, machine, helper, client).await?;
     Ok((yaml, disabled))
 }

@@ -23,6 +23,7 @@ pub(crate) struct TrafficAccountingRuntime {
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sampler: TrafficSampler,
+    unassigned_interval: bool,
     dirty: bool,
     last_emitted: Option<TrafficAccountingSummary>,
 }
@@ -57,6 +58,7 @@ impl TrafficAccountingRuntime {
             ledger_path,
             ledger,
             sampler: TrafficSampler::new(),
+            unassigned_interval: false,
             dirty: pruned > 0,
             last_emitted: None,
         };
@@ -72,6 +74,23 @@ impl TrafficAccountingRuntime {
 
     pub(crate) fn reset_core_cursor(&mut self) {
         self.sampler.reset_for_core_restart();
+        self.unassigned_interval = false;
+    }
+
+    pub(crate) async fn finish_subscription_interval(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        previous: &AppSettings,
+        now_unix: u64,
+    ) {
+        if self
+            .sample_interval(client, mode, previous, now_unix, ACCOUNTING_RPC_TIMEOUT)
+            .await
+            .is_none()
+        {
+            self.unassigned_interval = true;
+        }
     }
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
@@ -87,11 +106,26 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         timeout: Duration,
     ) -> bool {
+        self.sample_interval(client, mode, settings, now_unix, timeout)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn sample_interval(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now_unix: u64,
+        timeout: Duration,
+    ) -> Option<bool> {
         let client = client.clone().with_timeout(timeout);
-        let Ok(snap) = client.connections().await else {
-            return false;
+        let snap = client.connections().await.ok()?;
+        let active_subscription_id = if std::mem::take(&mut self.unassigned_interval) {
+            None
+        } else {
+            settings.active_subscription_id.as_deref()
         };
-        let active_subscription_id = settings.active_subscription_id.as_deref();
         let usage_cfg = settings.usage_estimate_for(active_subscription_id);
         let sampled = match self
             .sampler
@@ -114,7 +148,7 @@ impl TrafficAccountingRuntime {
         if changed {
             self.dirty = true;
         }
-        changed
+        Some(changed)
     }
 
     /// Performs a best-effort final sample before a core stop/restart/teardown, flushes

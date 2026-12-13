@@ -3,7 +3,7 @@ use super::*;
 use meowoo_core_manager::{
     ConfigGenError, SubscriptionFetchResult, config_gen::SubscriptionUserInfo,
 };
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{AbortHandle, Id, JoinSet};
 
 pub(super) enum Download {
     Import {
@@ -21,9 +21,30 @@ pub(super) enum Download {
     },
 }
 
+pub(super) enum SubscriptionRequest {
+    Import,
+    Refresh(String),
+    Usage(String),
+}
+
+pub(super) struct CompletedDownload {
+    pub(super) download: Download,
+    pub(super) activate: bool,
+    pub(super) update_usage: bool,
+    shutdown: CancellationToken,
+}
+
+struct ActiveDownload {
+    operation: SubscriptionRequest,
+    handle: AbortHandle,
+    update_usage: bool,
+}
+
 pub(super) struct SubscriptionJobs {
     pub(super) tasks: JoinSet<Download>,
-    active: std::collections::HashMap<Option<String>, AbortHandle>,
+    active: std::collections::HashMap<Id, ActiveDownload>,
+    latest_import: Option<Id>,
+    pub(super) shutdown: CancellationToken,
     limit: Arc<tokio::sync::Semaphore>,
 }
 
@@ -32,51 +53,95 @@ impl Default for SubscriptionJobs {
         Self {
             tasks: JoinSet::new(),
             active: Default::default(),
+            latest_import: None,
+            shutdown: CancellationToken::new(),
             limit: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 }
 
 impl SubscriptionJobs {
-    pub(super) fn cancel(&mut self, id: Option<String>) {
-        if let Some(task) = self.active.remove(&id) {
-            task.abort();
-        }
+    pub(super) fn preserve_selection(&mut self) {
+        self.latest_import = None;
+    }
+
+    pub(super) fn cancel_refresh(&mut self, id: &str) {
+        self.active.retain(|_, task| {
+            if matches!(&task.operation, SubscriptionRequest::Refresh(key) if key == id) {
+                task.handle.abort();
+                return false;
+            }
+            true
+        });
+    }
+
+    pub(super) fn cancel_usage(&mut self, id: &str) {
+        self.active.retain(|_, task| {
+            match &task.operation {
+                SubscriptionRequest::Usage(key) if key == id => {
+                    task.handle.abort();
+                    return false;
+                }
+                SubscriptionRequest::Refresh(key) if key == id => task.update_usage = false,
+                _ => {}
+            }
+            true
+        });
     }
 
     pub(super) fn start(
         &mut self,
-        id: Option<String>,
+        operation: SubscriptionRequest,
         request: impl std::future::Future<Output = Download> + Send + 'static,
     ) {
-        self.cancel(id.clone());
         let limit = Arc::clone(&self.limit);
         let task = self.tasks.spawn(async move {
             let _permit = limit.acquire().await;
             request.await
         });
-        self.active.insert(id, task);
+        let update_usage = match &operation {
+            SubscriptionRequest::Import => {
+                self.latest_import = Some(task.id());
+                true
+            }
+            SubscriptionRequest::Refresh(id) => !self.active.values().any(
+                |active| matches!(&active.operation, SubscriptionRequest::Usage(key) if key == id),
+            ),
+            SubscriptionRequest::Usage(_) => true,
+        };
+        self.active.insert(
+            task.id(),
+            ActiveDownload {
+                operation,
+                handle: task,
+                update_usage,
+            },
+        );
     }
 
     pub(super) fn complete(
         &mut self,
         result: Result<(tokio::task::Id, Download), tokio::task::JoinError>,
         emit: &Emitter,
-    ) -> Option<Download> {
+    ) -> Option<CompletedDownload> {
         let task_id = match &result {
             Ok((task_id, _)) => *task_id,
             Err(err) => err.id(),
         };
-        let key = self
-            .active
-            .iter()
-            .find(|(_, task)| task.id() == task_id)
-            .map(|(key, _)| key.clone())?;
-        self.active.remove(&key);
+        let task = self.active.remove(&task_id)?;
+        let activate = self.latest_import == Some(task_id);
+        if activate {
+            self.latest_import = None;
+        }
         match result {
-            Ok((_, download)) => Some(download),
+            Ok((_, download)) => Some(CompletedDownload {
+                download,
+                activate,
+                update_usage: task.update_usage,
+                shutdown: self.shutdown.clone(),
+            }),
             Err(err) => {
-                if key.is_none() {
+                if matches!(task.operation, SubscriptionRequest::Import) {
                     emit.send(BackendEvent::SubscriptionImportFinished {
                         ok: false,
                         error: Some("订阅请求异常中断".into()),
@@ -91,7 +156,7 @@ impl SubscriptionJobs {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
-    download: Download,
+    completed: CompletedDownload,
     dirs: &AppDirs,
     store: &CoreStore,
     keychain: &impl CredentialStore,
@@ -106,6 +171,12 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
     delay_cancel: &mut Option<CancellationToken>,
     emit: &Arc<Emitter>,
 ) {
+    let CompletedDownload {
+        download,
+        activate,
+        update_usage,
+        shutdown,
+    } = completed;
     match download {
         Download::Import { name, url, result } => {
             let id = next_subscription_id("sub", &settings.subscriptions);
@@ -124,17 +195,24 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                 }
             };
             // Validate candidate YAML via `meow -t` BEFORE persisting keychain, profile, or settings.json.
-            if let Err(err) = validate_candidate_profile(
+            let Some(validation) = validate_download(
+                &shutdown,
                 dirs,
-                store,
-                settings,
-                active_port,
-                mode,
-                &res.body,
-                None,
+                validate_candidate_profile(
+                    dirs,
+                    store,
+                    settings,
+                    active_port,
+                    mode,
+                    &res.body,
+                    None,
+                ),
             )
             .await
-            {
+            else {
+                return;
+            };
+            if let Err(err) = validation {
                 let sanitized = sanitize_validation_error(&err, dirs);
                 let formatted = format_text_error(
                     "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
@@ -188,6 +266,7 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
             };
             let committed = commit_new_subscription(
                 meta,
+                activate,
                 accounting,
                 dirs,
                 store,
@@ -222,17 +301,24 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
             }
             match result {
                 Ok(res) => {
-                    if let Err(err) = validate_candidate_profile(
+                    let Some(validation) = validate_download(
+                        &shutdown,
                         dirs,
-                        store,
-                        settings,
-                        active_port,
-                        mode,
-                        &res.body,
-                        settings.rule_overlay_for(Some(&id)),
+                        validate_candidate_profile(
+                            dirs,
+                            store,
+                            settings,
+                            active_port,
+                            mode,
+                            &res.body,
+                            settings.rule_overlay_for(Some(&id)),
+                        ),
                     )
                     .await
-                    {
+                    else {
+                        return;
+                    };
+                    if let Err(err) = validation {
                         let sanitized = sanitize_validation_error(&err, dirs);
                         emit.toast_formatted_error(
                             "新订阅内容校验失败（已保留旧版）",
@@ -264,21 +350,24 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                     let had_prev_provider_usage = sub.used_bytes.is_some();
                     sub.node_count = res.node_count;
                     sub.mark_updated("刚刚更新", now);
-                    if res.userinfo.expire_unix.is_some() {
-                        sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
-                    }
-                    if let Some(used_bytes) = res.userinfo.used_bytes {
-                        sub.used_bytes = Some(used_bytes);
-                        sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                        sub.userinfo_synced_at_unix = Some(now);
-                        sub.usage_sync_error = None;
-                        if let Some(cfg) = next.usage_estimates.get_mut(&id) {
-                            cfg.calibration = None;
+                    if update_usage {
+                        if res.userinfo.expire_unix.is_some() {
+                            sub.expire_date =
+                                res.userinfo.expire_unix.and_then(format_unix_date_utc);
                         }
-                    } else if had_prev_provider_usage {
-                        prepare_local_usage(&id, "订阅响应未返回流量信息", &mut next);
-                    } else {
-                        sub.total_bytes = res.userinfo.total_bytes;
+                        if let Some(used_bytes) = res.userinfo.used_bytes {
+                            sub.used_bytes = Some(used_bytes);
+                            sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
+                            sub.userinfo_synced_at_unix = Some(now);
+                            sub.usage_sync_error = None;
+                            if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                                cfg.calibration = None;
+                            }
+                        } else if had_prev_provider_usage {
+                            prepare_local_usage(&id, "订阅响应未返回流量信息", &mut next);
+                        } else {
+                            sub.total_bytes = res.userinfo.total_bytes;
+                        }
                     }
                     if !commit_profile_refresh(
                         &id,
@@ -299,10 +388,10 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                     {
                         return;
                     }
-                    if let Some(used_bytes) = res.userinfo.used_bytes {
+                    if let Some(used_bytes) = res.userinfo.used_bytes.filter(|_| update_usage) {
                         let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
                         accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
-                    } else if had_prev_provider_usage {
+                    } else if update_usage && had_prev_provider_usage {
                         apply_local_usage(&id, settings, accounting, now);
                     }
                     emit_traffic_accounting(
@@ -737,7 +826,7 @@ async fn commit_profile_refresh<H: HelperServiceInstaller + 'static>(
             machine,
             helper,
             client,
-            visibility,
+            visibility.with_tray(),
             emit,
         )
         .await
@@ -819,6 +908,7 @@ fn remove_import_credential(keychain: &impl CredentialStore, id: &str, emit: &Em
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit_new_subscription<H: HelperServiceInstaller + 'static>(
     meta: SubscriptionMeta,
+    activate: bool,
     accounting: &mut TrafficAccountingRuntime,
     dirs: &AppDirs,
     store: &CoreStore,
@@ -832,32 +922,34 @@ pub(super) async fn commit_new_subscription<H: HelperServiceInstaller + 'static>
     visibility: UiVisibility,
     emit: &Arc<Emitter>,
 ) -> bool {
-    if machine.status.is_running()
-        && let Some(control) = client.as_ref()
-    {
-        accounting
-            .sample_from_client(control, mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
-            .await;
-    }
     let id = meta.id.clone();
     let count = meta.node_count;
-    let prev_active = settings.active_subscription_id.clone();
-    settings.subscriptions.push(meta);
-    settings.active_subscription_id = Some(id.clone());
-    if let Some(proxies) = apply_settings_change_inner(
-        dirs,
-        store,
-        settings,
-        active_port,
-        mode,
-        machine,
-        helper,
-        client,
-        visibility,
-        emit,
-    )
-    .await
-    {
+    let mut next = settings.clone();
+    next.subscriptions.push(meta);
+    let committed = if activate {
+        next.active_subscription_id = Some(id.clone());
+        apply_settings_change_inner(
+            dirs,
+            store,
+            &next,
+            active_port,
+            mode,
+            machine,
+            helper,
+            client,
+            visibility,
+            emit,
+            Some((accounting, settings)),
+        )
+        .await
+    } else if save_or_notify(dirs, &next, emit) {
+        emit.send(BackendEvent::Settings(Box::new(next.clone())));
+        Some(None)
+    } else {
+        None
+    };
+    if let Some(proxies) = committed {
+        *settings = next;
         emit.send(BackendEvent::Subscriptions(
             settings.subscriptions.clone(),
             settings.active_subscription_id.clone(),
@@ -868,7 +960,11 @@ pub(super) async fn commit_new_subscription<H: HelperServiceInstaller + 'static>
         });
         emit.toast(
             ToastLevel::Success,
-            format!("订阅已导入并启用（{count} 个节点）"),
+            if activate {
+                format!("订阅已导入并启用（{count} 个节点）")
+            } else {
+                format!("订阅已导入（{count} 个节点）")
+            },
             None,
         );
         // Automatically run a latency test on the primary strategy group once nodes are loaded.
@@ -886,8 +982,6 @@ pub(super) async fn commit_new_subscription<H: HelperServiceInstaller + 'static>
         }
         true
     } else {
-        settings.subscriptions.retain(|s| s.id != id);
-        settings.active_subscription_id = prev_active;
         let _ = std::fs::remove_file(dirs.profile_path(&id));
         let _ = std::fs::remove_file(dirs.profile_source_path(&id));
         emit.send(BackendEvent::Settings(Box::new(settings.clone())));
@@ -900,6 +994,21 @@ pub(super) async fn commit_new_subscription<H: HelperServiceInstaller + 'static>
             error: Some("应用订阅配置失败".into()),
         });
         false
+    }
+}
+
+async fn validate_download(
+    shutdown: &CancellationToken,
+    dirs: &AppDirs,
+    validation: impl std::future::Future<Output = Result<(), String>>,
+) -> Option<Result<(), String>> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            let _ = std::fs::remove_file(dirs.root.join("config.candidate.yaml"));
+            None
+        },
+        result = validation => Some(result),
     }
 }
 

@@ -1147,7 +1147,10 @@ async fn sysproxy_coordinator_port_change_respects_pending_disable_and_keeps_kno
     let failing_follow = MockSystemProxy::failing_writes(ours_old, "networksetup failed");
     let svc3 = Arc::new(SystemProxyService::new(failing_follow));
     let mut coord3 = SysproxyCoordinator::new(Arc::clone(&svc3), SystemProxyState::Off);
-    coord3.settle_for_port_change(17890, 17891, &emit).await;
+    assert!(!coord3.settle_for_port_change(17890, 17891, &emit).await);
+    assert!(ev_rx.try_iter().any(|event| matches!(
+        event, BackendEvent::Toast(notice) if notice.level == ToastLevel::Error && notice.title.contains("端口")
+    )));
     assert_eq!(
         *coord3.known_state(),
         SystemProxyState::OtherApp {

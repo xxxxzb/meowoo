@@ -76,6 +76,7 @@ pub(super) struct SysproxyTaskDone {
 /// discards stale generation completions so UI switches never flicker or invert state.
 pub(super) struct SysproxyCoordinator<B: SystemProxyBackend + 'static> {
     pub(super) restore_when_ready: bool,
+    explicit_enable_pending: bool,
     cleaned_after_failure: bool,
     service: Arc<SystemProxyService<B>>,
     known_state: SystemProxyState,
@@ -98,6 +99,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         let (inspect_tx, inspect_rx) = async_mpsc::channel(4);
         Self {
             restore_when_ready: false,
+            explicit_enable_pending: false,
             cleaned_after_failure: false,
             service,
             known_state: initial_state,
@@ -201,6 +203,9 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             self.cleaned_after_failure = true;
             self.suspend(port, emit).await;
         }
+        if status.is_running() {
+            self.explicit_enable_pending = false;
+        }
         if status.is_running()
             && std::mem::take(&mut self.restore_when_ready)
             && !self.known_state.is_ours()
@@ -241,6 +246,24 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             SysproxyIntent::Enable { port, force: false }
         };
         self.enqueue(intent);
+    }
+
+    pub(super) fn toggle_for_core(&mut self, running: bool, port: u16, emit: &Emitter) -> bool {
+        if !running && !self.is_busy() && !self.known_state.is_ours() {
+            self.explicit_enable_pending = !self.explicit_enable_pending;
+            self.restore_when_ready = self.explicit_enable_pending;
+            let message = if self.restore_when_ready {
+                "内核就绪后将开启系统代理，再次点击可取消"
+            } else {
+                "已取消自动开启系统代理"
+            };
+            emit.toast(ToastLevel::Info, message, None);
+        } else {
+            self.request_toggle(port);
+            self.restore_when_ready = false;
+            self.explicit_enable_pending = false;
+        }
+        self.latest_expected_enabled()
     }
 
     pub(super) fn request_force_takeover(&mut self, port: u16) {
@@ -453,64 +476,41 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         old_port: u16,
         new_port: u16,
         emit: &Emitter,
-    ) {
+    ) -> bool {
         let queued_intent = self.pending.take().map(|(_, intent)| intent);
         self.latest_generation = self.latest_generation.wrapping_add(1);
         self.wait_in_flight_and_sync_state().await;
 
-        match queued_intent {
+        let result = match queued_intent {
             Some(SysproxyIntent::Disable { .. }) => {
-                let res = disable_sysproxy_if_ours(&self.service, old_port).await;
-                match res {
-                    Ok(st) => {
-                        self.known_state = st.clone();
-                        emit.send(BackendEvent::SystemProxy(st));
-                    }
-                    Err(err) => {
-                        warn!(error = %err, "disable system proxy during port change failed");
-                        if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
-                            self.known_state = actual;
-                        }
-                        emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
-                        emit.toast_formatted_error("切换系统代理失败", format_sysproxy_error(&err));
-                    }
-                }
+                disable_sysproxy_if_ours(&self.service, old_port).await
             }
-            Some(SysproxyIntent::Enable { force, .. }) => {
-                if self.known_state.is_ours() {
-                    match follow_sysproxy_port(&self.service, old_port, new_port).await {
-                        Ok(sp) => {
-                            self.known_state = sp.clone();
-                            emit.send(BackendEvent::SystemProxy(sp));
-                        }
-                        Err(err) => {
-                            warn!(error = %err, "follow system proxy port failed");
-                            if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
-                                self.known_state = actual;
-                            }
-                            emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
-                        }
-                    }
-                } else {
-                    self.enqueue(SysproxyIntent::Enable {
-                        port: new_port,
-                        force,
-                    });
-                }
+            Some(SysproxyIntent::Enable { force, .. }) if !self.known_state.is_ours() => {
+                self.enqueue(SysproxyIntent::Enable {
+                    port: new_port,
+                    force,
+                });
+                return true;
             }
-            None => match follow_sysproxy_port(&self.service, old_port, new_port).await {
-                Ok(sp) => {
-                    self.known_state = sp.clone();
-                    emit.send(BackendEvent::SystemProxy(sp));
+            _ => follow_sysproxy_port(&self.service, old_port, new_port).await,
+        };
+        match result {
+            Ok(state) => {
+                self.known_state = state.clone();
+                emit.send(BackendEvent::SystemProxy(state));
+                true
+            }
+            Err(err) => {
+                if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
+                    self.known_state = actual;
                 }
-                Err(err) => {
-                    warn!(error = %err, "follow system proxy port failed");
-                    if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
-                        self.known_state = actual;
-                    }
-                    emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
-                }
-            },
+                emit.send(BackendEvent::SystemProxy(self.known_state.clone()));
+                emit.toast_formatted_error(
+                    "内核端口已切换，系统代理更新失败",
+                    format_sysproxy_error(&err),
+                );
+                false
+            }
         }
     }
 }

@@ -884,7 +884,16 @@ impl MacSystemProxy {
                 Ok((name, snapshot))
             })
             .collect::<Result<Vec<_>, SystemProxyError>>()?;
-        self.apply_services(services, host, port, bypass, force, &Self::run_networksetup)
+        let result =
+            self.apply_services(services, host, port, bypass, force, &Self::run_networksetup);
+        if let Err(error) = &result
+            && let Err(rollback) = self.clear(port)
+        {
+            return Err(SystemProxyError::Command(format!(
+                "{error}，恢复原代理设置失败：{rollback}"
+            )));
+        }
+        result
     }
 
     fn apply_services(
@@ -957,6 +966,7 @@ impl MacSystemProxy {
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        rollback: Option<(u16, &HashMap<String, ServiceProxySnapshot>)>,
     ) -> Result<(), SystemProxyError> {
         if !cfg!(target_os = "macos") {
             return Ok(());
@@ -965,7 +975,7 @@ impl MacSystemProxy {
             .originals
             .lock()
             .map_err(|_| SystemProxyError::Command("无法读取原代理设置".into()))?;
-        if originals.is_empty() {
+        if originals.is_empty() && rollback.is_none() {
             let active = self.current()?;
             if ![active.http, active.https, active.socks]
                 .iter()
@@ -977,18 +987,24 @@ impl MacSystemProxy {
         let (services, mut snapshots) = Self::load_services_and_snapshots()?;
         let mut plans = Vec::new();
         let mut processed = Vec::new();
+        let mut before_move = HashMap::new();
         let mut incomplete = false;
         for name in services {
             if !originals.is_empty() && !originals.contains_key(&name) {
                 continue;
             }
-            let Some(current) = snapshots
+            let Some(mut current) = snapshots
                 .remove(&name)
                 .or_else(|| Self::read_service_endpoints(&name))
             else {
                 incomplete = true;
                 continue;
             };
+            if let Some((port, previous)) = rollback
+                && let Some(before) = previous.get(&name)
+            {
+                Self::match_moved_endpoints(&mut current, before, old_port, port);
+            }
             plans.push(Self::plan_owned(
                 &name,
                 &current,
@@ -996,9 +1012,25 @@ impl MacSystemProxy {
                 old_port,
                 new_port,
             ));
+            if new_port.is_some() {
+                before_move.insert(name.clone(), current);
+            }
             processed.push(name);
         }
-        execute_service_command_plans(plans, &Self::run_networksetup)?;
+        let result = execute_service_command_plans(plans, &Self::run_networksetup);
+        if let Some(port) = new_port
+            && (result.is_err() || incomplete)
+        {
+            drop(originals);
+            self.change_services(old_port, None, Some((port, &before_move)))
+                .map_err(|error| {
+                    SystemProxyError::Command(format!("端口跟随及恢复原代理设置均失败：{error}"))
+                })?;
+            return result.and(Err(SystemProxyError::Command(
+                "部分网络服务的代理归属未知，已撤销端口跟随".into(),
+            )));
+        }
+        result?;
         if new_port.is_none() {
             for name in processed {
                 originals.remove(&name);
@@ -1010,6 +1042,23 @@ impl MacSystemProxy {
             ));
         }
         Ok(())
+    }
+
+    fn match_moved_endpoints(
+        current: &mut ServiceProxySnapshot,
+        before: &ServiceProxySnapshot,
+        old_port: u16,
+        new_port: u16,
+    ) {
+        for (endpoint, prior) in [
+            (&mut current.http, &before.http),
+            (&mut current.https, &before.https),
+            (&mut current.socks, &before.socks),
+        ] {
+            if is_our_endpoint(prior, old_port) && is_our_endpoint(endpoint, new_port) {
+                endpoint.port = old_port;
+            }
+        }
     }
 
     fn plan_owned(
@@ -1145,7 +1194,7 @@ impl SystemProxyBackend for MacSystemProxy {
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        self.change_services(our_port, None)
+        self.change_services(our_port, None, None)
     }
 
     fn update_owned(
@@ -1153,7 +1202,7 @@ impl SystemProxyBackend for MacSystemProxy {
         old_port: u16,
         new_port: Option<u16>,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        self.change_services(old_port, new_port)?;
+        self.change_services(old_port, new_port, None)?;
         Ok(self.current()?.classify(new_port.unwrap_or(old_port)))
     }
 }
@@ -1541,6 +1590,32 @@ mod tests {
         now.bypass_domains.clear();
         now.http.enabled = false;
         assert!(MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None).is_empty());
+    }
+
+    #[test]
+    fn interrupted_port_move_restores_only_protocols_owned_before_the_move() {
+        let endpoint = |port| ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        let before = ServiceProxySnapshot {
+            http: endpoint(17890),
+            https: endpoint(18890),
+            socks: endpoint(17890),
+            ..Default::default()
+        };
+        let mut current = before.clone();
+        current.http.port = 18890;
+        MacSystemProxy::match_moved_endpoints(&mut current, &before, 17890, 18890);
+        let commands = MacSystemProxy::plan_owned("Wi-Fi", &current, None, 17890, None);
+        assert_eq!(
+            commands,
+            vec![
+                vec!["-setwebproxystate", "Wi-Fi", "off"],
+                vec!["-setsocksfirewallproxystate", "Wi-Fi", "off"],
+            ]
+        );
     }
 
     #[test]

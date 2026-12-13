@@ -405,7 +405,11 @@ async fn run_backend_with_deps_and_hook<
     // Bridge blocking UI command receiver onto an async channel so UI commands wake the backend
     // immediately without polling.
     let (async_cmd_tx, mut async_cmd_rx) = async_mpsc::channel::<UiCommand>(128);
+    let shutdown = subscriptions.shutdown.clone();
     for cmd in initial_cmds {
+        if matches!(cmd, UiCommand::Quit) {
+            shutdown.cancel();
+        }
         if async_cmd_tx.try_send(cmd).is_err() {
             break;
         }
@@ -415,6 +419,9 @@ async fn run_backend_with_deps_and_hook<
         .spawn(move || {
             while let Ok(cmd) = cmd_rx.recv() {
                 let is_quit = matches!(cmd, UiCommand::Quit);
+                if is_quit {
+                    shutdown.cancel();
+                }
                 if async_cmd_tx.blocking_send(cmd).is_err() || is_quit {
                     break;
                 }
@@ -523,7 +530,7 @@ async fn run_backend_with_deps_and_hook<
                     let was_main_visible = streams.is_main_visible();
                     let is_visibility_cmd = matches!(cmd, UiCommand::SetUiVisibility { .. });
                     if !is_visibility_cmd {
-                        streams.cancel_snapshots();
+                        streams.cancel_bootstrap();
                     }
                     handle_command(
                         cmd,
@@ -585,7 +592,7 @@ async fn run_backend_with_deps_and_hook<
             }
             Some(result) = subscriptions.tasks.join_next_with_id() => {
                 if let Some(download) = subscriptions.complete(result, &emit) {
-                    streams.cancel_snapshots();
+                    streams.cancel_bootstrap();
                     finish_subscription(
                         download, &dirs, &store, &keychain, &mut settings, active_port, mode,
                         &machine, &mut helper, &client, &streams, &mut accounting,
@@ -1073,13 +1080,11 @@ async fn handle_command<
         UiCommand::ToggleSystemProxy => {
             // Persist the intended state immediately: quitting before the OS write settles would
             // otherwise leave a stale expectation on disk and flip the proxy back on at launch.
-            let intended = !sysproxy_coord.latest_expected_enabled();
-            if !machine.status.is_running() && intended {
-                sysproxy_coord.restore_when_ready = true;
-            } else {
-                sysproxy_coord.request_toggle(active_port.get());
-                sysproxy_coord.restore_when_ready = false;
-            }
+            let intended = sysproxy_coord.toggle_for_core(
+                machine.status.is_running(),
+                active_port.get(),
+                emit,
+            );
             persist_session_proxy_expectation_value(settings, intended, dirs, emit);
         }
         UiCommand::ForceTakeoverSystemProxy => {
@@ -1424,7 +1429,7 @@ async fn handle_command<
                     settings.mixed_port = new_port;
                     let saved = persist_and_sync_settings(dirs, settings, emit);
                     emit.send(BackendEvent::ActivePort(new_port));
-                    sysproxy_coord
+                    let proxy_updated = sysproxy_coord
                         .settle_for_port_change(old_port.get(), new_port.get(), emit)
                         .await;
                     if let Some(c) = client.as_ref() {
@@ -1434,7 +1439,7 @@ async fn handle_command<
                         let _ =
                             refresh_snapshots_for_visibility(c, streams.visibility(), emit).await;
                     }
-                    if saved && !outcome.tun_degraded {
+                    if saved && proxy_updated && !outcome.tun_degraded {
                         emit.toast(
                             ToastLevel::Success,
                             format!("代理端口已切换为 {}", new_port.get()),
@@ -1812,7 +1817,7 @@ async fn handle_command<
                     return;
                 }
             };
-            subscriptions.start(None, async move {
+            subscriptions.start(SubscriptionRequest::Import, async move {
                 let result = fetcher.fetch(&url).await;
                 Download::Import { name, url, result }
             });
@@ -1937,8 +1942,9 @@ async fn handle_command<
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             };
-            commit_new_subscription(
+            if commit_new_subscription(
                 meta,
+                true,
                 accounting,
                 dirs,
                 store,
@@ -1952,7 +1958,10 @@ async fn handle_command<
                 streams.visibility(),
                 emit,
             )
-            .await;
+            .await
+            {
+                subscriptions.preserve_selection();
+            }
             emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
         }
         UiCommand::AddProxyLinks { name, content } => {
@@ -2022,8 +2031,9 @@ async fn handle_command<
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
             };
-            commit_new_subscription(
+            if commit_new_subscription(
                 meta,
+                true,
                 accounting,
                 dirs,
                 store,
@@ -2037,17 +2047,13 @@ async fn handle_command<
                 streams.visibility(),
                 emit,
             )
-            .await;
+            .await
+            {
+                subscriptions.preserve_selection();
+            }
             emit_traffic_accounting(accounting, streams.is_main_visible(), false, settings, emit);
         }
         UiCommand::SwitchSubscription(id) => {
-            if machine.status.is_running()
-                && let Some(c) = client.as_ref()
-            {
-                let _ = accounting
-                    .sample_from_client(c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
-                    .await;
-            }
             let prev_active = settings.active_subscription_id.clone();
             let candidate = read_profile(dirs, &id);
             let validation = match candidate {
@@ -2077,11 +2083,12 @@ async fn handle_command<
                 ));
                 return;
             }
-            settings.active_subscription_id = Some(id);
-            if apply_settings_change(
+            let mut next = settings.clone();
+            next.active_subscription_id = Some(id);
+            if apply_settings_change_inner(
                 dirs,
                 store,
-                settings,
+                &next,
                 *active_port,
                 *mode,
                 machine,
@@ -2089,9 +2096,13 @@ async fn handle_command<
                 client,
                 streams.visibility(),
                 emit,
+                Some((accounting, settings)),
             )
             .await
+            .is_some()
             {
+                *settings = next;
+                subscriptions.preserve_selection();
                 emit.send(BackendEvent::Subscriptions(
                     settings.subscriptions.clone(),
                     settings.active_subscription_id.clone(),
@@ -2105,7 +2116,6 @@ async fn handle_command<
                 );
                 emit.toast(ToastLevel::Success, "已切换订阅", None);
             } else {
-                settings.active_subscription_id = prev_active.clone();
                 emit.send(BackendEvent::Subscriptions(
                     settings.subscriptions.clone(),
                     prev_active,
@@ -2140,6 +2150,7 @@ async fn handle_command<
                 .await;
                 return;
             }
+            subscriptions.cancel_refresh(&id);
             let url = match keychain.load(&format!("subscription:{id}")) {
                 Ok(Some(url)) => url,
                 Ok(None) => {
@@ -2158,7 +2169,7 @@ async fn handle_command<
                     return;
                 }
             };
-            subscriptions.start(Some(id.clone()), async move {
+            subscriptions.start(SubscriptionRequest::Refresh(id.clone()), async move {
                 let result = fetcher.fetch(&url).await;
                 Download::Refresh { id, result }
             });
@@ -2176,21 +2187,8 @@ async fn handle_command<
             next.usage_estimates.remove(&id);
             next.proxy_group_orders.remove(&id);
             let committed = if was_active {
-                if machine.status.is_running()
-                    && let Some(control) = client.as_ref()
-                {
-                    accounting
-                        .sample_from_client(
-                            control,
-                            *mode,
-                            settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
                 next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
-                apply_settings_change(
+                apply_settings_change_inner(
                     dirs,
                     store,
                     &next,
@@ -2201,8 +2199,10 @@ async fn handle_command<
                     client,
                     streams.visibility(),
                     emit,
+                    Some((accounting, settings)),
                 )
                 .await
+                .is_some()
             } else {
                 save_or_notify(dirs, &next, emit)
             };
@@ -2218,7 +2218,11 @@ async fn handle_command<
             if !was_active {
                 emit.send(BackendEvent::Settings(Box::new(settings.clone())));
             }
-            subscriptions.cancel(Some(id.clone()));
+            if was_active {
+                subscriptions.preserve_selection();
+            }
+            subscriptions.cancel_refresh(&id);
+            subscriptions.cancel_usage(&id);
             accounting.remove_subscription(&id, unix_now());
             let mut cleanup_failed =
                 remote && keychain.delete(&format!("subscription:{id}")).is_err();
@@ -2285,7 +2289,7 @@ async fn handle_command<
             {
                 return;
             }
-            subscriptions.cancel(Some(sub_id.to_owned()));
+            subscriptions.cancel_usage(sub_id);
             accounting.calibrate_subscription(sub_id, used_bytes, now);
             emit_traffic_accounting(accounting, true, true, settings, emit);
         }
@@ -2313,6 +2317,7 @@ async fn handle_command<
                 return;
             }
 
+            subscriptions.cancel_usage(&sub_id);
             // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
             if machine.status.is_running()
                 && let Some(c) = client.as_ref()
@@ -2391,7 +2396,7 @@ async fn handle_command<
                 }
             };
 
-            subscriptions.start(Some(sub_id.clone()), async move {
+            subscriptions.start(SubscriptionRequest::Usage(sub_id.clone()), async move {
                 let result = fetcher.fetch_userinfo(&url).await;
                 Download::Usage { id: sub_id, result }
             });

@@ -61,6 +61,7 @@ pub async fn validate_config(
         .arg(home)
         .arg("-f")
         .arg(config)
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()

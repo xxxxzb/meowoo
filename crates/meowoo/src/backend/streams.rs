@@ -26,6 +26,13 @@ impl UiVisibility {
         self.stream_profile(false)
     }
 
+    pub(super) const fn with_tray(self) -> Self {
+        Self {
+            popover_visible: true,
+            ..self
+        }
+    }
+
     pub(super) const fn is_hibernating(self) -> bool {
         !self.main_visible && !self.popover_visible
     }
@@ -121,13 +128,9 @@ impl StreamSupervisor {
     }
 
     pub(super) fn cancel_bootstrap(&mut self) {
-        self.cancel_snapshots();
         if let Some(token) = self.bootstrap_cancel.take() {
             token.cancel();
         }
-    }
-
-    pub(super) fn cancel_snapshots(&mut self) {
         if !self.snapshots.is_empty() {
             self.snapshots = tokio::task::JoinSet::new();
         }
