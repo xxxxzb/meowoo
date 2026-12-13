@@ -332,6 +332,13 @@ static SCENES: &[SceneSpec] = &[
             },
         )
     }),
+    ("settings-core-checking", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Light, false);
+        s.app.app_update = AppUpdateStatus::UpToDate {
+            checked_at_unix: 1_776_000_000,
+        };
+        s.app.core_update_checking = true;
+    }),
     ("settings-core-upgrade-downloading", |s| {
         load_core_upgrade_scene(
             s,

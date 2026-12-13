@@ -36,8 +36,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .child(subscriptions_section(s, p))
         .child(network_section(s, p))
         .child(dns_section(s, p))
-        .child(app_update_section(s, p))
-        .child(core_section(s, p))
+        .child(update_section(s, p))
         .child(general_section(s, p));
 
     if let Some(reason) = match &s.app.core_status {
@@ -1166,7 +1165,20 @@ fn dns_section(s: &UiState, p: Palette) -> El {
     section("DNS", None, card_el.into_el(), p)
 }
 
-fn app_update_section(s: &UiState, p: Palette) -> El {
+fn update_section(s: &UiState, p: Palette) -> El {
+    let (app_row, auto_row) = app_update_rows(s, p);
+    let body = card(p)
+        .key("set-app-update-card")
+        .w_full()
+        .child(app_row)
+        .child(auto_row)
+        .children(core_rows(s, p))
+        .into_el();
+
+    section("应用与内核", None, body, p).key(APP_UPDATE_SECTION_KEY)
+}
+
+fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
     let mut title_row = row()
         .items_center()
         .gap(8.0)
@@ -1328,25 +1340,20 @@ fn app_update_section(s: &UiState, p: Palette) -> El {
         .child(action_el);
 
     let auto_check = s.app.settings.auto_check_app_update;
-    let body = card(p)
-        .key("set-app-update-card")
-        .w_full()
-        .child(update_row)
-        .child(setting_row(
-            "自动检查并后台准备更新",
-            "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
-            switch_control("set-auto-app-update", auto_check, false, p, move |st| {
-                st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
-            }),
-            true,
-            p,
-        ))
-        .into_el();
+    let auto_row = setting_row(
+        "自动检查并后台准备更新",
+        "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
+        switch_control("set-auto-app-update", auto_check, false, p, move |st| {
+            st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
+        }),
+        false,
+        p,
+    );
 
-    section("应用（Meowoo）", None, body, p).key(APP_UPDATE_SECTION_KEY)
+    (update_row, auto_row)
 }
 
-fn core_section(s: &UiState, p: Palette) -> El {
+fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
     let ver = s.app.core_version_display();
     let compat_tag = match s.app.core_compatibility {
         CompatibilityStatus::Supported => "",
@@ -1435,7 +1442,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
         );
         ("正在检查 meow-rs 新版本…".to_string(), p.ink2)
     } else {
-        let base = match &s.app.core_update {
+        match &s.app.core_update {
             Some(info) if info.is_newer => {
                 title_row = title_row.child(pill(
                     format!("发现 v{}", info.latest_version),
@@ -1443,12 +1450,14 @@ fn core_section(s: &UiState, p: Palette) -> El {
                     p.good_soft,
                     false,
                 ));
-                format!("{ver}{compat_tag} · 发现新版本 {}", info.latest_version)
+                (
+                    format!("发现新版本 v{}{compat_tag}", info.latest_version),
+                    p.ink2,
+                )
             }
-            Some(_) => format!("{ver}{compat_tag} · 已是最新版本"),
-            None => format!("{ver}{compat_tag} · 独立版本化内核"),
-        };
-        (base, p.ink3)
+            Some(_) => (format!("当前已是最新版本{compat_tag}"), p.good_ink),
+            None => (format!("独立版本化内核{compat_tag}"), p.ink3),
+        }
     };
 
     let channel_seg = seg_container(
@@ -1527,7 +1536,7 @@ fn core_section(s: &UiState, p: Palette) -> El {
     if let Some(bar) = progress_el {
         left_col = left_col.child(bar);
     }
-    left_col = left_col.child(channel_seg).pt(4.0);
+    left_col = left_col.child(el().pt(4.0).child(channel_seg));
 
     let core_update_row = row()
         .key("core-update-row")
@@ -1584,11 +1593,9 @@ fn core_section(s: &UiState, p: Palette) -> El {
         ],
     );
 
-    let body = card(p)
-        .key("set-core-card")
-        .w_full()
-        .child(core_update_row)
-        .child(setting_row(
+    vec![
+        core_update_row,
+        setting_row(
             "配置文件",
             &s.app.config_path_display,
             row()
@@ -1614,11 +1621,9 @@ fn core_section(s: &UiState, p: Palette) -> El {
                 )),
             false,
             p,
-        ))
-        .child(setting_row("日志级别", "排查问题时再调高", lv_seg, true, p))
-        .into_el();
-
-    section("代理内核（meow-rs）", None, body, p)
+        ),
+        setting_row("日志级别", "排查问题时再调高", lv_seg, true, p),
+    ]
 }
 
 fn general_section(s: &UiState, p: Palette) -> El {
