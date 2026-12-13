@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Local & Self-hosted Runner CI for meowoo.
 # Usage:
-#   scripts/ci.sh                  # Run all checks (fmt, check, clippy, test, resident-audit, Rune 8-page chrome-audit, live-e2e smoke)
+#   scripts/ci.sh                  # Run all checks (shell syntax, ratchet, fmt, check, clippy, test, resident-audit, Rune 8-page chrome-audit, live-e2e smoke)
+#   scripts/ci.sh --base <ref>     # Override base ref for scripts/check-regression-ratchet.sh (defaults to origin/main)
 #   scripts/ci.sh --report         # Run checks and report commit status `local-ci` to GitHub (requires clean tree & pushed HEAD)
 #   scripts/ci.sh --push --report  # Run checks on clean tree, push current branch if green, and report `local-ci` to GitHub
 
@@ -17,6 +18,7 @@ fi
 REPORT=false
 PUSH=false
 CONTEXT="${CI_STATUS_CONTEXT:-local-ci}"
+RATCHET_BASE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -32,8 +34,12 @@ while [[ $# -gt 0 ]]; do
       CONTEXT="${2:?--context requires a value}"
       shift 2
       ;;
+    --base)
+      RATCHET_BASE="${2:?--base requires a value}"
+      shift 2
+      ;;
     -h|--help)
-      sed -n '3,8p' "$0"
+      sed -n '3,10p' "$0"
       exit 0
       ;;
     *)
@@ -139,9 +145,24 @@ run_rune_smoke() {
   fi
 }
 
+run_regression_ratchet() {
+  local base="$RATCHET_BASE"
+  if [[ -z "$base" ]]; then
+    if git rev-parse --verify origin/main >/dev/null 2>&1; then
+      base="origin/main"
+    else
+      echo "[ci] Skipping regression ratchet: no --base specified and origin/main not found"
+      return 0
+    fi
+  fi
+  bash "${ROOT_DIR}/scripts/check-regression-ratchet.sh" "$base"
+}
+
 # Note: `cargo fmt --check` (without `--all`) formats only workspace members and avoids external path deps like `rune`.
 set +e
-run_step "cargo fmt --check" cargo fmt --check \
+run_step "Shell script syntax check" bash "${ROOT_DIR}/scripts/check-shell-syntax.sh" \
+  && run_step "Regression ratchet" run_regression_ratchet \
+  && run_step "cargo fmt --check" cargo fmt --check \
   && run_step "cargo check --workspace --all-targets" cargo check --workspace --all-targets \
   && run_step "cargo clippy --workspace --all-targets -- -D warnings" cargo clippy --workspace --all-targets -- -D warnings \
   && run_step "cargo test --workspace" cargo test --workspace \

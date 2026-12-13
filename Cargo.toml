@@ -35,12 +35,12 @@ unused_must_use = "deny"
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"
 dbg_macro = "deny"
-todo = "warn"
-unwrap_used = "warn"
-expect_used = "warn"
-redundant_clone = "warn"
-manual_let_else = "warn"
-uninlined_format_args = "warn"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+redundant_clone = "deny"
+manual_let_else = "deny"
+uninlined_format_args = "deny"
 
 [workspace.dependencies]
 # Workspace crates

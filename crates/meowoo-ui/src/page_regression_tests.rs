@@ -5170,6 +5170,70 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
 }
 
 #[test]
+fn no_translucent_accent_ink_breaking_wcag_aa_in_ui_crate() {
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn find_translucent_accent_ink(rel: &str, src: &str) -> Vec<String> {
+        let mut hits = Vec::new();
+        for (idx, raw_line) in src.lines().enumerate() {
+            let code = raw_line.split("//").next().unwrap_or("");
+            if code.contains("accent_ink.alpha(") {
+                hits.push(format!(
+                    "{rel}:{}: use opaque `p.accent_ink` instead of `accent_ink.alpha(...)` to preserve WCAG 2.1 AA contrast",
+                    idx + 1
+                ));
+            }
+        }
+        hits
+    }
+
+    // Prove the guard catches PR #9's real menubar regression before scanning the crate.
+    let past_mistake = find_translucent_accent_ink(
+        "menubar.rs",
+        "text(\"⌘Q\").group_color(p.accent_ink.alpha(0.75))",
+    );
+    assert_eq!(past_mistake.len(), 1, "{past_mistake:?}");
+    assert!(past_mistake[0].contains("p.accent_ink"));
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+
+    let mut violations = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&src_root)
+            .expect("strip src root")
+            .to_string_lossy()
+            .into_owned();
+        let raw = std::fs::read_to_string(&path).expect("read ui source file");
+        let prod = raw.split("\n#[cfg(test)]").next().unwrap_or(&raw);
+        violations.extend(find_translucent_accent_ink(&rel, prod));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "translucent `accent_ink.alpha(...)` breaks WCAG 2.1 AA contrast on accented surfaces:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
 fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
     let scale = 2.0f32;
     let white_caret = Color::WHITE.premul(1.0);

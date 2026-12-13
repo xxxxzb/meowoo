@@ -2,18 +2,31 @@
 
 Read a failing check's message; do not work around it.
 
+## Rules & Enforcement
+
+| Rule | Enforced by |
+| --- | --- |
+| Dual-binary crate boundaries (only `meowoo-ui` depends on `rune`; `meowoo`/`meowoo-ipc`/`meowoo-tray` have zero transitive `rune` or UI deps; `meowoo-model` depends only on `serde`; zero `meow-rs` crate deps) | `crates/meowoo/tests/architecture_dag.rs`, `verify-meowoo.sh resident-audit` (`otool -L`) |
+| No `unsafe`, `dbg!`, `todo!`, `await_holding_lock`, `unwrap`/`expect` in prod, `redundant_clone`, `manual_let_else`, or `uninlined_format_args` | `Cargo.toml` `[workspace.lints]` (`forbid`/`deny`) + `clippy.toml` + `scripts/ci.sh` |
+| Public-repo hygiene (no local home/temp absolute paths, tokens, or `verify-proof` artifacts across tracked `.rs`/`.toml`/`.md`/`.sh`/`.py`/`.swift`/config files; valid skill links/headings and no stale palette/key names) | `crates/meowoo/tests/repo_hygiene.rs` |
+| Every control-API wire struct in `api.rs` tolerates JSON `null` on non-`Option` fields | `crates/meowoo-model/src/api.rs` (`all_wire_structs_require_null_tolerant_deserializers`) |
+| Every `Page` variant has CLI slug, dark/light scenes, 960×640 card bounds coverage, `doctor`, and `chrome-audit` from one source of truth; skill `--scene` refs exist | `Page::ALL` / `Page::scene_name()` (`crates/meowoo-model/src/types.rs`), `meowoo-window --list-page-scenes`, `crates/meowoo-ui/src/page_regression_tests.rs` (`every_page_has_dark_and_light_scenes`, `all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640`, `verify_meowoo_skill_scenes_exist_in_scenes_table`) |
+| Headless runs and tests cannot bypass `SystemProxyPolicy` to touch host macOS system proxy | `MacSystemProxy` is crate-private; `PolicySystemProxy` opaque type + `compile_fail` doctests (`crates/meowoo-platform/src/sysproxy.rs`) |
+| `ToastNotice::new` redacts embedded URLs and error toasts route backend errors through `error_format.rs` | `ToastNotice::new` (`crates/meowoo-model/src/app_state.rs`), `crates/meowoo/tests/code_guards.rs` (`no_raw_error_toast_bypassing_error_format`) |
+| Every per-subscription map on `AppSettings` is cleaned on delete and pruned of orphans on `SaveSettings` | `AppSettings::remove_subscription_state` / `prune_orphaned_subscription_state` + field-coverage guard (`crates/meowoo-model/src/settings.rs`) |
+| UI inputs use themed caret/selection and never fade `accent_ink` below WCAG 2.1 AA | `crates/meowoo-ui/src/page_regression_tests.rs` (`no_bare_text_input_without_themed_caret_in_ui_crate`, `no_translucent_accent_ink_breaking_wcag_aa_in_ui_crate`) |
+| State machine formal checkers stay in sync with `CoreMachine` / `AppUpdateMachine` | `crates/meowoo-model/tests/formal_core_machine.rs`, `crates/meowoo-model/tests/formal_app_update_machine.rs` |
+| Every tracked `*.sh` script and `.githooks/*` hook parses cleanly | `scripts/check-shell-syntax.sh` (local `scripts/ci.sh` & `.github/workflows/ci.yml`) |
+| Changed production source has permanent regression tests (`meowoo-ui/src/` → `page_regression_tests.rs` / `meowoo-ui/tests/` / inline UI `#[test]`; `core_machine.rs` / `app_update_machine.rs` → formal test or inline `#[test]`) | `scripts/check-regression-ratchet.sh` (local `scripts/ci.sh` & `.github/workflows/ci.yml`) |
+| Never push or report CI status on a dirty working tree | `.githooks/pre-push`, `scripts/ci.sh --push --report` |
+| `main` is protected: every change lands via squash-merged PR | GitHub branch protection ruleset on `main` |
+| One `git worktree` off `origin/main` per concurrent agent; remove after merge | Process / judgment |
+| UI, user flows, layout, tray, IPC, or live core verification (`.agents/skills/verify-meowoo/SKILL.md`), visual inspection of every generated `.png`, feature-doc updates, skeptical diff audit (`/interrogate`), independent `PASS`/`PASS+NOTES`, and never auto-merging fork PRs | Process / judgment |
+
 ## Workflow
 
 - Run `./scripts/ci.sh` before pushing.
 - One checkout per concurrent agent: give each PR owner its own `git worktree` off `origin/main` (e.g. `../meowoo-wt/<branch>`) and remove it after merge.
-- Never push or report on a dirty working tree.
-- `main` is protected: every change, including docs, lands via PR, squash-merged (`gh pr merge <pr> --squash`; `--auto` only after verification covers the current head).
-
-## Verification
-
-- UI, user flows, layout, tray, IPC, or live core changes: follow `.agents/skills/verify-meowoo/SKILL.md` and visually inspect every generated `.png` before reporting pass.
+- Land via squash-merged PR (`gh pr merge <pr> --squash`; `--auto` only after verification covers the current head). Only merge PRs explicitly in the operator's current queue.
 - A PR verified only manually gets `FAIL`; update `.agents/skills/verify-meowoo/features/` when user-visible behavior changes.
-
-## Merge authority
-
-Green CI never authorizes a merge. Also required: a skeptical diff audit (`/interrogate`) and `PASS`/`PASS+NOTES` from an agent that did not write the code, using `verify-meowoo`. Only merge PRs explicitly in the operator's current queue; never auto-merge fork PRs (stop at merge-ready for human approval). When an agent repeats a mistake, encode the fix as a lint, test, or guard, not a prompt reminder.
+- When an agent repeats a mistake, fix it at the highest level (architecture → types → lint/CI check → test) and update the table above; drop a row once its mistake becomes impossible.
