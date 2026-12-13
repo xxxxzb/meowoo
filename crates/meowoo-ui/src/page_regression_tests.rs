@@ -4203,7 +4203,25 @@ fn proxies_groups_card_wraps_all_group_rows_across_sizes_themes_and_counts() {
 }
 
 #[test]
-fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
+fn every_page_has_dark_and_light_scenes() {
+    let names: std::collections::BTreeSet<&str> =
+        crate::SCENES.iter().map(|(name, _)| *name).collect();
+    for page in Page::ALL {
+        let dark_scene = page.scene_name();
+        let light_scene = format!("{dark_scene}-light");
+        assert!(
+            names.contains(dark_scene),
+            "Page::{page:?} is missing dark scene `{dark_scene}` in crates/meowoo-ui/src/lib.rs::SCENES"
+        );
+        assert!(
+            names.contains(light_scene.as_str()),
+            "Page::{page:?} is missing light scene `{light_scene}` in crates/meowoo-ui/src/lib.rs::SCENES"
+        );
+    }
+}
+
+#[test]
+fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
     let size = (960.0, 640.0);
     let max_right = size.0 - 24.0 + 0.5;
     let max_bottom = size.1 - 24.0 + 0.5;
@@ -4211,242 +4229,335 @@ fn all_seven_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
     for theme in [ThemePreference::Dark, ThemePreference::Light] {
         let dark = theme == ThemePreference::Dark;
 
-        // 1. Overview: traffic card + equal-height Row 2 (exit + usage) & Row 3 (hosts + rule hits).
-        for empty_connections in [false, true] {
-            let label = format!("overview-{theme:?}-emptyconn-{empty_connections}");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Overview;
-            if empty_connections {
-                app.connections.connections.clear();
-                app.stats.split_by_range.clear();
-            }
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
+        for page in Page::ALL {
+            match page {
+                Page::Overview => {
+                    // Overview: traffic card + equal-height Row 2 (exit + usage) & Row 3 (hosts + rule hits).
+                    for empty_connections in [false, true] {
+                        let label = format!("overview-{theme:?}-emptyconn-{empty_connections}");
+                        let mut app = AppState::demo_fixture(theme, false);
+                        app.page = Page::Overview;
+                        if empty_connections {
+                            app.connections.connections.clear();
+                            app.stats.split_by_range.clear();
+                        }
+                        let mut rt = Runtime::new(
+                            UiState::new(app, None),
+                            shell::view,
+                            size,
+                            Env::new(dark, 2.0),
+                        );
+                        rt.frame(0.0);
 
-            let (traffic, _) = assert_card_bounds_invariant(&rt, "ov-traffic-card", &label);
-            let (exit, _) = assert_card_bounds_invariant(&rt, "ov-exit-card", &label);
-            let (usage, _) = assert_card_bounds_invariant(&rt, "ov-usage-card", &label);
-            let (hosts, _) = assert_card_bounds_invariant(&rt, "ov-top-hosts-card", &label);
-            let (hits, _) = assert_card_bounds_invariant(&rt, "ov-rule-hits-card", &label);
-            for (k, r) in [
-                ("ov-traffic-card", traffic),
-                ("ov-exit-card", exit),
-                ("ov-usage-card", usage),
-                ("ov-top-hosts-card", hosts),
-                ("ov-rule-hits-card", hits),
-            ] {
-                assert!(
-                    r[0] + r[2] <= max_right,
-                    "{label}: {k} right ({}) exceeds 960pt content margin ({max_right})",
-                    r[0] + r[2]
-                );
-            }
-            assert!(
-                (exit[3] - usage[3]).abs() <= 0.5,
-                "{label}: overview Row 2 cards must remain equal height (exit={}, usage={})",
-                exit[3],
-                usage[3]
-            );
-            assert!(
-                (hosts[3] - hits[3]).abs() <= 0.5,
-                "{label}: overview Row 3 cards must remain equal height (hosts={}, hits={})",
-                hosts[3],
-                hits[3]
-            );
-        }
-
-        // 2. Proxies: strategy groups card.
-        {
-            let label = format!("proxies-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Proxies;
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            let (groups, _) = assert_card_bounds_invariant(&rt, "px-groups-card", &label);
-            assert!(groups[0] + groups[2] <= max_right);
-        }
-
-        // 3. Connections: stretched scrollable table card remains bounded even with many rows.
-        {
-            let label = format!("connections-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Connections;
-            let sample = app.connections.connections[0].clone();
-            for i in 0..35 {
-                let mut c = sample.clone();
-                c.id = format!("extra-{i}");
-                app.connections.connections.push(c);
-            }
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            let (table, inner) = assert_card_bounds_invariant(&rt, "conn-table-card", &label);
-            assert!(table[0] + table[2] <= max_right);
-            assert!(
-                table[1] + table[3] <= max_bottom,
-                "{label}: conn-table-card bottom ({}) must stay bounded inside 640pt window",
-                table[1] + table[3]
-            );
-            let ([sx, sy, sw, sh], _) = rt
-                .presented("conn-list-scroll")
-                .expect("conn-list-scroll presented");
-            assert!(sh > 150.0, "{label}: conn-list-scroll collapsed to {sh}");
-            assert!(
-                ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5,
-                "{label}: conn-list-scroll bottom ({}) must align with inner bottom ({})",
-                sy + sh,
-                inner[1] + inner[3]
-            );
-            let first_before = rt.presented("conn-c1").expect("conn-c1 before scroll").0[1];
-            rt.wheel(sx + sw * 0.5, sy + sh * 0.5, -240.0);
-            rt.frame(0.05);
-            let first_after = rt.presented("conn-c1").expect("conn-c1 after scroll").0[1];
-            assert!(
-                first_after < first_before - 10.0,
-                "{label}: conn-list-scroll failed to scroll (before={first_before}, after={first_after})"
-            );
-        }
-
-        // 4. Rules: equal-height provider cards + expanded add-rule card + bounded scrollable table card.
-        {
-            let label = format!("rules-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Rules;
-            app.add_rule_open = true;
-            let prov_keys: Vec<String> = app
-                .rule_providers
-                .providers
-                .keys()
-                .map(|name| format!("rp-card-{name}"))
-                .collect();
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-
-            let mut first_prov_h: Option<f32> = None;
-            for key in &prov_keys {
-                let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
-                assert!(rect[0] + rect[2] <= max_right);
-                if let Some(h0) = first_prov_h {
-                    assert!(
-                        (rect[3] - h0).abs() <= 0.5,
-                        "{label}: rule provider card '{key}' height ({}) != {h0}",
-                        rect[3]
-                    );
-                } else {
-                    first_prov_h = Some(rect[3]);
+                        let (traffic, _) =
+                            assert_card_bounds_invariant(&rt, "ov-traffic-card", &label);
+                        let (exit, _) = assert_card_bounds_invariant(&rt, "ov-exit-card", &label);
+                        let (usage, _) = assert_card_bounds_invariant(&rt, "ov-usage-card", &label);
+                        let (hosts, _) =
+                            assert_card_bounds_invariant(&rt, "ov-top-hosts-card", &label);
+                        let (hits, _) =
+                            assert_card_bounds_invariant(&rt, "ov-rule-hits-card", &label);
+                        for (k, r) in [
+                            ("ov-traffic-card", traffic),
+                            ("ov-exit-card", exit),
+                            ("ov-usage-card", usage),
+                            ("ov-top-hosts-card", hosts),
+                            ("ov-rule-hits-card", hits),
+                        ] {
+                            assert!(
+                                r[0] + r[2] <= max_right,
+                                "{label}: {k} right ({}) exceeds 960pt content margin ({max_right})",
+                                r[0] + r[2]
+                            );
+                        }
+                        assert!(
+                            (exit[3] - usage[3]).abs() <= 0.5,
+                            "{label}: overview Row 2 cards must remain equal height (exit={}, usage={})",
+                            exit[3],
+                            usage[3]
+                        );
+                        assert!(
+                            (hosts[3] - hits[3]).abs() <= 0.5,
+                            "{label}: overview Row 3 cards must remain equal height (hosts={}, hits={})",
+                            hosts[3],
+                            hits[3]
+                        );
+                    }
                 }
-            }
-            let (form, _) = assert_card_bounds_invariant(&rt, "rule-add-form", &label);
-            assert!(form[0] + form[2] <= max_right);
+                Page::Proxies => {
+                    // Proxies: strategy groups card.
+                    let label = format!("proxies-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Proxies;
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
+                    let (groups, _) = assert_card_bounds_invariant(&rt, "px-groups-card", &label);
+                    assert!(groups[0] + groups[2] <= max_right);
+                }
+                Page::Connections => {
+                    // Connections: stretched scrollable table card remains bounded even with many rows.
+                    let label = format!("connections-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Connections;
+                    let sample = app.connections.connections[0].clone();
+                    for i in 0..35 {
+                        let mut c = sample.clone();
+                        c.id = format!("extra-{i}");
+                        app.connections.connections.push(c);
+                    }
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
+                    let (table, inner) =
+                        assert_card_bounds_invariant(&rt, "conn-table-card", &label);
+                    assert!(table[0] + table[2] <= max_right);
+                    assert!(
+                        table[1] + table[3] <= max_bottom,
+                        "{label}: conn-table-card bottom ({}) must stay bounded inside 640pt window",
+                        table[1] + table[3]
+                    );
+                    let ([sx, sy, sw, sh], _) = rt
+                        .presented("conn-list-scroll")
+                        .expect("conn-list-scroll presented");
+                    assert!(sh > 150.0, "{label}: conn-list-scroll collapsed to {sh}");
+                    assert!(
+                        ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5,
+                        "{label}: conn-list-scroll bottom ({}) must align with inner bottom ({})",
+                        sy + sh,
+                        inner[1] + inner[3]
+                    );
+                    let first_before = rt.presented("conn-c1").expect("conn-c1 before scroll").0[1];
+                    rt.wheel(sx + sw * 0.5, sy + sh * 0.5, -240.0);
+                    rt.frame(0.05);
+                    let first_after = rt.presented("conn-c1").expect("conn-c1 after scroll").0[1];
+                    assert!(
+                        first_after < first_before - 10.0,
+                        "{label}: conn-list-scroll failed to scroll (before={first_before}, after={first_after})"
+                    );
+                }
+                Page::Stats => {
+                    // Stats: Split tab KPI row (4 equal-height cards) + charts row (2 equal-height cards) + rank card,
+                    // plus Usage tab hero/curve/breakdown cards.
+                    let split_label = format!("stats-split-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Stats;
+                    app.stats.tab = StatsTab::Split;
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
 
-            let (table, inner) = assert_card_bounds_invariant(&rt, "rule-table-card", &label);
-            assert!(table[0] + table[2] <= max_right);
-            assert!(table[1] + table[3] <= max_bottom);
-            let ([_, sy, _, sh], _) = rt
-                .presented("rule-list-scroll")
-                .expect("rule-list-scroll presented");
-            assert!(sh > 100.0, "{label}: rule-list-scroll collapsed to {sh}");
-            assert!(((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
-        }
+                    let kpi_keys = [
+                        "stats-kpi-total",
+                        "stats-kpi-proxy",
+                        "stats-kpi-direct",
+                        "stats-kpi-blocked",
+                    ];
+                    let mut first_kpi_h: Option<f32> = None;
+                    for key in kpi_keys {
+                        let (rect, _) = assert_card_bounds_invariant(&rt, key, &split_label);
+                        assert!(
+                            rect[0] + rect[2] <= max_right,
+                            "{split_label}: {key} right ({}) exceeds 960pt content margin ({max_right})",
+                            rect[0] + rect[2]
+                        );
+                        if let Some(h0) = first_kpi_h {
+                            assert!(
+                                (rect[3] - h0).abs() <= 0.5,
+                                "{split_label}: KPI card '{key}' height ({}) != {h0}",
+                                rect[3]
+                            );
+                        } else {
+                            first_kpi_h = Some(rect[3]);
+                        }
+                    }
+                    let (bar, _) =
+                        assert_card_bounds_invariant(&rt, "stats-split-bar-card", &split_label);
+                    let (donut, _) =
+                        assert_card_bounds_invariant(&rt, "stats-split-donut-card", &split_label);
+                    let (rank, _) =
+                        assert_card_bounds_invariant(&rt, "stats-split-rank-card", &split_label);
+                    for (k, r) in [
+                        ("stats-split-bar-card", bar),
+                        ("stats-split-donut-card", donut),
+                        ("stats-split-rank-card", rank),
+                    ] {
+                        assert!(
+                            r[0] + r[2] <= max_right,
+                            "{split_label}: {k} right ({}) exceeds 960pt content margin ({max_right})",
+                            r[0] + r[2]
+                        );
+                    }
+                    assert!(
+                        (bar[3] - donut[3]).abs() <= 0.5,
+                        "{split_label}: stats charts row cards must remain equal height (bar={}, donut={})",
+                        bar[3],
+                        donut[3]
+                    );
 
-        // 5. DNS: equal-height top 2 cards + auto-height records table card.
-        {
-            let label = format!("dns-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Dns;
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            let (query, _) = assert_card_bounds_invariant(&rt, "dns-query-card", &label);
-            let (cache, _) = assert_card_bounds_invariant(&rt, "dns-cache-card", &label);
-            let (table, _) = assert_card_bounds_invariant(&rt, "dns-table-card", &label);
-            for rect in [query, cache, table] {
-                assert!(rect[0] + rect[2] <= max_right);
-            }
-            assert!(
-                (query[3] - cache[3]).abs() <= 0.5,
-                "{label}: dns top cards must stay equal height (query={}, cache={})",
-                query[3],
-                cache[3]
-            );
-        }
+                    let usage_label = format!("stats-usage-{theme:?}-960x640");
+                    let mut usage_app = AppState::demo_fixture(theme, false);
+                    usage_app.page = Page::Stats;
+                    usage_app.stats.tab = StatsTab::Usage;
+                    let mut usage_rt = Runtime::new(
+                        UiState::new(usage_app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    usage_rt.frame(0.0);
+                    for key in [
+                        "stats-usage-hero-card",
+                        "stats-usage-curve-card",
+                        "stats-usage-breakdown-card",
+                    ] {
+                        let (rect, _) = assert_card_bounds_invariant(&usage_rt, key, &usage_label);
+                        assert!(
+                            rect[0] + rect[2] <= max_right,
+                            "{usage_label}: {key} right ({}) exceeds 960pt content margin ({max_right})",
+                            rect[0] + rect[2]
+                        );
+                    }
+                }
+                Page::Rules => {
+                    // Rules: equal-height provider cards + expanded add-rule card + bounded scrollable table card.
+                    let label = format!("rules-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Rules;
+                    app.add_rule_open = true;
+                    let prov_keys: Vec<String> = app
+                        .rule_providers
+                        .providers
+                        .keys()
+                        .map(|name| format!("rp-card-{name}"))
+                        .collect();
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
 
-        // 6. Logs: stretched scrollable log card.
-        {
-            let label = format!("logs-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Logs;
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            let (table, inner) = assert_card_bounds_invariant(&rt, "log-table-card", &label);
-            assert!(table[0] + table[2] <= max_right);
-            assert!(table[1] + table[3] <= max_bottom);
-            let ([_, sy, _, sh], _) = rt
-                .presented("log-list-scroll")
-                .expect("log-list-scroll presented");
-            assert!(sh > 150.0 && ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
-        }
+                    let mut first_prov_h: Option<f32> = None;
+                    for key in &prov_keys {
+                        let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
+                        assert!(rect[0] + rect[2] <= max_right);
+                        if let Some(h0) = first_prov_h {
+                            assert!(
+                                (rect[3] - h0).abs() <= 0.5,
+                                "{label}: rule provider card '{key}' height ({}) != {h0}",
+                                rect[3]
+                            );
+                        } else {
+                            first_prov_h = Some(rect[3]);
+                        }
+                    }
+                    let (form, _) = assert_card_bounds_invariant(&rt, "rule-add-form", &label);
+                    assert!(form[0] + form[2] <= max_right);
 
-        // 7. Settings: all 8 section cards (including expanded subscription form & core GaveUp banner).
-        {
-            let label = format!("settings-{theme:?}-960x640");
-            let mut app = AppState::demo_fixture(theme, false);
-            app.page = Page::Settings;
-            app.add_sub_open = true;
-            app.core_status = CoreStatus::GaveUp {
-                reason: "mock crash limit reached".into(),
-            };
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(dark, 2.0),
-            );
-            rt.frame(0.0);
-            for key in [
-                "set-appearance-card",
-                "set-subscriptions-card",
-                "set-network-card",
-                "set-dns-card",
-                "set-app-update-card",
-                "set-core-card",
-                "set-general-card",
-                "set-core-gaveup-card",
-            ] {
-                let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
-                assert!(
-                    rect[0] + rect[2] <= max_right,
-                    "{label}: {key} right ({}) exceeds 960pt content margin ({max_right})",
-                    rect[0] + rect[2]
-                );
+                    let (table, inner) =
+                        assert_card_bounds_invariant(&rt, "rule-table-card", &label);
+                    assert!(table[0] + table[2] <= max_right);
+                    assert!(table[1] + table[3] <= max_bottom);
+                    let ([_, sy, _, sh], _) = rt
+                        .presented("rule-list-scroll")
+                        .expect("rule-list-scroll presented");
+                    assert!(sh > 100.0, "{label}: rule-list-scroll collapsed to {sh}");
+                    assert!(((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
+                }
+                Page::Dns => {
+                    // DNS: equal-height top 2 cards + auto-height records table card.
+                    let label = format!("dns-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Dns;
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
+                    let (query, _) = assert_card_bounds_invariant(&rt, "dns-query-card", &label);
+                    let (cache, _) = assert_card_bounds_invariant(&rt, "dns-cache-card", &label);
+                    let (table, _) = assert_card_bounds_invariant(&rt, "dns-table-card", &label);
+                    for rect in [query, cache, table] {
+                        assert!(rect[0] + rect[2] <= max_right);
+                    }
+                    assert!(
+                        (query[3] - cache[3]).abs() <= 0.5,
+                        "{label}: dns top cards must stay equal height (query={}, cache={})",
+                        query[3],
+                        cache[3]
+                    );
+                }
+                Page::Logs => {
+                    // Logs: stretched scrollable log card.
+                    let label = format!("logs-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Logs;
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
+                    let (table, inner) =
+                        assert_card_bounds_invariant(&rt, "log-table-card", &label);
+                    assert!(table[0] + table[2] <= max_right);
+                    assert!(table[1] + table[3] <= max_bottom);
+                    let ([_, sy, _, sh], _) = rt
+                        .presented("log-list-scroll")
+                        .expect("log-list-scroll presented");
+                    assert!(sh > 150.0 && ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
+                }
+                Page::Settings => {
+                    // Settings: all 8 section cards (including expanded subscription form & core GaveUp banner).
+                    let label = format!("settings-{theme:?}-960x640");
+                    let mut app = AppState::demo_fixture(theme, false);
+                    app.page = Page::Settings;
+                    app.add_sub_open = true;
+                    app.core_status = CoreStatus::GaveUp {
+                        reason: "mock crash limit reached".into(),
+                    };
+                    let mut rt = Runtime::new(
+                        UiState::new(app, None),
+                        shell::view,
+                        size,
+                        Env::new(dark, 2.0),
+                    );
+                    rt.frame(0.0);
+                    for key in [
+                        "set-appearance-card",
+                        "set-subscriptions-card",
+                        "set-network-card",
+                        "set-dns-card",
+                        "set-app-update-card",
+                        "set-core-card",
+                        "set-general-card",
+                        "set-core-gaveup-card",
+                    ] {
+                        let (rect, _) = assert_card_bounds_invariant(&rt, key, &label);
+                        assert!(
+                            rect[0] + rect[2] <= max_right,
+                            "{label}: {key} right ({}) exceeds 960pt content margin ({max_right})",
+                            rect[0] + rect[2]
+                        );
+                    }
+                }
             }
         }
     }

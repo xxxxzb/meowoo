@@ -120,7 +120,16 @@ run_rune_smoke() {
   fi
   "$VERIFY_SCRIPT" doctor
   "$VERIFY_SCRIPT" resident-audit --run-id "$CI_RUN_ID"
-  for sc in overview proxies connections stats rules dns logs settings; do
+  local window_bin="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}/debug/meowoo-window"
+  local page_scenes=()
+  while IFS= read -r sc; do
+    [[ -n "$sc" ]] && page_scenes+=("$sc")
+  done < <("$window_bin" --list-page-scenes)
+  if [[ "${#page_scenes[@]}" -eq 0 ]]; then
+    echo "[ci] FAIL: meowoo-window --list-page-scenes returned no page scenes" >&2
+    return 1
+  fi
+  for sc in "${page_scenes[@]}"; do
     "$VERIFY_SCRIPT" chrome-audit --run-id "$CI_RUN_ID" --feature ci-chrome --scene "$sc" --size 960x640
   done
   if command -v meow >/dev/null 2>&1; then

@@ -231,6 +231,28 @@ impl Page {
             Self::Settings => "设置",
         }
     }
+
+    /// Canonical lowercase CLI / Rune scene slug for this page (single source of truth).
+    #[must_use]
+    pub const fn scene_name(self) -> &'static str {
+        match self {
+            Self::Overview => "overview",
+            Self::Proxies => "proxies",
+            Self::Connections => "connections",
+            Self::Stats => "stats",
+            Self::Rules => "rules",
+            Self::Dns => "dns",
+            Self::Logs => "logs",
+            Self::Settings => "settings",
+        }
+    }
+
+    #[must_use]
+    pub fn from_scene_name(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|page| raw.eq_ignore_ascii_case(page.scene_name()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -513,5 +535,22 @@ mod tests {
         assert!(Port::try_new(1023).is_err());
         assert_eq!(Port::try_new(1024).unwrap().get(), 1024);
         assert_eq!(Port::try_new(7890).unwrap().get(), 7890);
+    }
+
+    #[test]
+    fn page_scene_names_are_unique_and_round_trip() {
+        let mut seen = std::collections::BTreeSet::new();
+        for page in Page::ALL {
+            let slug = page.scene_name();
+            assert!(!slug.is_empty());
+            assert_eq!(slug, slug.to_ascii_lowercase());
+            assert!(seen.insert(slug), "duplicate page scene slug: {slug}");
+            assert_eq!(Page::from_scene_name(slug), Some(page));
+            assert_eq!(
+                Page::from_scene_name(&slug.to_ascii_uppercase()),
+                Some(page)
+            );
+        }
+        assert_eq!(Page::from_scene_name("nonexistent"), None);
     }
 }

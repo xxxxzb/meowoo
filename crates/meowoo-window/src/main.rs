@@ -28,21 +28,8 @@ use tracing::error;
 struct WindowCli {
     socket: Option<PathBuf>,
     page: Option<Page>,
+    list_page_scenes: bool,
     rune_args: Vec<String>,
-}
-
-fn parse_page(raw: &str) -> Option<Page> {
-    match raw.to_ascii_lowercase().as_str() {
-        "overview" => Some(Page::Overview),
-        "proxies" => Some(Page::Proxies),
-        "connections" => Some(Page::Connections),
-        "stats" => Some(Page::Stats),
-        "rules" => Some(Page::Rules),
-        "dns" => Some(Page::Dns),
-        "logs" => Some(Page::Logs),
-        "settings" => Some(Page::Settings),
-        _ => None,
-    }
 }
 
 fn parse_cli_args<I, S>(args: I) -> WindowCli
@@ -64,10 +51,15 @@ where
             }
             "--page" => {
                 if let Some(val) = raw.get(i + 1) {
-                    cli.page = parse_page(val);
+                    cli.page = Page::from_scene_name(val);
                     i += 2;
                     continue;
                 }
+            }
+            "--list-page-scenes" => {
+                cli.list_page_scenes = true;
+                i += 1;
+                continue;
             }
             other => {
                 if let Some(val) = other.strip_prefix("--socket=") {
@@ -76,7 +68,7 @@ where
                     continue;
                 }
                 if let Some(val) = other.strip_prefix("--page=") {
-                    cli.page = parse_page(val);
+                    cli.page = Page::from_scene_name(val);
                     i += 1;
                     continue;
                 }
@@ -148,6 +140,12 @@ fn main() {
     init_tracing();
 
     let cli = parse_cli_args(std::env::args().skip(1));
+    if cli.list_page_scenes {
+        for page in Page::ALL {
+            println!("{}", page.scene_name());
+        }
+        return;
+    }
     let headless = has_rune_headless_flag(&cli.rune_args);
 
     // Pure headless Rune tooling (`--scene`, `--snap`, `--tree`, `--list-scenes`, etc.) without
@@ -239,7 +237,20 @@ mod tests {
         let cli = parse_cli_args(["--socket=/tmp/ui.sock", "--page=proxies"]);
         assert_eq!(cli.socket, Some(PathBuf::from("/tmp/ui.sock")));
         assert_eq!(cli.page, Some(Page::Proxies));
+        assert!(!cli.list_page_scenes);
         assert!(!has_rune_headless_flag(&cli.rune_args));
         assert!(cli.rune_args.is_empty());
+    }
+
+    #[test]
+    fn parses_list_page_scenes_and_all_pages() {
+        let cli = parse_cli_args(["--list-page-scenes"]);
+        assert!(cli.list_page_scenes);
+        assert!(cli.rune_args.is_empty());
+
+        for page in Page::ALL {
+            let parsed = parse_cli_args(["--page", page.scene_name()]);
+            assert_eq!(parsed.page, Some(page));
+        }
     }
 }
