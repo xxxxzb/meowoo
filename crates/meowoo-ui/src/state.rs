@@ -184,7 +184,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         }
         UiCommand::DeleteSubscription(id) => {
             app.settings.subscriptions.retain(|s| &s.id != id);
-            app.settings.usage_estimates.remove(id);
+            app.settings.remove_subscription_state(id);
             if app.settings.active_subscription_id.as_deref() == Some(id.as_str()) {
                 app.settings.active_subscription_id =
                     app.settings.subscriptions.first().map(|s| s.id.clone());
@@ -1156,5 +1156,28 @@ mod tests {
         live.app.page = Page::Overview;
         live.app.core_status = CoreStatus::Stopped;
         assert!(!live.should_animate_traffic_wave());
+    }
+
+    #[test]
+    fn optimistic_delete_subscription_cleans_all_per_subscription_maps() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let target_id = app.settings.subscriptions[0].id.clone();
+        app.settings
+            .rule_overlays
+            .entry(target_id.clone())
+            .or_default()
+            .record_append("DOMAIN-SUFFIX,example.test,DIRECT");
+        app.settings
+            .usage_estimates
+            .insert(target_id.clone(), Default::default());
+        app.settings
+            .proxy_group_orders
+            .insert(target_id.clone(), vec!["节点选择".into()]);
+
+        apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription(target_id.clone()));
+
+        assert!(!app.settings.rule_overlays.contains_key(&target_id));
+        assert!(!app.settings.usage_estimates.contains_key(&target_id));
+        assert!(!app.settings.proxy_group_orders.contains_key(&target_id));
     }
 }

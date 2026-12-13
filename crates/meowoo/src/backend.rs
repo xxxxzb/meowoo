@@ -991,8 +991,17 @@ async fn run_backend_with_deps_and_hook<
                     other => {
                         emit.send(BackendEvent::CoreUpdateChecking(false));
                         match other {
-                            Ok(Err(err)) => emit.toast_formatted_error("检查内核更新失败", format_release_error(&err)),
-                            Err(err) => emit.toast(ToastLevel::Error, "检查内核更新失败", Some(err.to_string())),
+                            Ok(Err(err)) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_release_error(&err),
+                            ),
+                            Err(err) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_text_error(
+                                    "检查内核更新任务异常中断，请稍后重试。",
+                                    &err.to_string(),
+                                ),
+                            ),
                             _ => {}
                         }
                     }
@@ -1016,8 +1025,13 @@ async fn run_backend_with_deps_and_hook<
                     }
                     result => {
                         emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                        let reason = result.err().unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                        emit.toast(ToastLevel::Error, "内核升级未执行", Some(reason));
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
+                        emit.toast_formatted_error(
+                            "内核升级未执行",
+                            format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
+                        );
                     }
                 }
             }
@@ -2356,10 +2370,12 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
                     format!("内核已升级至 {ver}（特权助手已同步）"),
                     None,
                 ),
-                Err(err) => emit.toast(
-                    ToastLevel::Error,
+                Err(err) => emit.toast_formatted_error(
                     "特权助手已升级，本地内核版本保存失败",
-                    Some(err.to_string()),
+                    format_text_error(
+                        "特权助手已升级，但保存本地内核版本记录失败，请检查文件权限后重试。",
+                        &err.to_string(),
+                    ),
                 ),
             }
             let _ = internal_tx
@@ -3701,9 +3717,7 @@ async fn handle_command<
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             let mut next = settings.clone();
             next.subscriptions.retain(|s| s.id != id);
-            next.rule_overlays.remove(&id);
-            next.usage_estimates.remove(&id);
-            next.proxy_group_orders.remove(&id);
+            next.remove_subscription_state(&id);
             let committed = if was_active {
                 next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
                 apply_settings_change(
@@ -4056,6 +4070,7 @@ async fn handle_command<
                 new.window_material = next.window_material;
                 new.usage_estimates = next.usage_estimates;
                 new.proxy_group_orders = next.proxy_group_orders;
+                new.prune_orphaned_subscription_state();
             });
         }
         UiCommand::SetUiVisibility {
@@ -6133,10 +6148,12 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
                 "保存设置失败，已撤销变更",
                 format_io_error("保存设置", &err),
             ),
-            Err(reason) => emit.toast(
-                ToastLevel::Error,
+            Err(reason) => emit.toast_formatted_error(
                 "保存设置和恢复配置均失败",
-                Some(format!("{err}；{reason}")),
+                FormattedError::with_detail(
+                    "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
+                    format!("{err}；{reason}"),
+                ),
             ),
         }
         return None;
@@ -7644,7 +7661,10 @@ fn profile_or_notify(
     emit: &Emitter,
 ) -> Result<Option<String>, ()> {
     load_active_profile_yaml(dirs, settings).map_err(|reason| {
-        emit.toast(ToastLevel::Error, "读取当前订阅失败", Some(reason));
+        emit.toast_formatted_error(
+            "读取当前订阅失败",
+            format_text_error("无法读取订阅配置，请重新同步或导入订阅。", &reason),
+        );
     })
 }
 
@@ -17335,5 +17355,42 @@ rules:
 
         server_cancel.cancel();
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn profile_or_notify_keeps_raw_io_error_out_of_collapsed_summary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+        let settings = AppSettings {
+            active_subscription_id: Some("missing-sub".into()),
+            ..AppSettings::default()
+        };
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let emit = Emitter {
+            tx: ev_tx,
+            waker: Arc::new(Mutex::new(None)),
+        };
+
+        assert!(profile_or_notify(&dirs, &settings, &emit).is_err());
+        let ev = ev_rx.try_recv().expect("error toast emitted");
+        let BackendEvent::Toast(toast) = ev else {
+            panic!("expected Toast event, got {ev:?}");
+        };
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(toast.title, "读取当前订阅失败");
+        assert_eq!(
+            toast.summary.as_deref(),
+            Some("无法读取订阅配置，请重新同步或导入订阅。")
+        );
+        assert!(
+            !toast.summary.as_deref().unwrap_or("").contains("os error"),
+            "collapsed summary must never expose raw OS error text: {:?}",
+            toast.summary
+        );
+        assert!(
+            toast.detail.as_deref().is_some_and(|d| !d.is_empty()),
+            "raw diagnostic detail must be preserved behind expandable detail"
+        );
     }
 }

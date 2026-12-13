@@ -53,7 +53,15 @@ cmd_doctor() {
   count="$(printf '%s\n' "$scenes" | wc -l | tr -d ' ')"
   echo "[doctor] daemon binary: OK (${DAEMON_BIN})"
   echo "[doctor] window binary: OK (${WINDOW_BIN}, ${count} scenes)"
-  for required in overview proxies proxies-empty connections stats drawer settings; do
+  local page_scenes=()
+  while IFS= read -r sc; do
+    [[ -n "$sc" ]] && page_scenes+=("$sc")
+  done < <("$WINDOW_BIN" --list-page-scenes)
+  if [[ "${#page_scenes[@]}" -eq 0 ]]; then
+    echo "[doctor] FAIL: meowoo-window --list-page-scenes returned no page scenes" >&2
+    exit 1
+  fi
+  for required in "${page_scenes[@]}" proxies-empty drawer; do
     if ! printf '%s\n' "$scenes" | grep -qx "$required"; then
       echo "[doctor] FAIL: expected scene '${required}' missing" >&2
       exit 1

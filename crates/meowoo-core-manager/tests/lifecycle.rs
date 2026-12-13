@@ -675,6 +675,76 @@ rules:
         core.stop_gracefully().await;
     }
 
+    /// Builds a minimal valid MaxMind DB v2 `Country.mmdb` (~222 bytes) so GEOIP lifecycle tests
+    /// load deterministically offline instead of downloading ~7.6 MiB from the public internet.
+    fn minimal_test_country_mmdb() -> Vec<u8> {
+        fn encode_uint(v: u64, typ: u8) -> Vec<u8> {
+            let bytes = if v == 0 {
+                Vec::new()
+            } else {
+                let raw = v.to_be_bytes();
+                let first = raw.iter().position(|&b| b != 0).unwrap_or(raw.len());
+                raw[first..].to_vec()
+            };
+            let mut out = Vec::with_capacity(bytes.len() + 2);
+            if typ < 8 {
+                out.push((typ << 5) | (bytes.len() as u8));
+            } else {
+                out.push(bytes.len() as u8);
+                out.push(typ - 7);
+            }
+            out.extend_from_slice(&bytes);
+            out
+        }
+
+        fn encode_str(s: &str) -> Vec<u8> {
+            let b = s.as_bytes();
+            assert!(b.len() < 29);
+            let mut out = Vec::with_capacity(b.len() + 1);
+            out.push((2 << 5) | (b.len() as u8));
+            out.extend_from_slice(b);
+            out
+        }
+
+        fn encode_array(items: &[Vec<u8>]) -> Vec<u8> {
+            assert!(items.len() < 29);
+            let mut out = vec![items.len() as u8, 11 - 7];
+            for item in items {
+                out.extend_from_slice(item);
+            }
+            out
+        }
+
+        fn encode_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+            assert!(entries.len() < 29);
+            let mut out = vec![(7 << 5) | (entries.len() as u8)];
+            for (k, v) in entries {
+                out.extend_from_slice(&encode_str(k));
+                out.extend_from_slice(v);
+            }
+            out
+        }
+
+        let mut buf = Vec::with_capacity(256);
+        // 1 node (24-bit records): both left & right point to node_count (1) => "not found".
+        buf.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x00, 0x01]);
+        buf.extend_from_slice(&[0u8; 16]); // MaxMind DB data-section separator
+        buf.extend_from_slice(&encode_map(&[]));
+        buf.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        buf.extend_from_slice(&encode_map(&[
+            ("binary_format_major_version", encode_uint(2, 5)),
+            ("binary_format_minor_version", encode_uint(0, 5)),
+            ("build_epoch", encode_uint(1_700_000_000, 9)),
+            ("database_type", encode_str("GeoLite2-Country")),
+            ("description", encode_map(&[("en", encode_str("test"))])),
+            ("ip_version", encode_uint(6, 5)),
+            ("languages", encode_array(&[encode_str("en")])),
+            ("node_count", encode_uint(1, 6)),
+            ("record_size", encode_uint(24, 5)),
+        ]));
+        buf
+    }
+
     #[tokio::test]
     async fn aligns_and_replays_disabled_ipcidr6_geoip_mixed_case_and_logic_rules_with_skipped_line_on_real_meow()
      {
@@ -730,6 +800,10 @@ rules:
             }
         }
 
+        let mmdb_bytes = minimal_test_country_mmdb();
+        let mmdb_path = dirs.home_dir.join("Country.mmdb");
+        atomic_write_private(&mmdb_path, &mmdb_bytes).unwrap();
+
         let yaml =
             build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
         atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
@@ -743,8 +817,7 @@ rules:
             ControlEndpoint::Unix(dirs.control_sock.clone()),
             Some(secret),
         );
-        // Allow headroom for `meow` to download `Country.mmdb` (~7.6 MiB) for the GEOIP rules.
-        health_check(&client, mixed_port.get(), Duration::from_secs(20))
+        health_check(&client, mixed_port.get(), Duration::from_secs(5))
             .await
             .unwrap();
 
@@ -782,6 +855,11 @@ rules:
         assert_eq!(flags, vec![true, true, true, true, true, true, false]);
 
         core.stop_gracefully().await;
+        assert_eq!(
+            std::fs::read(&mmdb_path).unwrap(),
+            mmdb_bytes,
+            "GEOIP lifecycle test must use the local synthetic Country.mmdb offline without downloading"
+        );
     }
 
     #[test]

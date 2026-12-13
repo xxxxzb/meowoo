@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "sh", "yml", "yaml", "json", "html", "css", "txt", "lock",
+    "rs", "toml", "md", "sh", "py", "swift", "yml", "yaml", "json", "html", "css", "txt", "lock",
 ];
 
 const FEATURE_REQUIRED_HEADINGS: &[&str] = &[
@@ -308,17 +308,25 @@ fn hygiene_check_detects_real_violations() {
     let dir = std::env::temp_dir().join(format!("meowoo-hygiene-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bad = format!("note {}ben/x\n", ["/Us", "ers/"].concat());
+    let bad_py = format!("TOKEN = \"{}secret\"\n", ["ghp", "_"].concat());
+    let bad_swift = format!("let p = \"{}alice/icon.png\"\n", ["/Us", "ers/"].concat());
     std::fs::write(dir.join("bad.md"), bad).unwrap();
+    std::fs::write(dir.join("bad.py"), bad_py).unwrap();
+    std::fs::write(dir.join("bad.swift"), bad_swift).unwrap();
     std::fs::write(dir.join("ok.md"), "relative/path only\n").unwrap();
     let files = vec![
         "bad.md".to_owned(),
+        "bad.py".to_owned(),
+        "bad.swift".to_owned(),
         "ok.md".to_owned(),
         "target/verify-proof/a.txt".to_owned(),
     ];
     let found = violations(&dir, &files);
     std::fs::remove_dir_all(&dir).ok();
-    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found.len(), 4, "{found:?}");
     assert!(found.iter().any(|m| m.starts_with("bad.md")));
+    assert!(found.iter().any(|m| m.starts_with("bad.py")));
+    assert!(found.iter().any(|m| m.starts_with("bad.swift")));
     assert!(found.iter().any(|m| m.contains("verify-proof")));
 }
 

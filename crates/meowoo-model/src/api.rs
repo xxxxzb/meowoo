@@ -564,12 +564,19 @@ pub struct CoreConfigSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CoreCapabilities {
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub statistics: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rules_disable: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rules_reorder: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub rules_append: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub dns_results: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub dns_cache_stats: bool,
+    #[serde(deserialize_with = "deserialize_null_default")]
     pub dns_fakeip_pool_stats: bool,
 }
 
@@ -1126,6 +1133,123 @@ mod tests {
         let empty_rules: RulesSnapshot =
             mini_json::from_str(r#"{"rules":null}"#).expect("null rules array");
         assert!(empty_rules.rules.is_empty());
+
+        let caps: CoreCapabilities = mini_json::from_str(
+            r#"{"statistics":null,"rules_disable":null,"rules_reorder":null,"rules_append":null,"dns_results":null,"dns_cache_stats":null,"dns_fakeip_pool_stats":null}"#,
+        )
+        .expect("core capabilities with nulls");
+        assert_eq!(caps, CoreCapabilities::default());
+    }
+
+    /// Scans `pub struct` definitions that derive `Deserialize` and flags non-`Option` fields
+    /// lacking a null-tolerant `deserialize_with` attribute.
+    fn find_null_hostile_wire_fields(source: &str) -> Vec<String> {
+        let prod = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let mut violations = Vec::new();
+        let mut pending_attrs = String::new();
+        let mut in_attr = false;
+        let mut attr_brackets = 0usize;
+        let mut current_struct: Option<(String, bool)> = None;
+        let mut field_attrs = String::new();
+
+        for raw_line in prod.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+
+            if let Some((struct_name, is_deserialize)) = current_struct.clone() {
+                if line == "}" {
+                    current_struct = None;
+                    field_attrs.clear();
+                    in_attr = false;
+                    attr_brackets = 0;
+                    continue;
+                }
+                if !is_deserialize {
+                    continue;
+                }
+                if in_attr || line.starts_with('#') {
+                    field_attrs.push_str(line);
+                    field_attrs.push(' ');
+                    attr_brackets += line.matches('[').count();
+                    attr_brackets = attr_brackets.saturating_sub(line.matches(']').count());
+                    in_attr = attr_brackets > 0;
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("pub ")
+                    && let Some((field_name, ty_raw)) = rest.split_once(':')
+                {
+                    let field_name = field_name.trim();
+                    let ty = ty_raw.trim().trim_end_matches(',').trim();
+                    let is_option = ty.starts_with("Option<");
+                    let has_null_tolerant = field_attrs.contains("deserialize_null_default")
+                        || field_attrs.contains("deserialize_port_lenient");
+                    if !is_option && !has_null_tolerant {
+                        violations.push(format!(
+                            "{struct_name}::{field_name} (type `{ty}`): add #[serde(deserialize_with = \"deserialize_null_default\")] (or Option<...>) in crates/meowoo-model/src/api.rs"
+                        ));
+                    }
+                    field_attrs.clear();
+                } else if line.contains(':') {
+                    // Non-pub field inside the struct: drop its attributes so they never bleed into the next pub field.
+                    field_attrs.clear();
+                }
+                continue;
+            }
+
+            if in_attr || line.starts_with('#') {
+                pending_attrs.push_str(line);
+                pending_attrs.push(' ');
+                attr_brackets += line.matches('[').count();
+                attr_brackets = attr_brackets.saturating_sub(line.matches(']').count());
+                in_attr = attr_brackets > 0;
+                continue;
+            }
+
+            if let Some(rest) = line.strip_prefix("pub struct ")
+                && let Some(name) = rest.split_whitespace().next()
+                && line.ends_with('{')
+            {
+                let is_deserialize =
+                    pending_attrs.contains("derive(") && pending_attrs.contains("Deserialize");
+                current_struct = Some((name.to_string(), is_deserialize));
+                field_attrs.clear();
+            }
+            pending_attrs.clear();
+        }
+
+        violations
+    }
+
+    #[test]
+    fn all_wire_structs_require_null_tolerant_deserializers() {
+        let violations = find_null_hostile_wire_fields(include_str!("api.rs"));
+        assert!(
+            violations.is_empty(),
+            "wire structs in api.rs must tolerate JSON null on every non-Option field:\n{}",
+            violations.join("\n")
+        );
+    }
+
+    #[test]
+    fn null_tolerance_guard_catches_real_past_mistake() {
+        // Reproduces PR #13 (`destinationIP: null` breaking `#[serde(default)]`) and bare bool flags.
+        let bad = r#"
+#[derive(Deserialize)]
+#[serde(default)]
+pub struct ConnectionMetadata {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    private_flag: bool,
+    #[serde(rename = "destinationIP")]
+    pub destination_ip: String,
+    pub optional_note: Option<String>,
+}
+"#;
+        let violations = find_null_hostile_wire_fields(bad);
+        assert_eq!(violations.len(), 1, "{violations:?}");
+        assert!(violations[0].contains("ConnectionMetadata::destination_ip"));
+        assert!(violations[0].contains("deserialize_null_default"));
     }
 
     #[test]

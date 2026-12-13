@@ -374,6 +374,28 @@ impl AppSettings {
             self.usage_estimates.remove(key);
         }
     }
+
+    /// Removes every per-subscription map entry scoped to `subscription_id`.
+    pub fn remove_subscription_state(&mut self, subscription_id: &str) {
+        self.rule_overlays.remove(subscription_id);
+        self.usage_estimates.remove(subscription_id);
+        self.proxy_group_orders.remove(subscription_id);
+    }
+
+    /// Drops entries from every per-subscription map whose key is neither a live subscription
+    /// in `self.subscriptions`, the current `active_subscription_id`, nor [`BOOTSTRAP_RULE_SCOPE`].
+    pub fn prune_orphaned_subscription_state(&mut self) {
+        let subs = &self.subscriptions;
+        let active = self.active_subscription_id.as_deref();
+        let is_live = |key: &String| {
+            key == BOOTSTRAP_RULE_SCOPE
+                || active == Some(key.as_str())
+                || subs.iter().any(|s| s.id == *key)
+        };
+        self.rule_overlays.retain(|k, _| is_live(k));
+        self.usage_estimates.retain(|k, _| is_live(k));
+        self.proxy_group_orders.retain(|k, _| is_live(k));
+    }
 }
 
 /// Canonical endpoint identifier reported when macOS Auto Proxy Configuration (PAC) is enabled.
@@ -831,5 +853,153 @@ mod tests {
             ..SubscriptionMeta::default()
         };
         assert!(remote.can_refresh());
+    }
+
+    fn extract_braced_block<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
+        let start = source.find(marker)?;
+        let rest = &source[start..];
+        let open = rest.find('{')?;
+        let mut depth = 0i32;
+        for (idx, ch) in rest[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(&rest[open..=open + idx]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn find_uncleaned_subscription_maps(source: &str) -> Vec<String> {
+        let prod = source.split("\n#[cfg(test)]").next().unwrap_or(source);
+        let Some(struct_body) = extract_braced_block(prod, "pub struct AppSettings") else {
+            return vec!["missing `pub struct AppSettings`".into()];
+        };
+        let remove_body =
+            extract_braced_block(prod, "pub fn remove_subscription_state").unwrap_or_default();
+        let prune_body = extract_braced_block(prod, "pub fn prune_orphaned_subscription_state")
+            .unwrap_or_default();
+
+        let mut violations = Vec::new();
+        for raw_line in struct_body.lines() {
+            let line = raw_line.split("//").next().unwrap_or("").trim();
+            if let Some(rest) = line.strip_prefix("pub ")
+                && let Some((field, ty)) = rest.split_once(':')
+                && ty.trim().starts_with("BTreeMap<String,")
+            {
+                let field = field.trim();
+                let needle = format!("self.{field}.");
+                if !remove_body.contains(&needle) {
+                    violations.push(format!(
+                        "AppSettings::{field} is missing from AppSettings::remove_subscription_state in crates/meowoo-model/src/settings.rs"
+                    ));
+                }
+                if !prune_body.contains(&needle) {
+                    violations.push(format!(
+                        "AppSettings::{field} is missing from AppSettings::prune_orphaned_subscription_state in crates/meowoo-model/src/settings.rs"
+                    ));
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn per_subscription_map_cleanup_and_orphan_pruning_cover_every_map_field() {
+        let violations = find_uncleaned_subscription_maps(include_str!("settings.rs"));
+        assert!(
+            violations.is_empty(),
+            "every BTreeMap<String, _> field on AppSettings must be cleaned by remove_subscription_state and prune_orphaned_subscription_state:\n{}",
+            violations.join("\n")
+        );
+
+        let mut settings = AppSettings {
+            subscriptions: vec![SubscriptionMeta {
+                id: "sub-live".into(),
+                name: "Live".into(),
+                ..SubscriptionMeta::default()
+            }],
+            active_subscription_id: Some("sub-live".into()),
+            ..AppSettings::default()
+        };
+        for scope in [BOOTSTRAP_RULE_SCOPE, "sub-live", "sub-gone", "sub-stale"] {
+            settings
+                .rule_overlays
+                .entry(scope.into())
+                .or_default()
+                .record_append("DOMAIN-SUFFIX,test.invalid,DIRECT");
+            settings.usage_estimates.insert(
+                scope.into(),
+                StatsUsageConfig {
+                    quota_bytes: Some(1024),
+                    ..StatsUsageConfig::default()
+                },
+            );
+            settings
+                .proxy_group_orders
+                .insert(scope.into(), vec!["节点选择".into()]);
+        }
+
+        settings.remove_subscription_state("sub-gone");
+        assert!(!settings.rule_overlays.contains_key("sub-gone"));
+        assert!(!settings.usage_estimates.contains_key("sub-gone"));
+        assert!(!settings.proxy_group_orders.contains_key("sub-gone"));
+        assert!(settings.proxy_group_orders.contains_key("sub-stale"));
+
+        // Simulates a stale UiCommand::SaveSettings re-inserting entries for a deleted subscription.
+        settings.prune_orphaned_subscription_state();
+        for scope in [BOOTSTRAP_RULE_SCOPE, "sub-live"] {
+            assert!(settings.rule_overlays.contains_key(scope));
+            assert!(settings.usage_estimates.contains_key(scope));
+            assert!(settings.proxy_group_orders.contains_key(scope));
+        }
+        for orphan in ["sub-gone", "sub-stale"] {
+            assert!(!settings.rule_overlays.contains_key(orphan));
+            assert!(!settings.usage_estimates.contains_key(orphan));
+            assert!(!settings.proxy_group_orders.contains_key(orphan));
+        }
+
+        // An active_subscription_id scope is preserved even if metadata list is empty.
+        let mut active_only = AppSettings {
+            active_subscription_id: Some("sub-active-only".into()),
+            ..AppSettings::default()
+        };
+        active_only
+            .usage_estimates
+            .insert("sub-active-only".into(), StatsUsageConfig::default());
+        active_only
+            .usage_estimates
+            .insert("sub-orphan".into(), StatsUsageConfig::default());
+        active_only.prune_orphaned_subscription_state();
+        assert!(active_only.usage_estimates.contains_key("sub-active-only"));
+        assert!(!active_only.usage_estimates.contains_key("sub-orphan"));
+    }
+
+    #[test]
+    fn subscription_map_guard_catches_forgotten_new_map_field() {
+        let bad = r#"
+pub struct AppSettings {
+    pub rule_overlays: BTreeMap<String, RuleOverlay>,
+    pub custom_notes: BTreeMap<String, String>,
+}
+impl AppSettings {
+    pub fn remove_subscription_state(&mut self, id: &str) {
+        self.rule_overlays.remove(id);
+    }
+    pub fn prune_orphaned_subscription_state(&mut self) {
+        self.rule_overlays.retain(|_, _| true);
+    }
+}
+"#;
+        let violations = find_uncleaned_subscription_maps(bad);
+        assert_eq!(violations.len(), 2, "{violations:?}");
+        assert!(violations[0].contains("custom_notes"));
+        assert!(violations[0].contains("remove_subscription_state"));
+        assert!(violations[1].contains("prune_orphaned_subscription_state"));
     }
 }
