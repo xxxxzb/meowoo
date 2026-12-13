@@ -508,6 +508,30 @@ impl StatusBarRateSmoother {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrayMenuSnapshot {
+    pub status_line: TrayStatusLine,
+    pub checks: TrayMenuChecks,
+    pub tun: TrayTunItem,
+    pub mode: OutboundMode,
+    pub groups: TrayProxyGroupsSnapshot,
+    pub update: TrayAppUpdateItem,
+}
+
+impl TrayMenuSnapshot {
+    #[must_use]
+    pub fn from_app(app: &AppState) -> Self {
+        Self {
+            status_line: TrayStatusLine::from_app(app),
+            checks: TrayMenuChecks::from_app(app),
+            tun: TrayTunItem::from_status(&app.tun_status, app.helper_service),
+            mode: app.mode,
+            groups: TrayProxyGroupsSnapshot::from_app(app),
+            update: TrayAppUpdateItem::from_status(&app.app_update),
+        }
+    }
+}
+
 /// Native right-click menu checkmark snapshot used to suppress redundant menu updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayMenuChecks {

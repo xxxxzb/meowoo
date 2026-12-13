@@ -6685,6 +6685,57 @@ fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overla
 }
 
 #[test]
+fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
+    use meowoo_model::{StatsUsageConfig, TrafficLedger, TrafficSplitBytes};
+    let mut app = AppState::default();
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.settings.active_subscription_id = Some("active".into());
+    app.stats.selected_subscription_id = Some("other".into());
+    for id in ["active", "other"] {
+        app.settings.subscriptions.push(SubscriptionMeta {
+            id: id.into(),
+            name: id.into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        });
+        app.settings.usage_estimates.insert(
+            id.into(),
+            StatsUsageConfig {
+                quota_bytes: Some(1 << 30),
+                ..Default::default()
+            },
+        );
+    }
+    let mut ledger = TrafficLedger::default();
+    ledger.record_delta(
+        1_796_390_400,
+        TrafficSplitBytes {
+            proxy_down: 1 << 29,
+            ..Default::default()
+        },
+        Some("active"),
+    );
+    app.traffic_accounting = ledger.summarize_with_settings(1_796_390_400, &app.settings);
+    app.connections.connections.push(ConnectionEntry {
+        chains: vec!["Tokyo".into()],
+        download: 1 << 28,
+        ..Default::default()
+    });
+    assert_eq!(app.resolved_active_subscription_usage().used_bytes, 1 << 29);
+    assert_eq!(app.resolved_stats_usage().used_bytes, 0);
+    assert!(app.resolved_stats_usage().node_breakdown.is_empty());
+    let mut runtime = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    runtime.frame(0.0);
+    assert_eq!(texts_under_key(&runtime, "stats-usage-used-val"), ["0"]);
+}
+
+#[test]
 fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_alerts() {
     use meowoo_model::{
         CivilDate, DailyTrafficBucket, SECS_PER_DAY, StatsUsageConfig, TrafficAccountingSummary,

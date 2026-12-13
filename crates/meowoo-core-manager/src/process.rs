@@ -5,7 +5,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use meowoo_core_client::CoreClient;
 use meowoo_model::CoreVersion;
@@ -171,30 +171,33 @@ pub async fn health_check(
     mixed_port: u16,
     timeout: Duration,
 ) -> Result<String, ProcessError> {
-    let deadline = Instant::now() + timeout;
     let addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
     let mut last_err = String::from("timed out waiting for core");
-    while Instant::now() < deadline {
-        match client.version().await {
-            Ok(info) => {
-                if tokio::time::timeout(
-                    Duration::from_millis(400),
-                    tokio::net::TcpStream::connect(addr),
-                )
-                .await
-                .is_ok_and(|res| res.is_ok())
-                {
-                    return Ok(info.version);
+    let check = async {
+        loop {
+            match client.version().await {
+                Ok(info) => {
+                    if tokio::time::timeout(
+                        Duration::from_millis(400),
+                        tokio::net::TcpStream::connect(addr),
+                    )
+                    .await
+                    .is_ok_and(|res| res.is_ok())
+                    {
+                        return info.version;
+                    }
+                    last_err = format!("mixed port {mixed_port} not yet accepting connections");
                 }
-                last_err = format!("mixed port {mixed_port} not yet accepting connections");
+                Err(e) => {
+                    last_err = e.to_string();
+                }
             }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    Err(ProcessError::HealthCheck(last_err))
+    };
+    tokio::time::timeout(timeout, check)
+        .await
+        .map_err(|_| ProcessError::HealthCheck(last_err))
 }
 
 pub struct ManagedCore {
@@ -310,5 +313,24 @@ fn remove_stale_control_socket(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meowoo_core_client::ControlEndpoint;
+
+    #[tokio::test]
+    async fn unresponsive_version_request_respects_total_health_budget() -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
+        let check = health_check(&client, addr.port(), Duration::from_millis(80));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_millis(500), check).await,
+            Ok(Err(ProcessError::HealthCheck(_)))
+        ));
+        Ok(())
     }
 }

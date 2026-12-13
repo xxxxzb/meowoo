@@ -4,6 +4,7 @@ Stats (`Page::Stats`, sidebar `统计`) has two tabs: `分流` (local 90-day spl
 
 ## Sub-features
 
+- `stats-usage-isolation`: verifies that a second local subscription with no traffic shows zero usage even when the active subscription has live connections and recorded traffic (`cargo test -p meowoo-ui stats_inactive_subscription_excludes_active_nodes_and_global_history`).
 - `stats-split`: `stats-tab-split`, 90-day retention note (`stats-retention-note`), time windows (`stats-range-today`/`7d`/`30d`/`90d`), 4 KPIs (`stats-kpi-total`/`proxy`/`direct`/`blocked`), `stats-split-bar-chart`, `stats-split-donut-chart` (`stats-donut-unclassified`), rankings (`stats-rank-app`/`domain`/`rule`/`node`), and empty state (`stats-split-empty`).
 - `stats-usage-states`: `机场数据` (`stats-usage-provider`), `本地估算` (`stats-usage-estimate`, threshold border + `stats-usage-alert-badge`), `同步失败 · 本地估算` (`stats-usage-degraded`, `stats-sync-err`, `stats-calibrate-in`, `stats-resync-btn`), and `未设置` (`stats-usage-unset`, `stats-unset-config-btn`), plus `stats-usage-projection-chart` and `stats-usage-breakdown-card`.
 - `stats-usage-calibration-and-modal`: manual GB calibration (`stats-calibrate-in`, `stats-calibrate-btn`, `stats-calibrate-err`), remote probe sync on provider data, once-per-cycle threshold toast, and config modal (`stats-usage-modal`, `stats-modal-quota-in`, `stats-quota-preset-*`, `stats-modal-reset-in`, `stats-modal-auto-mult`, `stats-modal-alerts`, `stats-modal-save`/`clear`, `Escape` / `stats-modal-scrim` dismiss).

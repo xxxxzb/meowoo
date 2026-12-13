@@ -226,6 +226,15 @@ pub struct SubscriptionUsageCalibration {
 pub struct SubscriptionUsageRecord {
     pub config: SubscriptionUsageConfig,
     pub calibration: SubscriptionUsageCalibration,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    hourly: BTreeMap<u64, SubscriptionHour>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SubscriptionHour {
+    upload: u64,
+    download: u64,
+    weighted: u64,
 }
 
 /// Daily aggregated split-traffic bucket used for charts and multi-day summaries.
@@ -281,6 +290,8 @@ pub struct TrafficAccountingSummary {
     pub hourly_bucket_count: usize,
     /// Non-zero daily rollup points ordered oldest to newest (at most 90 days).
     pub daily_history: Vec<DailyTrafficBucket>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subscription_daily_history: BTreeMap<String, Vec<DailyTrafficBucket>>,
     /// Computed usage estimate for the active subscription, if any.
     pub active_subscription_usage: Option<SubscriptionUsageSummary>,
     /// Computed usage estimates for every configured/calibrated or active subscription.
@@ -366,12 +377,17 @@ impl TrafficLedger {
                 .add_assign(delta);
         }
 
-        if proxy_weighted_bytes > 0 {
+        if proxy_weighted_bytes > 0 || delta.proxy_total() > 0 {
             let entry = self.hourly_proxy_weighted.entry(hour_epoch).or_insert(0);
             *entry = entry.saturating_add(proxy_weighted_bytes);
 
             let scope = AppSettings::rule_scope_key(active_subscription_id);
-            if let Some(record) = self.subscription_usage.get_mut(scope) {
+            if active_subscription_id.is_some() || self.subscription_usage.contains_key(scope) {
+                let record = self.subscription_usage.entry(scope.to_owned()).or_default();
+                let bucket = record.hourly.entry(hour_epoch).or_default();
+                bucket.upload = bucket.upload.saturating_add(delta.proxy_up);
+                bucket.download = bucket.download.saturating_add(delta.proxy_down);
+                bucket.weighted = bucket.weighted.saturating_add(proxy_weighted_bytes);
                 let effective_reset = record.config.reset_day.unwrap_or(reset_day).clamp(1, 31);
                 let in_cycle = if record.calibration.calibrated_at_unix == 0 {
                     true
@@ -410,7 +426,18 @@ impl TrafficLedger {
         self.hourly_buckets.retain(|&hour, _| hour >= cutoff_hour);
         self.hourly_proxy_weighted
             .retain(|&hour, _| hour >= cutoff_hour);
-        before.saturating_sub(self.hourly_buckets.len())
+        let mut removed = before.saturating_sub(self.hourly_buckets.len());
+        for record in self.subscription_usage.values_mut() {
+            while record
+                .hourly
+                .first_key_value()
+                .is_some_and(|(&hour, _)| hour < cutoff_hour)
+            {
+                record.hourly.pop_first();
+                removed += 1;
+            }
+        }
+        removed
     }
 
     /// Updates usage estimation config for `subscription_id` while preserving any existing calibration anchor.
@@ -556,7 +583,12 @@ impl TrafficLedger {
         )
     }
 
-    fn cycle_weighted_proxy_bytes(&self, now_unix: u64, cutoff_hour: u64, reset_day: u8) -> u64 {
+    fn cycle_weighted_proxy_bytes(
+        record: &SubscriptionUsageRecord,
+        now_unix: u64,
+        cutoff_hour: u64,
+        reset_day: u8,
+    ) -> u64 {
         let current_hour = now_unix / SECS_PER_HOUR;
         let today = local_date_from_hour(local_hour_from_unix(now_unix as i64, 0));
         let cycle = BillingCycleRule::Monthly {
@@ -569,21 +601,10 @@ impl TrafficLedger {
         if start_hour >= end_hour_excl {
             return 0;
         }
-        let mut total = 0u64;
-        for (&hour, split) in self.hourly_buckets.range(start_hour..end_hour_excl) {
-            let weighted = self
-                .hourly_proxy_weighted
-                .get(&hour)
-                .copied()
-                .unwrap_or_else(|| split.proxy_total());
-            total = total.saturating_add(weighted);
-        }
-        for (&hour, &w) in self.hourly_proxy_weighted.range(start_hour..end_hour_excl) {
-            if !self.hourly_buckets.contains_key(&hour) {
-                total = total.saturating_add(w);
-            }
-        }
-        total
+        record
+            .hourly
+            .range(start_hour..end_hour_excl)
+            .fold(0u64, |sum, (_, bucket)| sum.saturating_add(bucket.weighted))
     }
 
     fn summarize_inner(
@@ -605,7 +626,6 @@ impl TrafficLedger {
         let mut last_90d = TrafficSplitBytes::default();
         let mut daily_map: BTreeMap<u64, TrafficSplitBytes> = BTreeMap::new();
         let mut retained_hours = 0usize;
-        let mut earliest_7d_day: Option<u64> = None;
 
         for (&hour, &split) in &self.hourly_buckets {
             if hour < cutoff_hour {
@@ -624,7 +644,6 @@ impl TrafficLedger {
             }
             if day >= day_7d_start {
                 last_7d.add_assign(split);
-                earliest_7d_day = Some(earliest_7d_day.map_or(day, |prev| prev.min(day)));
             }
             if day >= day_30d_start {
                 last_30d.add_assign(split);
@@ -642,15 +661,6 @@ impl TrafficLedger {
             })
             .collect();
 
-        let avg_daily_proxy_bytes = if last_7d.proxy_total() == 0 {
-            0
-        } else {
-            let span_days = earliest_7d_day
-                .map_or(1, |first| today_day.saturating_sub(first).saturating_add(1))
-                .clamp(1, 7);
-            last_7d.proxy_total() / span_days
-        };
-
         let meta_by_id: BTreeMap<&str, &SubscriptionMeta> = subscriptions
             .iter()
             .map(|sub| (sub.id.as_str(), sub))
@@ -666,10 +676,46 @@ impl TrafficLedger {
         };
 
         let mut subscription_usages = BTreeMap::new();
-        for (sub_id, record) in &self.subscription_usage {
-            let meta = meta_by_id.get(sub_id.as_str()).copied();
+        let mut subscription_daily_history = BTreeMap::new();
+        let empty = SubscriptionUsageRecord::default();
+        let ids = self
+            .subscription_usage
+            .keys()
+            .map(String::as_str)
+            .chain(meta_by_id.keys().copied())
+            .collect::<std::collections::BTreeSet<_>>();
+        for sub_id in ids {
+            let record = self.subscription_usage.get(sub_id).unwrap_or(&empty);
+            let meta = meta_by_id.get(sub_id).copied();
             let reset_day = resolve_reset_day(sub_id, record);
-            let cycle_weighted = self.cycle_weighted_proxy_bytes(now_unix, cutoff_hour, reset_day);
+            let cycle_weighted =
+                Self::cycle_weighted_proxy_bytes(record, now_unix, cutoff_hour, reset_day);
+            let mut days = BTreeMap::<u64, TrafficSplitBytes>::new();
+            let mut first_day = today_day;
+            let mut weekly = 0u64;
+            for (&hour, bucket) in record.hourly.range(cutoff_hour..=current_hour) {
+                let day = hour / 24;
+                days.entry(day).or_default().add_route(
+                    TrafficRoute::Proxy,
+                    bucket.upload,
+                    bucket.download,
+                );
+                if day >= day_7d_start {
+                    first_day = first_day.min(day);
+                    weekly = weekly.saturating_add(bucket.weighted);
+                }
+            }
+            let avg_daily_proxy_bytes = weekly / (today_day - first_day + 1);
+            subscription_daily_history.insert(
+                sub_id.to_owned(),
+                days.into_iter()
+                    .map(|(day_epoch, split)| DailyTrafficBucket {
+                        day_epoch,
+                        date: format_day_epoch_utc(day_epoch),
+                        split,
+                    })
+                    .collect(),
+            );
             let summary = build_subscription_usage_summary(
                 sub_id,
                 record,
@@ -679,36 +725,11 @@ impl TrafficLedger {
                 reset_day,
                 cycle_weighted,
             );
-            subscription_usages.insert(sub_id.clone(), summary);
+            subscription_usages.insert(sub_id.to_owned(), summary);
         }
 
-        // Also expose active subscription summary if it carries provider usage metadata even before manual calibration.
         let active_scope = AppSettings::rule_scope_key(active_subscription_id);
-        let active_subscription_usage = if let Some(existing) =
-            subscription_usages.get(active_scope)
-        {
-            Some(existing.clone())
-        } else if let Some(sub_id) = active_subscription_id
-            && let Some(&meta) = meta_by_id.get(sub_id)
-            && (meta.used_bytes.is_some() || meta.total_bytes.is_some())
-        {
-            let empty_rec = SubscriptionUsageRecord::default();
-            let reset_day = resolve_reset_day(sub_id, &empty_rec);
-            let cycle_weighted = self.cycle_weighted_proxy_bytes(now_unix, cutoff_hour, reset_day);
-            let summary = build_subscription_usage_summary(
-                sub_id,
-                &empty_rec,
-                Some(meta),
-                avg_daily_proxy_bytes,
-                now_unix,
-                reset_day,
-                cycle_weighted,
-            );
-            subscription_usages.insert(sub_id.to_string(), summary.clone());
-            Some(summary)
-        } else {
-            None
-        };
+        let active_subscription_usage = subscription_usages.get(active_scope).cloned();
 
         TrafficAccountingSummary {
             as_of_unix: now_unix,
@@ -718,6 +739,7 @@ impl TrafficLedger {
             last_90d,
             hourly_bucket_count: retained_hours,
             daily_history,
+            subscription_daily_history,
             active_subscription_usage,
             subscription_usages,
         }
@@ -765,8 +787,9 @@ fn build_subscription_usage_summary(
             cycle_weighted_proxy_bytes
         } else {
             meta.and_then(|m| m.used_bytes)
-                .unwrap_or(0)
-                .saturating_add(record.calibration.delta_since_calibration_bytes)
+                .map_or(cycle_weighted_proxy_bytes, |baseline| {
+                    baseline.saturating_add(record.calibration.delta_since_calibration_bytes)
+                })
         }
     };
     let remaining_bytes =
@@ -1477,6 +1500,57 @@ mod tests {
         assert_eq!(active.usage_ratio, Some(0.5));
         assert_eq!(active.avg_daily_proxy_bytes, 10_000);
         assert_eq!(active.estimated_days_remaining, Some(5));
+    }
+
+    #[test]
+    fn subscription_cycles_do_not_share_buckets_after_reset_or_deletion() {
+        let mut ledger = TrafficLedger::default();
+        let now = 1_796_390_400;
+        let subs = ["first", "second"].map(|id| SubscriptionMeta {
+            id: id.into(),
+            ..Default::default()
+        });
+        let raw = TrafficSplitBytes {
+            proxy_down: 1024,
+            ..Default::default()
+        };
+        ledger.record_delta_weighted(now, raw, 2048, Some("first"), 1);
+        let initial = ledger.summarize(now, &subs, Some("first"));
+        assert_eq!(
+            initial.subscription_usages["first"].cycle_weighted_proxy_bytes,
+            2048
+        );
+        assert_eq!(
+            initial.subscription_usages["second"].estimated_used_bytes,
+            0
+        );
+        assert!(initial.subscription_daily_history["second"].is_empty());
+        ledger.record_delta_weighted(now, raw, 512, Some("second"), 1);
+        let summary = ledger.summarize(now, &subs, Some("second"));
+        assert_eq!(summary.today.proxy_total(), 2048);
+        assert_eq!(
+            summary.subscription_usages["first"].avg_daily_proxy_bytes,
+            2048
+        );
+        assert_eq!(
+            summary.subscription_usages["second"].estimated_used_bytes,
+            512
+        );
+        let next = now + 31 * SECS_PER_DAY;
+        ledger.record_delta_weighted(next, raw, 10, Some("second"), 1);
+        let summary = ledger.summarize(next, &subs, Some("first"));
+        assert_eq!(summary.subscription_usages["first"].estimated_used_bytes, 0);
+        assert_eq!(
+            summary.subscription_usages["second"].estimated_used_bytes,
+            10
+        );
+        assert!(ledger.remove_subscription("second"));
+        assert_eq!(
+            ledger.summarize(next, &subs, None).subscription_usages["second"].estimated_used_bytes,
+            0
+        );
+        ledger.prune_older_than_retention(next + 91 * SECS_PER_DAY);
+        assert!(ledger.subscription_usage["first"].hourly.is_empty());
     }
 
     #[test]

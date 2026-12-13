@@ -4,6 +4,7 @@ Core lifecycle and backend supervise a real `meow` proxy core in an isolated dat
 
 ## Sub-features
 
+- `backend-failure-recovery`: covers missing profiles, deferred proxy restoration, stale writes during shutdown, cancelled downloads, concurrent snapshot polling, upgrade configuration parity, and failed port writes (`cargo test -p meowoo --bin meowoo backend::tests::recovery` and `failed_handoff_allows_window_requests_again`).
 - `core-config-and-helper`: `meow -t` validation (standard & TUN), real `meowoo-helper` peer-UID auth, `VersionMismatch` repair, fail-closed archive/YAML allowlist checks, hot TUN reload without restarting `meow`, and clean migration back to user-mode `ManagedCore`.
 - `backend-commands-and-persistence`: mixed-port rebind, foreign vs stale-own port conflict handling (temporary session port without overwriting saved `mixed_port`), URI/subscription import & redacted errors, linked local-file reload with rollback, per-subscription rule overlay persistence, and session port/TUN/sysproxy fidelity across restarts.
 - `backend-sysproxy-and-isolation`: async single-flight system-proxy toggles and automatic `InMemorySystemProxy` isolation (`MEOWOO_LIVE_HEADLESS=1` / `MEOWOO_NO_SYSPROXY=1`) with zero host `scutil`/`networksetup`/`plutil` calls.

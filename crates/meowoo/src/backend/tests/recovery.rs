@@ -1,0 +1,307 @@
+use super::*;
+use meowoo_model::LogLevel;
+use meowoo_platform::{InMemoryCredentialStore, InMemorySystemProxy};
+
+#[tokio::test]
+async fn missing_profile_does_not_redirect_traffic_during_startup() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let port = pick_free_port();
+    let settings = AppSettings {
+        mixed_port: port,
+        last_session_sysproxy_enabled: Some(true),
+        active_subscription_id: Some("missing".into()),
+        ..Default::default()
+    };
+    let (commands, receiver) = mpsc::sync_channel(16);
+    let (sender, events) = mpsc::sync_channel(64);
+    let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
+    let task = tokio::spawn(run_backend_with_services(
+        dirs,
+        settings,
+        false,
+        receiver,
+        sender,
+        Arc::new(Mutex::new(None)),
+        Arc::clone(&service),
+        isolated_helper(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            for event in events.try_iter() {
+                assert!(!matches!(
+                    event,
+                    BackendEvent::SystemProxy(SystemProxyState::Ours { .. })
+                ));
+                if matches!(
+                    event,
+                    BackendEvent::CoreStatus(CoreStatus::Starting { attempt: 2 })
+                ) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(service.inspect(port.get()).unwrap(), SystemProxyState::Off);
+    commands.send(UiCommand::Quit).unwrap();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_failure_releases_proxy_and_retries_only_after_health_passes() {
+    let port = pick_free_port().get();
+    let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
+    let initial = service.force_takeover(port).unwrap();
+    let mut coordinator = SysproxyCoordinator::new(Arc::clone(&service), initial);
+    let (emit, _events) = test_emitter();
+    coordinator
+        .reconcile_core(
+            &CoreStatus::GaveUp {
+                reason: "failed".into(),
+            },
+            port,
+            &emit,
+        )
+        .await;
+    coordinator
+        .reconcile_core(&CoreStatus::Starting { attempt: 1 }, port, &emit)
+        .await;
+    assert_eq!(service.inspect(port).unwrap(), SystemProxyState::Off);
+    assert!(!coordinator.is_busy());
+    let mut machine = CoreMachine::new();
+    step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
+    coordinator
+        .reconcile_core(&machine.status, port, &emit)
+        .await;
+    drive_coord_until_idle(&mut coordinator, &emit).await;
+    assert!(service.inspect(port).unwrap().is_ours());
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_write_slower_than_three_seconds() {
+    let service = Arc::new(SystemProxyService::new(SlowSystemProxy {
+        snapshot: Mutex::default(),
+        delay: Duration::from_millis(3200),
+    }));
+    let mut coordinator = SysproxyCoordinator::new(Arc::clone(&service), SystemProxyState::Off);
+    coordinator.request_toggle(17890);
+    coordinator.drain_for_shutdown().await;
+    assert!(service.inspect(17890).unwrap().is_ours());
+    disable_sysproxy_if_ours(&service, 17890).await.unwrap();
+    assert_eq!(service.inspect(17890).unwrap(), SystemProxyState::Off);
+}
+
+#[tokio::test]
+async fn stale_enable_completion_cannot_replace_the_last_disable_on_disk() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let mut settings = AppSettings::default();
+    let (emit, _events) = test_emitter();
+    let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
+    let mut coordinator = SysproxyCoordinator::new(service, SystemProxyState::Off);
+    for intended in [true, false] {
+        coordinator.request_toggle(17890);
+        persist_session_proxy_expectation_value(&mut settings, intended, &dirs, &emit);
+    }
+    let first = coordinator.done_rx.recv().await.unwrap();
+    coordinator.finish_task(first, &mut settings, &dirs, &emit);
+    assert!(coordinator.is_busy());
+    coordinator.drain_for_shutdown().await;
+    assert_eq!(
+        crate::load_settings_with_env(&dirs, false, None).last_session_sysproxy_enabled,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn pending_subscription_never_delays_quit() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (commands, receiver) = mpsc::sync_channel(16);
+    let (events, _rx) = mpsc::sync_channel(64);
+    let settings = AppSettings {
+        mixed_port: pick_free_port(),
+        active_subscription_id: Some("missing".into()),
+        ..Default::default()
+    };
+    let task = tokio::spawn(run_backend_with_deps(
+        dirs,
+        settings,
+        false,
+        receiver,
+        events,
+        Arc::new(Mutex::new(None)),
+        Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
+        isolated_helper(),
+        InMemoryCredentialStore::default(),
+        BackendIntervals::PRODUCTION,
+    ));
+    commands
+        .send(UiCommand::AddRemoteSubscription {
+            name: "slow".into(),
+            url: format!("http://{}/slow", listener.local_addr().unwrap()),
+        })
+        .unwrap();
+    let (_connection, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    commands.send(UiCommand::Quit).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_subscription_result_cannot_reappear_after_delete() {
+    let mut jobs = SubscriptionJobs::default();
+    let (emit, _events) = test_emitter();
+    let key = Some("gone".to_string());
+    jobs.start(key.clone(), async {
+        Download::Usage {
+            id: "gone".into(),
+            result: Ok(Default::default()),
+        }
+    });
+    let completed = jobs.tasks.join_next_with_id().await.unwrap();
+    jobs.cancel(key);
+    assert!(jobs.complete(completed, &emit).is_none());
+}
+
+#[tokio::test]
+async fn snapshot_poll_is_concurrent_single_flight_and_cancelled_on_disconnect() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let mut streams = StreamSupervisor::new();
+    streams.poll_snapshots(&client);
+    streams.poll_snapshots(&client);
+    assert_eq!(streams.snapshots.len(), 1);
+    let mut held = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        for _ in 0..5 {
+            held.push(listener.accept().await.unwrap());
+        }
+    })
+    .await
+    .unwrap();
+    streams.disconnect();
+    assert!(streams.snapshots.is_empty());
+}
+
+#[tokio::test]
+async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_listener() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let store = CoreStore::new(dirs.clone(), None);
+    let Ok(binary) = store.resolve_binary() else {
+        eprintln!("skipping real meow upgrade test: no binary installed");
+        return;
+    };
+    let mut settings = AppSettings {
+        mixed_port: pick_free_port(),
+        ..Default::default()
+    };
+    let mut managed = None;
+    let mut client = None;
+    let mut helper = isolated_helper();
+    let mut streams = StreamSupervisor::new();
+    streams.visibility.main_visible = false;
+    let mut accounting =
+        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    let (emit, _events) = test_emitter();
+    let (sender, mut receiver) = async_mpsc::channel(8);
+    let port = settings.mixed_port;
+    prepare_and_spawn_core(
+        &dirs,
+        &store,
+        &settings,
+        OutboundMode::Rule,
+        &mut managed,
+        &mut helper,
+        &mut client,
+        &emit,
+    )
+    .await
+    .unwrap();
+    let control = client.as_ref().unwrap().clone();
+    let version = health_check(&control, port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let mut machine = CoreMachine::new();
+    step_supervision_running(
+        &mut machine,
+        version.clone(),
+        managed.as_ref().unwrap().pid(),
+        false,
+    );
+    let mode = OutboundMode::Global;
+    control.set_mode(mode).await.unwrap();
+    settings.log_level = LogLevel::Warning;
+    control.set_log_level(settings.log_level).await.unwrap();
+    machine.step(CoreEvent::UpgradeRequested {
+        target_version: version.clone(),
+    });
+    let candidate = PreparedCore {
+        channel: UpdateChannel::Stable,
+        version,
+        sha: "fixture".into(),
+        binary,
+    };
+    run_upgrade_flow(
+        &dirs,
+        &store,
+        &settings,
+        mode,
+        candidate,
+        &emit,
+        &mut managed,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &sender,
+    )
+    .await;
+    let completed = receiver.recv().await.unwrap();
+    assert!(
+        matches!(completed, CoreEvent::UpgradeSucceeded { .. }),
+        "{completed:?}"
+    );
+    machine.step(completed);
+    let live = control.configs().await.unwrap();
+    assert_eq!(
+        (live.mode.as_str(), live.log_level.as_str()),
+        ("global", "warning")
+    );
+    let pid = machine.status.running_pid();
+    std::fs::create_dir(dirs.root.join("config.yaml.tmp")).unwrap();
+    let target = pick_free_port();
+    let result = restart_core_on_port(
+        &dirs,
+        &store,
+        &settings,
+        mode,
+        target,
+        port,
+        &mut machine,
+        &mut managed,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &emit,
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(managed.as_ref().unwrap().pid(), pid);
+    assert_eq!(machine.status.running_pid(), pid);
+    assert_eq!(control.configs().await.unwrap().mixed_port, port.get());
+    assert!(!is_loopback_port_free(port.get()));
+    assert!(is_loopback_port_free(target.get()));
+    managed.unwrap().stop_gracefully().await;
+}

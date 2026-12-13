@@ -230,6 +230,22 @@ impl WindowProcessManager {
         self.spawning_disabled.store(true, Ordering::Release);
     }
 
+    fn suspend_for_handoff(
+        self: &Arc<Self>,
+        server: Arc<IpcServerHandle>,
+    ) -> backend::ResumeWindows {
+        self.disable_spawning();
+        let reopen = server.connected_ui_count() > 0;
+        let manager = Arc::clone(self);
+        Box::new(move || {
+            manager.spawning_disabled.store(false, Ordering::Release);
+            server.cancel_pending_open();
+            if reopen {
+                let _ = server.request_open_main_window(Some(Page::Settings));
+            }
+        })
+    }
+
     fn spawn_window(
         self: &Arc<Self>,
         rt_handle: &tokio::runtime::Handle,
@@ -333,18 +349,21 @@ impl WindowProcessManager {
 
 struct TraySyncCoalescer {
     enabled: bool,
-    scheduled: AtomicBool,
-    force_checks: AtomicBool,
-    latest_presentation: Mutex<Option<StatusBarPresentation>>,
+    pending: Mutex<Option<TrayRefresh>>,
+}
+
+#[derive(Default)]
+struct TrayRefresh {
+    menu: bool,
+    force_checks: bool,
+    presentation: Option<StatusBarPresentation>,
 }
 
 impl TraySyncCoalescer {
     fn new(enabled: bool) -> Self {
         Self {
             enabled,
-            scheduled: AtomicBool::new(false),
-            force_checks: AtomicBool::new(false),
-            latest_presentation: Mutex::new(None),
+            pending: Mutex::new(None),
         }
     }
 
@@ -354,33 +373,51 @@ impl TraySyncCoalescer {
         presentation: Option<StatusBarPresentation>,
         force_checks: bool,
     ) {
-        if !self.enabled {
-            return;
+        self.enqueue(
+            server,
+            TrayRefresh {
+                menu: true,
+                force_checks,
+                presentation,
+            },
+        );
+    }
+
+    fn queue(&self, refresh: TrayRefresh) -> bool {
+        let Ok(mut guard) = self.pending.lock() else {
+            return false;
+        };
+        let scheduled = guard.is_some();
+        let pending = guard.get_or_insert_with(TrayRefresh::default);
+        pending.menu |= refresh.menu;
+        pending.force_checks |= refresh.force_checks;
+        if refresh.presentation.is_some() {
+            pending.presentation = refresh.presentation;
         }
-        if let Some(pres) = presentation
-            && let Ok(mut guard) = self.latest_presentation.lock()
-        {
-            *guard = Some(pres);
-        }
-        if force_checks {
-            self.force_checks.store(true, Ordering::Release);
-        }
-        if self.scheduled.swap(true, Ordering::AcqRel) {
+        !scheduled
+    }
+
+    fn enqueue(self: &Arc<Self>, server: &Arc<IpcServerHandle>, refresh: TrayRefresh) {
+        if !self.enabled || !self.queue(refresh) {
             return;
         }
         let coalescer = Arc::clone(self);
         let server = Arc::clone(server);
         dispatch_to_main(move || {
-            coalescer.scheduled.store(false, Ordering::Release);
-            let force = coalescer.force_checks.swap(false, Ordering::AcqRel);
-            let snapshot = server.state_snapshot();
-            let presentation = coalescer
-                .latest_presentation
+            let Some(refresh) = coalescer
+                .pending
                 .lock()
                 .ok()
-                .and_then(|guard| guard.clone())
-                .unwrap_or_else(|| StatusBarPresentation::from_app(&snapshot));
-            meowoo_tray::sync(&snapshot, &presentation, force);
+                .and_then(|mut pending| pending.take())
+            else {
+                return;
+            };
+            let menu = refresh.menu.then(|| server.tray_menu_snapshot()).flatten();
+            let presentation = refresh.presentation.unwrap_or_else(|| {
+                let (active, upload, download) = server.tray_traffic_snapshot();
+                StatusBarPresentation::from_rates(active, upload, download)
+            });
+            meowoo_tray::sync_snapshot(menu, &presentation, refresh.force_checks);
         });
     }
 }
@@ -550,11 +587,7 @@ fn main() {
                                         != Some(&next_presentation)
                                 {
                                     last_traffic_presentation = Some(next_presentation.clone());
-                                    pump_tray.schedule(
-                                        &pump_server,
-                                        Some(next_presentation),
-                                        false,
-                                    );
+                                    pump_tray.enqueue(&pump_server, TrayRefresh {presentation:Some(next_presentation), ..Default::default()});
                                 }
                             } else if affects_tray || was_taking_over != now_taking_over {
                                 let next_presentation = rate_smoother.sync_non_traffic(
@@ -626,7 +659,7 @@ fn main() {
                         let server = Arc::clone(&server);
                         let window_mgr = Arc::clone(&window_mgr);
                         Box::pin(async move {
-                            window_mgr.disable_spawning();
+                            let resume = window_mgr.suspend_for_handoff(Arc::clone(&server));
                             let notified = server
                                 .shutdown_ui_clients(
                                     "applying app update",
@@ -638,6 +671,7 @@ fn main() {
                                 "shut down active meowoo-window clients via ui.sock before app update"
                             );
                             window_mgr.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
+                            resume
                         })
                     })
                 };
@@ -767,6 +801,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_refresh_skips_menu_work_and_preserves_queued_checks() {
+        let coalescer = TraySyncCoalescer::new(true);
+        let rate = || TrayRefresh {
+            presentation: Some(StatusBarPresentation::Inactive),
+            ..Default::default()
+        };
+        assert!(coalescer.queue(rate()));
+        assert!(!coalescer.pending.lock().unwrap().take().unwrap().menu);
+        assert!(coalescer.queue(TrayRefresh {
+            menu: true,
+            force_checks: true,
+            presentation: None
+        }));
+        assert!(!coalescer.queue(rate()));
+        let pending = coalescer.pending.lock().unwrap().take().unwrap();
+        assert!(pending.menu && pending.force_checks && pending.presentation.is_some());
+    }
+
+    #[tokio::test]
+    async fn failed_handoff_allows_window_requests_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let (commands, _receiver) = mpsc::sync_channel(4);
+        let manager = Arc::new(WindowProcessManager::new());
+        let observer = Arc::clone(&manager);
+        let (opened, received) = mpsc::channel();
+        let server = Arc::new(
+            spawn_ipc_server(
+                IpcServerConfig::for_data_dir(temp.path()),
+                AppState::default(),
+                commands,
+                Some(Arc::new(move |page| {
+                    if !observer.spawning_disabled.load(Ordering::Acquire) {
+                        opened.send(page).unwrap();
+                    }
+                })),
+            )
+            .unwrap(),
+        );
+        let resume = manager.suspend_for_handoff(Arc::clone(&server));
+        let _ = server.request_open_main_window(None);
+        assert!(received.try_recv().is_err());
+        resume();
+        let _ = server.request_open_main_window(Some(Page::Settings));
+        assert_eq!(received.try_recv().unwrap(), Some(Page::Settings));
+        server.shutdown().await;
+    }
 
     #[test]
     fn cli_parses_background_and_page_flags() {

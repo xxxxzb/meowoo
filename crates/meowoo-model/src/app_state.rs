@@ -855,7 +855,9 @@ impl AppState {
             || !self.traffic_accounting.daily_history.is_empty()
             || !self.traffic_accounting.subscription_usages.is_empty())
         .then_some(&self.traffic_accounting);
-        let conn_nodes = if !self.connections.connections.is_empty() {
+        let conn_nodes = if sub_id != self.active_subscription().map(|active| active.id.as_str()) {
+            None
+        } else if !self.connections.connections.is_empty() {
             Some(aggregate_connection_node_bytes(&self.connections))
         } else if !self.popover_node_raw_bytes.is_empty() {
             Some(self.popover_node_raw_bytes.clone())

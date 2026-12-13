@@ -290,6 +290,7 @@ fn summaries_semantically_equal(
         && a.last_90d == b.last_90d
         && a.hourly_bucket_count == b.hourly_bucket_count
         && a.daily_history == b.daily_history
+        && a.subscription_daily_history == b.subscription_daily_history
         && a.active_subscription_usage == b.active_subscription_usage
         && a.subscription_usages == b.subscription_usages
 }
@@ -301,6 +302,38 @@ mod tests {
     use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    #[test]
+    fn legacy_global_traffic_stays_unassigned_and_scoped_traffic_survives_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("traffic_ledger.json");
+        let now = 1_796_390_400;
+        let old = serde_json::json!({"hourly_buckets":{(now / SECS_PER_HOUR).to_string():{"proxy_down":2048}}, "subscription_usage":{"first":{},"second":{}}});
+        atomic_write_private(&path, old.to_string().as_bytes()).unwrap();
+        let mut accounting = TrafficAccountingRuntime::load(path.clone(), now);
+        accounting.dirty = accounting.ledger.record_delta_weighted(
+            now,
+            TrafficSplitBytes {
+                proxy_down: 1024,
+                ..Default::default()
+            },
+            512,
+            Some("first"),
+            1,
+        );
+        assert!(accounting.flush_if_dirty(now));
+        let restored = TrafficAccountingRuntime::load(path, now);
+        let summary = restored.ledger.summarize(now, &[], Some("first"));
+        assert_eq!(summary.today.proxy_down, 3072);
+        assert_eq!(
+            summary.subscription_usages["first"].cycle_weighted_proxy_bytes,
+            512
+        );
+        assert_eq!(
+            summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+            0
+        );
+    }
 
     #[test]
     fn load_prunes_expired_buckets_on_disk_and_sets_0600_permissions() {
