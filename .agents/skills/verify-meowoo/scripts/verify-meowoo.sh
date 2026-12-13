@@ -287,6 +287,9 @@ cmd_live_backend() {
 
   cd "$ROOT_DIR"
   {
+    echo "=== cargo test -p meowoo-core-client --test contract -- --nocapture ==="
+    cargo test -p meowoo-core-client --test contract -- --nocapture
+    echo ""
     echo "=== cargo test -p meowoo-core-manager --test lifecycle -- --nocapture ==="
     cargo test -p meowoo-core-manager --test lifecycle -- --nocapture
     echo ""
@@ -299,8 +302,12 @@ cmd_live_backend() {
     echo "=== cargo test -p meowoo-helper -- --nocapture ==="
     cargo test -p meowoo-helper -- --nocapture
     echo ""
-    echo "=== cargo test -p meowoo backend::tests::live_backend_ -- --nocapture ==="
-    cargo test -p meowoo backend::tests::live_backend_ -- --nocapture
+    echo "=== cargo test -p meowoo --bin meowoo backend::tests::live_backend_ -- --nocapture ==="
+    cargo test -p meowoo --bin meowoo backend::tests::live_backend_ -- --nocapture
+    echo ""
+    echo "=== cargo test -p meowoo --bin meowoo port_strategy/foreign_port_holder -- --nocapture ==="
+    cargo test -p meowoo --bin meowoo startup_port_strategy_bakeoff_foreign_vs_own_stale_core -- --nocapture
+    cargo test -p meowoo --bin meowoo foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_temp_port -- --nocapture
     echo ""
     echo "=== cargo test -p meowoo --test ipc_runtime -- --nocapture ==="
     cargo test -p meowoo --test ipc_runtime -- --nocapture
@@ -312,8 +319,13 @@ cmd_live_backend() {
     cargo test -p meowoo-ui -- --nocapture
   } >"$log_out" 2>&1
 
-  if grep -q "skipping lifecycle test" "$log_out"; then
-    echo "[live-backend] WARN: lifecycle test skipped (no meow binary installed); see ${log_out}"
+  local skipped
+  skipped="$(grep -En 'skipping .*: no meow binary' "$log_out" || true)"
+  if [[ -n "$skipped" ]]; then
+    local skip_count
+    skip_count="$(printf '%s\n' "$skipped" | wc -l | tr -d ' ')"
+    echo "[live-backend] WARN: ${skip_count} live test(s) skipped (no meow binary installed); see ${log_out}"
+    printf '%s\n' "$skipped"
   else
     echo "[live-backend] OK -> ${log_out}"
   fi

@@ -129,7 +129,9 @@ jobs:
       - name: Shell script syntax check
         run: |
           bash -n scripts/ci.sh
+          bash -n scripts/check-regression-ratchet.sh
           bash -n scripts/package-macos.sh
+          bash -n .githooks/pre-push
           bash -n .agents/skills/verify-meowoo/scripts/verify-meowoo.sh
 
       - name: Format check

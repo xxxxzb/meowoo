@@ -359,9 +359,96 @@ fn check_transition_invariants(
     }
 }
 
+fn core_event_kind(event: &CoreEvent) -> &'static str {
+    match event {
+        CoreEvent::StartRequested => "StartRequested",
+        CoreEvent::HealthCheckPassed { .. } => "HealthCheckPassed",
+        CoreEvent::HealthCheckFailed { .. } => "HealthCheckFailed",
+        CoreEvent::ProcessExited { .. } => "ProcessExited",
+        CoreEvent::BackoffElapsed => "BackoffElapsed",
+        CoreEvent::StopRequested => "StopRequested",
+        CoreEvent::RetryRequested => "RetryRequested",
+        CoreEvent::UpgradeRequested { .. } => "UpgradeRequested",
+        CoreEvent::UpgradeStageChanged(_) => "UpgradeStageChanged",
+        CoreEvent::UpgradeSucceeded { .. } => "UpgradeSucceeded",
+        CoreEvent::UpgradeAborted { .. } => "UpgradeAborted",
+        CoreEvent::UpgradeFailed { .. } => "UpgradeFailed",
+        CoreEvent::RollbackSucceeded { .. } => "RollbackSucceeded",
+        CoreEvent::RollbackFailed { .. } => "RollbackFailed",
+        CoreEvent::SupervisionTransferred { .. } => "SupervisionTransferred",
+    }
+}
+
+const ALL_CORE_EVENT_KINDS: &[&str] = &[
+    "StartRequested",
+    "HealthCheckPassed",
+    "HealthCheckFailed",
+    "ProcessExited",
+    "BackoffElapsed",
+    "StopRequested",
+    "RetryRequested",
+    "UpgradeRequested",
+    "UpgradeStageChanged",
+    "UpgradeSucceeded",
+    "UpgradeAborted",
+    "UpgradeFailed",
+    "RollbackSucceeded",
+    "RollbackFailed",
+    "SupervisionTransferred",
+];
+
+fn core_status_kind(status: &CoreStatus) -> &'static str {
+    match status {
+        CoreStatus::Stopped => "Stopped",
+        CoreStatus::Starting { .. } => "Starting",
+        CoreStatus::Running { .. } => "Running",
+        CoreStatus::Backoff { .. } => "Backoff",
+        CoreStatus::GaveUp { .. } => "GaveUp",
+        CoreStatus::Upgrading { .. } => "Upgrading",
+        CoreStatus::RollingBack { .. } => "RollingBack",
+    }
+}
+
+const ALL_CORE_STATUS_KINDS: &[&str] = &[
+    "Stopped",
+    "Starting",
+    "Running",
+    "Backoff",
+    "GaveUp",
+    "Upgrading",
+    "RollingBack",
+];
+
+fn upgrade_stage_kind(stage: UpgradeStage) -> &'static str {
+    match stage {
+        UpgradeStage::Downloading => "Downloading",
+        UpgradeStage::Verifying => "Verifying",
+        UpgradeStage::Extracting => "Extracting",
+        UpgradeStage::Validating => "Validating",
+        UpgradeStage::Restarting => "Restarting",
+        UpgradeStage::HealthChecking => "HealthChecking",
+    }
+}
+
+const ALL_UPGRADE_STAGE_KINDS: &[&str] = &[
+    "Downloading",
+    "Verifying",
+    "Extracting",
+    "Validating",
+    "Restarting",
+    "HealthChecking",
+];
+
 #[test]
 fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
     let events = canonical_events();
+    let covered_events: BTreeSet<&'static str> =
+        events.iter().map(|(_, ev)| core_event_kind(ev)).collect();
+    let expected_events: BTreeSet<&'static str> = ALL_CORE_EVENT_KINDS.iter().copied().collect();
+    assert_eq!(
+        covered_events, expected_events,
+        "canonical_events() must cover every CoreEvent variant"
+    );
     let init = CoreMachine::new();
     let init_key = state_key(&init);
 
@@ -420,11 +507,33 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         adj.insert(cur_key, next_keys);
     }
 
-    // Sanity: confirm state space is finite and covers all 7 CoreStatus variants (both user & helper).
+    // Confirm state space is finite and reaches every CoreStatus variant (both user & helper)
+    // and every UpgradeStage variant.
     assert!(
         visited.len() >= 10 && visited.len() <= 1500,
         "unexpected reachable state count: {}",
         visited.len()
+    );
+    let reached_statuses: BTreeSet<&'static str> = visited
+        .values()
+        .map(|(m, _, _)| core_status_kind(&m.status))
+        .collect();
+    let expected_statuses: BTreeSet<&'static str> = ALL_CORE_STATUS_KINDS.iter().copied().collect();
+    assert_eq!(
+        reached_statuses, expected_statuses,
+        "BFS must reach every CoreStatus variant"
+    );
+    let reached_stages: BTreeSet<&'static str> = visited
+        .values()
+        .filter_map(|(m, _, _)| match m.status {
+            CoreStatus::Upgrading { stage, .. } => Some(upgrade_stage_kind(stage)),
+            _ => None,
+        })
+        .collect();
+    let expected_stages: BTreeSet<&'static str> = ALL_UPGRADE_STAGE_KINDS.iter().copied().collect();
+    assert_eq!(
+        reached_stages, expected_stages,
+        "BFS must reach every UpgradeStage variant"
     );
     assert!(
         visited.values().any(|(m, _, _)| m.status.is_under_helper()),

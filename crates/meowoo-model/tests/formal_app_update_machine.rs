@@ -630,9 +630,88 @@ fn reverse_reachable(
     seen
 }
 
+fn app_update_event_kind(event: &AppUpdateEvent) -> &'static str {
+    match event {
+        AppUpdateEvent::CheckRequested { .. } => "CheckRequested",
+        AppUpdateEvent::CheckFoundUpToDate { .. } => "CheckFoundUpToDate",
+        AppUpdateEvent::CheckFoundNewer { .. } => "CheckFoundNewer",
+        AppUpdateEvent::CheckFailed { .. } => "CheckFailed",
+        AppUpdateEvent::DownloadProgress { .. } => "DownloadProgress",
+        AppUpdateEvent::DownloadFinished { .. } => "DownloadFinished",
+        AppUpdateEvent::VerifySucceeded { .. } => "VerifySucceeded",
+        AppUpdateEvent::DownloadOrVerifyFailed { .. } => "DownloadOrVerifyFailed",
+        AppUpdateEvent::RestartToUpdateRequested => "RestartToUpdateRequested",
+        AppUpdateEvent::HandoffFailed { .. } => "HandoffFailed",
+        AppUpdateEvent::OpenManualDownloadRequested => "OpenManualDownloadRequested",
+        AppUpdateEvent::RollbackObserved { .. } => "RollbackObserved",
+        AppUpdateEvent::DismissError => "DismissError",
+    }
+}
+
+const ALL_APP_UPDATE_EVENT_KINDS: &[&str] = &[
+    "CheckRequested",
+    "CheckFoundUpToDate",
+    "CheckFoundNewer",
+    "CheckFailed",
+    "DownloadProgress",
+    "DownloadFinished",
+    "VerifySucceeded",
+    "DownloadOrVerifyFailed",
+    "RestartToUpdateRequested",
+    "HandoffFailed",
+    "OpenManualDownloadRequested",
+    "RollbackObserved",
+    "DismissError",
+];
+
+fn manual_update_reason_kind(reason: ManualUpdateReason) -> &'static str {
+    match reason {
+        ManualUpdateReason::AppTranslocation => "AppTranslocation",
+        ManualUpdateReason::ReadOnlyDirectory => "ReadOnlyDirectory",
+        ManualUpdateReason::DevelopmentBuild => "DevelopmentBuild",
+        ManualUpdateReason::UnsupportedPlatform => "UnsupportedPlatform",
+        ManualUpdateReason::MissingPublicKey => "MissingPublicKey",
+    }
+}
+
+const ALL_MANUAL_UPDATE_REASONS: &[&str] = &[
+    "AppTranslocation",
+    "ReadOnlyDirectory",
+    "DevelopmentBuild",
+    "UnsupportedPlatform",
+    "MissingPublicKey",
+];
+
 #[test]
 fn exhaustive_bfs_verifies_app_update_machine_invariants_a1_through_a10() {
     let init = AppUpdateMachine::new();
+    let sample_events = events_for_state(&init);
+    let covered_events: BTreeSet<&'static str> = sample_events
+        .iter()
+        .map(|(_, ev, _)| app_update_event_kind(ev))
+        .collect();
+    let expected_events: BTreeSet<&'static str> =
+        ALL_APP_UPDATE_EVENT_KINDS.iter().copied().collect();
+    assert_eq!(
+        covered_events, expected_events,
+        "events_for_state() must cover every AppUpdateEvent variant"
+    );
+    let covered_reasons: BTreeSet<&'static str> = sample_events
+        .iter()
+        .filter_map(|(_, ev, _)| match ev {
+            AppUpdateEvent::CheckFoundNewer {
+                capability: UpdateCapability::ManualOnly(reason),
+                ..
+            } => Some(manual_update_reason_kind(*reason)),
+            _ => None,
+        })
+        .collect();
+    let expected_reasons: BTreeSet<&'static str> =
+        ALL_MANUAL_UPDATE_REASONS.iter().copied().collect();
+    assert_eq!(
+        covered_reasons, expected_reasons,
+        "events_for_state() must cover every ManualUpdateReason variant"
+    );
     let init_key = state_key(&init);
 
     let mut visited: BTreeMap<StateKey, (AppUpdateMachine, Vec<&'static str>)> = BTreeMap::new();
