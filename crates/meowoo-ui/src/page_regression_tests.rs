@@ -7742,3 +7742,71 @@ fn window_material_selector_toggles_native_material_and_persists_settings() {
     assert!(rt.presented("sidebar-material-veil").is_none());
     assert!(!rt.animating, "Solid switch must settle at rest");
 }
+
+fn extract_cli_scene_references(content: &str) -> Vec<String> {
+    let mut scenes = Vec::new();
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let flag = pair[0].trim_start_matches(['`', '(', '[', '"', '\'']);
+        if flag != "--scene" {
+            continue;
+        }
+        let raw = pair[1].trim_matches(['`', '\'', '"', ',', '.', ';', ')', ']']);
+        if raw.is_empty()
+            || raw == "SCENE"
+            || raw.starts_with('<')
+            || raw.starts_with('$')
+            || raw.contains('*')
+        {
+            continue;
+        }
+        scenes.push(raw.to_owned());
+    }
+    scenes
+}
+
+#[test]
+fn verify_meowoo_skill_scenes_exist_in_scenes_table() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates dir")
+        .parent()
+        .expect("repo root");
+    let skill_dir = repo_root.join(".agents/skills/verify-meowoo");
+    let known: std::collections::BTreeSet<&str> =
+        crate::SCENES.iter().map(|(name, _)| *name).collect();
+
+    let mut files = vec![skill_dir.join("SKILL.md")];
+    for entry in std::fs::read_dir(skill_dir.join("features")).expect("read features dir") {
+        let path = entry.expect("dir entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            files.push(path);
+        }
+    }
+
+    let mut missing = Vec::new();
+    for path in files {
+        let content = std::fs::read_to_string(&path).expect("read skill doc");
+        for scene in extract_cli_scene_references(&content) {
+            if !known.contains(scene.as_str()) {
+                missing.push(format!("{}: unknown --scene `{scene}`", path.display()));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "verify-meowoo references scenes missing from crates/meowoo-ui/src/lib.rs SCENES:\n{}",
+        missing.join("\n")
+    );
+}
+
+#[test]
+fn scene_reference_checker_detects_unknown_scene() {
+    let known: std::collections::BTreeSet<&str> =
+        crate::SCENES.iter().map(|(name, _)| *name).collect();
+    let extracted = extract_cli_scene_references(
+        "in pure `--scene` headless mode run `--scene overview --scene definitely-missing-scene --scene <scene-name> --scene menubar*`",
+    );
+    assert_eq!(extracted, vec!["overview", "definitely-missing-scene"]);
+    assert!(!known.contains("definitely-missing-scene"));
+}

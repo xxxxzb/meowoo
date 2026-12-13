@@ -16,4 +16,8 @@ if [[ "$HAS_PUSH_TARGET" == false ]]; then
 fi
 
 ROOT_DIR="$(git rev-parse --show-toplevel)"
+if [[ -n "$(git -C "$ROOT_DIR" status --porcelain)" ]]; then
+  echo "[pre-push] Refusing to push with a dirty working tree. Commit or stash changes first." >&2
+  exit 1
+fi
 exec "${ROOT_DIR}/scripts/ci.sh"
