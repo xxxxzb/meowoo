@@ -275,7 +275,11 @@ pub fn redact_urls_in_text(input: &str) -> String {
 
         let url_end = scan_url_end(input, url_start);
         let raw_url = &input[url_start..url_end];
-        out.push_str(&redact_subscription_url(raw_url));
+        if raw_url.eq_ignore_ascii_case("http://") || raw_url.eq_ignore_ascii_case("https://") {
+            out.push_str(raw_url);
+        } else {
+            out.push_str(&redact_subscription_url(raw_url));
+        }
         pos = url_end;
     }
 
@@ -620,6 +624,10 @@ mod tests {
         assert_eq!(
             redact_urls_in_text("“https://sub.example.com\\secret?token=1”请重试"),
             "“https://sub.example.com”请重试"
+        );
+        assert_eq!(
+            redact_urls_in_text("订阅链接需要以 http:// 或 https:// 开头"),
+            "订阅链接需要以 http:// 或 https:// 开头"
         );
     }
 

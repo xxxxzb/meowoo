@@ -7661,7 +7661,10 @@ fn profile_or_notify(
     emit: &Emitter,
 ) -> Result<Option<String>, ()> {
     load_active_profile_yaml(dirs, settings).map_err(|reason| {
-        emit.toast(ToastLevel::Error, "读取当前订阅失败", Some(reason));
+        emit.toast_formatted_error(
+            "读取当前订阅失败",
+            format_text_error("无法读取订阅配置，请重新同步或导入订阅。", &reason),
+        );
     })
 }
 
@@ -17352,5 +17355,42 @@ rules:
 
         server_cancel.cancel();
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn profile_or_notify_keeps_raw_io_error_out_of_collapsed_summary() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+        let settings = AppSettings {
+            active_subscription_id: Some("missing-sub".into()),
+            ..AppSettings::default()
+        };
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let emit = Emitter {
+            tx: ev_tx,
+            waker: Arc::new(Mutex::new(None)),
+        };
+
+        assert!(profile_or_notify(&dirs, &settings, &emit).is_err());
+        let ev = ev_rx.try_recv().expect("error toast emitted");
+        let BackendEvent::Toast(toast) = ev else {
+            panic!("expected Toast event, got {ev:?}");
+        };
+        assert_eq!(toast.level, ToastLevel::Error);
+        assert_eq!(toast.title, "读取当前订阅失败");
+        assert_eq!(
+            toast.summary.as_deref(),
+            Some("无法读取订阅配置，请重新同步或导入订阅。")
+        );
+        assert!(
+            !toast.summary.as_deref().unwrap_or("").contains("os error"),
+            "collapsed summary must never expose raw OS error text: {:?}",
+            toast.summary
+        );
+        assert!(
+            toast.detail.as_deref().is_some_and(|d| !d.is_empty()),
+            "raw diagnostic detail must be preserved behind expandable detail"
+        );
     }
 }

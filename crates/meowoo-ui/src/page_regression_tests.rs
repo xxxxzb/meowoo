@@ -5185,26 +5185,33 @@ fn no_translucent_accent_ink_breaking_wcag_aa_in_ui_crate() {
     }
 
     fn find_translucent_accent_ink(rel: &str, src: &str) -> Vec<String> {
-        let mut hits = Vec::new();
-        for (idx, raw_line) in src.lines().enumerate() {
-            let code = raw_line.split("//").next().unwrap_or("");
-            if code.contains("accent_ink.alpha(") {
-                hits.push(format!(
-                    "{rel}:{}: use opaque `p.accent_ink` instead of `accent_ink.alpha(...)` to preserve WCAG 2.1 AA contrast",
-                    idx + 1
-                ));
-            }
+        let mut stripped = String::with_capacity(src.len());
+        for raw_line in src.lines() {
+            stripped.push_str(raw_line.split("//").next().unwrap_or(""));
+            stripped.push('\n');
         }
-        hits
+        let compact: String = stripped.chars().filter(|c| !c.is_whitespace()).collect();
+        if compact.contains("accent_ink.alpha(") {
+            let line_no = stripped
+                .lines()
+                .position(|l| l.contains("accent_ink"))
+                .map_or(1, |idx| idx + 1);
+            return vec![format!(
+                "{rel}:{line_no}: use opaque `p.accent_ink` instead of `accent_ink.alpha(...)` to preserve WCAG 2.1 AA contrast"
+            )];
+        }
+        Vec::new()
     }
 
-    // Prove the guard catches PR #9's real menubar regression before scanning the crate.
-    let past_mistake = find_translucent_accent_ink(
-        "menubar.rs",
+    // Prove the guard catches both single-line and multiline PR #9 menubar regressions.
+    for sample in [
         "text(\"⌘Q\").group_color(p.accent_ink.alpha(0.75))",
-    );
-    assert_eq!(past_mistake.len(), 1, "{past_mistake:?}");
-    assert!(past_mistake[0].contains("p.accent_ink"));
+        "text(\"⌘Q\").group_color(\n    p.accent_ink\n        .alpha(0.75)\n)",
+    ] {
+        let past_mistake = find_translucent_accent_ink("menubar.rs", sample);
+        assert_eq!(past_mistake.len(), 1, "{past_mistake:?}");
+        assert!(past_mistake[0].contains("p.accent_ink"));
+    }
 
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();

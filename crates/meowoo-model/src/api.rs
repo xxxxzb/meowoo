@@ -1191,6 +1191,9 @@ mod tests {
                         ));
                     }
                     field_attrs.clear();
+                } else if line.contains(':') {
+                    // Non-pub field inside the struct: drop its attributes so they never bleed into the next pub field.
+                    field_attrs.clear();
                 }
                 continue;
             }
@@ -1236,6 +1239,8 @@ mod tests {
 #[derive(Deserialize)]
 #[serde(default)]
 pub struct ConnectionMetadata {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    private_flag: bool,
     #[serde(rename = "destinationIP")]
     pub destination_ip: String,
     pub optional_note: Option<String>,
