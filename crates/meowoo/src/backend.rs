@@ -3717,9 +3717,7 @@ async fn handle_command<
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             let mut next = settings.clone();
             next.subscriptions.retain(|s| s.id != id);
-            next.rule_overlays.remove(&id);
-            next.usage_estimates.remove(&id);
-            next.proxy_group_orders.remove(&id);
+            next.remove_subscription_state(&id);
             let committed = if was_active {
                 next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
                 apply_settings_change(
@@ -4072,6 +4070,7 @@ async fn handle_command<
                 new.window_material = next.window_material;
                 new.usage_estimates = next.usage_estimates;
                 new.proxy_group_orders = next.proxy_group_orders;
+                new.prune_orphaned_subscription_state();
             });
         }
         UiCommand::SetUiVisibility {
