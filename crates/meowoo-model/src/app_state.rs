@@ -59,11 +59,18 @@ impl ToastNotice {
         summary: Option<String>,
         detail: Option<String>,
     ) -> Self {
+        let title = crate::format::redact_urls_in_text(&title.into());
+        let summary = summary
+            .map(|s| crate::format::redact_urls_in_text(&s))
+            .filter(|s| !s.trim().is_empty());
+        let detail = detail
+            .map(|d| crate::format::redact_urls_in_text(&d))
+            .filter(|d| !d.trim().is_empty());
         Self {
             level,
-            title: title.into(),
-            summary: summary.filter(|s| !s.trim().is_empty()),
-            detail: detail.filter(|d| !d.trim().is_empty()),
+            title,
+            summary,
+            detail,
         }
     }
 }
@@ -2766,5 +2773,35 @@ mod tests {
 
         state.apply_event(BackendEvent::Settings(Box::new(original.clone())));
         assert_eq!(state.settings, original);
+    }
+
+    #[test]
+    fn toast_notice_new_redacts_embedded_urls_across_all_fields() {
+        let toast = ToastNotice::new(
+            ToastLevel::Error,
+            "同步 https://user:pass@sub.example.com/v1/profile?token=secret1 失败",
+            Some("目标 http://127.0.0.1:8080/sub?key=secret2 拒绝连接".into()),
+            Some("error for url (https://sub.example.com/private/path?auth=secret3)".into()),
+        );
+        assert_eq!(toast.title, "同步 https://sub.example.com 失败");
+        assert_eq!(
+            toast.summary.as_deref(),
+            Some("目标 http://127.0.0.1:8080 拒绝连接")
+        );
+        assert_eq!(
+            toast.detail.as_deref(),
+            Some("error for url (https://sub.example.com)")
+        );
+        for leaked in [
+            "user:pass",
+            "secret1",
+            "secret2",
+            "secret3",
+            "/private/path",
+        ] {
+            assert!(!toast.title.contains(leaked));
+            assert!(!toast.summary.as_deref().unwrap_or("").contains(leaked));
+            assert!(!toast.detail.as_deref().unwrap_or("").contains(leaked));
+        }
     }
 }

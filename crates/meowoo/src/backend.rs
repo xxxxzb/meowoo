@@ -991,8 +991,17 @@ async fn run_backend_with_deps_and_hook<
                     other => {
                         emit.send(BackendEvent::CoreUpdateChecking(false));
                         match other {
-                            Ok(Err(err)) => emit.toast_formatted_error("检查内核更新失败", format_release_error(&err)),
-                            Err(err) => emit.toast(ToastLevel::Error, "检查内核更新失败", Some(err.to_string())),
+                            Ok(Err(err)) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_release_error(&err),
+                            ),
+                            Err(err) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_text_error(
+                                    "检查内核更新任务异常中断，请稍后重试。",
+                                    &err.to_string(),
+                                ),
+                            ),
                             _ => {}
                         }
                     }
@@ -1016,8 +1025,13 @@ async fn run_backend_with_deps_and_hook<
                     }
                     result => {
                         emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                        let reason = result.err().unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                        emit.toast(ToastLevel::Error, "内核升级未执行", Some(reason));
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
+                        emit.toast_formatted_error(
+                            "内核升级未执行",
+                            format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
+                        );
                     }
                 }
             }
@@ -2356,10 +2370,12 @@ async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'static>(
                     format!("内核已升级至 {ver}（特权助手已同步）"),
                     None,
                 ),
-                Err(err) => emit.toast(
-                    ToastLevel::Error,
+                Err(err) => emit.toast_formatted_error(
                     "特权助手已升级，本地内核版本保存失败",
-                    Some(err.to_string()),
+                    format_text_error(
+                        "特权助手已升级，但保存本地内核版本记录失败，请检查文件权限后重试。",
+                        &err.to_string(),
+                    ),
                 ),
             }
             let _ = internal_tx
@@ -6133,10 +6149,12 @@ async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
                 "保存设置失败，已撤销变更",
                 format_io_error("保存设置", &err),
             ),
-            Err(reason) => emit.toast(
-                ToastLevel::Error,
+            Err(reason) => emit.toast_formatted_error(
                 "保存设置和恢复配置均失败",
-                Some(format!("{err}；{reason}")),
+                FormattedError::with_detail(
+                    "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
+                    format!("{err}；{reason}"),
+                ),
             ),
         }
         return None;
