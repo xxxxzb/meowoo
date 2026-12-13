@@ -572,7 +572,7 @@ where
 }
 
 #[derive(Default, Debug)]
-pub struct MacSystemProxy;
+pub(crate) struct MacSystemProxy;
 
 impl MacSystemProxy {
     fn enabled_network_services() -> Result<Vec<String>, SystemProxyError> {
@@ -999,58 +999,75 @@ impl SystemProxyBackend for InMemorySystemProxy {
     }
 }
 
-/// Runtime [`SystemProxyBackend`] resolved from a [`SystemProxyPolicy`].
 #[derive(Debug)]
-pub enum PolicySystemProxy {
+enum PolicySystemProxyInner {
     /// Real macOS system proxy (`scutil` / `networksetup` / `plutil`).
     Mac(MacSystemProxy),
     /// Isolated in-memory system proxy with zero host OS side effects.
     Isolated(InMemorySystemProxy),
 }
 
+/// Runtime [`SystemProxyBackend`] resolved exclusively from a [`SystemProxyPolicy`].
+///
+/// The underlying host macOS implementation is crate-private so callers outside
+/// `meowoo-platform` cannot bypass [`SystemProxyPolicy`] and mutate the host proxy
+/// during headless verification or tests:
+///
+/// ```compile_fail
+/// use meowoo_platform::MacSystemProxy;
+/// let _ = MacSystemProxy;
+/// ```
+///
+/// ```compile_fail
+/// use meowoo_platform::PolicySystemProxy;
+/// let _ = PolicySystemProxy::Mac;
+/// ```
+#[derive(Debug)]
+pub struct PolicySystemProxy(PolicySystemProxyInner);
+
 impl PolicySystemProxy {
     #[must_use]
     pub fn from_policy(policy: &SystemProxyPolicy) -> Self {
         match policy {
-            SystemProxyPolicy::Production => Self::Mac(MacSystemProxy),
+            SystemProxyPolicy::Production => Self(PolicySystemProxyInner::Mac(MacSystemProxy)),
             SystemProxyPolicy::DisabledForIsolation { .. } => {
-                Self::Isolated(InMemorySystemProxy::new())
+                Self(PolicySystemProxyInner::Isolated(InMemorySystemProxy::new()))
             }
         }
     }
 
     #[must_use]
     pub fn uses_host_os(&self) -> bool {
-        matches!(self, Self::Mac(_))
+        matches!(self.0, PolicySystemProxyInner::Mac(_))
     }
 }
 
 impl SystemProxyBackend for PolicySystemProxy {
     fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
-        match self {
-            Self::Mac(mac) => mac.current(),
-            Self::Isolated(mem) => mem.current(),
+        match &self.0 {
+            PolicySystemProxyInner::Mac(mac) => mac.current(),
+            PolicySystemProxyInner::Isolated(mem) => mem.current(),
         }
     }
 
     fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
-        match self {
-            Self::Mac(mac) => mac.set(host, port, bypass),
-            Self::Isolated(mem) => mem.set(host, port, bypass),
+        match &self.0 {
+            PolicySystemProxyInner::Mac(mac) => mac.set(host, port, bypass),
+            PolicySystemProxyInner::Isolated(mem) => mem.set(host, port, bypass),
         }
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        match self {
-            Self::Mac(mac) => mac.clear(our_port),
-            Self::Isolated(mem) => mem.clear(our_port),
+        match &self.0 {
+            PolicySystemProxyInner::Mac(mac) => mac.clear(our_port),
+            PolicySystemProxyInner::Isolated(mem) => mem.clear(our_port),
         }
     }
 
     fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
-        match self {
-            Self::Mac(mac) => mac.is_loopback_endpoint_alive(host, port),
-            Self::Isolated(mem) => mem.is_loopback_endpoint_alive(host, port),
+        match &self.0 {
+            PolicySystemProxyInner::Mac(mac) => mac.is_loopback_endpoint_alive(host, port),
+            PolicySystemProxyInner::Isolated(mem) => mem.is_loopback_endpoint_alive(host, port),
         }
     }
 }
