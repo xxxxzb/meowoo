@@ -96,10 +96,12 @@ pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'sta
                 "保存设置失败，已撤销变更",
                 format_io_error("保存设置", &err),
             ),
-            Err(reason) => emit.toast(
-                ToastLevel::Error,
+            Err(reason) => emit.toast_formatted_error(
                 "保存设置和恢复配置均失败",
-                Some(format!("{err}；{reason}")),
+                FormattedError::with_detail(
+                    "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
+                    format!("{err}；{reason}"),
+                ),
             ),
         }
         return None;
@@ -270,7 +272,10 @@ pub(super) fn profile_or_notify(
     emit: &Emitter,
 ) -> Result<Option<String>, ()> {
     load_active_profile_yaml(dirs, settings).map_err(|reason| {
-        emit.toast(ToastLevel::Error, "读取当前订阅失败", Some(reason));
+        emit.toast_formatted_error(
+            "读取当前订阅失败",
+            format_text_error("无法读取订阅配置，请重新同步或导入订阅。", &reason),
+        );
     })
 }
 

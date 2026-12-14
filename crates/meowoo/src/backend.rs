@@ -608,8 +608,17 @@ async fn run_backend_with_deps_and_hook<
                     other => {
                         emit.send(BackendEvent::CoreUpdateChecking(false));
                         match other {
-                            Ok(Err(err)) => emit.toast_formatted_error("检查内核更新失败", format_release_error(&err)),
-                            Err(err) => emit.toast(ToastLevel::Error, "检查内核更新失败", Some(err.to_string())),
+                            Ok(Err(err)) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_release_error(&err),
+                            ),
+                            Err(err) => emit.toast_formatted_error(
+                                "检查内核更新失败",
+                                format_text_error(
+                                    "检查内核更新任务异常中断，请稍后重试。",
+                                    &err.to_string(),
+                                ),
+                            ),
                             _ => {}
                         }
                     }
@@ -633,8 +642,13 @@ async fn run_backend_with_deps_and_hook<
                     }
                     result => {
                         emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                        let reason = result.err().unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                        emit.toast(ToastLevel::Error, "内核升级未执行", Some(reason));
+                        let reason = result
+                            .err()
+                            .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
+                        emit.toast_formatted_error(
+                            "内核升级未执行",
+                            format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
+                        );
                     }
                 }
             }
@@ -2183,9 +2197,7 @@ async fn handle_command<
             let was_active = settings.active_subscription_id.as_deref() == Some(id.as_str());
             let mut next = settings.clone();
             next.subscriptions.retain(|s| s.id != id);
-            next.rule_overlays.remove(&id);
-            next.usage_estimates.remove(&id);
-            next.proxy_group_orders.remove(&id);
+            next.remove_subscription_state(&id);
             let committed = if was_active {
                 next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
                 apply_settings_change_inner(
@@ -2431,6 +2443,7 @@ async fn handle_command<
                 new.window_material = next.window_material;
                 new.usage_estimates = next.usage_estimates;
                 new.proxy_group_orders = next.proxy_group_orders;
+                new.prune_orphaned_subscription_state();
             });
         }
         UiCommand::SetUiVisibility {

@@ -147,7 +147,10 @@ impl SubscriptionJobs {
                         error: Some("订阅请求异常中断".into()),
                     });
                 }
-                emit.toast(ToastLevel::Error, "订阅请求异常中断", Some(err.to_string()));
+                emit.toast_formatted_error(
+                    "订阅请求异常中断",
+                    format_text_error("订阅下载任务异常中断，请稍后重试。", &err.to_string()),
+                );
                 None
             }
         }

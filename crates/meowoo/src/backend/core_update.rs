@@ -436,10 +436,12 @@ pub(super) async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'st
                     format!("内核已升级至 {ver}（特权助手已同步）"),
                     None,
                 ),
-                Err(err) => emit.toast(
-                    ToastLevel::Error,
+                Err(err) => emit.toast_formatted_error(
                     "特权助手已升级，本地内核版本保存失败",
-                    Some(err.to_string()),
+                    format_text_error(
+                        "特权助手已升级，但保存本地内核版本记录失败，请检查文件权限后重试。",
+                        &err.to_string(),
+                    ),
                 ),
             }
             let _ = internal_tx
