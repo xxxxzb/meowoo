@@ -12,8 +12,6 @@ use meowoo_ipc::{
 use meowoo_model::AppState;
 use meowoo_ui::{UiBridge, WindowControl};
 
-const WINDOW_CONTROL_CAPACITY: usize = 32;
-
 /// Join handle for all background threads owned by a connected `meowoo-window` IPC session.
 pub struct WindowBridgeShutdown {
     threads: IpcSessionThreads,
@@ -87,29 +85,69 @@ pub fn connect_ui_bridge_with_timeout(
 }
 
 type WakeFn = std::sync::Arc<dyn Fn() + Send + Sync>;
-type SharedWakeSlot = std::sync::Arc<std::sync::Mutex<Option<WakeFn>>>;
 
-fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge {
-    let threads = session.take_threads();
-    let raw_ctrl_rx = session.control_rx;
-    let (ui_ctrl_tx, ui_ctrl_rx) = mpsc::sync_channel::<WindowControl>(WINDOW_CONTROL_CAPACITY);
+struct ForwarderWakeState {
+    wake: Option<WakeFn>,
+    pending: bool,
+}
 
-    let shared_wake: SharedWakeSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
-    let forwarder_wake = std::sync::Arc::clone(&shared_wake);
-    let inner_registrar = session.on_waker_ready.take();
-    let wrapped_registrar: meowoo_ipc::WakerRegistrar = Box::new(move |wake| {
+impl ForwarderWakeState {
+    const fn new() -> Self {
+        Self {
+            wake: None,
+            pending: false,
+        }
+    }
+}
+
+type SharedWakeSlot = std::sync::Arc<std::sync::Mutex<ForwarderWakeState>>;
+
+fn wake_forwarder(slot: &SharedWakeSlot) {
+    let wake = if let Ok(mut guard) = slot.lock() {
+        if let Some(w) = guard.wake.as_ref() {
+            Some(std::sync::Arc::clone(w))
+        } else {
+            guard.pending = true;
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+fn make_waker_registrar(
+    shared_wake: SharedWakeSlot,
+    inner_registrar: Option<meowoo_ipc::WakerRegistrar>,
+) -> meowoo_ipc::WakerRegistrar {
+    Box::new(move |wake| {
         let wake_arc: WakeFn = std::sync::Arc::from(wake);
-        if let Ok(mut guard) = shared_wake.lock() {
-            *guard = Some(std::sync::Arc::clone(&wake_arc));
+        let pending_wake = if let Ok(mut guard) = shared_wake.lock() {
+            guard.wake = Some(std::sync::Arc::clone(&wake_arc));
+            std::mem::take(&mut guard.pending)
+        } else {
+            false
+        };
+        if pending_wake {
+            wake_arc();
         }
         if let Some(reg) = inner_registrar {
             reg(Box::new(move || wake_arc()));
         }
-    });
+    })
+}
 
-    let control_forwarder = std::thread::Builder::new()
+fn spawn_control_forwarder(
+    raw_ctrl_rx: mpsc::Receiver<WindowControlMessage>,
+    forwarder_wake: SharedWakeSlot,
+) -> (mpsc::Receiver<WindowControl>, Option<JoinHandle<()>>) {
+    let (ui_ctrl_tx, ui_ctrl_rx) = mpsc::channel::<WindowControl>();
+    let handle = std::thread::Builder::new()
         .name("meowoo-window-ctrl".into())
         .spawn(move || {
+            let mut sent_shutdown = false;
             while let Ok(msg) = raw_ctrl_rx.recv() {
                 let translated = match msg {
                     WindowControlMessage::OpenMainWindow { page } => {
@@ -124,15 +162,34 @@ fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge
                 };
                 let is_shutdown = matches!(translated, WindowControl::ShutdownWindow);
                 let sent = ui_ctrl_tx.send(translated).is_ok();
-                if let Some(wake) = forwarder_wake.lock().ok().and_then(|g| g.clone()) {
-                    wake();
+                if is_shutdown {
+                    sent_shutdown = true;
                 }
+                wake_forwarder(&forwarder_wake);
                 if !sent || is_shutdown {
                     break;
                 }
             }
+            if !sent_shutdown {
+                let _ = ui_ctrl_tx.send(WindowControl::ShutdownWindow);
+                wake_forwarder(&forwarder_wake);
+            }
         })
         .ok();
+    (ui_ctrl_rx, handle)
+}
+
+fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge {
+    let threads = session.take_threads();
+    let raw_ctrl_rx = session.control_rx;
+
+    let shared_wake: SharedWakeSlot =
+        std::sync::Arc::new(std::sync::Mutex::new(ForwarderWakeState::new()));
+    let forwarder_wake = std::sync::Arc::clone(&shared_wake);
+    let inner_registrar = session.on_waker_ready.take();
+    let wrapped_registrar = make_waker_registrar(shared_wake, inner_registrar);
+
+    let (ui_ctrl_rx, control_forwarder) = spawn_control_forwarder(raw_ctrl_rx, forwarder_wake);
 
     let bridge = UiBridge {
         command_tx: session.command_tx,
@@ -274,5 +331,72 @@ mod tests {
             let _ = handle.join();
         }
         server_thread.join().expect("server thread");
+    }
+
+    #[test]
+    fn control_forwarder_emits_fallback_shutdown_and_wakes_ui_on_unexpected_channel_close() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (raw_tx, raw_rx) = mpsc::channel::<WindowControlMessage>();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let wake_slot: SharedWakeSlot = Arc::new(std::sync::Mutex::new(ForwarderWakeState::new()));
+        let registrar = make_waker_registrar(Arc::clone(&wake_slot), None);
+        registrar(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+        let (ui_ctrl_rx, forwarder) = spawn_control_forwarder(raw_rx, wake_slot);
+        drop(raw_tx);
+
+        assert_eq!(
+            ui_ctrl_rx.recv_timeout(Duration::from_secs(2)).ok(),
+            Some(WindowControl::ShutdownWindow),
+            "unexpected raw_ctrl_rx closure must emit fallback ShutdownWindow"
+        );
+        forwarder
+            .expect("control forwarder thread")
+            .join()
+            .expect("join forwarder");
+        assert!(
+            wakes.load(Ordering::SeqCst) >= 1,
+            "fallback ShutdownWindow must wake UI loop"
+        );
+    }
+
+    #[test]
+    fn control_forwarder_replays_pending_fallback_shutdown_wake_on_waker_registration() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (raw_tx, raw_rx) = mpsc::channel::<WindowControlMessage>();
+        let wake_slot: SharedWakeSlot = Arc::new(std::sync::Mutex::new(ForwarderWakeState::new()));
+        let registrar = make_waker_registrar(Arc::clone(&wake_slot), None);
+
+        let (ui_ctrl_rx, forwarder) = spawn_control_forwarder(raw_rx, wake_slot);
+        drop(raw_tx);
+
+        assert_eq!(
+            ui_ctrl_rx.recv_timeout(Duration::from_secs(2)).ok(),
+            Some(WindowControl::ShutdownWindow),
+            "unexpected raw_ctrl_rx closure must emit fallback ShutdownWindow"
+        );
+        forwarder
+            .expect("control forwarder thread")
+            .join()
+            .expect("join forwarder");
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        registrar(Box::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            1,
+            "registering UI waker after fallback ShutdownWindow must replay pending wake"
+        );
     }
 }

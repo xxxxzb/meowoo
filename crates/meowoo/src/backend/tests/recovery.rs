@@ -152,15 +152,21 @@ async fn missing_profile_does_not_redirect_traffic_during_startup() {
     let (commands, receiver) = mpsc::sync_channel(16);
     let (sender, events) = mpsc::sync_channel(64);
     let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
-    let task = tokio::spawn(run_backend_with_services(
-        dirs,
-        settings,
-        false,
+    let task = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs,
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&service),
+            helper: isolated_helper(),
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         receiver,
         sender,
         Arc::new(Mutex::new(None)),
-        Arc::clone(&service),
-        isolated_helper(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -265,16 +271,20 @@ async fn pending_subscription_never_delays_quit() {
         ..Default::default()
     };
     let task = tokio::spawn(run_backend_with_deps(
-        dirs,
-        settings,
-        false,
+        BackendDeps {
+            dirs,
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
+            helper: isolated_helper(),
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         receiver,
         events,
         Arc::new(Mutex::new(None)),
-        Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
-        isolated_helper(),
-        InMemoryCredentialStore::default(),
-        BackendIntervals::PRODUCTION,
     ));
     commands
         .send(UiCommand::AddRemoteSubscription {
@@ -341,103 +351,93 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
         mixed_port: pick_free_port(),
         ..Default::default()
     };
-    let mut managed = None;
-    let mut client = None;
-    let mut helper = isolated_helper();
     let mut streams = StreamSupervisor::new();
     streams.visibility.main_visible = false;
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
     let (emit, _events) = test_emitter();
     let (sender, mut receiver) = async_mpsc::channel(8);
     let port = settings.mixed_port;
-    prepare_and_spawn_core(
-        &dirs,
-        &store,
-        &settings,
-        OutboundMode::Rule,
-        &mut managed,
-        &mut helper,
-        &mut client,
-        &emit,
-    )
-    .await
-    .unwrap();
-    let control = client.as_ref().unwrap().clone();
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: store.clone(),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(InMemoryCredentialStore::default()),
+        settings: settings.clone(),
+        active_port: port,
+        mode: OutboundMode::Rule,
+        machine: CoreMachine::new(),
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: None,
+        streams,
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: sender,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
+    rt.prepare_and_spawn_core(&settings).await.unwrap();
+    let control = rt.client.as_ref().unwrap().clone();
     let version = health_check(&control, port.get(), Duration::from_secs(5))
         .await
         .unwrap();
-    let mut machine = CoreMachine::new();
     step_supervision_running(
-        &mut machine,
+        &mut rt.machine,
         version.clone(),
-        managed.as_ref().unwrap().pid(),
+        rt.managed_core.as_ref().unwrap().pid(),
         false,
     );
     let mode = OutboundMode::Global;
+    rt.mode = mode;
     control.set_mode(mode).await.unwrap();
     settings.log_level = LogLevel::Warning;
+    rt.settings.log_level = LogLevel::Warning;
     control.set_log_level(settings.log_level).await.unwrap();
-    machine.step(CoreEvent::UpgradeRequested {
+    rt.machine.step(CoreEvent::UpgradeRequested {
         target_version: version.clone(),
     });
+    let staged_binary = store.binary_path_for_version(version.trim_start_matches(['v', 'V']));
+    std::fs::create_dir_all(staged_binary.parent().unwrap()).unwrap();
+    std::fs::copy(&binary, &staged_binary).unwrap();
     let candidate = PreparedCore {
         channel: UpdateChannel::Stable,
         version,
         sha: "fixture".into(),
-        binary,
+        binary: staged_binary,
     };
-    run_upgrade_flow(
-        &dirs,
-        &store,
-        &settings,
-        mode,
-        candidate,
-        &emit,
-        &mut machine,
-        &mut managed,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &sender,
-    )
-    .await;
+    rt.run_upgrade_flow(candidate).await;
     let completed = receiver.recv().await.unwrap();
     assert!(
         matches!(completed, CoreEvent::UpgradeSucceeded { .. }),
         "{completed:?}"
     );
-    machine.step(completed);
+    rt.machine.step(completed);
     let live = control.configs().await.unwrap();
     assert_eq!(
         (live.mode.as_str(), live.log_level.as_str()),
         ("global", "warning")
     );
-    let pid = machine.status.running_pid();
-    std::fs::create_dir(dirs.root.join("config.yaml.tmp")).unwrap();
+    let pid = rt.machine.status.running_pid();
+    // Point config.yaml through a symlink to a backup copy so `atomic_write_private` fails cleanly
+    // at commit time while keeping the original config readable.
+    let backup_cfg = dirs.root.join("config.yaml.bak");
+    std::fs::rename(&dirs.config_yaml, &backup_cfg).unwrap();
+    std::os::unix::fs::symlink(&backup_cfg, &dirs.config_yaml).unwrap();
     let target = pick_free_port();
-    let result = restart_core_on_port(
-        &dirs,
-        &store,
-        &settings,
-        mode,
-        target,
-        port,
-        &mut machine,
-        &mut managed,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &emit,
-    )
-    .await;
+    let result = rt.restart_core_on_port(target, port).await;
     assert!(result.is_err());
-    assert_eq!(managed.as_ref().unwrap().pid(), pid);
-    assert_eq!(machine.status.running_pid(), pid);
+    assert_eq!(rt.managed_core.as_ref().unwrap().pid(), pid);
+    assert_eq!(rt.machine.status.running_pid(), pid);
     assert_eq!(control.configs().await.unwrap().mixed_port, port.get());
     assert!(!is_loopback_port_free(port.get()));
     assert!(is_loopback_port_free(target.get()));
-    managed.unwrap().stop_gracefully().await;
+    rt.managed_core.unwrap().stop_gracefully().await;
 }

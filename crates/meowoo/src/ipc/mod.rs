@@ -18,8 +18,9 @@ pub use meowoo_ipc::client::{
     connect_ui_session, connect_ui_session_with_timeout, send_open_main_window,
 };
 pub use server::{
-    IpcServerConfig, IpcServerError, IpcServerHandle, OpenMainWindowDecision,
-    OpenMainWindowHandler, spawn_ipc_server, spawn_std_event_pump,
+    GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerError, IpcServerHandle,
+    OpenMainWindowDecision, OpenMainWindowHandler, spawn_ipc_server,
+    spawn_ipc_server_with_open_generation, spawn_std_event_pump,
 };
 pub use single_instance::{
     LOCK_FILENAME, SingleInstanceError, SingleInstanceGuard, SingleInstanceOutcome,

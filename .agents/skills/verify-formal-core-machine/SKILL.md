@@ -27,4 +27,4 @@ cargo test -p meowoo-model --test formal_core_machine -- --nocapture
 
 - `covered_files`: `crates/meowoo-model/src/core_machine.rs`
 - `checker_file`: `crates/meowoo-model/tests/formal_core_machine.rs`
-- `sync_commit`: `aedfe4afebd7d0dd4971b6bc30399221c9d168d3`
+- `sync_commit`: `7a05f2e2fd1da3c1b0416c3c9cc63a4fcec0ace4`

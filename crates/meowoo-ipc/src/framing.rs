@@ -31,8 +31,10 @@ pub fn encode_frame_with_limit(
     msg: &IpcMessage,
     max_frame_bytes: usize,
 ) -> Result<Vec<u8>, IpcError> {
-    let payload = serde_json::to_vec(msg)?;
-    let len = payload.len();
+    let mut frame = Vec::with_capacity(256);
+    frame.resize(FRAME_HEADER_LEN, 0);
+    serde_json::to_writer(&mut frame, msg)?;
+    let len = frame.len().saturating_sub(FRAME_HEADER_LEN);
     if len == 0 {
         return Err(IpcError::EmptyFrame);
     }
@@ -46,10 +48,7 @@ pub fn encode_frame_with_limit(
         len,
         max: max_frame_bytes,
     })?;
-
-    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + len);
-    frame.extend_from_slice(&len_u32.to_be_bytes());
-    frame.extend_from_slice(&payload);
+    frame[..FRAME_HEADER_LEN].copy_from_slice(&len_u32.to_be_bytes());
     Ok(frame)
 }
 
@@ -176,6 +175,7 @@ pub fn read_frame_with_limit<R: Read>(
 #[derive(Clone, Debug)]
 pub struct FrameDecoder {
     buf: Vec<u8>,
+    read_offset: usize,
     max_frame_bytes: usize,
 }
 
@@ -197,30 +197,36 @@ impl FrameDecoder {
     pub fn with_max_frame_bytes(max_frame_bytes: usize) -> Self {
         Self {
             buf: Vec::new(),
+            read_offset: 0,
             max_frame_bytes,
         }
     }
 
     /// Appends raw bytes received from a transport stream into the internal decode buffer.
     pub fn push(&mut self, chunk: &[u8]) {
+        if self.is_empty() && self.read_offset > 0 {
+            self.buf.clear();
+            self.read_offset = 0;
+        }
         self.buf.extend_from_slice(chunk);
     }
 
     /// Returns the number of unconsumed bytes currently buffered.
     #[must_use]
     pub fn buffered_len(&self) -> usize {
-        self.buf.len()
+        self.buf.len().saturating_sub(self.read_offset)
     }
 
     /// Returns `true` when no unconsumed bytes remain in the buffer.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.buf.is_empty()
+        self.buffered_len() == 0
     }
 
     /// Clears all buffered bytes (useful when resetting after a fatal protocol error).
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.read_offset = 0;
         if self.buf.capacity() > BUFFER_SHRINK_THRESHOLD {
             self.buf.shrink_to_fit();
         }
@@ -235,11 +241,12 @@ impl FrameDecoder {
     /// # Errors
     /// Returns [`IpcError::EmptyFrame`], [`IpcError::FrameTooLarge`], or [`IpcError::Codec`].
     pub fn next_frame(&mut self) -> Result<Option<IpcMessage>, IpcError> {
-        if self.buf.len() < FRAME_HEADER_LEN {
+        let unread = &self.buf[self.read_offset..];
+        if unread.len() < FRAME_HEADER_LEN {
             return Ok(None);
         }
 
-        let len = parse_header_len(&self.buf[..FRAME_HEADER_LEN], self.max_frame_bytes)?;
+        let len = parse_header_len(&unread[..FRAME_HEADER_LEN], self.max_frame_bytes)?;
         let total = FRAME_HEADER_LEN
             .checked_add(len)
             .ok_or(IpcError::FrameTooLarge {
@@ -247,17 +254,30 @@ impl FrameDecoder {
                 max: self.max_frame_bytes,
             })?;
 
-        if self.buf.len() < total {
+        if unread.len() < total {
             return Ok(None);
         }
 
-        let parsed = serde_json::from_slice::<IpcMessage>(&self.buf[FRAME_HEADER_LEN..total]);
-        self.buf.drain(..total);
-        if self.buf.is_empty() && self.buf.capacity() > BUFFER_SHRINK_THRESHOLD {
-            self.buf.shrink_to_fit();
-        }
+        let parsed = serde_json::from_slice::<IpcMessage>(&unread[FRAME_HEADER_LEN..total]);
+        self.read_offset += total;
+        self.maybe_compact();
 
         Ok(Some(parsed?))
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.read_offset >= self.buf.len() {
+            self.buf.clear();
+            self.read_offset = 0;
+            if self.buf.capacity() > BUFFER_SHRINK_THRESHOLD {
+                self.buf.shrink_to_fit();
+            }
+        } else if self.read_offset >= BUFFER_SHRINK_THRESHOLD
+            && self.read_offset * 2 >= self.buf.len()
+        {
+            self.buf.drain(..self.read_offset);
+            self.read_offset = 0;
+        }
     }
 
     /// Drains all currently complete frames from the buffer, leaving any trailing partial frame intact.
@@ -286,4 +306,46 @@ fn parse_header_len(header: &[u8], max_frame_bytes: usize) -> Result<usize, IpcE
         });
     }
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_decoder_advances_cursor_and_compacts_large_consumed_prefixes() {
+        let msg = IpcMessage::OpenMainWindow { page: None };
+        let encoded = encode_frame(&msg).expect("encode");
+        assert_eq!(decode_frame(&encoded).expect("decode"), msg);
+
+        let mut dec = FrameDecoder::new();
+        // Push enough coalesced frames to exceed BUFFER_SHRINK_THRESHOLD (64 KiB) + trailing partial frame.
+        let count = (BUFFER_SHRINK_THRESHOLD / encoded.len()) + 50;
+        let mut batch = Vec::with_capacity(encoded.len() * count + 2);
+        for _ in 0..count {
+            batch.extend_from_slice(&encoded);
+        }
+        batch.extend_from_slice(&encoded[..2]);
+        dec.push(&batch);
+
+        let decoded = dec.decode_all().expect("decode batch");
+        assert_eq!(decoded.len(), count);
+        assert_eq!(dec.buffered_len(), 2);
+        assert!(
+            dec.read_offset < BUFFER_SHRINK_THRESHOLD,
+            "consumed prefix must compact once >=64 KiB, got offset {}",
+            dec.read_offset
+        );
+        assert!(
+            dec.buf.len() < batch.len() / 2,
+            "underlying buffer must have compacted, len={} vs batch={}",
+            dec.buf.len(),
+            batch.len()
+        );
+
+        dec.push(&encoded[2..]);
+        assert_eq!(dec.next_frame().expect("decode tail"), Some(msg));
+        assert!(dec.is_empty());
+        assert_eq!(dec.read_offset, 0);
+    }
 }

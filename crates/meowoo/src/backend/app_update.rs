@@ -133,348 +133,256 @@ impl AppUpdateRuntime {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_app_update_internal<
+impl<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
->(
-    msg: AppUpdateInternalMsg,
-    dirs: &AppDirs,
-    store: &CoreStore,
-    sysproxy_coord: &mut SysproxyCoordinator<B>,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    machine: &mut CoreMachine,
-    managed_core: &mut Option<ManagedCore>,
-    pending_under_helper: &mut bool,
-    helper: &mut HelperBridge<H>,
-    client: &mut Option<CoreClient>,
-    streams: &mut StreamSupervisor,
-    accounting: &mut TrafficAccountingRuntime,
-    delay_cancel: &mut Option<CancellationToken>,
-    backoff_deadline: &mut Option<tokio::time::Instant>,
-    internal_tx: &async_mpsc::Sender<CoreEvent>,
-    app_updater: &mut AppUpdateRuntime,
-    emit: &Arc<Emitter>,
-) -> bool {
-    match msg {
-        AppUpdateInternalMsg::Event(ev) => {
-            step_app_update(
-                ev,
-                dirs,
-                store,
-                sysproxy_coord,
-                settings,
-                active_port,
-                mode,
-                machine,
-                managed_core,
-                pending_under_helper,
-                helper,
-                client,
-                streams,
-                accounting,
-                delay_cancel,
-                backoff_deadline,
-                internal_tx,
-                app_updater,
-                emit,
-            )
-            .await
-        }
-        AppUpdateInternalMsg::CheckDiscovered {
-            op_id,
-            release,
-            env_eval,
-        } => {
-            if app_updater.machine.active_op_id() != Some(op_id) {
-                return false;
-            }
-            let capability = env_eval.capability();
-            let offer = release.to_offer();
-            app_updater.pending_offer = Some((op_id, release, env_eval));
-            step_app_update(
-                AppUpdateEvent::CheckFoundNewer {
+    K: CredentialStore + 'static,
+> BackendRuntime<B, H, K>
+{
+    pub(super) async fn handle_app_update_internal(&mut self, msg: AppUpdateInternalMsg) -> bool {
+        match msg {
+            AppUpdateInternalMsg::Event(ev) => self.step_app_update(ev).await,
+            AppUpdateInternalMsg::CheckDiscovered {
+                op_id,
+                release,
+                env_eval,
+            } => {
+                if self.app_updater.machine.active_op_id() != Some(op_id) {
+                    return false;
+                }
+                let capability = env_eval.capability();
+                let offer = release.to_offer();
+                self.app_updater.pending_offer = Some((op_id, release, env_eval));
+                self.step_app_update(AppUpdateEvent::CheckFoundNewer {
                     op_id,
                     offer,
                     capability,
-                },
-                dirs,
-                store,
-                sysproxy_coord,
-                settings,
-                active_port,
-                mode,
-                machine,
-                managed_core,
-                pending_under_helper,
-                helper,
-                client,
-                streams,
-                accounting,
-                delay_cancel,
-                backoff_deadline,
-                internal_tx,
-                app_updater,
-                emit,
-            )
-            .await
-        }
-        AppUpdateInternalMsg::VerifiedReady {
-            op_id,
-            release,
-            unpacked_app,
-            target_bundle,
-            current_exe,
-        } => {
-            if app_updater.machine.active_op_id() != Some(op_id) {
-                if let Some(dir) = unpacked_app.parent() {
-                    let _ = std::fs::remove_dir_all(dir);
-                }
-                return false;
+                })
+                .await
             }
-            let next_staged = StagedAppRelease {
-                version: release.version_str.clone(),
+            AppUpdateInternalMsg::VerifiedReady {
+                op_id,
+                release,
                 unpacked_app,
                 target_bundle,
                 current_exe,
-            };
-            let quit = step_app_update(
-                AppUpdateEvent::VerifySucceeded {
-                    op_id,
-                    version: release.version_str,
-                    release_url: release.release_url,
-                    notes: release.notes,
-                },
-                dirs,
-                store,
-                sysproxy_coord,
-                settings,
-                active_port,
-                mode,
-                machine,
-                managed_core,
-                pending_under_helper,
-                helper,
-                client,
-                streams,
-                accounting,
-                delay_cancel,
-                backoff_deadline,
-                internal_tx,
-                app_updater,
-                emit,
-            )
-            .await;
-            if matches!(
-                app_updater.machine.status,
-                meowoo_model::AppUpdateStatus::ReadyToRestart { .. }
-            ) {
-                if let Some(prev) = app_updater.staged_release.replace(next_staged) {
-                    AppUpdateRuntime::cleanup_staged_unpack(&prev);
+            } => {
+                if self.app_updater.machine.active_op_id() != Some(op_id) {
+                    if let Some(dir) = unpacked_app.parent() {
+                        let _ = std::fs::remove_dir_all(dir);
+                    }
+                    return false;
                 }
-            } else {
-                AppUpdateRuntime::cleanup_staged_unpack(&next_staged);
+                let next_staged = StagedAppRelease {
+                    version: release.version_str.clone(),
+                    unpacked_app,
+                    target_bundle,
+                    current_exe,
+                };
+                let quit = self
+                    .step_app_update(AppUpdateEvent::VerifySucceeded {
+                        op_id,
+                        version: release.version_str,
+                        release_url: release.release_url,
+                        notes: release.notes,
+                    })
+                    .await;
+                if matches!(
+                    self.app_updater.machine.status,
+                    meowoo_model::AppUpdateStatus::ReadyToRestart { .. }
+                ) {
+                    if let Some(prev) = self.app_updater.staged_release.replace(next_staged) {
+                        AppUpdateRuntime::cleanup_staged_unpack(&prev);
+                    }
+                } else {
+                    AppUpdateRuntime::cleanup_staged_unpack(&next_staged);
+                }
+                quit
             }
-            quit
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn step_app_update<
-    B: SystemProxyBackend + 'static,
-    H: HelperServiceInstaller + 'static,
->(
-    event: AppUpdateEvent,
-    dirs: &AppDirs,
-    store: &CoreStore,
-    sysproxy_coord: &mut SysproxyCoordinator<B>,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    machine: &mut CoreMachine,
-    managed_core: &mut Option<ManagedCore>,
-    pending_under_helper: &mut bool,
-    helper: &mut HelperBridge<H>,
-    client: &mut Option<CoreClient>,
-    streams: &mut StreamSupervisor,
-    accounting: &mut TrafficAccountingRuntime,
-    delay_cancel: &mut Option<CancellationToken>,
-    backoff_deadline: &mut Option<tokio::time::Instant>,
-    internal_tx: &async_mpsc::Sender<CoreEvent>,
-    app_updater: &mut AppUpdateRuntime,
-    emit: &Arc<Emitter>,
-) -> bool {
-    let effects = app_updater.machine.step(event);
-    emit.send(BackendEvent::AppUpdateStatus(
-        app_updater.machine.status.clone(),
-    ));
+    pub(super) async fn step_app_update(&mut self, event: AppUpdateEvent) -> bool {
+        let effects = self.app_updater.machine.step(event);
+        self.emit.send(BackendEvent::AppUpdateStatus(
+            self.app_updater.machine.status.clone(),
+        ));
 
-    for effect in effects {
-        match effect {
-            AppUpdateEffect::StartCheck { op_id, .. } => {
-                let tx = app_updater.tx.clone();
-                let core_running = machine.has_live_core();
-                let port = active_port.get();
-                tokio::spawn(async move {
-                    let Some(arch) = current_macos_arch() else {
-                        let _ = tx
-                            .send(AppUpdateInternalMsg::Event(AppUpdateEvent::CheckFailed {
-                                op_id,
-                                reason: "当前平台暂不支持自动检查应用更新".into(),
-                            }))
-                            .await;
-                        return;
-                    };
-                    let env_eval = detect_current_install_env();
-                    match fetch_manifest_with_fallback(
-                        DEFAULT_APP_UPDATE_MANIFEST_URL,
-                        arch,
-                        core_running,
-                        port,
-                    )
-                    .await
-                    {
-                        Ok(release) => {
-                            let current = AppVersion::parse_str(env!("CARGO_PKG_VERSION"))
-                                .unwrap_or(AppVersion::new(0, 0, 0));
-                            if release.version > current {
-                                let _ = tx
-                                    .send(AppUpdateInternalMsg::CheckDiscovered {
-                                        op_id,
-                                        release,
-                                        env_eval,
-                                    })
-                                    .await;
-                            } else {
+        for effect in effects {
+            match effect {
+                AppUpdateEffect::StartCheck { op_id, .. } => {
+                    let tx = self.app_updater.tx.clone();
+                    let core_running = self.machine.has_live_core();
+                    let port = self.active_port.get();
+                    let shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        let Some(arch) = current_macos_arch() else {
+                            let _ = tx
+                                .send(AppUpdateInternalMsg::Event(AppUpdateEvent::CheckFailed {
+                                    op_id,
+                                    reason: "当前平台暂不支持自动检查应用更新".into(),
+                                }))
+                                .await;
+                            return;
+                        };
+                        let env_eval = detect_current_install_env();
+                        let res = tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => return,
+                            res = fetch_manifest_with_fallback(
+                                DEFAULT_APP_UPDATE_MANIFEST_URL,
+                                arch,
+                                core_running,
+                                port,
+                            ) => res,
+                        };
+                        match res {
+                            Ok(release) => {
+                                let current = AppVersion::parse_str(env!("CARGO_PKG_VERSION"))
+                                    .unwrap_or(AppVersion::new(0, 0, 0));
+                                if release.version > current {
+                                    let _ = tx
+                                        .send(AppUpdateInternalMsg::CheckDiscovered {
+                                            op_id,
+                                            release,
+                                            env_eval,
+                                        })
+                                        .await;
+                                } else {
+                                    let _ = tx
+                                        .send(AppUpdateInternalMsg::Event(
+                                            AppUpdateEvent::CheckFoundUpToDate {
+                                                op_id,
+                                                checked_at_unix: unix_now(),
+                                            },
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Err(reason) => {
                                 let _ = tx
                                     .send(AppUpdateInternalMsg::Event(
-                                        AppUpdateEvent::CheckFoundUpToDate {
-                                            op_id,
-                                            checked_at_unix: unix_now(),
-                                        },
+                                        AppUpdateEvent::CheckFailed { op_id, reason },
                                     ))
                                     .await;
                             }
                         }
-                        Err(reason) => {
-                            let _ = tx
-                                .send(AppUpdateInternalMsg::Event(AppUpdateEvent::CheckFailed {
-                                    op_id,
-                                    reason,
-                                }))
-                                .await;
-                        }
-                    }
-                });
-            }
-            AppUpdateEffect::StartDownloadAndVerify { op_id, offer } => {
-                let pending = app_updater
-                    .pending_offer
-                    .take()
-                    .filter(|(_, rel, _)| rel.version_str == offer.version);
-                let Some((_, release, InstallEnvEvaluation::Replaceable { bundle_path, .. })) =
-                    pending
-                else {
-                    let _ = app_updater
-                        .tx
-                        .send(AppUpdateInternalMsg::Event(
-                            AppUpdateEvent::DownloadOrVerifyFailed {
-                                op_id,
-                                stage: AppUpdateFailureStage::Download,
-                                reason: "缺少待下载版本的清单上下文".into(),
-                            },
-                        ))
-                        .await;
-                    continue;
-                };
-                let Some(public_key_b64) = EMBEDDED_UPDATE_PUBLIC_KEY
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                else {
-                    let _ = app_updater
-                        .tx
-                        .send(AppUpdateInternalMsg::Event(
-                            AppUpdateEvent::DownloadOrVerifyFailed {
-                                op_id,
-                                stage: AppUpdateFailureStage::Verify,
-                                reason: "当前构建未嵌入离线更新验签公钥".into(),
-                            },
-                        ))
-                        .await;
-                    continue;
-                };
-                let Ok(current_exe) = std::env::current_exe() else {
-                    let _ = app_updater
-                        .tx
-                        .send(AppUpdateInternalMsg::Event(
-                            AppUpdateEvent::DownloadOrVerifyFailed {
-                                op_id,
-                                stage: AppUpdateFailureStage::Verify,
-                                reason: "无法定位当前运行可执行文件路径".into(),
-                            },
-                        ))
-                        .await;
-                    continue;
-                };
-
-                let tx = app_updater.tx.clone();
-                let updates_dir = app_updater.updates_dir.clone();
-                let core_running = machine.has_live_core();
-                let port = active_port.get();
-                tokio::spawn(async move {
-                    let zip_path =
-                        updates_dir.join(format!("download-{}-{op_id}.zip", std::process::id()));
-                    let progress_tx = tx.clone();
-                    let download_res = download_archive_with_fallback(
-                        &release.asset.url,
-                        release.asset.size,
-                        &zip_path,
-                        core_running,
-                        port,
-                        move |received_bytes, total_bytes| {
-                            let _ = progress_tx.try_send(AppUpdateInternalMsg::Event(
-                                AppUpdateEvent::DownloadProgress {
-                                    op_id,
-                                    received_bytes,
-                                    total_bytes,
-                                },
-                            ));
-                        },
-                    )
-                    .await;
-
-                    if let Err(reason) = download_res {
-                        let _ = std::fs::remove_file(&zip_path);
-                        let _ = tx
+                    });
+                }
+                AppUpdateEffect::StartDownloadAndVerify { op_id, offer } => {
+                    let pending = self
+                        .app_updater
+                        .pending_offer
+                        .take()
+                        .filter(|(_, rel, _)| rel.version_str == offer.version);
+                    let Some((_, release, InstallEnvEvaluation::Replaceable { bundle_path, .. })) =
+                        pending
+                    else {
+                        let _ = self
+                            .app_updater
+                            .tx
                             .send(AppUpdateInternalMsg::Event(
                                 AppUpdateEvent::DownloadOrVerifyFailed {
                                     op_id,
                                     stage: AppUpdateFailureStage::Download,
-                                    reason,
+                                    reason: "缺少待下载版本的清单上下文".into(),
                                 },
                             ))
                             .await;
-                        return;
-                    }
+                        continue;
+                    };
+                    let Some(public_key_b64) = EMBEDDED_UPDATE_PUBLIC_KEY
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                    else {
+                        let _ = self
+                            .app_updater
+                            .tx
+                            .send(AppUpdateInternalMsg::Event(
+                                AppUpdateEvent::DownloadOrVerifyFailed {
+                                    op_id,
+                                    stage: AppUpdateFailureStage::Verify,
+                                    reason: "当前构建未嵌入离线更新验签公钥".into(),
+                                },
+                            ))
+                            .await;
+                        continue;
+                    };
+                    let Ok(current_exe) = std::env::current_exe() else {
+                        let _ = self
+                            .app_updater
+                            .tx
+                            .send(AppUpdateInternalMsg::Event(
+                                AppUpdateEvent::DownloadOrVerifyFailed {
+                                    op_id,
+                                    stage: AppUpdateFailureStage::Verify,
+                                    reason: "无法定位当前运行可执行文件路径".into(),
+                                },
+                            ))
+                            .await;
+                        continue;
+                    };
 
-                    let _ = tx
-                        .send(AppUpdateInternalMsg::Event(
-                            AppUpdateEvent::DownloadFinished { op_id },
-                        ))
-                        .await;
+                    let tx = self.app_updater.tx.clone();
+                    let updates_dir = self.app_updater.updates_dir.clone();
+                    let core_running = self.machine.has_live_core();
+                    let port = self.active_port.get();
+                    let shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        let zip_path = updates_dir
+                            .join(format!("download-{}-{op_id}.zip", std::process::id()));
+                        let progress_tx = tx.clone();
+                        let download_res = tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => {
+                                let _ = std::fs::remove_file(&zip_path);
+                                return;
+                            }
+                            res = download_archive_with_fallback(
+                                &release.asset.url,
+                                release.asset.size,
+                                &zip_path,
+                                core_running,
+                                port,
+                                move |received_bytes, total_bytes| {
+                                    let _ = progress_tx.try_send(AppUpdateInternalMsg::Event(
+                                        AppUpdateEvent::DownloadProgress {
+                                            op_id,
+                                            received_bytes,
+                                            total_bytes,
+                                        },
+                                    ));
+                                },
+                            ) => res,
+                        };
 
-                    let verify_release = release.clone();
-                    let verify_updates_dir = updates_dir.clone();
-                    let verify_zip = zip_path.clone();
-                    let verify_res = tokio::task::spawn_blocking(move || {
-                        let current = AppVersion::parse_str(env!("CARGO_PKG_VERSION"))
-                            .unwrap_or(AppVersion::new(0, 0, 0));
-                        verify_archive_file(
-                            &verify_zip,
-                            &ArchiveExpectation {
+                        if let Err(reason) = download_res {
+                            let _ = std::fs::remove_file(&zip_path);
+                            let _ = tx
+                                .send(AppUpdateInternalMsg::Event(
+                                    AppUpdateEvent::DownloadOrVerifyFailed {
+                                        op_id,
+                                        stage: AppUpdateFailureStage::Download,
+                                        reason,
+                                    },
+                                ))
+                                .await;
+                            return;
+                        }
+
+                        let _ = tx
+                            .send(AppUpdateInternalMsg::Event(
+                                AppUpdateEvent::DownloadFinished { op_id },
+                            ))
+                            .await;
+
+                        let verify_release = release.clone();
+                        let verify_updates_dir = updates_dir.clone();
+                        let verify_zip = zip_path.clone();
+                        let verify_res = tokio::task::spawn_blocking(move || {
+                            let current = AppVersion::parse_str(env!("CARGO_PKG_VERSION"))
+                                .unwrap_or(AppVersion::new(0, 0, 0));
+                            let expectation = ArchiveExpectation {
                                 current_version: &current,
                                 expected_version: &verify_release.version_str,
                                 expected_arch: &verify_release.arch,
@@ -483,184 +391,161 @@ pub(super) async fn step_app_update<
                                 expected_sha256: &verify_release.asset.sha256,
                                 signature_b64: &verify_release.asset.signature,
                                 public_key_b64,
-                            },
-                        )
-                        .map_err(|e| e.to_string())?;
+                            };
+                            let (_digest, unpacked) = verify_and_unpack_app_bundle(
+                                &verify_zip,
+                                &expectation,
+                                &verify_updates_dir,
+                                &default_codesign_policy(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let _ = std::fs::remove_file(&verify_zip);
+                            Ok::<PathBuf, String>(unpacked)
+                        })
+                        .await;
 
-                        let unpacked = unpack_and_verify_app_bundle(
-                            &verify_zip,
-                            &verify_updates_dir,
-                            &verify_release.version_str,
-                            &default_codesign_policy(),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        let _ = std::fs::remove_file(&verify_zip);
-                        Ok::<PathBuf, String>(unpacked)
-                    })
-                    .await;
+                        match verify_res {
+                            Ok(Ok(unpacked_app)) => {
+                                let _ = tx
+                                    .send(AppUpdateInternalMsg::VerifiedReady {
+                                        op_id,
+                                        release,
+                                        unpacked_app,
+                                        target_bundle: bundle_path,
+                                        current_exe,
+                                    })
+                                    .await;
+                            }
+                            Ok(Err(reason)) => {
+                                let _ = std::fs::remove_file(&zip_path);
+                                let _ = tx
+                                    .send(AppUpdateInternalMsg::Event(
+                                        AppUpdateEvent::DownloadOrVerifyFailed {
+                                            op_id,
+                                            stage: AppUpdateFailureStage::Verify,
+                                            reason,
+                                        },
+                                    ))
+                                    .await;
+                            }
+                            Err(join_err) => {
+                                let _ = std::fs::remove_file(&zip_path);
+                                let _ = tx
+                                    .send(AppUpdateInternalMsg::Event(
+                                        AppUpdateEvent::DownloadOrVerifyFailed {
+                                            op_id,
+                                            stage: AppUpdateFailureStage::Verify,
+                                            reason: join_err.to_string(),
+                                        },
+                                    ))
+                                    .await;
+                            }
+                        }
+                    });
+                }
+                AppUpdateEffect::ApplyAndRestart { version } => {
+                    // 1. Prepare and verify same-volume 0700 handoff BEFORE tearing down proxy/core.
+                    let handoff = prepare_verified_handoff(&self.app_updater, &version).await;
+                    let handoff = match handoff {
+                        Ok(h) => h,
+                        Err(reason) => {
+                            let fail_fx = self
+                                .app_updater
+                                .machine
+                                .step(AppUpdateEvent::HandoffFailed { reason });
+                            self.emit.send(BackendEvent::AppUpdateStatus(
+                                self.app_updater.machine.status.clone(),
+                            ));
+                            for fx in fail_fx {
+                                if let AppUpdateEffect::NotifyError { title, detail } = fx {
+                                    self.emit.toast_formatted_error(
+                                        title,
+                                        format_text_error(
+                                            "准备应用更新失败，请展开详情查看原因后重试。",
+                                            &detail,
+                                        ),
+                                    );
+                                }
+                            }
+                            return false;
+                        }
+                    };
 
-                    match verify_res {
-                        Ok(Ok(unpacked_app)) => {
-                            let _ = tx
-                                .send(AppUpdateInternalMsg::VerifiedReady {
-                                    op_id,
-                                    release,
-                                    unpacked_app,
-                                    target_bundle: bundle_path,
-                                    current_exe,
-                                })
-                                .await;
+                    // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
+                    // before tearing down and handing off bundle replacement to the detached helper.
+                    let resume = match self.app_updater.on_before_handoff.as_ref() {
+                        Some(hook) => Some(hook().await),
+                        None => None,
+                    };
+                    let restore_proxy = self.sysproxy_coord.latest_expected_enabled();
+
+                    // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
+                    self.teardown_core_and_proxy().await;
+                    self.emit
+                        .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+
+                    // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
+                    if let Err(err) = handoff.spawn_detached() {
+                        handoff.cleanup();
+                        self.sysproxy_coord.restore_when_ready = restore_proxy;
+                        if let Some(resume) = resume {
+                            resume();
                         }
-                        Ok(Err(reason)) => {
-                            let _ = std::fs::remove_file(&zip_path);
-                            let _ = tx
-                                .send(AppUpdateInternalMsg::Event(
-                                    AppUpdateEvent::DownloadOrVerifyFailed {
-                                        op_id,
-                                        stage: AppUpdateFailureStage::Verify,
-                                        reason,
-                                    },
-                                ))
-                                .await;
-                        }
-                        Err(join_err) => {
-                            let _ = std::fs::remove_file(&zip_path);
-                            let _ = tx
-                                .send(AppUpdateInternalMsg::Event(
-                                    AppUpdateEvent::DownloadOrVerifyFailed {
-                                        op_id,
-                                        stage: AppUpdateFailureStage::Verify,
-                                        reason: join_err.to_string(),
-                                    },
-                                ))
-                                .await;
-                        }
-                    }
-                });
-            }
-            AppUpdateEffect::ApplyAndRestart { version } => {
-                // 1. Prepare and verify same-volume 0700 handoff BEFORE tearing down proxy/core.
-                let handoff = prepare_verified_handoff(app_updater, &version).await;
-                let handoff = match handoff {
-                    Ok(h) => h,
-                    Err(reason) => {
-                        let fail_fx = app_updater
-                            .machine
-                            .step(AppUpdateEvent::HandoffFailed { reason });
-                        emit.send(BackendEvent::AppUpdateStatus(
-                            app_updater.machine.status.clone(),
+                        self.emit.send(BackendEvent::SystemProxy(
+                            self.sysproxy_coord.known_state().clone(),
+                        ));
+                        let fail_fx =
+                            self.app_updater
+                                .machine
+                                .step(AppUpdateEvent::HandoffFailed {
+                                    reason: format!("启动独立更新器进程失败: {err}"),
+                                });
+                        self.emit.send(BackendEvent::AppUpdateStatus(
+                            self.app_updater.machine.status.clone(),
                         ));
                         for fx in fail_fx {
                             if let AppUpdateEffect::NotifyError { title, detail } = fx {
-                                emit.toast_formatted_error(
+                                self.emit.toast_formatted_error(
                                     title,
                                     format_text_error(
-                                        "准备应用更新失败，请展开详情查看原因后重试。",
+                                        "启动应用更新器失败，正在恢复本地代理内核。",
                                         &detail,
                                     ),
                                 );
                             }
                         }
+                        let restart_fx = self.machine.step(CoreEvent::StartRequested);
+                        self.emit
+                            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+                        self.execute_effects(restart_fx).await;
                         return false;
                     }
-                };
 
-                // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
-                // before tearing down and handing off bundle replacement to the detached helper.
-                let resume = match app_updater.on_before_handoff.as_ref() {
-                    Some(hook) => Some(hook().await),
-                    None => None,
-                };
-                let restore_proxy = sysproxy_coord.latest_expected_enabled();
-
-                // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
-                teardown_core_and_proxy(
-                    sysproxy_coord,
-                    settings,
-                    active_port,
-                    mode,
-                    machine,
-                    managed_core,
-                    helper,
-                    client.as_ref(),
-                    streams,
-                    accounting,
-                    delay_cancel,
-                )
-                .await;
-                emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-
-                // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
-                if let Err(err) = handoff.spawn_detached() {
-                    handoff.cleanup();
-                    sysproxy_coord.restore_when_ready = restore_proxy;
-                    if let Some(resume) = resume {
-                        resume();
-                    }
-                    emit.send(BackendEvent::SystemProxy(
-                        sysproxy_coord.known_state().clone(),
-                    ));
-                    let fail_fx = app_updater.machine.step(AppUpdateEvent::HandoffFailed {
-                        reason: format!("启动独立更新器进程失败: {err}"),
-                    });
-                    emit.send(BackendEvent::AppUpdateStatus(
-                        app_updater.machine.status.clone(),
-                    ));
-                    for fx in fail_fx {
-                        if let AppUpdateEffect::NotifyError { title, detail } = fx {
-                            emit.toast_formatted_error(
-                                title,
-                                format_text_error(
-                                    "启动应用更新器失败，正在恢复本地代理内核。",
-                                    &detail,
-                                ),
-                            );
-                        }
-                    }
-                    let restart_fx = machine.step(CoreEvent::StartRequested);
-                    emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                    let eff = effective_settings(settings, active_port);
-                    execute_effects(
-                        restart_fx,
-                        dirs,
-                        store,
-                        &eff,
-                        mode,
-                        emit,
-                        managed_core,
-                        pending_under_helper,
-                        helper,
-                        client,
-                        streams,
-                        accounting,
-                        backoff_deadline,
-                        internal_tx,
-                    )
-                    .await;
-                    return false;
+                    // 4. Signal Rune UI to tear down tray and quit so the helper can swap & relaunch.
+                    self.emit.send(BackendEvent::RequestAppQuitForUpdate);
+                    return true;
                 }
-
-                // 4. Signal Rune UI to tear down tray and quit so the helper can swap & relaunch.
-                emit.send(BackendEvent::RequestAppQuitForUpdate);
-                return true;
-            }
-            AppUpdateEffect::OpenExternalUrl { url } => {
-                if let Err(err) = open_external_url(&url) {
-                    emit.toast_formatted_error(
-                        "无法打开发布页",
-                        format_text_error("无法调用系统浏览器打开发布页面，请手动访问。", &err),
+                AppUpdateEffect::OpenExternalUrl { url } => {
+                    if let Err(err) = open_external_url(&url) {
+                        self.emit.toast_formatted_error(
+                            "无法打开发布页",
+                            format_text_error("无法调用系统浏览器打开发布页面，请手动访问。", &err),
+                        );
+                    }
+                }
+                AppUpdateEffect::NotifyError { title, detail } => {
+                    self.emit.toast_formatted_error(
+                        title,
+                        format_text_error(
+                            "应用更新过程中发生错误，请展开详情或稍后重试。",
+                            &detail,
+                        ),
                     );
                 }
             }
-            AppUpdateEffect::NotifyError { title, detail } => {
-                emit.toast_formatted_error(
-                    title,
-                    format_text_error("应用更新过程中发生错误，请展开详情或稍后重试。", &detail),
-                );
-            }
         }
+        false
     }
-    false
 }
 
 async fn prepare_verified_handoff(

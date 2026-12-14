@@ -8,6 +8,7 @@ use futures_util::StreamExt as _;
 use meowoo_model::format::redact_urls_in_text;
 use meowoo_model::{CoreUpdateInfo, CoreVersion, UpdateChannel};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use url::Url;
 
@@ -29,6 +30,8 @@ pub enum ReleaseError {
     NoMatchingAsset(String),
     #[error("missing SHA-256 digest for release {0}")]
     MissingDigest(String),
+    #[error("SHA-256 checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
     #[error("invalid version tag {0}")]
     InvalidTag(String),
     #[error("archive stream exceeded {limit} bytes")]
@@ -63,6 +66,9 @@ impl ReleaseError {
             },
             Self::NoMatchingAsset(_) => "未找到适配当前系统架构的内核安装包。".into(),
             Self::MissingDigest(_) => "该内核版本缺少校验摘要信息，已取消下载以保障安全。".into(),
+            Self::ChecksumMismatch { .. } => {
+                "内核安装包 SHA-256 校验失败，文件可能已损坏或被篡改，已取消安装。".into()
+            }
             Self::InvalidTag(_) => "获取到的内核版本号格式无效，请稍后重试。".into(),
             Self::ArchiveTooLarge { .. } => "内核安装包体积异常，已取消下载以保障安全。".into(),
         }
@@ -77,9 +83,10 @@ impl ReleaseError {
                 classify_reqwest_error(err),
                 format_reqwest_diagnostic(err)
             ),
-            Self::NoMatchingAsset(_) | Self::MissingDigest(_) | Self::InvalidTag(_) => {
-                redact_urls_in_text(&self.to_string())
-            }
+            Self::NoMatchingAsset(_)
+            | Self::MissingDigest(_)
+            | Self::ChecksumMismatch { .. }
+            | Self::InvalidTag(_) => redact_urls_in_text(&self.to_string()),
             Self::ArchiveTooLarge { limit } => format!("limit: {limit} bytes"),
         }
     }
@@ -129,6 +136,7 @@ impl ReleaseClient {
     /// Creates a release client routed through `127.0.0.1:<mixed_port>` (or direct if `None`).
     pub fn new(mixed_port: Option<u16>) -> Result<Self, ReleaseError> {
         let mut builder = reqwest::Client::builder()
+            .https_only(true)
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("meowoo/", env!("CARGO_PKG_VERSION")));
         if let Some(port) = mixed_port {
@@ -330,6 +338,13 @@ impl ReleaseClient {
             (None, None) => return Err(ReleaseError::MissingDigest(asset.version.clone())),
         };
 
+        if !is_valid_sha256_hex(&expected) {
+            return Err(ReleaseError::MissingDigest(format!(
+                "{}: malformed SHA-256 digest",
+                asset.version
+            )));
+        }
+
         let resp = self
             .client
             .get(&asset.download_url)
@@ -348,6 +363,7 @@ impl ReleaseClient {
             .unwrap_or(0);
 
         let mut bytes: Vec<u8> = Vec::new();
+        let mut hasher = Sha256::new();
         let mut received: u64 = 0;
         let mut last_reported: u64 = 0;
         let mut stream = resp.bytes_stream();
@@ -359,6 +375,7 @@ impl ReleaseClient {
                     limit: MAX_ARCHIVE_BYTES,
                 });
             }
+            hasher.update(&chunk);
             bytes.extend_from_slice(&chunk);
             if received.saturating_sub(last_reported) >= PROGRESS_EMIT_STEP_BYTES {
                 last_reported = received;
@@ -367,6 +384,11 @@ impl ReleaseClient {
         }
         if received != last_reported {
             on_progress(received, total_bytes);
+        }
+
+        let actual = hex::encode(hasher.finalize());
+        if actual != expected {
+            return Err(ReleaseError::ChecksumMismatch { expected, actual });
         }
 
         Ok((bytes, expected))
@@ -437,17 +459,24 @@ fn parse_atom_latest_tag(xml: &str) -> Option<String> {
     }
 }
 
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn extract_sha256_digest(section: &str) -> Option<String> {
     const PREFIX: &str = "sha256:";
     let mut cursor = 0;
     while let Some(rel) = section[cursor..].find(PREFIX) {
         let hex_start = cursor + rel + PREFIX.len();
         let rest = &section[hex_start..];
-        if rest.len() >= 64 {
-            let candidate = &rest[..64];
+        if let Some(candidate_bytes) = rest.as_bytes().get(..64) {
             let next_is_hex = rest.as_bytes().get(64).is_some_and(u8::is_ascii_hexdigit);
-            if candidate.bytes().all(|b| b.is_ascii_hexdigit()) && !next_is_hex {
-                return Some(format!("{PREFIX}{}", candidate.to_ascii_lowercase()));
+            if candidate_bytes.iter().all(u8::is_ascii_hexdigit) && !next_is_hex {
+                let hex_lower: String = candidate_bytes
+                    .iter()
+                    .map(|b| b.to_ascii_lowercase() as char)
+                    .collect();
+                return Some(format!("{PREFIX}{hex_lower}"));
             }
         }
         cursor = hex_start;
@@ -456,10 +485,11 @@ fn extract_sha256_digest(section: &str) -> Option<String> {
 }
 
 fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAsset> {
-    let origin = Url::parse(web_base)
-        .map(|u| u.origin().ascii_serialization())
-        .unwrap_or_else(|_| web_base.trim_end_matches('/').to_string());
-    let download_marker = format!("/releases/download/{tag}/");
+    let Ok(base_url) = Url::parse(web_base.trim_end_matches('/')) else {
+        return Vec::new();
+    };
+    let repo_prefix = base_url.path().trim_end_matches('/');
+    let expected_download_prefix = format!("{repo_prefix}/releases/download/{tag}/");
 
     let mut matches: Vec<(usize, String, String)> = Vec::new();
     let mut cursor = 0;
@@ -472,25 +502,23 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
         let href_val = &html[val_start..val_start + val_end_rel];
         cursor = val_start + val_end_rel + 1;
 
-        let Some(marker_pos) = href_val.find(&download_marker) else {
+        let Ok(resolved) = base_url.join(href_val) else {
             continue;
         };
-        let raw_name = &href_val[marker_pos + download_marker.len()..];
-        let name = raw_name.split(['?', '#']).next().unwrap_or("");
-        if name.is_empty() || name.contains('/') {
+        if resolved.scheme() != base_url.scheme()
+            || resolved.host_str() != base_url.host_str()
+            || resolved.port_or_known_default() != base_url.port_or_known_default()
+        {
+            continue;
+        }
+        let Some(name) = resolved.path().strip_prefix(&expected_download_prefix) else {
+            continue;
+        };
+        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             continue;
         }
 
-        let browser_download_url =
-            if href_val.starts_with("http://") || href_val.starts_with("https://") {
-                href_val.to_string()
-            } else if href_val.starts_with('/') {
-                format!("{origin}{href_val}")
-            } else {
-                format!("{origin}/{href_val}")
-            };
-
-        matches.push((href_start, name.to_string(), browser_download_url));
+        matches.push((href_start, name.to_string(), resolved.to_string()));
     }
 
     matches
@@ -1000,6 +1028,111 @@ mod tests {
                 format!("内核更新源请求频率受限（HTTP {code}），请稍后重试或切换代理节点。")
             );
         }
+
+        server.abort();
+    }
+
+    #[test]
+    fn extract_sha256_digest_does_not_panic_on_multibyte_utf8_boundary() {
+        let valid_hex = "a".repeat(64);
+        let section = format!(
+            "sha256:{}中文字符超过六十四字节边界 followed by sha256:{valid_hex}",
+            "0".repeat(63)
+        );
+        assert_eq!(
+            extract_sha256_digest(&section).as_deref(),
+            Some(format!("sha256:{valid_hex}").as_str())
+        );
+
+        let only_utf8 = format!("sha256:{}", "中".repeat(30));
+        assert_eq!(extract_sha256_digest(&only_utf8), None);
+    }
+
+    #[test]
+    fn parse_expanded_assets_html_rejects_foreign_hosts_wrong_repos_and_http_downgrade() {
+        let html = r#"<ul>
+  <li><a href="https://evil.example/meow-rs/meow-rs/releases/download/v0.30.0/evil.tar.gz">evil host</a></li>
+  <li><a href="//evil.example/meow-rs/meow-rs/releases/download/v0.30.0/scheme-rel.tar.gz">scheme rel</a></li>
+  <li><a href="http://github.com/meow-rs/meow-rs/releases/download/v0.30.0/http.tar.gz">http downgrade</a></li>
+  <li><a href="/other-org/meow-rs/releases/download/v0.30.0/other-repo.tar.gz">wrong repo</a></li>
+  <li><a href="/meow-rs/meow-rs/releases/download/v0.30.0/sub/nested.tar.gz">nested</a></li>
+  <li><a href="/meow-rs/meow-rs/releases/download/v0.30.0/legit.tar.gz">legit</a></li>
+</ul>"#;
+        let assets =
+            parse_expanded_assets_html(html, "https://github.com/meow-rs/meow-rs", "v0.30.0");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0].name, "legit.tar.gz");
+        assert_eq!(
+            assets[0].browser_download_url,
+            "https://github.com/meow-rs/meow-rs/releases/download/v0.30.0/legit.tar.gz"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_verified_archive_rejects_tampered_bytes_and_prod_client_enforces_https_only()
+    {
+        let target = current_target_triple();
+        let archive_name = format!("meow-v0.30.0-{target}.tar.gz");
+        let good_payload = b"authentic-meow-archive".to_vec();
+        let tampered_payload = b"tampered-meow-archive!".to_vec();
+        let expected_digest = hex::encode(Sha256::digest(&good_payload));
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/v0.30.0/{archive_name}"),
+            MockResponse {
+                status: 200,
+                content_type: "application/octet-stream",
+                body: tampered_payload,
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/v0.30.0/{archive_name}.sha256"),
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: format!("{expected_digest}  {archive_name}\n").into_bytes(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let test_client = ReleaseClient::with_endpoints(
+            format!("{base_url}/meow-rs/meow-rs"),
+            format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("test client");
+
+        let asset = ReleaseAsset {
+            version: "0.30.0".into(),
+            archive_name: archive_name.clone(),
+            download_url: format!(
+                "{base_url}/meow-rs/meow-rs/releases/download/v0.30.0/{archive_name}"
+            ),
+            sha256_url: Some(format!(
+                "{base_url}/meow-rs/meow-rs/releases/download/v0.30.0/{archive_name}.sha256"
+            )),
+            github_digest: Some(expected_digest.clone()),
+            size: None,
+        };
+
+        let err = test_client
+            .download_verified_archive_with_progress(&asset, |_, _| {})
+            .await
+            .expect_err("tampered bytes must fail checksum verification");
+        assert!(
+            matches!(err, ReleaseError::ChecksumMismatch { ref expected, .. } if expected == &expected_digest),
+            "expected ChecksumMismatch, got {err:?}"
+        );
+
+        let prod_client = ReleaseClient::new(None).expect("prod client");
+        let http_err = prod_client
+            .download_verified_archive(&asset)
+            .await
+            .expect_err("production ReleaseClient must reject http:// URL");
+        assert!(
+            matches!(http_err, ReleaseError::Http(_)),
+            "expected reqwest https_only error, got {http_err:?}"
+        );
 
         server.abort();
     }

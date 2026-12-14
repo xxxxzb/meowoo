@@ -13,7 +13,9 @@ use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 
-use crate::paths::{AppDirs, atomic_write_public};
+use crate::paths::{AppDirs, atomic_write_public, atomic_write_with_mode};
+
+const MAX_EXTRACTED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentCorePointer {
@@ -71,16 +73,20 @@ impl CoreStore {
 
     #[must_use]
     pub fn binary_path_for_version(&self, version: &str) -> PathBuf {
-        let name = if cfg!(windows) { "meow.exe" } else { "meow" };
-        self.dirs.cores_dir.join(sanitize_ver(version)).join(name)
-    }
-
-    #[must_use]
-    pub fn archive_path_for_version(&self, version: &str, archive_name: &str) -> PathBuf {
         self.dirs
             .cores_dir
             .join(sanitize_ver(version))
-            .join(archive_name)
+            .join(platform_binary_name())
+    }
+
+    pub fn archive_path_for_version(
+        &self,
+        version: &str,
+        archive_name: &str,
+    ) -> Result<PathBuf, StoreError> {
+        let ver_seg = validate_version_dir_segment(version)?;
+        let file_seg = validate_safe_archive_filename(archive_name)?;
+        Ok(self.dirs.cores_dir.join(ver_seg).join(file_seg))
     }
 
     /// Resolves the active core binary in priority order:
@@ -131,15 +137,11 @@ impl CoreStore {
         archive_bytes: &[u8],
         expected_sha256: &str,
     ) -> Result<PathBuf, StoreError> {
-        match version.parse::<CoreVersion>() {
-            Ok(parsed) => {
-                if parsed.compatibility() == CompatibilityStatus::BelowMinimum {
-                    return Err(StoreError::BelowMinimum(version.to_string()));
-                }
-            }
-            // Alpha 通道使用滚动标签（如 `Prerelease-Alpha`），非 semver，仅要求目录名安全。
-            Err(_) if is_safe_release_tag(version) => {}
-            Err(_) => return Err(StoreError::InvalidVersion(version.to_string())),
+        let canonical_ver = canonical_version(version)?;
+        if let Ok(parsed) = canonical_ver.parse::<CoreVersion>()
+            && parsed.compatibility() == CompatibilityStatus::BelowMinimum
+        {
+            return Err(StoreError::BelowMinimum(canonical_ver));
         }
 
         let actual = compute_sha256_hex(archive_bytes);
@@ -151,7 +153,8 @@ impl CoreStore {
             });
         }
 
-        let storage_version = storage_version(version, &actual);
+        let storage_version = storage_version(&canonical_ver, &actual);
+        let archive_dst = self.archive_path_for_version(&storage_version, archive_name)?;
         let bin_dst = self.binary_path_for_version(&storage_version);
         if let Some(current) = self.read_pointer()?
             && self.binary_path_for_version(&current.version) == bin_dst
@@ -163,12 +166,7 @@ impl CoreStore {
         fs::create_dir_all(&ver_dir)?;
 
         // Keep the original archive beside the unpacked binary for privileged helper verification.
-        let safe_archive_name = Path::new(archive_name)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| StoreError::UnsafeArchiveEntry(archive_name.to_string()))?;
-        let archive_dst = ver_dir.join(safe_archive_name);
-        fs::write(&archive_dst, archive_bytes)?;
+        atomic_write_public(&archive_dst, archive_bytes)?;
 
         extract_meow_binary_safely(archive_bytes, &bin_dst)?;
         Ok(bin_dst)
@@ -181,8 +179,25 @@ impl CoreStore {
         version: &str,
         sha256: &str,
     ) -> Result<CurrentCorePointer, StoreError> {
+        let canonical_ver = canonical_version(version)?;
         let sha256 = sha256.trim().to_ascii_lowercase();
-        let version = storage_version(version, &sha256);
+        let version = storage_version(&canonical_ver, &sha256);
+
+        let bin_path = self.binary_path_for_version(&version);
+        match fs::symlink_metadata(&bin_path) {
+            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(StoreError::UnsafeArchiveEntry(format!(
+                    "target core binary is not a regular file: {}",
+                    bin_path.display()
+                )));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NoCoreBinaryFound);
+            }
+            Err(err) => return Err(StoreError::Io(err)),
+        }
+
         let previous = match self.read_pointer()? {
             Some(current) if current.version == version => current.previous,
             current => current.map(|ptr| ptr.version),
@@ -205,12 +220,16 @@ impl CoreStore {
         let current = self.read_pointer()?.ok_or(StoreError::NoPreviousVersion)?;
         let prev = current.previous.ok_or(StoreError::NoPreviousVersion)?;
         let prev_bin = self.binary_path_for_version(&prev);
-        if !prev_bin.is_file() {
-            return Err(StoreError::NoPreviousVersion);
-        }
+        let prev_sha = match compute_plain_file_sha256(&prev_bin) {
+            Ok(digest) => digest,
+            Err(StoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::NoPreviousVersion);
+            }
+            Err(err) => return Err(err),
+        };
         let next = CurrentCorePointer {
             version: prev,
-            sha256: String::new(),
+            sha256: prev_sha,
             previous: None,
         };
         let bytes = serde_json::to_vec_pretty(&next)?;
@@ -274,11 +293,56 @@ pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-fn storage_version(version: &str, digest: &str) -> String {
-    if version.parse::<CoreVersion>().is_ok() {
-        version.to_owned()
+fn platform_binary_name() -> &'static str {
+    if cfg!(windows) { "meow.exe" } else { "meow" }
+}
+
+fn canonical_version(version: &str) -> Result<String, StoreError> {
+    let trimmed = version.trim();
+    if let Ok(parsed) = trimmed.parse::<CoreVersion>() {
+        return Ok(parsed.to_string());
+    }
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if is_safe_release_tag(normalized) {
+        Ok(normalized.to_owned())
     } else {
-        format!("{version}-{digest}")
+        Err(StoreError::InvalidVersion(version.to_string()))
+    }
+}
+
+fn validate_version_dir_segment(version: &str) -> Result<String, StoreError> {
+    let trimmed = version.trim();
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if !is_safe_release_tag(normalized) {
+        return Err(StoreError::InvalidVersion(version.to_string()));
+    }
+    Ok(normalized.to_owned())
+}
+
+fn validate_safe_archive_filename(archive_name: &str) -> Result<&str, StoreError> {
+    if archive_name.is_empty()
+        || archive_name != archive_name.trim()
+        || archive_name.starts_with('.')
+        || archive_name.contains('/')
+        || archive_name.contains('\\')
+        || archive_name.contains("..")
+        || archive_name.contains('\0')
+        || archive_name.chars().any(char::is_control)
+    {
+        return Err(StoreError::UnsafeArchiveEntry(archive_name.to_string()));
+    }
+    let mut comps = Path::new(archive_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(archive_name),
+        _ => Err(StoreError::UnsafeArchiveEntry(archive_name.to_string())),
+    }
+}
+
+fn storage_version(canonical: &str, digest: &str) -> String {
+    if canonical.parse::<CoreVersion>().is_ok() {
+        canonical.to_owned()
+    } else {
+        format!("{canonical}-{digest}")
     }
 }
 
@@ -307,12 +371,21 @@ fn sanitize_ver(version: &str) -> String {
 }
 
 fn extract_meow_binary_safely(archive_bytes: &[u8], dest: &Path) -> Result<(), StoreError> {
+    extract_meow_binary_safely_with_limit(archive_bytes, dest, MAX_EXTRACTED_BINARY_BYTES)
+}
+
+fn extract_meow_binary_safely_with_limit(
+    archive_bytes: &[u8],
+    dest: &Path,
+    max_binary_bytes: u64,
+) -> Result<(), StoreError> {
     let gz = GzDecoder::new(archive_bytes);
     let mut archive = Archive::new(gz);
     let mut found_binary: Option<Vec<u8>> = None;
+    let expected_name = platform_binary_name();
 
     for entry in archive.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let entry_type = entry.header().entry_type();
         let rel_path = entry.path()?.into_owned();
 
@@ -342,24 +415,42 @@ fn extract_meow_binary_safely(archive_bytes: &[u8], dest: &Path) -> Result<(), S
         }
 
         if entry_type == EntryType::Regular
-            && let Some(fname) = rel_path.file_name().and_then(|s| s.to_str())
-            && (fname == "meow" || fname == "meow.exe")
+            && rel_path.file_name().and_then(|s| s.to_str()) == Some(expected_name)
         {
+            if found_binary.is_some() {
+                return Err(StoreError::UnsafeArchiveEntry(format!(
+                    "duplicate {expected_name} binary entry at {}",
+                    rel_path.display()
+                )));
+            }
+            if entry.header().size().unwrap_or(0) > max_binary_bytes {
+                return Err(StoreError::UnsafeArchiveEntry(format!(
+                    "{expected_name} entry exceeds decompressed size limit of {max_binary_bytes} bytes"
+                )));
+            }
             let mut data = Vec::new();
-            entry.read_to_end(&mut data)?;
+            entry
+                .take(max_binary_bytes.saturating_add(1))
+                .read_to_end(&mut data)?;
+            if data.len() as u64 > max_binary_bytes {
+                return Err(StoreError::UnsafeArchiveEntry(format!(
+                    "{expected_name} stream exceeds decompressed size limit of {max_binary_bytes} bytes"
+                )));
+            }
             found_binary = Some(data);
         }
     }
 
     let bytes = found_binary.ok_or(StoreError::MissingBinaryInArchive)?;
-    let tmp = dest.with_extension("staging");
-    fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(dest)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+        return Err(StoreError::UnsafeArchiveEntry(format!(
+            "refused symlink destination {}",
+            dest.display()
+        )));
     }
-    fs::rename(&tmp, dest)?;
+    atomic_write_with_mode(dest, &bytes, 0o755)?;
     Ok(())
 }
 
@@ -580,5 +671,125 @@ mod tests {
             "explicit non-empty MEOWOO_CORE_BINARY pointing to missing file must not silently fall back to MEOW_CORE_BINARY"
         );
         assert_eq!(select_env_core_binary(None, None), None);
+    }
+
+    #[test]
+    fn extraction_enforces_size_limit_platform_filename_and_rejects_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("meow");
+
+        let oversized = vec![0x41u8; 4096];
+        let bomb = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, &oversized)]);
+        let err = extract_meow_binary_safely_with_limit(&bomb, &dst, 1024)
+            .expect_err("oversized decompressed binary must fail");
+        assert!(matches!(err, StoreError::UnsafeArchiveEntry(_)));
+        assert!(!dst.exists());
+
+        let dup = build_tar_gz(&[
+            (
+                &format!("a/{}", platform_binary_name()),
+                EntryType::Regular,
+                b"first",
+            ),
+            (
+                &format!("b/{}", platform_binary_name()),
+                EntryType::Regular,
+                b"second",
+            ),
+        ]);
+        let dup_err = extract_meow_binary_safely(&dup, &dst)
+            .expect_err("duplicate binary entries must be rejected");
+        assert!(matches!(dup_err, StoreError::UnsafeArchiveEntry(_)));
+
+        let wrong_name = if cfg!(windows) { "meow" } else { "meow.exe" };
+        let wrong_platform = build_tar_gz(&[(wrong_name, EntryType::Regular, b"wrong")]);
+        let miss_err = extract_meow_binary_safely(&wrong_platform, &dst)
+            .expect_err("wrong-platform binary must not be accepted");
+        assert!(matches!(miss_err, StoreError::MissingBinaryInArchive));
+    }
+
+    #[test]
+    fn archive_path_validates_segments_commit_checks_binary_and_v_prefix_and_rollback_preserves_sha()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs, None);
+
+        for bad_ver in [
+            "",
+            ".",
+            "..",
+            "../evil",
+            "0.30.0/foo",
+            "0.30.0\\bar",
+            ".hidden",
+        ] {
+            assert!(
+                matches!(
+                    store.archive_path_for_version(bad_ver, "meow.tar.gz"),
+                    Err(StoreError::InvalidVersion(_))
+                ),
+                "bad version {bad_ver:?} must be rejected"
+            );
+        }
+        for bad_archive in [
+            "",
+            ".",
+            "..",
+            ".hidden.tar.gz",
+            "../evil.tar.gz",
+            "sub/meow.tar.gz",
+            "sub\\meow.tar.gz",
+            "a\0b.tar.gz",
+        ] {
+            assert!(
+                matches!(
+                    store.archive_path_for_version("0.30.0", bad_archive),
+                    Err(StoreError::UnsafeArchiveEntry(_))
+                ),
+                "bad archive_name {bad_archive:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            store
+                .archive_path_for_version("v0.30.0", "meow.tar.gz")
+                .unwrap(),
+            store
+                .archive_path_for_version("0.30.0", "meow.tar.gz")
+                .unwrap()
+        );
+
+        assert!(matches!(
+            store.commit_version("0.30.9", "deadbeef"),
+            Err(StoreError::NoCoreBinaryFound)
+        ));
+
+        let tar1 = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"bin-v1")]);
+        let sha1 = compute_sha256_hex(&tar1);
+        store
+            .stage_verified_archive("v0.30.0", "meow-v0.30.0.tar.gz", &tar1, &sha1)
+            .unwrap();
+        let ptr1 = store.commit_version("v0.30.0", &sha1).unwrap();
+        assert_eq!(ptr1.version, "0.30.0");
+
+        assert!(matches!(
+            store.stage_verified_archive("0.30.0", "meow-0.30.0.tar.gz", &tar1, &sha1),
+            Err(StoreError::AlreadyActive)
+        ));
+
+        let tar2 = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"bin-v2")]);
+        let sha2 = compute_sha256_hex(&tar2);
+        store
+            .stage_verified_archive("0.30.1", "meow-0.30.1.tar.gz", &tar2, &sha2)
+            .unwrap();
+        store.commit_version("0.30.1", &sha2).unwrap();
+
+        let rolled_bin = store.rollback().unwrap();
+        assert_eq!(rolled_bin, store.binary_path_for_version("0.30.0"));
+        let after_rollback = store.read_pointer().unwrap().unwrap();
+        assert_eq!(after_rollback.version, "0.30.0");
+        assert_eq!(after_rollback.sha256, compute_sha256_hex(b"bin-v1"));
+        assert!(!after_rollback.sha256.is_empty());
     }
 }

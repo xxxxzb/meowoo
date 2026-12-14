@@ -16,7 +16,8 @@ use meowoo::ipc::{
     IpcClientError, IpcServerConfig, IpcServerError, OpenMainWindowDecision, SingleInstanceError,
     SingleInstanceOutcome, WindowControlMessage, acquire_single_instance,
     acquire_single_instance_with_socket, connect_ui_session, connect_ui_session_with_timeout,
-    send_open_main_window, spawn_ipc_server, spawn_std_event_pump,
+    send_open_main_window, spawn_ipc_server, spawn_ipc_server_with_open_generation,
+    spawn_std_event_pump,
 };
 use meowoo_ipc::{
     ClientRole, IpcError, IpcMessage, PROTOCOL_VERSION, read_frame, resolve_ui_socket_path,
@@ -1121,5 +1122,256 @@ async fn toast_reaches_a_window_once_instead_of_replaying_on_every_open() {
 
     drop(ev_tx);
     pump_thread.join().unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_frame_times_out_without_breaking_idle_connections() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(sock.clone()).with_frame_read_timeout(Duration::from_millis(120)),
+        AppState::default(),
+        cmd_tx,
+        None,
+    )
+    .expect("spawn ipc server");
+
+    let idle_conn = connect_ui_session(&sock).expect("connect idle window");
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 1
+    }));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        server.connected_ui_count(),
+        1,
+        "idle client must not be disconnected by per-frame read timeout"
+    );
+
+    let mut stalled = StdUnixStream::connect(&sock).expect("connect stalled peer");
+    stalled
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    write_frame(&mut stalled, &IpcMessage::hello(ClientRole::UiWindow)).unwrap();
+    stalled.flush().unwrap();
+    let _welcome = read_frame(&mut stalled).expect("read welcome");
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 2
+    }));
+
+    let fake_len = (meowoo_ipc::DEFAULT_MAX_FRAME_BYTES as u32).to_be_bytes();
+    stalled.write_all(&fake_len).unwrap();
+    stalled.write_all(b"{").unwrap();
+    stalled.flush().unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(2), || server.connected_ui_count() == 1),
+        "server must disconnect peer that stalls mid-frame"
+    );
+    drop(stalled);
+    idle_conn.disconnect_and_join();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_pending_open_generation_ignores_stale_exiting_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let gens = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let gens_cb = Arc::clone(&gens);
+
+    let server = spawn_ipc_server_with_open_generation(
+        IpcServerConfig::new(sock.clone()).with_open_spawn_inflight_ttl(Duration::from_secs(10)),
+        AppState::default(),
+        cmd_tx,
+        Some(Arc::new(move |_page, generation| {
+            gens_cb.lock().unwrap().push(generation);
+        })),
+    )
+    .expect("spawn server");
+
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Rules)),
+        OpenMainWindowDecision::Spawned
+    );
+    let gen1 = gens.lock().unwrap()[0];
+
+    let conn1 = connect_ui_session(&sock).expect("connect window 1");
+    conn1.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 0
+    }));
+
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Settings)),
+        OpenMainWindowDecision::Spawned
+    );
+    let gen2 = gens.lock().unwrap()[1];
+    assert_ne!(gen1, gen2);
+
+    assert!(
+        !server.cancel_pending_open_generation(gen1),
+        "stale generation must not clear active spawn gate"
+    );
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Logs)),
+        OpenMainWindowDecision::Deduplicated,
+        "gen2 must still deduplicate bursts after stale gen1 exit"
+    );
+
+    assert!(server.cancel_pending_open_generation(gen2));
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Dns)),
+        OpenMainWindowDecision::Spawned
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn priority_control_channel_delivers_open_main_window_under_event_flood() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(sock.clone()),
+        AppState::default(),
+        cmd_tx,
+        None,
+    )
+    .expect("spawn server");
+
+    let mut raw = StdUnixStream::connect(&sock).expect("connect raw");
+    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_frame(&mut raw, &IpcMessage::hello(ClientRole::UiWindow)).unwrap();
+    raw.flush().unwrap();
+    let welcome = read_frame(&mut raw).expect("read welcome").expect("frame");
+    assert!(matches!(welcome, IpcMessage::Welcome { .. }));
+
+    for i in 0..600u64 {
+        server.publish_event(BackendEvent::Traffic(TrafficSample {
+            up: i,
+            down: i,
+            up_total: i,
+            down_total: i,
+        }));
+    }
+
+    assert_eq!(
+        server.request_open_main_window(Some(Page::Proxies)),
+        OpenMainWindowDecision::ForwardedToExisting
+    );
+
+    let mut saw_open_at = None;
+    for idx in 0..64 {
+        if let Ok(Some(IpcMessage::OpenMainWindow {
+            page: Some(Page::Proxies),
+        })) = read_frame(&mut raw)
+        {
+            saw_open_at = Some(idx);
+            break;
+        }
+    }
+    assert!(
+        saw_open_at.is_some(),
+        "OpenMainWindow must arrive promptly via priority control channel even under 600-event flood"
+    );
+
+    drop(raw);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_instance_probe_timeout_does_not_unlink_live_socket() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let sock = data_dir.join("ui.sock");
+
+    let listener = StdUnixListener::bind(&sock).expect("bind live socket");
+    let (stop_tx, stop_rx) = mpsc::channel::<()>();
+    let stalled_server = std::thread::spawn(move || {
+        if let Ok((_stream, _)) = listener.accept() {
+            let _ = stop_rx.recv_timeout(Duration::from_secs(3));
+        }
+    });
+
+    let err =
+        acquire_single_instance_with_socket(&data_dir, &sock, None, Duration::from_millis(300))
+            .expect_err("stalled live socket must NOT be treated as stale");
+    assert!(
+        matches!(err, SingleInstanceError::AlreadyRunningUnreachable { .. }),
+        "expected AlreadyRunningUnreachable, got {err:?}"
+    );
+    assert!(
+        sock.exists(),
+        "probe timeout must NEVER unlink a live ui.sock"
+    );
+
+    let _ = stop_tx.send(());
+    stalled_server.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deferred_visibility_downgrade_does_not_overwrite_newer_reconnected_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sock = tmp.path().join("ui.sock");
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(1);
+    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(sock.clone()),
+        AppState::default(),
+        cmd_tx,
+        None,
+    )
+    .expect("spawn server");
+
+    let conn1 = connect_ui_session(&sock).expect("connect window 1");
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 1
+    }));
+    conn1.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || {
+        server.connected_ui_count() == 0
+    }));
+
+    let conn2 = connect_ui_session(&sock).expect("connect window 2");
+    conn2
+        .command_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        })
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        recv_cmd_timeout(&cmd_rx, Duration::from_secs(2)),
+        UiCommand::ReloadConfig
+    );
+
+    let mut vis_cmds = Vec::new();
+    let deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < deadline {
+        if let Ok(cmd) = cmd_rx.recv_timeout(Duration::from_millis(30))
+            && matches!(cmd, UiCommand::SetUiVisibility { .. })
+        {
+            vis_cmds.push(cmd);
+        }
+    }
+    assert_eq!(
+        vis_cmds.last(),
+        Some(&UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        }),
+        "stale deferred disconnect downgrade must never overwrite reconnected window's visibility; got {vis_cmds:?}"
+    );
+
+    conn2.disconnect_and_join();
     server.shutdown().await;
 }

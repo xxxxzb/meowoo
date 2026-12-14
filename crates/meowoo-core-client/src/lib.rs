@@ -29,7 +29,10 @@ use tokio::sync::mpsc;
 pub use stream::StreamHandle;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
-const DELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONFIG_RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const MIN_DELAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DELAY_REQUEST_TIMEOUT: Duration = Duration::from_secs(65);
+const DELAY_REQUEST_SLACK: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ControlEndpoint {
@@ -44,6 +47,8 @@ pub enum ClientError {
     Connect(String),
     #[error("request timed out after {0:?}")]
     Timeout(Duration),
+    #[error("invalid request parameter: {0}")]
+    InvalidInput(String),
     #[error("HTTP {status}: {message}")]
     Api { status: u16, message: String },
     #[error("HTTP protocol error: {0}")]
@@ -91,7 +96,7 @@ impl CoreClient {
     }
 
     pub async fn select_proxy(&self, group: &str, proxy: &str) -> Result<(), ClientError> {
-        let path = format!("/proxies/{}", encode_segment(group));
+        let path = format!("/proxies/{}", encode_segment(group)?);
         let body = serde_json::to_vec(&json!({ "name": proxy }))?;
         let _ = self
             .request(Method::PUT, &path, Some(body), self.timeout)
@@ -106,9 +111,9 @@ impl CoreClient {
         timeout_ms: u16,
     ) -> Result<BTreeMap<String, u16>, ClientError> {
         let query = encode_query(&[("url", test_url), ("timeout", &timeout_ms.to_string())]);
-        let path = format!("/group/{}/delay?{query}", encode_segment(group));
+        let path = format!("/group/{}/delay?{query}", encode_segment(group)?);
         let raw = self
-            .request(Method::GET, &path, None, DELAY_PROBE_TIMEOUT)
+            .request(Method::GET, &path, None, delay_request_timeout(timeout_ms))
             .await?;
         Ok(serde_json::from_slice(&raw)?)
     }
@@ -125,9 +130,9 @@ impl CoreClient {
             delay: u16,
         }
         let query = encode_query(&[("url", test_url), ("timeout", &timeout_ms.to_string())]);
-        let path = format!("/proxies/{}/delay?{query}", encode_segment(proxy));
+        let path = format!("/proxies/{}/delay?{query}", encode_segment(proxy)?);
         let raw = self
-            .request(Method::GET, &path, None, DELAY_PROBE_TIMEOUT)
+            .request(Method::GET, &path, None, delay_request_timeout(timeout_ms))
             .await?;
         let resp: DelayResp = serde_json::from_slice(&raw)?;
         Ok(resp.delay)
@@ -142,7 +147,7 @@ impl CoreClient {
     }
 
     pub async fn close_connection(&self, id: &str) -> Result<(), ClientError> {
-        let path = format!("/connections/{}", encode_segment(id));
+        let path = format!("/connections/{}", encode_segment(id)?);
         let _ = self
             .request(Method::DELETE, &path, None, self.timeout)
             .await?;
@@ -200,7 +205,7 @@ impl CoreClient {
     }
 
     pub async fn refresh_rule_provider(&self, name: &str) -> Result<(), ClientError> {
-        let path = format!("/providers/rules/{}", encode_segment(name));
+        let path = format!("/providers/rules/{}", encode_segment(name)?);
         let _ = self.request(Method::PUT, &path, None, self.timeout).await?;
         Ok(())
     }
@@ -308,7 +313,7 @@ impl CoreClient {
                 Method::PUT,
                 "/configs?force=true",
                 Some(body),
-                DELAY_PROBE_TIMEOUT,
+                CONFIG_RELOAD_TIMEOUT,
             )
             .await?;
         Ok(())
@@ -316,39 +321,29 @@ impl CoreClient {
 
     /// Discovers optional endpoints on the live core without guessing by version number.
     pub async fn probe_capabilities(&self) -> (CoreCapabilities, Option<DnsCacheStats>) {
-        let statistics = self
-            .request(Method::GET, "/statistics", None, self.timeout)
-            .await
-            .is_ok();
-        let dns_results = self
-            .request(Method::GET, "/dns/results?limit=1", None, self.timeout)
-            .await
-            .is_ok();
-        let rules_disable = self
-            .request(
+        let (stats_res, dns_results_res, rules_disable_res, dns_stats_res) = tokio::join!(
+            self.request(Method::GET, "/statistics", None, self.timeout),
+            self.request(Method::GET, "/dns/results?limit=1", None, self.timeout),
+            self.request(
                 Method::PATCH,
                 "/rules/disable",
                 Some(b"{}".to_vec()),
                 self.timeout,
-            )
-            .await
-            .is_ok();
+            ),
+            // Future meow-rs endpoint for DNS cache & Fake-IP pool counters.
+            self.request(Method::GET, "/dns/stats", None, Duration::from_secs(2)),
+        );
 
-        // Future meow-rs endpoint for DNS cache & Fake-IP pool counters.
-        let dns_stats = match self
-            .request(Method::GET, "/dns/stats", None, Duration::from_secs(2))
-            .await
-        {
-            Ok(bytes) => serde_json::from_slice::<DnsCacheStats>(&bytes).ok(),
-            Err(_) => None,
-        };
+        let dns_stats = dns_stats_res
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<DnsCacheStats>(&bytes).ok());
 
         let caps = CoreCapabilities {
-            statistics,
-            rules_disable,
+            statistics: stats_res.is_ok(),
+            rules_disable: rules_disable_res.is_ok(),
             rules_reorder: true,
             rules_append: true,
-            dns_results,
+            dns_results: dns_results_res.is_ok(),
             dns_cache_stats: dns_stats.is_some(),
             dns_fakeip_pool_stats: dns_stats.is_some(),
         };
@@ -433,8 +428,19 @@ fn extract_api_error(body: &[u8], status: StatusCode) -> String {
     }
 }
 
+fn delay_request_timeout(timeout_ms: u16) -> Duration {
+    Duration::from_millis(u64::from(timeout_ms))
+        .saturating_add(DELAY_REQUEST_SLACK)
+        .clamp(MIN_DELAY_REQUEST_TIMEOUT, MAX_DELAY_REQUEST_TIMEOUT)
+}
+
 /// RFC 3986 path-segment percent encoding (`%20` for spaces; never `+`).
-fn encode_segment(segment: &str) -> String {
+fn encode_segment(segment: &str) -> Result<String, ClientError> {
+    if segment.is_empty() || matches!(segment, "." | "..") {
+        return Err(ClientError::InvalidInput(format!(
+            "invalid path segment: {segment:?}"
+        )));
+    }
     let mut out = String::with_capacity(segment.len());
     for &b in segment.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
@@ -444,7 +450,7 @@ fn encode_segment(segment: &str) -> String {
             let _ = write!(out, "%{b:02X}");
         }
     }
-    out
+    Ok(out)
 }
 
 fn encode_query(pairs: &[(&str, &str)]) -> String {
@@ -457,12 +463,34 @@ fn encode_query(pairs: &[(&str, &str)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::encode_segment;
+    use std::time::Duration;
+
+    use super::{ClientError, delay_request_timeout, encode_segment};
 
     #[test]
     fn encode_segment_uses_percent_20_for_spaces_and_encodes_utf8() {
-        assert_eq!(encode_segment("Auto - Best"), "Auto%20-%20Best");
-        assert_eq!(encode_segment("东京 03"), "%E4%B8%9C%E4%BA%AC%2003");
-        assert_eq!(encode_segment("a-b_c.d~1"), "a-b_c.d~1");
+        assert_eq!(encode_segment("Auto - Best").unwrap(), "Auto%20-%20Best");
+        assert_eq!(
+            encode_segment("东京 03").unwrap(),
+            "%E4%B8%9C%E4%BA%AC%2003"
+        );
+        assert_eq!(encode_segment("a-b_c.d~1").unwrap(), "a-b_c.d~1");
+        assert_eq!(encode_segment("a/b").unwrap(), "a%2Fb");
+    }
+
+    #[test]
+    fn encode_segment_rejects_empty_and_dot_traversal_segments() {
+        for bad in ["", ".", ".."] {
+            let err = encode_segment(bad).expect_err("must reject unsafe path segment");
+            assert!(matches!(err, ClientError::InvalidInput(_)), "got {err:?}");
+        }
+    }
+
+    #[test]
+    fn delay_request_timeout_honors_caller_timeout_ms_with_slack_and_bounds() {
+        assert_eq!(delay_request_timeout(0), Duration::from_secs(5));
+        assert_eq!(delay_request_timeout(5_000), Duration::from_secs(10));
+        assert_eq!(delay_request_timeout(20_000), Duration::from_secs(25));
+        assert_eq!(delay_request_timeout(u16::MAX), Duration::from_secs(65));
     }
 }

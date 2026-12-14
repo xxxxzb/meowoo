@@ -1,192 +1,178 @@
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn apply_settings_change<H: HelperServiceInstaller + 'static>(
-    dirs: &AppDirs,
-    store: &CoreStore,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    machine: &CoreMachine,
-    helper: &mut HelperBridge<H>,
-    client: &Option<CoreClient>,
-    visibility: UiVisibility,
-    emit: &Arc<Emitter>,
-) -> bool {
-    apply_settings_change_inner(
-        dirs,
-        store,
-        settings,
-        active_port,
-        mode,
-        machine,
-        helper,
-        client,
-        visibility,
-        emit,
-        None,
-    )
-    .await
-    .is_some()
+pub(super) fn core_is_under_helper(machine: &CoreMachine) -> bool {
+    machine.status.is_under_helper() || machine.is_pre_swap_under_helper()
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn apply_settings_change_inner<H: HelperServiceInstaller + 'static>(
-    dirs: &AppDirs,
-    store: &CoreStore,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    machine: &CoreMachine,
-    helper: &mut HelperBridge<H>,
-    client: &Option<CoreClient>,
-    visibility: UiVisibility,
-    emit: &Arc<Emitter>,
-    transition: Option<(&mut TrafficAccountingRuntime, &AppSettings)>,
-) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
-    let previous = match std::fs::read_to_string(&dirs.config_yaml) {
-        Ok(yaml) => Some(yaml),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-        Err(err) => {
-            emit.toast_formatted_error("读取当前配置失败", format_io_error("读取当前配置", &err));
-            return None;
-        }
-    };
-    let eff = effective_settings(settings, active_port);
-    let changing_subscription = transition.is_some();
-    let (yaml, disabled) = match hot_apply_config(
-        dirs, store, &eff, mode, machine, helper, client, transition,
-    )
-    .await
-    {
-        Ok(applied) => applied,
-        Err(err) => {
-            let sanitized = sanitize_validation_error(&err, dirs);
-            emit.toast_formatted_error(
-                "应用配置失败（已保留旧配置）",
-                format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
-            );
-            return None;
-        }
-    };
-    let commit = atomic_write_private(&dirs.config_yaml, yaml.as_bytes())
-        .and_then(|()| save_settings(dirs, settings));
-    if let Err(err) = commit {
-        let restored = if let Some(yaml) = previous {
-            let disk = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
-            let live = async {
-                apply_live_yaml(&yaml, machine, helper, client).await?;
-                if let Some(core) = client {
-                    core.set_rules_disabled(&disabled)
-                        .await
-                        .map_err(|err| err.to_string())?;
-                }
-                Ok::<(), String>(())
+impl<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+    K: CredentialStore + 'static,
+> BackendRuntime<B, H, K>
+{
+    pub(super) async fn apply_settings_change(
+        &mut self,
+        candidate: &AppSettings,
+        visibility: UiVisibility,
+    ) -> bool {
+        self.apply_settings_change_inner(candidate, visibility, false)
+            .await
+            .is_some()
+    }
+
+    pub(super) async fn apply_settings_change_inner(
+        &mut self,
+        candidate: &AppSettings,
+        visibility: UiVisibility,
+        record_subscription_transition: bool,
+    ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
+        let previous = match std::fs::read_to_string(&self.dirs.config_yaml) {
+            Ok(yaml) => Some(yaml),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                self.emit.toast_formatted_error(
+                    "读取当前配置失败",
+                    format_io_error("读取当前配置", &err),
+                );
+                return None;
             }
-            .await;
-            live.and(disk.map_err(|err| err.to_string()))
-        } else if client.is_none() && !machine.status.is_under_helper() {
-            let _ = std::fs::remove_file(&dirs.config_yaml);
-            Ok(())
-        } else {
-            Err("无可恢复的运行配置".to_owned())
         };
-        match restored {
-            Ok(()) => emit.toast_formatted_error(
-                "保存设置失败，已撤销变更",
-                format_io_error("保存设置", &err),
-            ),
-            Err(reason) => emit.toast_formatted_error(
-                "保存设置和恢复配置均失败",
-                FormattedError::with_detail(
-                    "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
-                    format!("{err}；{reason}"),
+        let eff = effective_settings(candidate, self.active_port);
+        let (yaml, disabled) = match self
+            .hot_apply_config(&eff, record_subscription_transition)
+            .await
+        {
+            Ok(applied) => applied,
+            Err(err) => {
+                let sanitized = sanitize_validation_error(&err, &self.dirs);
+                self.emit.toast_formatted_error(
+                    "应用配置失败（已保留旧配置）",
+                    format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
+                );
+                return None;
+            }
+        };
+        let commit = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes())
+            .and_then(|()| save_settings(&self.dirs, candidate));
+        if let Err(err) = commit {
+            let under_helper = core_is_under_helper(&self.machine);
+            let restored = if let Some(yaml) = previous {
+                let disk = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
+                let live = async {
+                    self.apply_live_yaml(&yaml).await?;
+                    if let Some(core) = &self.client {
+                        core.set_rules_disabled(&disabled)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                    }
+                    Ok::<(), String>(())
+                }
+                .await;
+                live.and(disk.map_err(|err| err.to_string()))
+            } else if self.client.is_none() && !under_helper {
+                let _ = std::fs::remove_file(&self.dirs.config_yaml);
+                Ok(())
+            } else {
+                Err("无可恢复的运行配置".to_owned())
+            };
+            match restored {
+                Ok(()) => self.emit.toast_formatted_error(
+                    "保存设置失败，已撤销变更",
+                    format_io_error("保存设置", &err),
                 ),
-            ),
+                Err(reason) => self.emit.toast_formatted_error(
+                    "保存设置和恢复配置均失败",
+                    FormattedError::with_detail(
+                        "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
+                        format!("{err}；{reason}"),
+                    ),
+                ),
+            }
+            return None;
         }
-        return None;
-    }
-    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
-    let proxies = if let Some(c) = client.as_ref() {
-        replay_active_disabled_rules(c, dirs, settings).await;
-        let visibility = if changing_subscription {
-            visibility.with_tray()
+        self.emit
+            .send(BackendEvent::Settings(Box::new(candidate.clone())));
+        let proxies = if let Some(c) = self.client.as_ref() {
+            replay_active_disabled_rules(c, &self.dirs, candidate).await;
+            let visibility = if record_subscription_transition {
+                visibility.with_tray()
+            } else {
+                visibility
+            };
+            refresh_snapshots_for_visibility(c, visibility, &self.emit).await
         } else {
-            visibility
+            None
         };
-        refresh_snapshots_for_visibility(c, visibility, emit).await
-    } else {
-        None
-    };
-    Some(proxies)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn hot_apply_config<H: HelperServiceInstaller + 'static>(
-    dirs: &AppDirs,
-    store: &CoreStore,
-    settings: &AppSettings,
-    mode: OutboundMode,
-    machine: &CoreMachine,
-    helper: &mut HelperBridge<H>,
-    client: &Option<CoreClient>,
-    transition: Option<(&mut TrafficAccountingRuntime, &AppSettings)>,
-) -> Result<(String, Vec<(usize, bool)>), String> {
-    let active_sub_yaml = load_active_profile_yaml(dirs, settings)?;
-    let tun_req = machine.status.is_under_helper() && helper.tun_desired;
-    let yaml = build_runtime_config(settings, mode, tun_req, active_sub_yaml.as_deref())
-        .map_err(|e| e.to_string())?;
-
-    if !machine.status.is_under_helper() {
-        let binary = store.resolve_binary().map_err(|e| e.to_string())?;
-        let candidate_path = dirs.root.join("config.candidate.yaml");
-        atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
-        let validation = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
-        let _ = std::fs::remove_file(&candidate_path);
-        validation.map_err(|err| err.to_string())?;
+        Some(proxies)
     }
-    let disabled = if let Some(core) = client {
-        core.rules()
-            .await
-            .map_err(|err| format!("读取现有规则状态失败：{err}"))?
-            .rules
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, rule)| rule.extra.disabled.then_some((index, true)))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if let Some((accounting, previous)) = transition
-        && let Some(core) = client
-    {
-        accounting
-            .finish_subscription_interval(core, mode, previous, unix_now())
-            .await;
-    }
-    apply_live_yaml(&yaml, machine, helper, client).await?;
-    Ok((yaml, disabled))
-}
 
-async fn apply_live_yaml<H: HelperServiceInstaller + 'static>(
-    yaml: &str,
-    machine: &CoreMachine,
-    helper: &mut HelperBridge<H>,
-    client: &Option<CoreClient>,
-) -> Result<(), String> {
-    if machine.status.is_under_helper() {
-        let hc = helper.client().ok_or("特权助手客户端不可用")?;
-        let status = hc
-            .apply_core(yaml.to_owned(), helper.tun_desired)
-            .await
-            .map_err(|err| err.to_string())?;
-        helper.core_pid = status.core_pid;
-    } else if let Some(c) = client.as_ref() {
-        c.reload_config_yaml(yaml)
-            .await
+    async fn hot_apply_config(
+        &mut self,
+        eff: &AppSettings,
+        record_subscription_transition: bool,
+    ) -> Result<(String, Vec<(usize, bool)>), String> {
+        let active_sub_yaml = load_active_profile_yaml(&self.dirs, eff)?;
+        let under_helper = core_is_under_helper(&self.machine);
+        let tun_req = under_helper && self.helper.tun_desired;
+        let yaml = build_runtime_config(eff, self.mode, tun_req, active_sub_yaml.as_deref())
             .map_err(|e| e.to_string())?;
+
+        if !under_helper {
+            let binary = self.store.resolve_binary().map_err(|e| e.to_string())?;
+            let candidate_path = self.dirs.root.join("config.candidate.yaml");
+            atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+            let validation = validate_config(&binary, &self.dirs.home_dir, &candidate_path).await;
+            let _ = std::fs::remove_file(&candidate_path);
+            validation.map_err(|err| err.to_string())?;
+        }
+        let disabled = if let Some(core) = &self.client {
+            core.rules()
+                .await
+                .map_err(|err| format!("读取现有规则状态失败：{err}"))?
+                .rules
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, rule)| rule.extra.disabled.then_some((index, true)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if record_subscription_transition && let Some(core) = &self.client {
+            self.accounting
+                .finish_subscription_interval(core, self.mode, &self.settings, unix_now())
+                .await;
+        }
+        self.apply_live_yaml(&yaml).await?;
+        Ok((yaml, disabled))
     }
-    Ok(())
+
+    async fn apply_live_yaml(&mut self, yaml: &str) -> Result<(), String> {
+        if core_is_under_helper(&self.machine) {
+            let hc = self.helper.client().ok_or("特权助手客户端不可用")?;
+            let status = hc
+                .apply_core(yaml.to_owned(), self.helper.tun_desired)
+                .await
+                .map_err(|err| err.to_string())?;
+            self.helper.core_pid = status.core_pid;
+        } else if let Some(c) = self.client.as_ref() {
+            c.reload_config_yaml(yaml)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn sync_runtime_config_on_disk(&self) {
+        let eff = effective_settings(&self.settings, self.active_port);
+        let Ok(active_sub_yaml) = load_active_profile_yaml(&self.dirs, &self.settings) else {
+            return;
+        };
+        let tun_req = core_is_under_helper(&self.machine) && self.helper.tun_desired;
+        if let Ok(yaml) = build_runtime_config(&eff, self.mode, tun_req, active_sub_yaml.as_deref())
+        {
+            let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
+        }
+    }
 }
 
 pub(super) async fn replay_active_disabled_rules(
@@ -228,24 +214,6 @@ pub(super) async fn replay_active_disabled_rules(
     }
 }
 
-pub(super) fn sync_runtime_config_on_disk<H: HelperServiceInstaller + 'static>(
-    dirs: &AppDirs,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    machine: &CoreMachine,
-    helper: &HelperBridge<H>,
-) {
-    let eff = effective_settings(settings, active_port);
-    let Ok(active_sub_yaml) = load_active_profile_yaml(dirs, settings) else {
-        return;
-    };
-    let tun_req = machine.status.is_under_helper() && helper.tun_desired;
-    if let Ok(yaml) = build_runtime_config(&eff, mode, tun_req, active_sub_yaml.as_deref()) {
-        let _ = atomic_write_private(&dirs.config_yaml, yaml.as_bytes());
-    }
-}
-
 pub(super) fn read_profile(dirs: &AppDirs, id: &str) -> Result<String, String> {
     let yaml = std::fs::read_to_string(dirs.profile_path(id))
         .map_err(|err| format!("无法读取订阅配置，请重新同步或导入订阅（{err}）"))?;
@@ -281,7 +249,7 @@ pub(super) fn profile_or_notify(
 
 pub(super) fn save_settings(dirs: &AppDirs, settings: &AppSettings) -> std::io::Result<()> {
     let bytes = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
-    atomic_write_public(&dirs.settings_json, &bytes)
+    atomic_write_private(&dirs.settings_json, &bytes)
 }
 
 pub(super) fn save_or_notify(dirs: &AppDirs, settings: &AppSettings, emit: &Emitter) -> bool {
@@ -308,16 +276,6 @@ pub(super) fn edit_settings(
     if saved {
         *settings = next;
     }
-    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
-    saved
-}
-
-pub(super) fn persist_and_sync_settings(
-    dirs: &AppDirs,
-    settings: &AppSettings,
-    emit: &Emitter,
-) -> bool {
-    let saved = save_or_notify(dirs, settings, emit);
     emit.send(BackendEvent::Settings(Box::new(settings.clone())));
     saved
 }
