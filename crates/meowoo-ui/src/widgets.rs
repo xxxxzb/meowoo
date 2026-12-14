@@ -114,7 +114,7 @@ impl From<Card> for El {
 }
 
 #[must_use]
-pub fn card(p: Palette) -> Card {
+pub fn card(p: &Palette) -> Card {
     let (card_top, card_bot) = p.card_surface_colors();
     let mut outer = col()
         .radius(R_LG)
@@ -158,7 +158,7 @@ fn brand_logo_pixels() -> &'static Pixels {
     })
 }
 
-pub fn brand_mark(_p: Palette, size: f32) -> El {
+pub fn brand_mark(_p: &Palette, size: f32) -> El {
     el().size(size, size).pixels(brand_logo_pixels())
 }
 
@@ -166,7 +166,7 @@ pub fn switch_control(
     key: impl Into<String>,
     on: bool,
     compact: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let (w, h, knob) = if compact {
@@ -203,7 +203,7 @@ pub struct SegItem {
     active: bool,
 }
 
-pub fn seg_container(scope: &str, p: Palette, items: Vec<SegItem>) -> El {
+pub fn seg_container(scope: &str, p: &Palette, items: Vec<SegItem>) -> El {
     let count = items.len().max(1);
     let active_idx = items.iter().position(|item| item.active);
     let mut root = row()
@@ -241,7 +241,7 @@ pub fn seg_item(
     key: impl Into<String>,
     label: &str,
     active: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> SegItem {
     let mut b = el()
@@ -281,7 +281,7 @@ pub fn pill(label: impl Into<String>, fg: Color, bg: Color, is_mono: bool) -> El
         .child(text(label).font(font).color(fg))
 }
 
-pub fn tag(label: impl Into<String>, p: Palette) -> El {
+pub fn tag(label: impl Into<String>, p: &Palette) -> El {
     el().h(20.0)
         .px(6.0)
         .radius(5.0)
@@ -291,7 +291,7 @@ pub fn tag(label: impl Into<String>, p: Palette) -> El {
         .child(text(label).font(sans(11.0, 400.0)).color(p.ink2))
 }
 
-pub fn country_badge_box(code: &str, accented: bool, large: bool, p: Palette) -> El {
+pub fn country_badge_box(code: &str, accented: bool, large: bool, p: &Palette) -> El {
     let (w, h, fs, r) = if large {
         (36.0, 26.0, 12.0, 6.0)
     } else {
@@ -313,7 +313,7 @@ pub fn button_primary(
     key: impl Into<String>,
     ic: Option<&'static Icon>,
     label: &str,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let mut inner = row().items_center().gap(6.0);
@@ -341,7 +341,8 @@ pub fn button_primary_busy(
     ic: &'static Icon,
     label: &str,
     busy: bool,
-    p: Palette,
+    disabled: bool,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let mut glyph = icon(ic, 14.0).color(p.accent_ink);
@@ -353,26 +354,33 @@ pub fn button_primary_busy(
         .gap(6.0)
         .child(glyph)
         .child(text(label).font(sans(12.0, 500.0)).color(p.accent_ink));
-    el().key(key)
+    let mut btn = el()
+        .key(key)
         .h(28.0)
         .px(12.0)
         .radius(7.0)
         .continuous_corners()
         .fill(p.accent_fill)
-        .hover(p.accent_2)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
         .center()
-        .on_press(on_press)
-        .child(inner)
+        .child(inner);
+    if busy || disabled {
+        btn = btn.opacity(if busy { 0.75 } else { 0.55 });
+    } else {
+        btn = btn
+            .hover(p.accent_2)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.97)
+            .cursor(Cursor::Pointer)
+            .on_press(on_press);
+    }
+    btn
 }
 
 pub fn button_tonal(
     key: impl Into<String>,
     ic: Option<&'static Icon>,
     label: &str,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let mut inner = row().items_center().gap(6.0);
@@ -401,7 +409,7 @@ pub fn button_tonal_busy(
     ic: &'static Icon,
     label: &str,
     busy: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let mut glyph = icon(ic, 14.0).color(p.ink2);
@@ -413,20 +421,27 @@ pub fn button_tonal_busy(
         .gap(6.0)
         .child(glyph)
         .child(text(label).font(sans(12.0, 500.0)).color(p.ink));
-    el().key(key)
+    let mut btn = el()
+        .key(key)
         .h(28.0)
         .px(12.0)
         .radius(7.0)
         .continuous_corners()
         .fill(p.tag_bg)
         .border(1.0, p.line2)
-        .hover(p.nav_active)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
         .center()
-        .on_press(on_press)
-        .child(inner)
+        .child(inner);
+    if busy {
+        btn = btn.opacity(0.75);
+    } else {
+        btn = btn
+            .hover(p.nav_active)
+            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
+            .press_scale(0.97)
+            .cursor(Cursor::Pointer)
+            .on_press(on_press);
+    }
+    btn
 }
 
 pub fn button_ghost(
@@ -435,7 +450,7 @@ pub fn button_ghost(
     label: &str,
     active: bool,
     danger: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let fg = if danger {
@@ -474,7 +489,7 @@ pub fn chip(
     label: &str,
     count: Option<usize>,
     active: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let mut content =
@@ -511,7 +526,7 @@ pub fn chip(
 
 /// Builds a themed [`text_input`] with palette text ink, accent caret, and selection highlight.
 #[must_use]
-pub fn themed_text_input(edit: &TextEdit, style: TextStyle, p: Palette) -> El {
+pub fn themed_text_input(edit: &TextEdit, style: TextStyle, p: &Palette) -> El {
     text_input(edit, style)
         .color(p.ink)
         .caret(p.input_caret(), p.input_selection())
@@ -522,7 +537,7 @@ pub fn search_box(
     edit: &TextEdit,
     placeholder: &str,
     width: f32,
-    p: Palette,
+    p: &Palette,
     edit_access: fn(&mut UiState) -> &mut TextEdit,
     on_change: fn(&mut UiState, &mut rune::Tx),
 ) -> El {
@@ -558,6 +573,15 @@ pub fn search_box(
         )
 }
 
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 /// Formats a trimmed search keyword in CJK corner quotes, capping very long queries so
 /// centered empty-state copy cannot overflow narrow viewports.
 #[must_use]
@@ -590,7 +614,7 @@ pub enum TableEmptyReason<'a> {
 pub fn table_empty_state(
     key: &'static str,
     reason: TableEmptyReason<'_>,
-    p: Palette,
+    p: &Palette,
     on_clear: impl Fn(&mut UiState) + 'static,
 ) -> El {
     let content = match reason {
@@ -645,7 +669,7 @@ pub fn table_empty_state(
 }
 
 /// Four-bar signal strength meter + colored latency readout (`<100ms` good, `<180ms` warn, else bad).
-pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
+pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: &Palette) -> El {
     let (label, text_color, bar_color, lit_bars) = if testing {
         ("测速中".into(), p.ink3, p.ink3, 2usize)
     } else if let Some(ms) = delay_ms {
@@ -686,7 +710,7 @@ pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: Palette) -> El {
         .child(row().items_end().gap(2.0).h(10.0).children(bars))
 }
 
-pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: Palette) -> El {
+pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: &Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let fill_w = (width * clamped).max(if clamped > 0.0 { 2.0 } else { 0.0 });
     let bar = el()
@@ -705,7 +729,7 @@ pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: Palette) -> El {
 }
 
 /// Full-width fluid progress bar that scales cleanly to its container at any window size.
-pub fn progress_bar_fluid(ratio: f32, muted: bool, p: Palette) -> El {
+pub fn progress_bar_fluid(ratio: f32, muted: bool, p: &Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
     if clamped > 0.0 {
@@ -725,7 +749,7 @@ pub fn progress_bar_fluid(ratio: f32, muted: bool, p: Palette) -> El {
 }
 
 /// Full-width fluid progress bar tinted with a specific semantic slot color (used for rule hits).
-pub fn progress_bar_fluid_colored(ratio: f32, fill_color: Color, p: Palette) -> El {
+pub fn progress_bar_fluid_colored(ratio: f32, fill_color: Color, p: &Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
     if clamped > 0.0 {
@@ -741,7 +765,7 @@ pub fn progress_bar_fluid_colored(ratio: f32, fill_color: Color, p: Palette) -> 
 }
 
 /// Sleek 2pt indeterminate light-sweep bar for active background probes, syncs, and update checks.
-pub fn shimmer_bar(key: impl Into<String>, p: Palette) -> El {
+pub fn shimmer_bar(key: impl Into<String>, p: &Palette) -> El {
     el().key(key)
         .w_full()
         .h(2.0)
@@ -757,7 +781,7 @@ pub fn shimmer_bar(key: impl Into<String>, p: Palette) -> El {
         )
 }
 
-pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: Palette) -> El {
+pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: &Palette) -> El {
     el().size(size, size)
         .radius(if size >= 32.0 { 9.0 } else { R_SM })
         .fill(p.app_badge_color(app_name))
@@ -770,7 +794,7 @@ pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: Palette) -> El {
         )
 }
 
-pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
+pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
     let toast = s.app.toast.as_ref()?;
     let dot_color = match toast.level {
         ToastLevel::Info => p.info,
@@ -811,6 +835,8 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
                 )
                 .child(
                     el().key("toast-close")
+                        .role("button")
+                        .label("关闭提示")
                         .size(22.0, 22.0)
                         .radius(5.0)
                         .hover(p.nav_hover)
@@ -925,7 +951,7 @@ pub fn toast_card(s: &UiState, p: Palette) -> Option<El> {
     Some(body)
 }
 
-pub fn sysproxy_takeover_card(s: &UiState, p: Palette) -> Option<El> {
+pub fn sysproxy_takeover_card(s: &UiState, p: &Palette) -> Option<El> {
     let prompt = s.app.sysproxy_takeover.as_ref()?;
     Some(
         col()
@@ -960,6 +986,8 @@ pub fn sysproxy_takeover_card(s: &UiState, p: Palette) -> Option<El> {
                     )
                     .child(
                         el().key("sysproxy-takeover-close")
+                            .role("button")
+                            .label("关闭提示")
                             .size(22.0, 22.0)
                             .radius(5.0)
                             .hover(p.nav_hover)

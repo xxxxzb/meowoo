@@ -607,7 +607,7 @@ mod tests {
         );
     }
 
-    fn assert_full_palette_wcag_aa(theme_name: &str, p: Palette) {
+    fn assert_full_palette_wcag_aa(theme_name: &str, p: &Palette) {
         // Distinct 3-tier typographic hierarchy guard (prevents collapsing ink2 == ink3).
         assert_contrast(
             &format!("{theme_name} ink vs ink2 hierarchy step"),
@@ -858,7 +858,7 @@ mod tests {
         assert_input_caret_and_selection(theme_name, p);
     }
 
-    fn assert_input_caret_and_selection(theme_name: &str, p: Palette) {
+    fn assert_input_caret_and_selection(theme_name: &str, p: &Palette) {
         let caret = p.input_caret();
         let selection = p.input_selection();
 
@@ -914,8 +914,8 @@ mod tests {
 
     #[test]
     fn dual_mode_palettes_meet_wcag_aa_contrast_and_hierarchy() {
-        assert_full_palette_wcag_aa("obsidian-dark", Palette::dark());
-        assert_full_palette_wcag_aa("porcelain-light", Palette::light());
+        assert_full_palette_wcag_aa("obsidian-dark", &Palette::dark());
+        assert_full_palette_wcag_aa("porcelain-light", &Palette::light());
     }
 
     #[test]

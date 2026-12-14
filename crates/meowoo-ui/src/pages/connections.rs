@@ -12,7 +12,7 @@ use crate::widgets::{
     search_box, seg_container, seg_item, table_empty_state,
 };
 
-pub fn view(s: &UiState, p: Palette) -> El {
+pub fn view(s: &UiState, p: &Palette) -> El {
     let total_conns = s.app.connections.connections.len();
     let trimmed_search = s.app.conn_search.trim();
     let query = trimmed_search.to_ascii_lowercase();
@@ -182,8 +182,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
                     true,
                     p,
                     |st| {
-                        st.app.selected_conn_id = None;
-                        st.dispatch(UiCommand::CloseAllConnections);
+                        if st.dispatch(UiCommand::CloseAllConnections) {
+                            st.app.selected_conn_id = None;
+                        }
                     },
                 )),
         );
@@ -300,7 +301,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         .child(table)
 }
 
-fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette) -> El {
+fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: &Palette) -> El {
     let host = c.metadata.display_host();
     let proc_name = c.metadata.display_process();
     let letter = proc_name
@@ -390,6 +391,8 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette
         )
         .child(
             el().key(format!("conn-x-{}", c.id))
+                .role("button")
+                .label(format!("断开 {host}"))
                 .size(24.0, 24.0)
                 .radius(6.0)
                 .continuous_corners()
@@ -400,10 +403,11 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette
                 .cursor(Cursor::Pointer)
                 .center()
                 .on_press(move |st: &mut UiState| {
-                    if st.app.selected_conn_id.as_deref() == Some(close_id.as_str()) {
+                    if st.dispatch(UiCommand::CloseConnection(close_id.clone()))
+                        && st.app.selected_conn_id.as_deref() == Some(close_id.as_str())
+                    {
                         st.app.selected_conn_id = None;
                     }
-                    st.dispatch(UiCommand::CloseConnection(close_id.clone()));
                 })
                 .child(icon(&icons::CLOSE, 12.0).color(p.ink3)),
         );
@@ -420,7 +424,7 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: Palette
 }
 
 /// Slide-over detail drawer mounted on the right edge when a connection is selected.
-pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
+pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
     let sel_id = s.app.selected_conn_id.as_deref()?;
     let conn = s
         .app
@@ -627,6 +631,8 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
                     )
                     .child(
                         el().key("drawer-close")
+                            .role("button")
+                            .label("关闭详情")
                             .size(28.0, 28.0)
                             .radius(7.0)
                             .continuous_corners()
@@ -690,8 +696,9 @@ pub fn detail_drawer(s: &UiState, p: Palette) -> Option<El> {
                             .cursor(Cursor::Pointer)
                             .center()
                             .on_press(move |st: &mut UiState| {
-                                st.app.selected_conn_id = None;
-                                st.dispatch(UiCommand::CloseConnection(close_id.clone()));
+                                if st.dispatch(UiCommand::CloseConnection(close_id.clone())) {
+                                    st.app.selected_conn_id = None;
+                                }
                             })
                             .child(text("断开连接").font(sans(12.0, 500.0)).color(p.bad_ink)),
                     ),

@@ -12,11 +12,21 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
-    TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip, progress_bar,
-    quoted_search_filter, search_box, switch_control, table_empty_state, tag, themed_text_input,
+    TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip,
+    contains_ascii_case_insensitive, progress_bar, quoted_search_filter, search_box,
+    switch_control, table_empty_state, tag, themed_text_input,
 };
 
-pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
+fn provider_grid_cols(count: usize, narrow: bool) -> usize {
+    let max_cols = if narrow { 3 } else { 4 };
+    if count == 4 && narrow {
+        2
+    } else {
+        count.clamp(1, max_cols)
+    }
+}
+
+pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let narrow = content_w < 840.0;
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -27,13 +37,14 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         .iter()
         .map(|prov| {
             let prov_name = prov.name.clone();
+            let refresh_label = format!("刷新规则集 {}", prov.name);
             card(p)
                 .key(format!("rp-card-{}", prov.name))
                 .grow(1.0)
                 .min_w(0.0)
-                .px(16.0)
-                .py(14.0)
-                .gap(10.0)
+                .px(14.0)
+                .py(10.0)
+                .gap(6.0)
                 .child(
                     row()
                         .w_full()
@@ -49,6 +60,8 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                         .child(el().grow(1.0))
                         .child(
                             el().key(format!("rp-ref-{}", prov.name))
+                                .role("button")
+                                .label(refresh_label)
                                 .size(24.0, 24.0)
                                 .radius(6.0)
                                 .hover(p.nav_hover)
@@ -62,20 +75,29 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                 )
                 .child(
                     row()
+                        .w_full()
                         .items_end()
-                        .gap(6.0)
+                        .justify_between()
+                        .gap(8.0)
                         .child(
-                            text(format_count(prov.rule_count as u64))
-                                .font(mono(20.0, 500.0))
-                                .color(p.ink),
+                            row()
+                                .items_end()
+                                .gap(5.0)
+                                .child(
+                                    text(format_count(prov.rule_count as u64))
+                                        .font(mono(18.0, 500.0))
+                                        .color(p.ink),
+                                )
+                                .child(text("条").font(sans(11.0, 400.0)).color(p.ink3).pb(2.0)),
                         )
-                        .child(text("条").font(sans(11.0, 400.0)).color(p.ink3).pb(2.0)),
-                )
-                .child(
-                    text(format_updated_at(&prov.updated_at, now_unix))
-                        .font(sans(11.0, 400.0))
-                        .color(p.ink3)
-                        .truncate(),
+                        .child(
+                            text(format_updated_at(&prov.updated_at, now_unix))
+                                .font(sans(11.0, 400.0))
+                                .color(p.ink3)
+                                .truncate()
+                                .min_w(0.0)
+                                .pb(2.0),
+                        ),
                 )
                 .into_el()
         })
@@ -83,6 +105,32 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
 
     let mut page = col().w_full().h_full().min_h(0.0).gap(16.0);
     if !provider_cards.is_empty() {
+        let provider_count = provider_cards.len();
+        let cols = provider_grid_cols(provider_count, narrow);
+        let mut grid_rows = Vec::new();
+        let mut iter = provider_cards.into_iter();
+        loop {
+            let chunk: Vec<El> = iter.by_ref().take(cols).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            let missing = cols - chunk.len();
+            let mut r = row().w_full().gap(10.0).children(chunk);
+            for _ in 0..missing {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            grid_rows.push(r);
+        }
+        let mut providers_grid = col()
+            .key("rp-cards-grid")
+            .w_full()
+            .gap(10.0)
+            .children(grid_rows);
+        if provider_count > cols * 2 {
+            providers_grid = providers_grid.max_h(166.0).scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        }
         page = page.child(
             col()
                 .w_full()
@@ -95,7 +143,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                         .gap(8.0)
                         .child(text("规则集").font(sans(12.0, 500.0)).color(p.ink2))
                         .child(
-                            text(format!("· {} 个，每 24 小时更新", provider_cards.len()))
+                            text(format!("· {provider_count} 个，每 24 小时更新"))
                                 .font(sans(12.0, 400.0))
                                 .color(p.ink3),
                         )
@@ -107,15 +155,16 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                             false,
                             false,
                             p,
-                            |st| st.dispatch(UiCommand::RefreshAllRuleProviders),
+                            |st| {
+                                st.dispatch(UiCommand::RefreshAllRuleProviders);
+                            },
                         )),
                 )
-                .child(row().w_full().gap(12.0).children(provider_cards)),
+                .child(providers_grid),
         );
     }
 
     let trimmed_search = s.app.rule_search.trim();
-    let query = trimmed_search.to_ascii_lowercase();
     let mut filter_parts = Vec::new();
     if let Some(pol) = &s.app.rule_policy_filter {
         filter_parts.push(pol.clone());
@@ -147,20 +196,19 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
                 .rule_policy_filter
                 .as_deref()
                 .is_none_or(|f| r.proxy == f);
-            let q_ok = query.is_empty()
-                || r.rule_type.to_ascii_lowercase().contains(&query)
-                || r.payload.to_ascii_lowercase().contains(&query)
-                || r.proxy.to_ascii_lowercase().contains(&query);
+            let q_ok = trimmed_search.is_empty()
+                || contains_ascii_case_insensitive(&r.rule_type, trimmed_search)
+                || contains_ascii_case_insensitive(&r.payload, trimmed_search)
+                || contains_ascii_case_insensitive(&r.proxy, trimmed_search);
             pol_ok && q_ok
         })
         .collect();
     let filtered_count = filtered.len();
 
-    // Policy filter chips
-    let mut policies = BTreeSet::new();
+    let mut policies: BTreeSet<&str> = BTreeSet::new();
     for r in &s.app.rules.rules {
         if !r.proxy.is_empty() {
-            policies.insert(r.proxy.clone());
+            policies.insert(r.proxy.as_str());
         }
     }
     let mut chips = vec![chip(
@@ -172,11 +220,11 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
         |st| st.app.rule_policy_filter = None,
     )];
     for pol in policies.into_iter().take(7) {
-        let active = s.app.rule_policy_filter.as_deref() == Some(pol.as_str());
-        let pol_c = pol.clone();
+        let active = s.app.rule_policy_filter.as_deref() == Some(pol);
+        let pol_c = pol.to_string();
         chips.push(chip(
             format!("rule-chip-{pol}"),
-            &pol,
+            pol,
             None,
             active,
             p,
@@ -406,14 +454,13 @@ struct RuleRowCtx {
 
 fn submit_new_rule(st: &mut UiState) {
     let trimmed = st.add_rule_edit.text.trim().to_string();
-    if !trimmed.is_empty() {
-        st.dispatch(UiCommand::AppendRule { rule: trimmed });
-        st.add_rule_edit.text.clear();
+    if !trimmed.is_empty() && st.dispatch(UiCommand::AppendRule { rule: trimmed }) {
+        st.add_rule_edit.clear();
         st.app.add_rule_open = false;
     }
 }
 
-fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: Palette) -> El {
+fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let RuleRowCtx {
         max_hits,
         total_rules,
@@ -477,6 +524,12 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: Palette) -> El {
             .child(text("·").font(mono(11.0, 400.0)).color(p.ink3.alpha(0.4)))
     } else {
         el().key(format!("rule-up-{idx}"))
+            .role("button")
+            .label(if idx == 0 {
+                "下移规则"
+            } else {
+                "上移规则"
+            })
             .w(24.0)
             .h(24.0)
             .radius(5.0)

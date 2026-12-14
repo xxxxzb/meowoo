@@ -2,14 +2,15 @@
 //! and thin single-window host control for `meowoo-window`).
 
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppState, BackendEvent, CoreStatus, OutboundMode, Page, SubscriptionKind, SubscriptionMeta,
-    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample, TrafficWindow,
-    USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState, evaluate_usage_alert,
+    AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView, SubscriptionKind,
+    SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
+    TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState,
+    evaluate_usage_alert,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -83,7 +84,9 @@ pub struct UiState {
     pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
     /// Set when the backend has spawned the detached updater helper and requests clean window exit.
     pub(crate) pending_quit_for_update: bool,
+    pub(crate) backend_disconnected: bool,
     visibility_sync: VisibilitySync,
+    pub(crate) overview_data_rev: u64,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -208,6 +211,9 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
                 sub.name = name.clone();
             }
         }
+        UiCommand::SaveSettings(cfg) => {
+            app.settings = cfg.clone();
+        }
         UiCommand::DeleteSubscription(id) => {
             app.settings.subscriptions.retain(|s| &s.id != id);
             app.settings.remove_subscription_state(id);
@@ -217,6 +223,59 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             }
         }
         _ => {}
+    }
+}
+
+fn is_usage_sync_toast(notice: &ToastNotice) -> bool {
+    notice.level == ToastLevel::Error
+        && matches!(
+            notice.title.as_str(),
+            "订阅用量同步失败，已转为本地估算"
+                | "订阅未返回用量信息，已转为本地估算"
+                | "订阅请求异常中断"
+                | "本地配置不支持远端流量同步"
+                | "未找到对应订阅"
+                | "无效的订阅标识"
+                | "保存设置失败，变更未写入磁盘"
+        )
+}
+
+fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
+    match ev {
+        BackendEvent::CoreStatus(_)
+        | BackendEvent::TrafficAccounting(_)
+        | BackendEvent::ProcessMemory(_)
+        | BackendEvent::Statistics(_)
+        | BackendEvent::Proxies(_)
+        | BackendEvent::Connections(_)
+        | BackendEvent::Rules(_)
+        | BackendEvent::LogsBatch(_)
+        | BackendEvent::Config(_)
+        | BackendEvent::Settings(_)
+        | BackendEvent::ExitIp { .. }
+        | BackendEvent::Subscriptions(..) => true,
+        BackendEvent::Capabilities { .. }
+        | BackendEvent::Traffic(_)
+        | BackendEvent::GroupDelayTesting { .. }
+        | BackendEvent::RuleProviders(_)
+        | BackendEvent::DnsResults(_)
+        | BackendEvent::DnsQueryAnswer(_)
+        | BackendEvent::ActivePort(_)
+        | BackendEvent::SystemProxy(_)
+        | BackendEvent::SystemProxyTakeoverRequired(_)
+        | BackendEvent::Tun(_)
+        | BackendEvent::HelperService(_)
+        | BackendEvent::CoreUpdateChecked(_)
+        | BackendEvent::CoreUpdateChecking(_)
+        | BackendEvent::CoreUpgradeProgress { .. }
+        | BackendEvent::CoreUpgradeStage(_)
+        | BackendEvent::AppUpdateStatus(_)
+        | BackendEvent::RequestAppQuitForUpdate
+        | BackendEvent::SubscriptionImportFinished { .. }
+        | BackendEvent::SubscriptionSourceLoaded { .. }
+        | BackendEvent::SubscriptionEditFinished { .. }
+        | BackendEvent::ConfigPath(_)
+        | BackendEvent::Toast(_) => false,
     }
 }
 
@@ -307,7 +366,9 @@ impl UiState {
             toast_shown_at: None,
             scene_rate_ticks: VecDeque::new(),
             pending_quit_for_update: false,
+            backend_disconnected: false,
             visibility_sync: VisibilitySync::Idle,
+            overview_data_rev: 0,
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -362,13 +423,53 @@ impl UiState {
         self
     }
 
+    #[must_use]
+    pub fn overview_data_rev(&self) -> u64 {
+        self.overview_data_rev
+    }
+
+    pub(crate) fn bump_overview_rev(&mut self) {
+        self.overview_data_rev = self.overview_data_rev.wrapping_add(1);
+    }
+
+    fn resolve_usage_for_target(&self, target_id: Option<&str>) -> ResolvedUsageView {
+        let sub =
+            target_id.and_then(|id| self.app.settings.subscriptions.iter().find(|s| s.id == id));
+        self.app.resolve_subscription_usage_view(sub)
+    }
+
     /// Sends `UiCommand::Quit` at most once (Option 2B: `Cmd+Q` / Dock Quit exits whole Meowoo).
     pub(crate) fn dispatch_app_quit_once(&mut self) {
+        let _ = self.dispatch_app_quit_once_with_retry(5, Duration::from_millis(4));
+    }
+
+    pub(crate) fn dispatch_app_quit_once_with_retry(
+        &mut self,
+        attempts: usize,
+        backoff: Duration,
+    ) -> bool {
         if self.quit_command_sent {
-            return;
+            return true;
         }
-        self.quit_command_sent = true;
-        self.dispatch(UiCommand::Quit);
+        let Some(bridge) = &self.bridge else {
+            self.quit_command_sent = true;
+            return true;
+        };
+        let tries = attempts.max(1);
+        for attempt in 0..tries {
+            match bridge.command_tx.try_send(UiCommand::Quit) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => {
+                    self.quit_command_sent = true;
+                    return true;
+                }
+                Err(TrySendError::Full(_)) => {
+                    if attempt + 1 < tries && !backoff.is_zero() {
+                        std::thread::sleep(backoff);
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// Drains out-of-band window control messages from the resident daemon.
@@ -376,9 +477,17 @@ impl UiState {
     /// Returns `(changed, should_quit_window)`.
     pub(crate) fn drain_window_control(&mut self) -> (bool, bool) {
         let mut msgs = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = &self.window_control_rx {
-            while let Ok(msg) = rx.try_recv() {
-                msgs.push(msg);
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => msgs.push(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         let mut changed = false;
@@ -401,21 +510,42 @@ impl UiState {
                 }
             }
         }
+        if disconnected {
+            self.exiting_window_only = true;
+            should_quit = true;
+            changed = true;
+        }
         (changed, should_quit)
     }
 
-    pub fn dispatch(&mut self, cmd: UiCommand) {
-        if matches!(&cmd, UiCommand::SwitchSubscription(id)
+    pub fn dispatch(&mut self, cmd: UiCommand) -> bool {
+        let should_reset_exit = matches!(&cmd, UiCommand::SwitchSubscription(id)
             if self.app.settings.active_subscription_id.as_ref() != Some(id))
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
-                if self.app.settings.active_subscription_id.as_ref() == Some(id))
-        {
-            self.exit_stability.reset(unix_now(), self.bridge.is_some());
+                if self.app.settings.active_subscription_id.as_ref() == Some(id));
+        let deleted_syncing = matches!(&cmd, UiCommand::DeleteSubscription(id)
+            if self.stats_syncing_sub_id.as_deref() == Some(id.as_str()));
+
+        let has_bridge = self.bridge.is_some();
+        let optimistic = if let Some(bridge) = &self.bridge {
+            let optimistic = cmd.clone();
+            match bridge.command_tx.try_send(cmd) {
+                Ok(()) => optimistic,
+                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => return false,
+            }
+        } else {
+            cmd
+        };
+
+        if should_reset_exit {
+            self.exit_stability.reset(unix_now(), has_bridge);
         }
-        apply_optimistic_command(&mut self.app, &cmd);
-        if let Some(bridge) = &self.bridge {
-            let _ = bridge.command_tx.try_send(cmd);
+        if deleted_syncing {
+            self.stats_syncing_sub_id = None;
         }
+        apply_optimistic_command(&mut self.app, &optimistic);
+        self.bump_overview_rev();
+        true
     }
 
     /// Moves the strategy group at `from` to `to` in the visible order and saves that order
@@ -432,8 +562,8 @@ impl UiState {
         }
         let moved = names.remove(from);
         names.insert(to, moved);
-        self.app.settings.set_proxy_group_order(names);
-        let cfg = self.app.settings.clone();
+        let mut cfg = self.app.settings.clone();
+        cfg.set_proxy_group_order(names);
         self.dispatch(UiCommand::SaveSettings(cfg));
     }
 
@@ -548,7 +678,11 @@ impl UiState {
             return false;
         }
         let expired = self.exit_stability.expire(now_unix);
-        self.app.sync_uptime_at(now_unix) || expired
+        let uptime_changed = self.app.sync_uptime_at(now_unix);
+        if expired {
+            self.bump_overview_rev();
+        }
+        uptime_changed || expired
     }
 
     pub fn dismiss_sysproxy_takeover(&mut self) {
@@ -556,7 +690,6 @@ impl UiState {
     }
 
     pub fn confirm_sysproxy_takeover(&mut self) {
-        self.app.sysproxy_takeover = None;
         self.dispatch(UiCommand::ForceTakeoverSystemProxy);
     }
 
@@ -609,19 +742,40 @@ impl UiState {
         let mut changed = false;
         let mut check_usage_alert = false;
         let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(bridge) = &self.bridge {
-            while let Ok(ev) = bridge.event_rx.try_recv() {
-                events.push(ev);
+            loop {
+                match bridge.event_rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
         }
         let latest_stats = events
             .iter()
             .rposition(|event| matches!(event, BackendEvent::Statistics(_)));
+        let mut overview_changed = false;
         for (index, ev) in events.into_iter().enumerate() {
+            if event_affects_overview_panels(&ev) {
+                overview_changed = true;
+            }
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
+            let left_running_status = matches!(
+                &ev,
+                BackendEvent::CoreStatus(status) if !status.is_running()
+            );
             let is_toast = matches!(&ev, BackendEvent::Toast(_));
+            let clears_usage_sync = match &ev {
+                BackendEvent::Subscriptions(..) => true,
+                BackendEvent::Toast(notice) => is_usage_sync_toast(notice),
+                _ => false,
+            };
             let import_succeeded = matches!(
                 &ev,
                 BackendEvent::SubscriptionImportFinished { ok: true, .. }
@@ -632,10 +786,7 @@ impl UiState {
             ) {
                 check_usage_alert = true;
             }
-            if matches!(
-                &ev,
-                BackendEvent::Subscriptions(..) | BackendEvent::Toast(_)
-            ) {
+            if clears_usage_sync {
                 self.stats_syncing_sub_id = None;
             }
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
@@ -693,10 +844,13 @@ impl UiState {
             {
                 self.close_subscription_edit();
             }
+            if left_running_status {
+                self.app.testing_group = None;
+            }
             if is_running_status {
                 self.sync_live_uptime();
             }
-            if sync_port {
+            if sync_port && !self.port_edit.focused {
                 self.port_edit.replace_text(&self.app.port_draft);
                 self.port_error = None;
             }
@@ -706,6 +860,14 @@ impl UiState {
             if is_toast {
                 self.toast_shown_at = Some(Instant::now());
             }
+            changed = true;
+        }
+        if overview_changed {
+            self.bump_overview_rev();
+        }
+        if disconnected {
+            self.backend_disconnected = true;
+            self.exiting_window_only = true;
             changed = true;
         }
         // A snapshot that empties the list or drops the held row unmounts it mid-drag, so its
@@ -731,6 +893,9 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
+        if page == Page::Overview {
+            self.bump_overview_rev();
+        }
         // A row unmounted mid-drag never hears its release; drop the drag with it.
         self.group_drag = None;
         self.group_drop_swallows_press = false;
@@ -789,6 +954,7 @@ impl UiState {
         } else {
             Some(resolved.subscription_id.as_str())
         };
+        let prev_settings = self.app.settings.clone();
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(target_id);
             evaluate_usage_alert(
@@ -800,9 +966,12 @@ impl UiState {
             )
         };
         if let Some(toast) = alert_toast {
-            self.show_toast(toast.level, toast.title, toast.summary);
             let settings = self.app.settings.clone();
-            self.dispatch(UiCommand::SaveSettings(settings));
+            if self.dispatch(UiCommand::SaveSettings(settings)) {
+                self.show_toast(toast.level, toast.title, toast.summary);
+            } else {
+                self.app.settings = prev_settings;
+            }
         }
     }
 
@@ -914,13 +1083,14 @@ impl UiState {
 
         // Capture pre-toggle effective used total & auto_parse flag so toggling `auto_parse_multiplier`
         // after calibration cleanly re-anchors `baseline_weighted_bytes` without jumping or swallowing traffic.
-        let resolved_before = self.app.resolved_stats_usage();
+        let resolved_before = self.resolve_usage_for_target(sub_id);
         let prev_auto_mult = self
             .app
             .settings
             .usage_estimate_for(sub_id)
             .auto_parse_multiplier;
 
+        let prev_settings = self.app.settings.clone();
         {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             cfg.quota_bytes = Some(quota_bytes);
@@ -933,7 +1103,7 @@ impl UiState {
         }
 
         if prev_auto_mult != self.stats_modal_auto_mult {
-            let weighted_after = self.app.resolved_stats_usage().weighted_proxy_bytes;
+            let weighted_after = self.resolve_usage_for_target(sub_id).weighted_proxy_bytes;
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             if let Some(cal) = cfg
                 .calibration
@@ -945,12 +1115,7 @@ impl UiState {
             }
         }
 
-        self.stats_config_modal_open = false;
-        self.stats_modal_target_sub_id = None;
-        self.stats_modal_error = None;
-        self.stats_calibrate_error = None;
-
-        let resolved = self.app.resolved_stats_usage();
+        let resolved = self.resolve_usage_for_target(sub_id);
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             evaluate_usage_alert(
@@ -961,6 +1126,18 @@ impl UiState {
                 cfg,
             )
         };
+
+        let settings = self.app.settings.clone();
+        if !self.dispatch(UiCommand::SaveSettings(settings)) {
+            self.app.settings = prev_settings;
+            return;
+        }
+
+        self.stats_config_modal_open = false;
+        self.stats_modal_target_sub_id = None;
+        self.stats_modal_error = None;
+        self.stats_calibrate_error = None;
+
         if let Some(toast) = alert_toast {
             self.show_toast(toast.level, toast.title, toast.summary);
         } else {
@@ -976,8 +1153,6 @@ impl UiState {
             );
         }
 
-        let settings = self.app.settings.clone();
-        self.dispatch(UiCommand::SaveSettings(settings));
         if let Some(sub_id) = target_id {
             let ledger_cfg = self
                 .app
@@ -996,12 +1171,16 @@ impl UiState {
             return;
         };
         let sub_id = target_id.as_deref();
+        let mut next_settings = self.app.settings.clone();
         {
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            let cfg = next_settings.usage_estimate_mut(sub_id);
             cfg.quota_bytes = None;
             cfg.calibration = None;
         }
-        self.app.settings.prune_default_usage_estimate(sub_id);
+        next_settings.prune_default_usage_estimate(sub_id);
+        if !self.dispatch(UiCommand::SaveSettings(next_settings)) {
+            return;
+        }
         self.stats_config_modal_open = false;
         self.stats_modal_target_sub_id = None;
         self.stats_modal_error = None;
@@ -1012,8 +1191,6 @@ impl UiState {
             "已清除本地用量预估配置",
             Some("无机场流量头时将回到未设置状态".into()),
         );
-        let settings = self.app.settings.clone();
-        self.dispatch(UiCommand::SaveSettings(settings));
         if let Some(sub_id) = target_id {
             let ledger_cfg = self
                 .app
@@ -1032,15 +1209,19 @@ impl UiState {
     ///   backend (never fakes local success).
     /// - In `LocalEstimate` / `Unconfigured` mode, pins the local baseline to the user-entered GB.
     pub fn submit_stats_calibration(&mut self) {
-        let resolved_before = self.app.resolved_stats_usage();
         let target_id = self.app.stats_target_subscription().map(|s| s.id.clone());
         let sub_id = target_id.as_deref();
+        let resolved_before = self.resolve_usage_for_target(sub_id);
 
         if resolved_before.source_state == UsageSourceState::ProviderData {
+            if self.stats_syncing_sub_id.is_some() {
+                return;
+            }
             self.stats_calibrate_error = None;
-            if let Some(id) = target_id {
-                self.stats_syncing_sub_id = Some(id.clone());
-                self.dispatch(UiCommand::SyncSubscriptionUsage(id));
+            if let Some(id) = target_id
+                && self.dispatch(UiCommand::SyncSubscriptionUsage(id.clone()))
+            {
+                self.stats_syncing_sub_id = Some(id);
             }
             return;
         }
@@ -1065,6 +1246,7 @@ impl UiState {
             .max(ledger_ts)
             .saturating_add(1);
 
+        let prev_settings = self.app.settings.clone();
         {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             cfg.calibration = Some(UsageCalibration {
@@ -1075,10 +1257,8 @@ impl UiState {
                 anchored_at_unix,
             });
         }
-        self.stats_calibrate_error = None;
-        self.stats_calibrate_edit.clear();
 
-        let resolved_after = self.app.resolved_stats_usage();
+        let resolved_after = self.resolve_usage_for_target(sub_id);
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             evaluate_usage_alert(
@@ -1089,6 +1269,16 @@ impl UiState {
                 cfg,
             )
         };
+
+        let settings = self.app.settings.clone();
+        if !self.dispatch(UiCommand::SaveSettings(settings)) {
+            self.app.settings = prev_settings;
+            return;
+        }
+
+        self.stats_calibrate_error = None;
+        self.stats_calibrate_edit.clear();
+
         if let Some(toast) = alert_toast {
             self.show_toast(toast.level, toast.title, toast.summary);
         } else {
@@ -1103,8 +1293,6 @@ impl UiState {
             );
         }
 
-        let settings = self.app.settings.clone();
-        self.dispatch(UiCommand::SaveSettings(settings));
         if let Some(sub_id) = target_id {
             self.dispatch(UiCommand::CalibrateSubscriptionUsage {
                 subscription_id: sub_id,
@@ -1115,20 +1303,24 @@ impl UiState {
 
     /// Triggers a real remote `SyncSubscriptionUsage` retry for a degraded remote subscription.
     pub fn retry_stats_provider_sync(&mut self) {
+        if self.stats_syncing_sub_id.is_some() {
+            return;
+        }
         self.stats_calibrate_error = None;
-        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone()) {
-            self.stats_syncing_sub_id = Some(id.clone());
-            self.dispatch(UiCommand::SyncSubscriptionUsage(id));
+        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone())
+            && self.dispatch(UiCommand::SyncSubscriptionUsage(id.clone()))
+        {
+            self.stats_syncing_sub_id = Some(id);
         }
     }
 
     pub fn toggle_theme(&mut self, currently_dark: bool) {
-        self.app.settings.theme = if currently_dark {
+        let mut settings = self.app.settings.clone();
+        settings.theme = if currently_dark {
             ThemePreference::Light
         } else {
             ThemePreference::Dark
         };
-        let settings = self.app.settings.clone();
         self.dispatch(UiCommand::SaveSettings(settings));
     }
 
@@ -1295,5 +1487,182 @@ mod tests {
         assert!(!app.settings.rule_overlays.contains_key(&target_id));
         assert!(!app.settings.usage_estimates.contains_key(&target_id));
         assert!(!app.settings.proxy_group_orders.contains_key(&target_id));
+    }
+
+    #[test]
+    fn dispatch_returns_false_and_skips_optimistic_state_when_channel_is_full_or_disconnected() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(1);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let bridge = UiBridge {
+            command_tx: cmd_tx.clone(),
+            event_rx: ev_rx,
+            on_waker_ready: None,
+            on_ready: None,
+            on_quit: None,
+        };
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(bridge),
+        );
+        ui.app.mode = OutboundMode::Rule;
+
+        cmd_tx.try_send(UiCommand::ReloadConfig).expect("fill slot");
+        let rev_before = ui.overview_data_rev();
+        assert!(!ui.dispatch(UiCommand::SetMode(OutboundMode::Global)));
+        assert_eq!(ui.app.mode, OutboundMode::Rule);
+        assert_eq!(ui.overview_data_rev(), rev_before);
+
+        assert_eq!(cmd_rx.try_recv().ok(), Some(UiCommand::ReloadConfig));
+        assert!(ui.dispatch(UiCommand::SetMode(OutboundMode::Global)));
+        assert_eq!(ui.app.mode, OutboundMode::Global);
+        assert_eq!(
+            cmd_rx.try_recv().ok(),
+            Some(UiCommand::SetMode(OutboundMode::Global))
+        );
+        assert!(ui.overview_data_rev() > rev_before);
+
+        drop(cmd_rx);
+        assert!(!ui.dispatch(UiCommand::SetMode(OutboundMode::Direct)));
+        assert_eq!(ui.app.mode, OutboundMode::Global);
+
+        let mut demo = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        demo.app.mode = OutboundMode::Rule;
+        assert!(demo.dispatch(UiCommand::SetMode(OutboundMode::Direct)));
+        assert_eq!(demo.app.mode, OutboundMode::Direct);
+
+        let (full_tx, _full_rx) = mpsc::sync_channel::<UiCommand>(1);
+        let (_full_ev_tx, full_ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        full_tx
+            .try_send(UiCommand::ReloadConfig)
+            .expect("fill slot");
+        let mut full_ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: full_tx,
+                event_rx: full_ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        full_ui.app.sysproxy_takeover = Some(meowoo_model::SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: meowoo_model::SystemProxyConflictKind::ActiveLocalProxy,
+        });
+        full_ui.confirm_sysproxy_takeover();
+        assert!(
+            full_ui.app.sysproxy_takeover.is_some(),
+            "failed ForceTakeoverSystemProxy dispatch must keep takeover prompt"
+        );
+        full_ui.open_stats_usage_modal();
+        let prev_quota = full_ui
+            .app
+            .settings
+            .usage_estimate_for(full_ui.stats_modal_target_sub_id.as_deref())
+            .quota_bytes;
+        full_ui.stats_modal_quota_edit.replace_text("777");
+        full_ui.save_stats_usage_modal();
+        assert!(
+            full_ui.stats_config_modal_open,
+            "failed SaveSettings dispatch must keep usage modal open and roll back settings"
+        );
+        assert_eq!(
+            full_ui
+                .app
+                .settings
+                .usage_estimate_for(full_ui.stats_modal_target_sub_id.as_deref())
+                .quota_bytes,
+            prev_quota
+        );
+    }
+
+    #[test]
+    fn quit_dispatch_retries_on_full_channel_and_never_permanently_swallows_cmd_q() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(1);
+        let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        cmd_tx.try_send(UiCommand::ReloadConfig).expect("fill slot");
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        assert!(!ui.dispatch_app_quit_once_with_retry(2, Duration::ZERO));
+        assert!(!ui.quit_command_sent);
+
+        assert_eq!(cmd_rx.try_recv().ok(), Some(UiCommand::ReloadConfig));
+        assert!(ui.dispatch_app_quit_once_with_retry(2, Duration::ZERO));
+        assert!(ui.quit_command_sent);
+        assert_eq!(cmd_rx.try_recv().ok(), Some(UiCommand::Quit));
+
+        let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(1);
+        let (_ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(8);
+        cmd_tx2
+            .try_send(UiCommand::ReloadConfig)
+            .expect("fill slot");
+        let mut ui2 = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx2,
+                event_rx: ev_rx2,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let drainer_ready = std::sync::Arc::clone(&ready);
+        let drainer = std::thread::spawn(move || {
+            drainer_ready.wait();
+            std::thread::sleep(Duration::from_millis(5));
+            let first = cmd_rx2.recv().expect("drain filler");
+            let second = cmd_rx2.recv().expect("receive retried Quit");
+            (first, second)
+        });
+        ready.wait();
+        assert!(ui2.dispatch_app_quit_once_with_retry(50, Duration::from_millis(2)));
+        assert!(ui2.quit_command_sent);
+        let (first, second) = drainer.join().expect("join drainer");
+        assert_eq!(first, UiCommand::ReloadConfig);
+        assert_eq!(second, UiCommand::Quit);
+    }
+
+    #[test]
+    fn disconnected_backend_and_window_control_channels_trigger_clean_window_exit() {
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(8);
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        drop(ev_tx);
+        assert!(ui.drain_backend_events());
+        assert!(ui.backend_disconnected);
+        assert!(ui.exiting_window_only);
+        let mut tx = Tx::default();
+        assert!(crate::on_poll(&mut ui, 0.1, &mut tx));
+        crate::on_window_quit(&mut ui, &mut tx);
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "exiting due to dead daemon must not send UiCommand::Quit"
+        );
+
+        let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<WindowControl>(8);
+        let mut ui_ctrl = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        ui_ctrl.window_control_rx = Some(ctrl_rx);
+        drop(ctrl_tx);
+        assert_eq!(ui_ctrl.drain_window_control(), (true, true));
+        assert!(ui_ctrl.exiting_window_only);
     }
 }

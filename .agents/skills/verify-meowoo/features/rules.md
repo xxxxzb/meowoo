@@ -6,7 +6,7 @@ Rules let a user inspect routing rules and rule providers, filter by target chip
 
 - `rules-filter-chip` / `rules-search`: target chips (`rule-chip-all`, `rule-chip-DIRECT`, `rule-chip-OpenAI`, `rule-chip-REJECT`, `rule-chip-节点选择`, etc.), `rule-search` (`Cmd+F`), and `rule-count-summary` / `rule-filtered-count`.
 - `rules-nomatch-reset`: distinguishes truly empty (`暂无规则`) from filtered no-match (`rules-nomatch`: `rule-empty-state` + `rule-clear-filter`).
-- `rules-toggle-and-reorder` / `rules-provider-refresh` / `rules-add-open`: row switches (`rule-sw-*`), move-up (`rule-up-*`), provider refresh (`rp-refresh-all`, `rp-ref-*`), and add-rule form (`rule-add-open`, `add-rule-input`, `add-rule-submit`).
+- `rules-toggle-and-reorder` / `rules-provider-refresh` / `rules-add-open`: row switches (`rule-sw-*`), move-up (`rule-up-*`), wrapped provider card grid (`rp-cards-grid`, `rp-card-*`, `rp-refresh-all`, `rp-ref-*`), and add-rule form (`rule-add-open`, `add-rule-input`, `add-rule-submit`).
 - `rules-overlay-persistence`: persists added, reordered, and disabled rules per subscription across reload, port rebind, TUN hot-reload, subscription refresh, and app restart without mutating source profile YAML.
 
 ## How to get to it (user POV)

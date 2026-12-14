@@ -11,7 +11,7 @@ use crate::widgets::{
     seg_container, seg_item, table_empty_state,
 };
 
-pub fn view(s: &UiState, p: Palette) -> El {
+pub fn view(s: &UiState, p: &Palette) -> El {
     let lv = s.app.log_level_filter;
     let total_logs = s.app.logs.len();
     let trimmed_search = s.app.log_search.trim();
@@ -117,7 +117,9 @@ pub fn view(s: &UiState, p: Palette) -> El {
                     false,
                     false,
                     p,
-                    |st| st.dispatch(UiCommand::OpenLogFolder),
+                    |st| {
+                        st.dispatch(UiCommand::OpenLogFolder);
+                    },
                 )),
         );
 

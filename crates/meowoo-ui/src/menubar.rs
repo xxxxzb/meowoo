@@ -29,7 +29,7 @@ enum TileVisualState {
     Conflict,
 }
 
-pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
+pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
     let app = &s.app;
     let taking_over = app.is_taking_over_traffic();
     let exit = app.resolved_exit();
@@ -100,6 +100,8 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                 .gap(2.0)
                 .child(
                     el().key("mb-open-win")
+                        .role("button")
+                        .label("打开主窗口")
                         .size(28.0, 28.0)
                         .radius(7.0)
                         .hover(p.nav_hover)
@@ -112,6 +114,8 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                 )
                 .child(
                     el().key("mb-open-settings")
+                        .role("button")
+                        .label("打开设置")
                         .size(28.0, 28.0)
                         .radius(7.0)
                         .hover(p.nav_hover)
@@ -390,7 +394,9 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
             "系统代理",
             sys_sub,
             sys_visual,
-            |st: &mut UiState| st.dispatch(UiCommand::ToggleSystemProxy),
+            |st: &mut UiState| {
+                st.dispatch(UiCommand::ToggleSystemProxy);
+            },
         ))
         .child(tile(
             "mb-tun",
@@ -455,7 +461,9 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
                         None,
                         "仍然接管",
                         p,
-                        |st: &mut UiState| st.dispatch(UiCommand::ForceTakeoverSystemProxy),
+                        |st: &mut UiState| {
+                            st.dispatch(UiCommand::ForceTakeoverSystemProxy);
+                        },
                     )),
             )
     });
@@ -873,7 +881,7 @@ pub(crate) fn flyout_card(s: &UiState, p: Palette) -> El {
         .shadow(18.0, 48.0, p.shadow_color(if p.dark { 0.65 } else { 0.24 }))
 }
 
-fn tun_hero_notice(app: &AppState, p: Palette) -> Option<(String, rune::Color)> {
+fn tun_hero_notice(app: &AppState, p: &Palette) -> Option<(String, rune::Color)> {
     if app.helper_service == HelperServiceState::Uninstalling {
         return Some((
             "正在卸载 TUN 特权助手并平滑迁回普通用户态内核…".into(),

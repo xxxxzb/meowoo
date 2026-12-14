@@ -699,6 +699,7 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.sub_form_error = None;
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
+    s.bump_overview_rev();
 }
 
 fn load_exit_stability_scene(s: &mut UiState, theme: ThemePreference, failures: bool) {
@@ -1054,6 +1055,10 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let backend_changed = s.drain_backend_events();
+    if s.backend_disconnected {
+        tx.quit();
+        return true;
+    }
     if s.pending_quit_for_update {
         s.pending_quit_for_update = false;
         s.exiting_window_only = true;

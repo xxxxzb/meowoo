@@ -1,5 +1,8 @@
 //! Main window shell: 224pt sidebar + 52pt toolbar + scrollable content + drawer + toast.
 
+#[cfg(test)]
+use std::cell::Cell;
+
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
 use meowoo_model::{
     AppUpdateStatus, CoreStatus, HelperServiceState, OutboundMode, Page, STATS_RETENTION_DAYS,
@@ -7,8 +10,23 @@ use meowoo_model::{
 };
 use rune::{
     Cursor, Cx, El, LoopSpec, MotionIntent, ScrollSpec, Spring, SystemMaterial, Transition, Tx,
-    col, el, icon, row, text,
+    col, el, icon, memo, row, text,
 };
+
+#[cfg(test)]
+thread_local! {
+    static SIDEBAR_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sidebar_build_count() {
+    SIDEBAR_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn sidebar_build_count() -> usize {
+    SIDEBAR_BUILDS.with(Cell::get)
+}
 
 use crate::icons;
 use crate::menubar;
@@ -36,7 +54,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
             .fill(p.win)
             .hover_motion_within(motion::HOVER_IN, motion::HOVER_OUT)
             .center()
-            .child(menubar::flyout_card(s, p));
+            .child(menubar::flyout_card(s, &p));
     }
 
     let content_size = cx.layout_size("content-scroll").unwrap_or([1056.0, 768.0]);
@@ -44,14 +62,14 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let content_h = content_size[1];
 
     let page_body = match s.app.page {
-        Page::Overview => pages::overview::view(s, p),
-        Page::Proxies => pages::proxies::view(s, p, content_w, content_h),
-        Page::Connections => pages::connections::view(s, p),
-        Page::Stats => pages::stats::view(s, p, content_w),
-        Page::Rules => pages::rules::view(s, p, content_w),
-        Page::Dns => pages::dns::view(s, p),
-        Page::Logs => pages::logs::view(s, p),
-        Page::Settings => pages::settings::view(s, p),
+        Page::Overview => pages::overview::view(s, &p),
+        Page::Proxies => pages::proxies::view(s, &p, content_w, content_h),
+        Page::Connections => pages::connections::view(s, &p),
+        Page::Stats => pages::stats::view(s, &p, content_w),
+        Page::Rules => pages::rules::view(s, &p, content_w),
+        Page::Dns => pages::dns::view(s, &p),
+        Page::Logs => pages::logs::view(s, &p),
+        Page::Settings => pages::settings::view(s, &p),
     };
 
     // Pages that manage their own bounded `El::clip_fade` list viewport sit inside a non-scrolling
@@ -108,7 +126,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(toolbar(s, p, dark))
+        .child(toolbar(s, &p, dark))
         .child(content_area);
     if !is_translucent {
         main_col = main_col.fill(p.win);
@@ -120,7 +138,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         .h_full()
         .blur(if modal_blur { 4.0 } else { 0.0 })
         .blur_motion(motion::SURFACE)
-        .child(sidebar(s, p))
+        .child(sidebar(s, &p))
         .child(main_col);
 
     // Full-window native material sits once behind the Metal layer (1 slot of MAX_NATIVE_MATERIALS),
@@ -139,7 +157,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
 
     // Connection slide-over drawer with click-to-dismiss scrim
     if s.app.page == Page::Connections
-        && let Some(drawer) = pages::connections::detail_drawer(s, p)
+        && let Some(drawer) = pages::connections::detail_drawer(s, &p)
     {
         root = root.child(
             el().absolute(SIDEBAR_WIDTH, TOOLBAR_HEIGHT)
@@ -175,15 +193,15 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                     .fill(p.shadow_color(if p.dark { 0.48 } else { 0.20 }))
                     .on_press(|st: &mut UiState| st.close_stats_usage_modal()),
             )
-            .child(pages::stats::usage_config_modal(s, p));
+            .child(pages::stats::usage_config_modal(s, &p));
     }
 
     // Floating single-slot notice (takeover confirmation stays at bottom-right and takes precedence;
     // global toast sits bottom-center of the main content area so right-aligned controls stay clear
     // even at the 960x640 minimum window size).
-    if let Some(takeover) = sysproxy_takeover_card(s, p) {
+    if let Some(takeover) = sysproxy_takeover_card(s, &p) {
         root = root.child(el().pin(None, None, Some(20.0), Some(20.0)).child(takeover));
-    } else if let Some(toast) = toast_card(s, p) {
+    } else if let Some(toast) = toast_card(s, &p) {
         root = root.child(
             el().pin(Some(SIDEBAR_WIDTH), None, Some(0.0), Some(20.0))
                 .child(row().w_full().justify_center().child(toast)),
@@ -216,13 +234,45 @@ fn nav_item_y(page: Page) -> f32 {
     slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
 }
 
-/// Opens Settings with the app-update section centred, so the sidebar pill lands on what it announced.
 fn open_app_update_settings(st: &mut UiState, tx: &mut Tx) {
     st.go(Page::Settings);
-    tx.scroll_center(pages::settings::APP_UPDATE_SECTION_KEY);
+    tx.scroll_center(pages::settings::APP_UPDATE_ROW_KEY);
 }
 
-fn sidebar(s: &UiState, p: Palette) -> El {
+fn sidebar_update_pill_key(status: &AppUpdateStatus) -> (u8, &str) {
+    match status {
+        AppUpdateStatus::ReadyToRestart { version, .. } => (1, version.as_str()),
+        AppUpdateStatus::ManualDownloadRequired { version, .. } => (2, version.as_str()),
+        _ => (0, ""),
+    }
+}
+
+fn sidebar(s: &UiState, p: &Palette) -> El {
+    let version = (
+        (p.dark, p.translucent, p.appearance_matched),
+        s.app.page,
+        (
+            s.app.proxies.leaf_node_count(),
+            s.app.connections.connections.len(),
+            s.app.rules.rules.len(),
+        ),
+        (
+            std::mem::discriminant(&s.app.core_status),
+            s.app.core_status.status_label(),
+        ),
+        (
+            s.app.uptime_secs,
+            s.app.current_down_bps,
+            s.app.current_up_bps,
+        ),
+        sidebar_update_pill_key(&s.app.app_update),
+    );
+    memo("sidebar-panel", version, || sidebar_inner(s, p))
+}
+
+fn sidebar_inner(s: &UiState, p: &Palette) -> El {
+    #[cfg(test)]
+    SIDEBAR_BUILDS.with(|c| c.set(c.get() + 1));
     let nav_btn = |page: Page, ic: &'static rune::Icon, badge: Option<String>| {
         let active = s.app.page == page;
         let mut r = row()
@@ -534,7 +584,7 @@ fn toolbar_tun_dot(tun_status: &TunStatus, helper_service: HelperServiceState) -
     }
 }
 
-fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
+fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
     let subtitle = match s.app.page {
         Page::Overview => {
             if s.app.core_status.is_running() {
@@ -708,6 +758,12 @@ fn toolbar(s: &UiState, p: Palette, dark: bool) -> El {
         .motion(Spring::NONE)
         .child(
             el().key("tb-theme")
+                .role("button")
+                .label(if dark {
+                    "切换到浅色模式"
+                } else {
+                    "切换到深色模式"
+                })
                 .size(28.0, 28.0)
                 .radius(7.0)
                 .continuous_corners()

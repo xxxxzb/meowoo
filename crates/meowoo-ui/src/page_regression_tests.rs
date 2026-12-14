@@ -1662,12 +1662,22 @@ fn sidebar_app_update_pill_fits_960x640_and_navigates_to_settings() {
     for i in 1..=60 {
         rt.frame(0.05 + f64::from(i) / 60.0);
     }
-    let ([_, sy, _, sh], _) = rt
-        .presented("settings-app-update-section")
-        .expect("app-update section presented");
+    let ([_, ry, _, rh], _) = rt
+        .presented("app-update-row")
+        .expect("app-update-row presented");
+    let viewport_center_y = (TOOLBAR_HEIGHT + 640.0) * 0.5;
+    let row_center_y = ry + rh * 0.5;
     assert!(
-        sy >= TOOLBAR_HEIGHT - 1.0 && sy + sh <= 641.0,
-        "pill must scroll Settings to the app-update section, got y={sy} h={sh}"
+        ry >= TOOLBAR_HEIGHT - 1.0 && ry + rh <= 641.0,
+        "pill must scroll Settings to app-update-row, got y={ry} h={rh}"
+    );
+    assert!(
+        (row_center_y - viewport_center_y).abs() <= 40.0,
+        "pill must center app-update-row (center={row_center_y}) near viewport center ({viewport_center_y}), not row 3 of the merged card"
+    );
+    assert!(
+        rt.presented("app-restart-update").is_some(),
+        "app-restart-update action button must be visible after pill scroll"
     );
 
     // Backend RequestAppQuitForUpdate sets pending_quit_for_update cleanly.
@@ -8098,6 +8108,848 @@ fn verify_meowoo_skill_scenes_exist_in_scenes_table() {
         "verify-meowoo references scenes missing from crates/meowoo-ui/src/lib.rs SCENES:\n{}",
         missing.join("\n")
     );
+}
+
+#[test]
+fn overview_wave_ticks_skip_non_wave_rebuilds_and_compute_today_split_once_per_data_change() {
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Overview;
+    app.traffic_window = meowoo_model::TrafficWindow::Wave;
+
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    crate::pages::overview::reset_overview_build_counts();
+    crate::shell::reset_sidebar_build_count();
+    rt.frame(0.0);
+
+    assert_eq!(
+        crate::pages::overview::overview_today_split_call_count(),
+        1,
+        "initial overview render must compute resolved_today_split() once, not twice"
+    );
+    assert_eq!(crate::shell::sidebar_build_count(), 1);
+
+    let rev0 = rt.state.overview_data_rev();
+    crate::pages::overview::reset_overview_build_counts();
+    crate::shell::reset_sidebar_build_count();
+
+    for step in 1..=20 {
+        let clock = step as f64 / 60.0;
+        rt.update(|s, _| {
+            assert!(s.advance_traffic_wave(clock));
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.overview_data_rev(), rev0);
+    assert_eq!(
+        crate::pages::overview::overview_non_wave_build_count(),
+        0,
+        "60 FPS wave ticks must reuse memoized overview non-wave panels"
+    );
+    assert_eq!(
+        crate::pages::overview::overview_today_split_call_count(),
+        0,
+        "60 FPS wave ticks must never recompute resolved_today_split()"
+    );
+    assert_eq!(
+        crate::shell::sidebar_build_count(),
+        0,
+        "60 FPS wave ticks must reuse memoized sidebar"
+    );
+
+    ev_tx
+        .send(BackendEvent::Traffic(meowoo_model::TrafficSample {
+            down: 1_048_576,
+            up: 131_072,
+            down_total: 10_000_000,
+            up_total: 2_000_000,
+        }))
+        .expect("send 1Hz traffic sample");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.4);
+    assert_eq!(
+        rt.state.overview_data_rev(),
+        rev0,
+        "1Hz Traffic sample must not invalidate non-wave overview panels"
+    );
+    assert_eq!(
+        crate::pages::overview::overview_non_wave_build_count(),
+        0,
+        "1Hz Traffic sample must not rebuild memoized overview non-wave panels"
+    );
+    assert_eq!(
+        crate::shell::sidebar_build_count(),
+        1,
+        "1Hz Traffic sample updates sidebar rate readout once"
+    );
+    crate::shell::reset_sidebar_build_count();
+
+    let mut conns = rt.state.app.connections.clone();
+    conns.connections.push(ConnectionEntry {
+        id: "wave-new-conn".into(),
+        metadata: ConnectionMetadata {
+            network: "tcp".into(),
+            host: "memo-verify.example".into(),
+            destination_port: 443,
+            process: "Chrome".into(),
+            ..Default::default()
+        },
+        upload: 2048,
+        download: 4096,
+        chains: vec!["香港 01".into(), "节点选择".into()],
+        rule: "DOMAIN".into(),
+        rule_payload: "memo-verify.example".into(),
+        ..Default::default()
+    });
+    ev_tx
+        .send(BackendEvent::Connections(conns))
+        .expect("send connections");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.5);
+    assert!(rt.state.overview_data_rev() > rev0);
+    assert_eq!(
+        crate::pages::overview::overview_today_split_call_count(),
+        1,
+        "data refresh must compute resolved_today_split() once across today cell and top hosts"
+    );
+    assert_eq!(crate::shell::sidebar_build_count(), 1);
+}
+
+#[test]
+fn proxies_test_button_guards_core_stopped_and_busy_and_node_grid_memo_skips_unrelated_updates() {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Proxies;
+    app.core_status = CoreStatus::Stopped;
+
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    crate::pages::proxies::reset_proxy_grid_build_count();
+    rt.frame(0.0);
+    assert_eq!(crate::pages::proxies::proxy_grid_build_count(), 1);
+
+    click_key(&mut rt, "px-test", 0.05);
+    assert!(rt.state.app.testing_group.is_none());
+    assert!(cmd_rx.try_recv().is_err());
+
+    crate::pages::proxies::reset_proxy_grid_build_count();
+    rt.update(|s, _| {
+        s.show_toast(ToastLevel::Info, "无关通知", None);
+    });
+    rt.frame(0.10);
+    assert_eq!(
+        crate::pages::proxies::proxy_grid_build_count(),
+        0,
+        "unrelated toast must not rebuild memoized proxies node grid"
+    );
+
+    ev_tx
+        .send(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(42),
+            started_at_unix: 1000,
+            under_helper: false,
+        }))
+        .expect("send running");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.15);
+
+    click_key(&mut rt, "px-test", 0.20);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("TestGroupDelay dispatched"),
+        UiCommand::TestGroupDelay { .. }
+    ));
+    assert!(rt.state.app.testing_group.is_some());
+    assert!(
+        crate::pages::proxies::proxy_grid_build_count() >= 1,
+        "entering testing state must rebuild node grid"
+    );
+
+    click_key(&mut rt, "px-test", 0.25);
+    assert!(cmd_rx.try_recv().is_err());
+
+    ev_tx
+        .send(BackendEvent::CoreStatus(CoreStatus::Stopped))
+        .expect("send stopped");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.30);
+    assert!(
+        rt.state.app.testing_group.is_none(),
+        "leaving running state must clear testing_group"
+    );
+}
+
+#[test]
+fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection() {
+    let cmd_z = KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    };
+    let cmd_shift_z = KeyEvent {
+        key: Key::Command('z'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    };
+
+    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+    click_key(&mut rt, "sub-add-btn", 0.05);
+    click_key(&mut rt, "sub-name-in", 0.08);
+    rt.key(KeyEvent {
+        key: Key::Text("Corp".into()),
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Text("VPN".into()),
+        mods: Mods::default(),
+    });
+    click_key(&mut rt, "sub-url-in", 0.10);
+    rt.key(KeyEvent {
+        key: Key::Text("https://secret.example".into()),
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Text("e/sub?token=topsecret".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.15);
+    assert_eq!(
+        rt.state.sub_source_edit.text,
+        "https://secret.example/sub?token=topsecret"
+    );
+
+    rt.key(cmd_z.clone());
+    rt.frame(0.17);
+    assert_eq!(rt.state.sub_source_edit.text, "https://secret.example");
+    rt.key(cmd_shift_z.clone());
+    rt.frame(0.18);
+    assert_eq!(
+        rt.state.sub_source_edit.text,
+        "https://secret.example/sub?token=topsecret"
+    );
+
+    click_key(&mut rt, "sub-save", 0.20);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("AddRemoteSubscription"),
+        UiCommand::AddRemoteSubscription { .. }
+    ));
+    assert!(rt.state.sub_name_edit.text.is_empty());
+    assert!(rt.state.sub_source_edit.text.is_empty());
+
+    click_key(&mut rt, "sub-add-btn", 0.25);
+    click_key(&mut rt, "sub-name-in", 0.28);
+    rt.key(cmd_z.clone());
+    rt.key(cmd_shift_z.clone());
+    rt.frame(0.29);
+    assert!(
+        rt.state.sub_name_edit.text.is_empty(),
+        "Cmd+Z must not resurrect submitted subscription name: got {:?}",
+        rt.state.sub_name_edit.text
+    );
+    click_key(&mut rt, "sub-url-in", 0.30);
+    rt.key(cmd_z.clone());
+    rt.key(cmd_shift_z.clone());
+    rt.frame(0.35);
+    assert!(
+        rt.state.sub_source_edit.text.is_empty(),
+        "Cmd+Z must not resurrect submitted secret subscription URL: got {:?}",
+        rt.state.sub_source_edit.text
+    );
+
+    click_key(&mut rt, "sub-edit-nebula", 0.38);
+    click_key(&mut rt, "sub-edit-url-in", 0.40);
+    rt.key(KeyEvent {
+        key: Key::Text("https://edit-secret.example/sub?token=abc".into()),
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.key(KeyEvent {
+        key: Key::Text("d".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(0.42);
+    assert_eq!(
+        rt.state.sub_edit_source_edit.text,
+        "https://edit-secret.example/sub?token=abd"
+    );
+    click_key(&mut rt, "sub-edit-cancel", 0.45);
+    assert!(rt.state.sub_edit_name_edit.text.is_empty());
+    assert!(rt.state.sub_edit_source_edit.text.is_empty());
+
+    click_key(&mut rt, "sub-edit-nebula", 0.48);
+    click_key(&mut rt, "sub-edit-url-in", 0.50);
+    rt.key(cmd_z.clone());
+    rt.key(cmd_shift_z.clone());
+    rt.frame(0.52);
+    assert!(
+        rt.state.sub_edit_source_edit.text.is_empty(),
+        "Cmd+Z must not resurrect cancelled edit subscription URL: got {:?}",
+        rt.state.sub_edit_source_edit.text
+    );
+
+    let (mut rule_rt, rule_cmd_rx) = make_runtime(Page::Rules);
+    click_key(&mut rule_rt, "rule-add-open", 0.05);
+    click_key(&mut rule_rt, "add-rule-input", 0.10);
+    rule_rt.key(KeyEvent {
+        key: Key::Text("DOMAIN,private.example,".into()),
+        mods: Mods::default(),
+    });
+    rule_rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rule_rt.key(KeyEvent {
+        key: Key::Text(",DIRECT".into()),
+        mods: Mods::default(),
+    });
+    rule_rt.frame(0.15);
+    assert_eq!(
+        rule_rt.state.add_rule_edit.text,
+        "DOMAIN,private.example,DIRECT"
+    );
+
+    click_key(&mut rule_rt, "add-rule-submit", 0.20);
+    assert!(matches!(
+        rule_cmd_rx.try_recv().expect("AppendRule"),
+        UiCommand::AppendRule { .. }
+    ));
+    assert!(rule_rt.state.add_rule_edit.text.is_empty());
+
+    click_key(&mut rule_rt, "rule-add-open", 0.25);
+    click_key(&mut rule_rt, "add-rule-input", 0.30);
+    rule_rt.key(cmd_z);
+    rule_rt.key(cmd_shift_z);
+    rule_rt.frame(0.35);
+    assert!(
+        rule_rt.state.add_rule_edit.text.is_empty(),
+        "Cmd+Z must not resurrect submitted rule draft: got {:?}",
+        rule_rt.state.add_rule_edit.text
+    );
+}
+
+#[test]
+fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
+    use meowoo_model::CompatibilityStatus;
+
+    let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    let mut rt = Runtime::new(
+        UiState::new(app, Some(bridge)),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.wheel(640.0, 400.0, -280.0);
+    rt.frame(0.05);
+
+    click_key(&mut rt, "set-port-in", 0.10);
+    assert!(rt.state.port_edit.focused);
+    rt.update(|s, _| {
+        s.port_edit.replace_text("199");
+    });
+    rt.frame(0.12);
+    ev_tx
+        .send(BackendEvent::ActivePort(Port::try_new(7890).expect("port")))
+        .expect("send active port");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert_eq!(
+        rt.state.port_edit.text, "199",
+        "in-progress focused port edit must not be overwritten by background ActivePort"
+    );
+
+    rt.update(|s, _| {
+        s.port_edit.focused = false;
+    });
+    ev_tx
+        .send(BackendEvent::ActivePort(
+            Port::try_new(18080).expect("port"),
+        ))
+        .expect("send active port 2");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert_eq!(rt.state.port_edit.text, "18080");
+
+    rt.wheel(640.0, 400.0, -600.0);
+    rt.update(|s, _| {
+        s.app.core_status = CoreStatus::Stopped;
+        s.app.app_update = AppUpdateStatus::Downloading {
+            version: "0.9.0".into(),
+            received_bytes: 4_194_304,
+            total_bytes: 0,
+        };
+    });
+    rt.frame(0.20);
+    let core_texts = texts_under_key(&rt, "core-update-row");
+    assert!(
+        core_texts.iter().any(|t| t == "—"),
+        "stopped core must show placeholder '—', got {core_texts:?}"
+    );
+    assert!(
+        core_texts.iter().all(|t| !t.contains("v—")),
+        "stopped core must never render 'v—': {core_texts:?}"
+    );
+    assert!(
+        rt.find("app-update-shimmer").is_some(),
+        "total_bytes == 0 app download must render indeterminate shimmer bar"
+    );
+    let app_texts = texts_under_key(&rt, "app-update-row");
+    assert!(
+        app_texts.iter().any(|t| t.contains("未知大小")),
+        "total_bytes == 0 app download must display '未知大小', got {app_texts:?}"
+    );
+    assert!(
+        app_texts.iter().all(|t| !t.contains("0 B")),
+        "total_bytes == 0 app download must not display '0 B': {app_texts:?}"
+    );
+
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let pal = Palette::for_mode(dark);
+        for (compat, expected_color, expected_substr) in [
+            (
+                CompatibilityStatus::Supported,
+                pal.good_ink,
+                "当前已是最新版本",
+            ),
+            (
+                CompatibilityStatus::UnverifiedHigher,
+                pal.warn_ink,
+                "未验证版本",
+            ),
+            (
+                CompatibilityStatus::BelowMinimum,
+                pal.bad_ink,
+                "低于最低支持版本",
+            ),
+        ] {
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Settings;
+            app.core_compatibility = compat;
+            app.core_update = Some(CoreUpdateInfo {
+                latest_version: "0.30.0".into(),
+                channel: UpdateChannel::Stable,
+                compatibility: compat,
+                is_newer: false,
+            });
+            let mut crt = Runtime::new(
+                UiState::new(app, None),
+                shell::view,
+                (960.0, 640.0),
+                Env::new(dark, 2.0),
+            );
+            crt.frame(0.0);
+            crt.wheel(500.0, 320.0, -720.0);
+            crt.frame(0.05);
+            let subtitle_el = crt
+                .elements()
+                .into_iter()
+                .find(|el| {
+                    el.text.as_deref().is_some_and(|t| {
+                        t.contains("当前已是最新版本") && t.contains(expected_substr)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{theme:?} {compat:?}: missing core subtitle containing '{expected_substr}'"
+                    )
+                });
+            assert_eq!(
+                subtitle_el.text_color,
+                Some(expected_color),
+                "{theme:?} {compat:?}: core subtitle must use semantic color"
+            );
+        }
+    }
+}
+
+#[test]
+fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_and_unrelated_toasts()
+ {
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(16);
+    let bridge = UiBridge {
+        command_tx: cmd_tx,
+        event_rx: ev_rx,
+        on_waker_ready: None,
+        on_ready: None,
+        on_quit: None,
+    };
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.settings.active_subscription_id = Some("backup-local".into());
+    app.stats.selected_subscription_id = Some("backup-local".into());
+
+    let mut ui = UiState::new(app, Some(bridge));
+    let nebula_cfg_before = ui.app.settings.usage_estimate_for(Some("nebula"));
+
+    ui.open_stats_usage_modal();
+    assert_eq!(
+        ui.stats_modal_target_sub_id.as_deref(),
+        Some("backup-local")
+    );
+    ui.stats_modal_quota_edit.replace_text("350");
+    ui.stats_modal_reset_edit.replace_text("15");
+    ui.stats_modal_auto_mult = !ui.stats_modal_auto_mult;
+
+    ui.app.settings.active_subscription_id = Some("nebula".into());
+    ui.app.stats.selected_subscription_id = Some("nebula".into());
+
+    ui.save_stats_usage_modal();
+
+    let backup_cfg = ui.app.settings.usage_estimate_for(Some("backup-local"));
+    assert_eq!(backup_cfg.quota_bytes, Some(350 * 1_073_741_824));
+    assert_eq!(backup_cfg.reset_day, 15);
+    assert_eq!(
+        ui.app.settings.usage_estimate_for(Some("nebula")),
+        nebula_cfg_before,
+        "saving pinned backup-local modal must not mutate nebula"
+    );
+    let toast_summary = ui
+        .app
+        .toast
+        .as_ref()
+        .and_then(|t| t.summary.as_deref())
+        .unwrap_or("");
+    let backup_name = ui
+        .app
+        .settings
+        .subscriptions
+        .iter()
+        .find(|s| s.id == "backup-local")
+        .map(|s| s.name.as_str())
+        .expect("backup-local exists");
+    assert!(
+        toast_summary.contains(backup_name),
+        "save toast must reference pinned target '{backup_name}', got '{toast_summary}'"
+    );
+    let mut saw_backup_configure = false;
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let UiCommand::ConfigureSubscriptionUsage {
+            subscription_id, ..
+        } = cmd
+        {
+            assert_eq!(subscription_id, "backup-local");
+            saw_backup_configure = true;
+        }
+    }
+    assert!(saw_backup_configure);
+
+    let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    click_key(&mut rt, "stats-calibrate-btn", 0.05);
+    assert_eq!(
+        cmd_rx.try_recv().expect("first SyncSubscriptionUsage"),
+        UiCommand::SyncSubscriptionUsage("nebula".into())
+    );
+    assert_eq!(rt.state.stats_syncing_sub_id.as_deref(), Some("nebula"));
+
+    click_key(&mut rt, "stats-calibrate-btn", 0.10);
+    rt.update(|s, _| {
+        s.submit_stats_calibration();
+        s.retry_stats_provider_sync();
+    });
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "duplicate usage sync triggers must be suppressed while syncing"
+    );
+
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Info,
+            "规则集已刷新",
+            None,
+            None,
+        )))
+        .expect("send unrelated toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert_eq!(
+        rt.state.stats_syncing_sub_id.as_deref(),
+        Some("nebula"),
+        "unrelated toast must not prematurely clear usage sync spinner"
+    );
+
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "订阅用量同步失败，已转为本地估算",
+            None,
+            None,
+        )))
+        .expect("send sync error toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(rt.state.stats_syncing_sub_id.is_none());
+
+    rt.state.stats_syncing_sub_id = Some("nebula".into());
+    ev_tx
+        .send(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "订阅请求异常中断",
+            None,
+            None,
+        )))
+        .expect("send aborted usage task toast");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(rt.state.stats_syncing_sub_id.is_none());
+}
+
+#[test]
+fn rules_multi_providers_wrap_cleanly_at_960x640_and_search_is_case_insensitive() {
+    use meowoo_model::RuleProviderEntry;
+
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Rules;
+        for extra in [
+            ("apple-cn", "Domain", 312),
+            ("reject-ads", "Domain", 48_900),
+        ] {
+            app.rule_providers.providers.insert(
+                extra.0.into(),
+                RuleProviderEntry {
+                    name: extra.0.into(),
+                    provider_type: "Rule".into(),
+                    behavior: extra.1.into(),
+                    format: "MrsRule".into(),
+                    vehicle_type: "HTTP".into(),
+                    rule_count: extra.2,
+                    updated_at: "1 小时前更新".into(),
+                },
+            );
+        }
+        assert_eq!(app.rule_providers.providers.len(), 6);
+
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(dark, 2.0),
+        );
+        rt.frame(0.0);
+
+        let keys: Vec<String> = rt
+            .state
+            .app
+            .rule_providers
+            .providers
+            .keys()
+            .map(|k| format!("rp-card-{k}"))
+            .collect();
+        let mut rects = Vec::new();
+        for key in &keys {
+            let (rect, _) = assert_card_bounds_invariant(&rt, key, &format!("rules-6-{theme:?}"));
+            assert!(
+                rect[0] + rect[2] <= 960.0 - 23.0,
+                "{theme:?}: {key} overflowed right bound: {rect:?}"
+            );
+            assert!(
+                rect[2] >= 200.0,
+                "{theme:?}: {key} squished too narrow ({}) instead of wrapping cleanly",
+                rect[2]
+            );
+            rects.push(rect);
+        }
+        let min_y = rects.iter().map(|r| r[1]).fold(f32::INFINITY, f32::min);
+        let max_y = rects.iter().map(|r| r[1]).fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y - min_y >= 50.0,
+            "{theme:?}: 6 rule providers should wrap into multiple rows (min_y={min_y}, max_y={max_y})"
+        );
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert_eq!(
+                    rect_intersection_area(rects[i], rects[j]),
+                    0.0,
+                    "{theme:?}: provider cards {i} and {j} overlapped"
+                );
+            }
+        }
+        let ([_, _, _, sh], _) = rt
+            .presented("rule-list-scroll")
+            .expect("rule-list-scroll presented");
+        assert!(
+            sh >= 120.0,
+            "{theme:?}: rule-list-scroll must remain usable with 6 providers (got {sh})"
+        );
+    }
+
+    let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.rule_search = "domain-suffix".into();
+        s.rule_search_edit.replace_text("domain-suffix");
+    });
+    rt.frame(0.05);
+    assert!(rt.find("rule-empty-state").is_none());
+    rt.update(|s, _| {
+        s.app.rule_search = "节点选择".into();
+        s.rule_search_edit.replace_text("节点选择");
+    });
+    rt.frame(0.10);
+    assert!(rt.find("rule-empty-state").is_none());
+}
+
+#[test]
+fn icon_only_buttons_expose_button_role_and_descriptive_labels() {
+    let assert_icon_btn = |rt: &Runtime<UiState>, key: &str| {
+        let info = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected icon button '{key}' to be mounted"));
+        assert_eq!(
+            info.role, "button",
+            "icon button '{key}' must set role(\"button\")"
+        );
+        assert!(
+            info.label.as_deref().is_some_and(|l| !l.trim().is_empty()),
+            "icon button '{key}' must set a non-empty descriptive label, got {:?}",
+            info.label
+        );
+    };
+
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Overview;
+    app.toast = Some(ToastNotice::new(ToastLevel::Info, "测试通知", None, None));
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_icon_btn(&rt, "tb-theme");
+    assert_icon_btn(&rt, "toast-close");
+
+    rt.update(|s, _| {
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        });
+    });
+    rt.frame(0.05);
+    assert_icon_btn(&rt, "sysproxy-takeover-close");
+
+    let mut conn_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    conn_app.page = Page::Connections;
+    let first_conn_id = conn_app.connections.connections[0].id.clone();
+    conn_app.selected_conn_id = Some(first_conn_id.clone());
+    let mut conn_rt = Runtime::new(
+        UiState::new(conn_app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    conn_rt.frame(0.0);
+    assert_icon_btn(&conn_rt, &format!("conn-x-{first_conn_id}"));
+    assert_icon_btn(&conn_rt, "drawer-close");
+
+    let mut rule_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    rule_app.page = Page::Rules;
+    let first_prov = rule_app
+        .rule_providers
+        .providers
+        .keys()
+        .next()
+        .cloned()
+        .expect("provider exists");
+    let mut rule_rt = Runtime::new(
+        UiState::new(rule_app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rule_rt.frame(0.0);
+    assert_icon_btn(&rule_rt, &format!("rp-ref-{first_prov}"));
+    assert_icon_btn(&rule_rt, "rule-up-0");
+
+    let mut stats_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    stats_app.page = Page::Stats;
+    stats_app.stats.tab = StatsTab::Usage;
+    let mut stats_ui = UiState::new(stats_app, None);
+    stats_ui.open_stats_usage_modal();
+    let mut stats_rt = Runtime::new(stats_ui, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+    stats_rt.frame(0.0);
+    assert_icon_btn(&stats_rt, "stats-modal-close");
+
+    let mb_app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let (mb_rt, _) = make_menubar_preview_runtime(mb_app, (340.0, 820.0), true);
+    assert_icon_btn(&mb_rt, "mb-open-win");
+    assert_icon_btn(&mb_rt, "mb-open-settings");
 }
 
 #[test]

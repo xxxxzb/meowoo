@@ -1,25 +1,72 @@
 //! Proxies page: strategy group sidebar + node cards grid + empty onboarding + filtered no-match.
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 use meowoo_model::format::{classify_region, country_badge, redact_subscription_url};
 use meowoo_model::{PROXY_URI_SCHEMES, ProxySort, RegionFilter, ToastLevel, UiCommand};
 use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LoopSpec, Phase, Shadow, Span, Tx, col,
-    el, icon, row, text,
+    el, icon, memo, row, text,
 };
+
+#[cfg(test)]
+thread_local! {
+    static PROXY_GRID_BUILDS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_proxy_grid_build_count() {
+    PROXY_GRID_BUILDS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn proxy_grid_build_count() -> usize {
+    PROXY_GRID_BUILDS.with(Cell::get)
+}
 
 use crate::icons;
 use crate::state::{GroupDrag, UiState};
 use crate::theme::{Palette, R_LG, R_MD, mono, motion, sans};
 use crate::widgets::{
-    button_ghost, button_primary_busy, button_tonal, card, chip, country_badge_box, latency_meter,
-    search_box, shimmer_bar, tag, themed_text_input,
+    button_ghost, button_primary_busy, button_tonal, card, chip, contains_ascii_case_insensitive,
+    country_badge_box, latency_meter, search_box, shimmer_bar, tag, themed_text_input,
 };
 
 const GROUP_ROW_GAP: f32 = 2.0;
 
-pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
+fn node_grid_version(
+    s: &UiState,
+    group_name: &str,
+    current_now: &str,
+    members: &[&str],
+    testing: bool,
+    cols: usize,
+    p: &Palette,
+) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    group_name.hash(&mut hasher);
+    current_now.hash(&mut hasher);
+    testing.hash(&mut hasher);
+    cols.hash(&mut hasher);
+    s.app.proxy_region.hash(&mut hasher);
+    s.app.proxy_search.trim().hash(&mut hasher);
+    s.app.proxy_sort.hash(&mut hasher);
+    (p.dark, p.translucent, p.appearance_matched).hash(&mut hasher);
+    members.len().hash(&mut hasher);
+    for &name in members {
+        name.hash(&mut hasher);
+        if let Some(info) = s.app.proxies.proxies.get(name) {
+            info.proxy_type.hash(&mut hasher);
+            info.latest_delay_ms().hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     if s.app.proxies.leaf_node_count() == 0 {
         return empty_state_view(s, p, content_w, content_h);
     }
@@ -211,29 +258,27 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
 
     // Build filtered and sorted member list before the header so the node count reflects active filters.
     let trimmed_search = s.app.proxy_search.trim();
-    let search_q = trimmed_search.to_ascii_lowercase();
-    let mut members: Vec<String> = active_group
-        .and_then(|g| g.all.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|name| {
+    let mut members: Vec<&str> = active_group
+        .and_then(|g| g.all.as_deref())
+        .unwrap_or(&[])
+        .iter()
+        .map(String::as_str)
+        .filter(|&name| {
             let region_ok = match s.app.proxy_region {
                 RegionFilter::All => true,
                 RegionFilter::Region(rc) => classify_region(name) == rc,
             };
-            let query_ok = search_q.is_empty()
-                || name.to_ascii_lowercase().contains(&search_q)
-                || s.app
-                    .proxies
-                    .proxies
-                    .get(name)
-                    .is_some_and(|n| n.proxy_type.to_ascii_lowercase().contains(&search_q));
+            let query_ok = trimmed_search.is_empty()
+                || contains_ascii_case_insensitive(name, trimmed_search)
+                || s.app.proxies.proxies.get(name).is_some_and(|n| {
+                    contains_ascii_case_insensitive(&n.proxy_type, trimmed_search)
+                });
             region_ok && query_ok
         })
         .collect();
 
     if s.app.proxy_sort == ProxySort::DelayAsc {
-        members.sort_by_key(|name| {
+        members.sort_by_key(|&name| {
             s.app
                 .proxies
                 .proxies
@@ -245,6 +290,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
 
     let visible_members = members.len();
     let testing = s.app.testing_group.as_deref() == Some(active_group_name.as_str());
+    let core_running = s.app.core_status.is_running();
     let test_group_name = active_group_name.clone();
     let sort_active = s.app.proxy_sort == ProxySort::DelayAsc;
 
@@ -303,8 +349,14 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                     },
                     if testing { "测速中" } else { "测速" },
                     testing,
+                    !core_running,
                     p,
                     move |st| {
+                        if st.app.testing_group.as_deref() == Some(test_group_name.as_str())
+                            || !st.app.core_status.is_running()
+                        {
+                            return;
+                        }
                         let has_nodes = st
                             .app
                             .proxies
@@ -312,11 +364,12 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
                             .get(&test_group_name)
                             .and_then(|g| g.all.as_ref())
                             .is_some_and(|a| !a.is_empty());
-                        if has_nodes {
-                            st.app.testing_group = Some(test_group_name.clone());
-                            st.dispatch(UiCommand::TestGroupDelay {
+                        if has_nodes
+                            && st.dispatch(UiCommand::TestGroupDelay {
                                 group: test_group_name.clone(),
-                            });
+                            })
+                        {
+                            st.app.testing_group = Some(test_group_name.clone());
                         }
                     },
                 )),
@@ -368,27 +421,45 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
 
     // Adapt grid columns cleanly: 2 columns at min-size (960x640), 3 columns on wider windows.
     let cols = if narrow { 2 } else { 3 };
-    let mut grid_rows = Vec::new();
-    for chunk in members.chunks(cols) {
-        let mut r = row().w_full().gap(10.0);
-        for name in chunk {
-            r = r.child(node_card(
-                s,
-                &active_group_name,
-                name,
-                name == &current_now,
-                testing,
-                p,
-            ));
+    let grid_ver = node_grid_version(
+        s,
+        &active_group_name,
+        &current_now,
+        &members,
+        testing,
+        cols,
+        p,
+    );
+    let node_grid = memo("px-node-grid", grid_ver, || {
+        #[cfg(test)]
+        PROXY_GRID_BUILDS.with(|c| c.set(c.get() + 1));
+        let mut grid_rows = Vec::new();
+        for chunk in members.chunks(cols) {
+            let mut r = row().w_full().gap(10.0);
+            for &name in chunk {
+                r = r.child(node_card(
+                    s,
+                    &active_group_name,
+                    name,
+                    name == current_now.as_str(),
+                    testing,
+                    p,
+                ));
+            }
+            for _ in chunk.len()..cols {
+                r = r.child(el().grow(1.0).min_w(0.0));
+            }
+            grid_rows.push(r);
         }
-        for _ in chunk.len()..cols {
-            r = r.child(el().grow(1.0).min_w(0.0));
+        if grid_rows.is_empty() {
+            grid_rows.push(nodes_empty_box(s.app.proxy_region, trimmed_search, p));
         }
-        grid_rows.push(r);
-    }
-    if grid_rows.is_empty() {
-        grid_rows.push(nodes_empty_box(s.app.proxy_region, trimmed_search, p));
-    }
+        col()
+            .key("px-node-grid")
+            .w_full()
+            .gap(10.0)
+            .children(grid_rows)
+    });
 
     let mut right_panel = col()
         .grow(1.0)
@@ -399,7 +470,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
     if testing {
         right_panel = right_panel.child(shimmer_bar("px-test-shimmer", p));
     }
-    let right_panel = right_panel.child(col().w_full().gap(10.0).children(grid_rows));
+    let right_panel = right_panel.child(node_grid);
 
     row()
         .w_full()
@@ -409,7 +480,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
         .child(right_panel)
 }
 
-fn empty_state_view(s: &UiState, p: Palette, content_w: f32, content_h: f32) -> El {
+fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     let narrow = content_w < 860.0;
     let inner_w = (content_w - 48.0).max(320.0);
     let inner_h = (content_h - 48.0).max(500.0);
@@ -757,7 +828,7 @@ fn empty_alt_button(
     ic: &'static Icon,
     label: &'static str,
     disabled: bool,
-    p: Palette,
+    p: &Palette,
     on_press: impl Fn(&mut UiState, &mut Tx) + 'static,
 ) -> El {
     let mut b = el().key(key).h(28.0).px(10.0).radius(7.0).center().child(
@@ -778,7 +849,7 @@ fn empty_alt_button(
     b
 }
 
-fn nodes_empty_box(region: RegionFilter, trimmed_search: &str, p: Palette) -> El {
+fn nodes_empty_box(region: RegionFilter, trimmed_search: &str, p: &Palette) -> El {
     let mut parts = Vec::new();
     if let RegionFilter::Region(code) = region {
         parts.push(code.label().to_string());
@@ -847,9 +918,10 @@ fn submit_empty_subscription(st: &mut UiState) {
         return;
     }
     st.app.empty_sub_error = None;
-    st.app.sub_importing = true;
     let name = subscription_name_from_url(&raw);
-    st.dispatch(UiCommand::AddRemoteSubscription { name, url: raw });
+    if st.dispatch(UiCommand::AddRemoteSubscription { name, url: raw }) {
+        st.app.sub_importing = true;
+    }
 }
 
 fn import_local_config_file(st: &mut UiState, path: &Path) {
@@ -864,11 +936,12 @@ fn import_local_config_file(st: &mut UiState, path: &Path) {
         .unwrap_or("本地配置")
         .to_string();
     st.app.empty_sub_error = None;
-    st.app.sub_importing = true;
-    st.dispatch(UiCommand::AddLocalProfile {
+    if st.dispatch(UiCommand::AddLocalProfile {
         name,
         path: path.to_string_lossy().into_owned(),
-    });
+    }) {
+        st.app.sub_importing = true;
+    }
 }
 
 fn handle_clipboard_paste(st: &mut UiState, raw: &str, tx: &mut Tx) {
@@ -889,11 +962,12 @@ fn handle_clipboard_paste(st: &mut UiState, raw: &str, tx: &mut Tx) {
             || trimmed.contains("proxy-providers:"));
     if is_proxy_uri || is_clash_yaml {
         st.app.empty_sub_error = None;
-        st.app.sub_importing = true;
-        st.dispatch(UiCommand::AddProxyLinks {
+        if st.dispatch(UiCommand::AddProxyLinks {
             name: "剪贴板导入".into(),
             content: trimmed.to_string(),
-        });
+        }) {
+            st.app.sub_importing = true;
+        }
         return;
     }
     st.empty_sub_url_edit.replace_text(trimmed);
@@ -921,7 +995,7 @@ fn node_card(
     node_name: &str,
     selected: bool,
     testing: bool,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let info = s.app.proxies.proxies.get(node_name);
     let proto = info.map_or("Direct", |n| n.proxy_type.as_str());
