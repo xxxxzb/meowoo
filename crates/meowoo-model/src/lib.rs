@@ -37,8 +37,9 @@ pub use rule_overlay::{
 };
 pub use settings::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, HelperServiceState,
-    PAC_AUTO_CONFIG_ENDPOINT, SubscriptionKind, SubscriptionMeta, SystemProxyConflictKind,
-    SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
+    PAC_AUTO_CONFIG_ENDPOINT, PROXY_URI_SCHEMES, SubscriptionKind, SubscriptionMeta,
+    SubscriptionSourceInputKind, SystemProxyConflictKind, SystemProxyState,
+    SystemProxyTakeoverPrompt, TunStatus, classify_subscription_source,
 };
 pub use stats::{
     MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,

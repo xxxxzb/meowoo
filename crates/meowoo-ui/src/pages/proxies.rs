@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use meowoo_model::format::{classify_region, country_badge, redact_subscription_url};
-use meowoo_model::{ProxySort, RegionFilter, ToastLevel, UiCommand};
+use meowoo_model::{PROXY_URI_SCHEMES, ProxySort, RegionFilter, ToastLevel, UiCommand};
 use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LoopSpec, Phase, Shadow, Span, Tx, col,
     el, icon, row, text,
@@ -16,16 +16,6 @@ use crate::widgets::{
     button_ghost, button_primary_busy, button_tonal, card, chip, country_badge_box, latency_meter,
     search_box, shimmer_bar, tag, themed_text_input,
 };
-
-const PROXY_URI_SCHEMES: &[&str] = &[
-    "ss://",
-    "trojan://",
-    "vless://",
-    "vmess://",
-    "hysteria2://",
-    "hy2://",
-    "anytls://",
-];
 
 const GROUP_ROW_GAP: f32 = 2.0;
 

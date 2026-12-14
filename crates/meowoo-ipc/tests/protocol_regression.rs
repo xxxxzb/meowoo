@@ -77,6 +77,8 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::AddProxyLinks { .. } => "AddProxyLinks",
         UiCommand::SwitchSubscription(_) => "SwitchSubscription",
         UiCommand::RefreshSubscription(_) => "RefreshSubscription",
+        UiCommand::LoadSubscriptionSource(_) => "LoadSubscriptionSource",
+        UiCommand::EditSubscription { .. } => "EditSubscription",
         UiCommand::DeleteSubscription(_) => "DeleteSubscription",
         UiCommand::ConfigureSubscriptionUsage { .. } => "ConfigureSubscriptionUsage",
         UiCommand::CalibrateSubscriptionUsage { .. } => "CalibrateSubscriptionUsage",
@@ -123,6 +125,8 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::RequestAppQuitForUpdate => "RequestAppQuitForUpdate",
         BackendEvent::Subscriptions(_, _) => "Subscriptions",
         BackendEvent::SubscriptionImportFinished { .. } => "SubscriptionImportFinished",
+        BackendEvent::SubscriptionSourceLoaded { .. } => "SubscriptionSourceLoaded",
+        BackendEvent::SubscriptionEditFinished { .. } => "SubscriptionEditFinished",
         BackendEvent::ConfigPath(_) => "ConfigPath",
         BackendEvent::Toast(_) => "Toast",
     }
@@ -249,6 +253,12 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         },
         UiCommand::SwitchSubscription("sub-1".into()),
         UiCommand::RefreshSubscription("sub-1".into()),
+        UiCommand::LoadSubscriptionSource("sub-1".into()),
+        UiCommand::EditSubscription {
+            id: "sub-1".into(),
+            name: "新名称".into(),
+            source: Some("https://example.invalid/updated.yaml".into()),
+        },
         UiCommand::DeleteSubscription("sub-1".into()),
         UiCommand::ConfigureSubscriptionUsage {
             subscription_id: "sub-1".into(),
@@ -281,7 +291,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 49, "expected all 49 UiCommand variants");
+    assert_eq!(seen_tags.len(), 51, "expected all 51 UiCommand variants");
 }
 
 #[test]
@@ -589,6 +599,15 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             ok: false,
             error: Some("订阅下载超时".into()),
         },
+        BackendEvent::SubscriptionSourceLoaded {
+            id: "sub-1".into(),
+            source: Some("https://example.invalid/feed.yaml".into()),
+        },
+        BackendEvent::SubscriptionEditFinished {
+            id: "sub-1".into(),
+            ok: true,
+            error: None,
+        },
         BackendEvent::ConfigPath("~/Library/Application Support/Meowoo/config.yaml".into()),
         BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Warning,
@@ -609,7 +628,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 32, "expected all 32 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 34, "expected all 34 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![

@@ -537,6 +537,18 @@ impl TrafficLedger {
         self.subscription_usage.remove(subscription_id).is_some()
     }
 
+    /// Clears persisted calibration anchors when a subscription's source is replaced,
+    /// preserving any user-configured estimation settings (`config`).
+    pub fn reset_subscription_calibration(&mut self, subscription_id: &str, now_unix: u64) -> bool {
+        let Some(record) = self.subscription_usage.get_mut(subscription_id) else {
+            return false;
+        };
+        record.calibration = SubscriptionUsageCalibration::default();
+        self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+        self.updated_at_unix = now_unix;
+        true
+    }
+
     /// Builds a compact UI-ready aggregation at `now_unix` over retained hourly buckets and subscription configs.
     #[must_use]
     pub fn summarize(

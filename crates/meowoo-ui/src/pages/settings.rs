@@ -3,17 +3,19 @@
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, CoreStatus, DnsConfigStrategy, DnsMode,
-    HelperServiceState, LogLevel, Port, SubscriptionKind, SystemProxyState, ThemePreference,
-    TunStatus, UiCommand, UpdateChannel, UpgradeStage, UsageSourceState, WindowMaterial,
+    HelperServiceState, LogLevel, Port, SubscriptionKind, SubscriptionMeta,
+    SubscriptionSourceInputKind, SystemProxyState, ThemePreference, TunStatus, UiCommand,
+    UpdateChannel, UpgradeStage, UsageSourceState, WindowMaterial, classify_subscription_source,
 };
-use rune::{Cursor, El, Shadow, Transition, col, el, icon, row, text};
+use rune::{Cursor, El, Shadow, TextEdit, Transition, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{SubscriptionFormErrorField, UiState};
 use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
-    button_ghost, button_primary, button_tonal, card, pill, progress_bar, progress_bar_fluid,
-    seg_container, seg_item, shimmer_bar, switch_control, tag, themed_text_input,
+    button_ghost, button_primary, button_primary_busy, button_tonal, card, pill, progress_bar,
+    progress_bar_fluid, seg_container, seg_item, shimmer_bar, switch_control, tag,
+    themed_text_input,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -257,136 +259,237 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
     )
 }
 
+struct SubscriptionFormSpec<'a> {
+    form_key: &'a str,
+    name_key: &'a str,
+    url_key: &'a str,
+    save_key: &'a str,
+    cancel_key: &'a str,
+    error_key: &'a str,
+    name_edit: &'a TextEdit,
+    source_edit: &'a TextEdit,
+    source_placeholder: &'a str,
+    error: Option<&'a str>,
+    error_field: Option<SubscriptionFormErrorField>,
+    saving: bool,
+    top_divider: bool,
+    bottom_divider: bool,
+    name_accessor: fn(&mut UiState) -> &mut TextEdit,
+    source_accessor: fn(&mut UiState) -> &mut TextEdit,
+    on_name_change: fn(&mut UiState),
+    on_source_change: fn(&mut UiState),
+    on_submit: fn(&mut UiState),
+    on_cancel: fn(&mut UiState),
+}
+
+fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: Palette) -> El {
+    let name_has_err =
+        spec.error.is_some() && spec.error_field == Some(SubscriptionFormErrorField::Name);
+    let url_has_err =
+        spec.error.is_some() && spec.error_field != Some(SubscriptionFormErrorField::Name);
+    let on_submit = spec.on_submit;
+    let on_name_change = spec.on_name_change;
+    let on_source_change = spec.on_source_change;
+    let on_cancel = spec.on_cancel;
+    let mut name_box = el()
+        .w(160.0)
+        .h(32.0)
+        .px(10.0)
+        .radius(7.0)
+        .continuous_corners()
+        .clip_rounded(7.0)
+        .fill(p.field_bg)
+        .border(1.0, if name_has_err { p.bad } else { p.line2 })
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
+        .items_center()
+        .child(
+            themed_text_input(spec.name_edit, sans(12.0, 400.0), p)
+                .key(spec.name_key)
+                .single_line()
+                .w_full()
+                .min_w(0.0)
+                .placeholder("订阅名称", p.ink3)
+                .on_edit(spec.name_accessor)
+                .on_input_change(move |st: &mut UiState, _| on_name_change(st))
+                .on_submit(move |st: &mut UiState, _| on_submit(st)),
+        );
+    if name_has_err {
+        name_box = name_box.box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+            color: p.bad_soft,
+            inset: false,
+        });
+    }
+    let mut sub_url_box = el()
+        .grow(1.0)
+        .shrink()
+        .h(32.0)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(p.field_bg)
+        .border(1.0, if url_has_err { p.bad } else { p.line2 })
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
+        .items_center()
+        .child(
+            el().w_full()
+                .h_full()
+                .px(10.0)
+                .clip_rounded(6.0)
+                .items_center()
+                .child(
+                    themed_text_input(spec.source_edit, mono(12.0, 400.0), p)
+                        .key(spec.url_key)
+                        .single_line()
+                        .w_full()
+                        .min_w(0.0)
+                        .placeholder(spec.source_placeholder, p.ink3)
+                        .on_edit(spec.source_accessor)
+                        .on_input_change(move |st: &mut UiState, _| on_source_change(st))
+                        .on_submit(move |st: &mut UiState, _| on_submit(st)),
+                ),
+        );
+    if url_has_err {
+        sub_url_box = sub_url_box.box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+            color: p.bad_soft,
+            inset: false,
+        });
+    }
+
+    let save_btn = if spec.saving {
+        button_primary_busy(spec.save_key, &icons::REFRESH, "保存中…", true, p, |_| {})
+            .opacity(0.75)
+    } else {
+        button_primary(spec.save_key, None, "保存", p, on_submit)
+    };
+
+    let mut form = col()
+        .key(spec.form_key)
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(8.0)
+        .border_sides(
+            [
+                if spec.top_divider { 1.0 } else { 0.0 },
+                0.0,
+                if spec.bottom_divider { 1.0 } else { 0.0 },
+                0.0,
+            ],
+            p.line,
+        )
+        .transition(
+            Transition::offset(0.0, -8.0)
+                .combined(Transition::opacity())
+                .springs(motion::OVERLAY_SPRINGS),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(name_box)
+                .child(sub_url_box)
+                .child(save_btn)
+                .child(button_tonal(spec.cancel_key, None, "取消", p, move |st| {
+                    on_cancel(st);
+                })),
+        );
+    if let Some(err) = spec.error {
+        form = form.child(
+            row()
+                .key(spec.error_key)
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .transition(
+                    Transition::offset(0.0, -4.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::OVERLAY_SPRINGS),
+                )
+                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
+                .child(
+                    text(err)
+                        .font(sans(11.5, 500.0).lh(16.0))
+                        .color(p.bad_ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+    form
+}
+
+fn edit_source_placeholder(sub: &SubscriptionMeta) -> String {
+    match sub.kind {
+        SubscriptionKind::Remote => {
+            if sub.source_label.is_empty() {
+                "新订阅链接 https://…（留空保持原链接）".into()
+            } else {
+                format!("新链接，留空保持 {}", sub.source_label)
+            }
+        }
+        SubscriptionKind::LocalFile if sub.has_local_source => {
+            if sub.source_label.is_empty() {
+                "新链接或路径（留空保持原文件）".into()
+            } else {
+                format!("新链接或路径，留空保持 {}", sub.source_label)
+            }
+        }
+        SubscriptionKind::LocalFile => {
+            "留空仅改名，或输入订阅链接 / 节点链接 / 本地 YAML 路径".into()
+        }
+    }
+}
+
 fn subscriptions_section(s: &UiState, p: Palette) -> El {
     let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
         st.app.add_sub_open = !st.app.add_sub_open;
-        if !st.app.add_sub_open {
+        if st.app.add_sub_open {
+            st.close_subscription_edit();
+        } else {
             st.sub_form_error = None;
         }
     });
 
     let mut cards_col = card(p).key("set-subscriptions-card").w_full();
     if s.app.add_sub_open {
-        let has_sub_err = s.sub_form_error.is_some();
-        let mut sub_url_box = el()
-            .grow(1.0)
-            .shrink()
-            .h(32.0)
-            .radius(7.0)
-            .continuous_corners()
-            .fill(p.field_bg)
-            .border(1.0, if has_sub_err { p.bad } else { p.line2 })
-            .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-            .items_center()
-            .child(
-                el().w_full()
-                    .h_full()
-                    .px(10.0)
-                    .clip_rounded(6.0)
-                    .items_center()
-                    .child(
-                        themed_text_input(&s.sub_source_edit, mono(12.0, 400.0), p)
-                            .key("sub-url-in")
-                            .single_line()
-                            .w_full()
-                            .min_w(0.0)
-                            .placeholder(
-                                "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
-                                p.ink3,
-                            )
-                            .on_edit(|st: &mut UiState| &mut st.sub_source_edit)
-                            .on_input_change(|st: &mut UiState, _| {
-                                st.sub_form_error = None;
-                            })
-                            .on_submit(|st: &mut UiState, _| submit_subscription(st)),
-                    ),
-            );
-        if has_sub_err {
-            sub_url_box = sub_url_box.box_shadow(Shadow {
-                x: 0.0,
-                y: 0.0,
-                blur: 0.0,
-                spread: 3.0,
-                color: p.bad_soft,
-                inset: false,
-            });
-        }
-        let mut form = col()
-            .key("sub-add-form")
-            .w_full()
-            .px(18.0)
-            .py(14.0)
-            .gap(8.0)
-            .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-            .transition(
-                Transition::offset(0.0, -8.0)
-                    .combined(Transition::opacity())
-                    .springs(motion::OVERLAY_SPRINGS),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(10.0)
-                    .child(
-                        el().w(160.0)
-                            .h(32.0)
-                            .px(10.0)
-                            .radius(7.0)
-                            .continuous_corners()
-                            .clip_rounded(7.0)
-                            .fill(p.field_bg)
-                            .border(1.0, p.line2)
-                            .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-                            .items_center()
-                            .child(
-                                themed_text_input(&s.sub_name_edit, sans(12.0, 400.0), p)
-                                    .key("sub-name-in")
-                                    .single_line()
-                                    .w_full()
-                                    .min_w(0.0)
-                                    .placeholder("订阅名称", p.ink3)
-                                    .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
-                                    .on_submit(|st: &mut UiState, _| submit_subscription(st)),
-                            ),
-                    )
-                    .child(sub_url_box)
-                    .child(button_primary(
-                        "sub-save",
-                        None,
-                        "保存",
-                        p,
-                        submit_subscription,
-                    ))
-                    .child(button_tonal("sub-cancel", None, "取消", p, |st| {
-                        st.app.add_sub_open = false;
-                        st.sub_form_error = None;
-                    })),
-            );
-        if let Some(err) = &s.sub_form_error {
-            form = form.child(
-                row()
-                    .key("sub-add-error")
-                    .w_full()
-                    .min_w(0.0)
-                    .items_center()
-                    .gap(6.0)
-                    .transition(
-                        Transition::offset(0.0, -4.0)
-                            .combined(Transition::opacity())
-                            .springs(motion::OVERLAY_SPRINGS),
-                    )
-                    .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
-                    .child(
-                        text(err)
-                            .font(sans(11.5, 500.0).lh(16.0))
-                            .color(p.bad_ink)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap(),
-                    ),
-            );
-        }
+        let form = subscription_form_row(
+            SubscriptionFormSpec {
+                form_key: "sub-add-form",
+                name_key: "sub-name-in",
+                url_key: "sub-url-in",
+                save_key: "sub-save",
+                cancel_key: "sub-cancel",
+                error_key: "sub-add-error",
+                name_edit: &s.sub_name_edit,
+                source_edit: &s.sub_source_edit,
+                source_placeholder: "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
+                error: s.sub_form_error.as_deref(),
+                error_field: Some(SubscriptionFormErrorField::Source),
+                saving: false,
+                top_divider: false,
+                bottom_divider: true,
+                name_accessor: |st| &mut st.sub_name_edit,
+                source_accessor: |st| &mut st.sub_source_edit,
+                on_name_change: |st| st.sub_form_error = None,
+                on_source_change: |st| st.sub_form_error = None,
+                on_submit: submit_subscription,
+                on_cancel: |st| {
+                    st.app.add_sub_open = false;
+                    st.sub_form_error = None;
+                },
+            },
+            p,
+        );
         cards_col = cards_col.child(form);
     }
 
@@ -408,6 +511,9 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 SubscriptionKind::LocalFile => &icons::FILE,
             };
             let mut l1 = row()
+                .w_full()
+                .min_w(0.0)
+                .flex_wrap()
                 .items_center()
                 .gap(8.0)
                 .child(text(&sub.name).font(sans(13.0, 500.0)).color(p.ink));
@@ -441,7 +547,12 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     false,
                 )));
             }
-            let mut l2 = row().items_center().gap(10.0);
+            let mut l2 = row()
+                .w_full()
+                .min_w(0.0)
+                .flex_wrap()
+                .items_center()
+                .gap(8.0);
             if usage.source_state != UsageSourceState::Unconfigured
                 && let Some(total) = usage.quota_bytes
             {
@@ -497,8 +608,14 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
             }
 
             let del_id = sub.id.clone();
-            let action_btn = if active && sub.can_refresh() {
-                button_ghost(
+            let editing_this = s.editing_sub_id.as_deref() == Some(sub.id.as_str());
+            let sub_for_edit = sub.clone();
+            let mut actions = row()
+                .items_center()
+                .gap(4.0)
+                .group_opacity(if editing_this { 1.0 } else { 0.60 }, 1.0);
+            if active && sub.can_refresh() {
+                actions = actions.child(button_ghost(
                     format!("sub-ref-{}", sub.id),
                     None,
                     "更新",
@@ -506,9 +623,9 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     false,
                     p,
                     move |st| st.dispatch(UiCommand::RefreshSubscription(sub_id.clone())),
-                )
+                ));
             } else if !active {
-                button_ghost(
+                actions = actions.child(button_ghost(
                     format!("sub-use-{}", sub.id),
                     None,
                     "使用",
@@ -516,10 +633,23 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     false,
                     p,
                     move |st| st.dispatch(UiCommand::SwitchSubscription(sub_id.clone())),
-                )
-            } else {
-                el()
-            };
+                ));
+            }
+            let edit_btn = button_ghost(
+                format!("sub-edit-{}", sub.id),
+                None,
+                "编辑",
+                editing_this,
+                false,
+                p,
+                move |st| {
+                    if st.editing_sub_id.as_deref() == Some(sub_for_edit.id.as_str()) {
+                        st.close_subscription_edit();
+                    } else {
+                        st.begin_subscription_edit(&sub_for_edit);
+                    }
+                },
+            );
             let delete_btn = button_ghost(
                 format!("sub-del-{}", sub.id),
                 None,
@@ -527,8 +657,14 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 false,
                 true,
                 p,
-                move |st| st.dispatch(UiCommand::DeleteSubscription(del_id.clone())),
+                move |st| {
+                    if st.editing_sub_id.as_deref() == Some(del_id.as_str()) {
+                        st.close_subscription_edit();
+                    }
+                    st.dispatch(UiCommand::DeleteSubscription(del_id.clone()));
+                },
             );
+            actions = actions.child(edit_btn).child(delete_btn);
 
             let mut row_el = row()
                 .key(format!("sub-row-{}", sub.id))
@@ -550,18 +686,47 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                         .child(icon(sub_ic, 16.0).color(if active { p.accent } else { p.ink2 })),
                 )
                 .child(col().grow(1.0).min_w(0.0).gap(7.0).child(l1).child(l2))
-                .child(
-                    row()
-                        .items_center()
-                        .gap(4.0)
-                        .group_opacity(0.60, 1.0)
-                        .child(action_btn)
-                        .child(delete_btn),
-                );
-            if i + 1 < len {
+                .child(actions);
+            if !editing_this && i + 1 < len {
                 row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
             }
             cards_col = cards_col.child(row_el);
+            if editing_this {
+                let placeholder = edit_source_placeholder(sub);
+                let edit_form = subscription_form_row(
+                    SubscriptionFormSpec {
+                        form_key: "sub-edit-form",
+                        name_key: "sub-edit-name-in",
+                        url_key: "sub-edit-url-in",
+                        save_key: "sub-edit-save",
+                        cancel_key: "sub-edit-cancel",
+                        error_key: "sub-edit-error",
+                        name_edit: &s.sub_edit_name_edit,
+                        source_edit: &s.sub_edit_source_edit,
+                        source_placeholder: &placeholder,
+                        error: s.sub_edit_error.as_deref(),
+                        error_field: s.sub_edit_error_field,
+                        saving: s.sub_edit_saving,
+                        top_divider: true,
+                        bottom_divider: i + 1 < len,
+                        name_accessor: |st| &mut st.sub_edit_name_edit,
+                        source_accessor: |st| &mut st.sub_edit_source_edit,
+                        on_name_change: |st| {
+                            st.sub_edit_error = None;
+                            st.sub_edit_error_field = None;
+                        },
+                        on_source_change: |st| {
+                            st.sub_edit_source_dirty = true;
+                            st.sub_edit_error = None;
+                            st.sub_edit_error_field = None;
+                        },
+                        on_submit: submit_subscription_edit,
+                        on_cancel: UiState::close_subscription_edit,
+                    },
+                    p,
+                );
+                cards_col = cards_col.child(edit_form);
+            }
         }
     }
 
@@ -581,37 +746,81 @@ fn submit_subscription(st: &mut UiState) {
     } else {
         name
     };
-    let lower = src.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        st.dispatch(UiCommand::AddRemoteSubscription {
+    match classify_subscription_source(&src) {
+        SubscriptionSourceInputKind::RemoteUrl => st.dispatch(UiCommand::AddRemoteSubscription {
             name: label,
             url: src,
-        });
-    } else if [
-        "ss://",
-        "trojan://",
-        "vless://",
-        "vmess://",
-        "hysteria2://",
-        "hy2://",
-        "anytls://",
-    ]
-    .iter()
-    .any(|scheme| lower.starts_with(scheme))
-    {
-        st.dispatch(UiCommand::AddProxyLinks {
+        }),
+        SubscriptionSourceInputKind::ProxyLinks => st.dispatch(UiCommand::AddProxyLinks {
             name: label,
             content: src,
-        });
-    } else {
-        st.dispatch(UiCommand::AddLocalProfile {
+        }),
+        SubscriptionSourceInputKind::LocalPath => st.dispatch(UiCommand::AddLocalProfile {
             name: label,
             path: src,
-        });
+        }),
     }
     st.sub_name_edit.text.clear();
     st.sub_source_edit.text.clear();
     st.app.add_sub_open = false;
+}
+
+fn submit_subscription_edit(st: &mut UiState) {
+    if st.sub_edit_saving {
+        return;
+    }
+    let Some(id) = st.editing_sub_id.clone() else {
+        return;
+    };
+    let Some(existing) = st
+        .app
+        .settings
+        .subscriptions
+        .iter()
+        .find(|s| s.id == id)
+        .cloned()
+    else {
+        st.close_subscription_edit();
+        return;
+    };
+    let name = st.sub_edit_name_edit.text.trim().to_string();
+    if name.is_empty() {
+        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
+        st.sub_edit_error = Some("请输入订阅名称".into());
+        return;
+    }
+    let raw_src = st.sub_edit_source_edit.text.trim().to_string();
+    let source_change =
+        if raw_src.is_empty() || st.sub_edit_loaded_source.as_deref() == Some(raw_src.as_str()) {
+            None
+        } else {
+            Some(raw_src)
+        };
+
+    if source_change.is_none() && name == existing.name {
+        st.close_subscription_edit();
+        return;
+    }
+    st.sub_edit_error = None;
+    st.sub_edit_error_field = None;
+    if source_change.is_none() {
+        st.dispatch(UiCommand::EditSubscription {
+            id,
+            name,
+            source: None,
+        });
+        st.close_subscription_edit();
+    } else {
+        st.sub_edit_saving = true;
+        if let Some(session) = st.sub_edit_active_session {
+            st.sub_edit_inflight.push_back((id.clone(), session));
+        }
+        st.dispatch(UiCommand::EditSubscription {
+            id,
+            name,
+            source: source_change,
+        });
+    }
 }
 
 fn system_proxy_row(s: &UiState, p: Palette) -> El {

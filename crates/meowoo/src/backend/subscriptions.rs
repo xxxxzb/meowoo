@@ -15,6 +15,12 @@ pub(super) enum Download {
         id: String,
         result: Result<SubscriptionFetchResult, ConfigGenError>,
     },
+    Edit {
+        id: String,
+        name: String,
+        url: String,
+        result: Result<SubscriptionFetchResult, ConfigGenError>,
+    },
     Usage {
         id: String,
         result: Result<SubscriptionUserInfo, ConfigGenError>,
@@ -24,6 +30,7 @@ pub(super) enum Download {
 pub(super) enum SubscriptionRequest {
     Import,
     Refresh(String),
+    Edit(String),
     Usage(String),
 }
 
@@ -75,6 +82,21 @@ impl SubscriptionJobs {
         });
     }
 
+    pub(super) fn cancel_edit(&mut self, id: &str, emit: &Emitter) {
+        self.active.retain(|_, task| {
+            if matches!(&task.operation, SubscriptionRequest::Edit(key) if key == id) {
+                task.handle.abort();
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id: id.to_string(),
+                    ok: false,
+                    error: Some("编辑已取消".into()),
+                });
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn cancel_usage(&mut self, id: &str) {
         self.active.retain(|_, task| {
             match &task.operation {
@@ -107,7 +129,7 @@ impl SubscriptionJobs {
             SubscriptionRequest::Refresh(id) => !self.active.values().any(
                 |active| matches!(&active.operation, SubscriptionRequest::Usage(key) if key == id),
             ),
-            SubscriptionRequest::Usage(_) => true,
+            SubscriptionRequest::Edit(_) | SubscriptionRequest::Usage(_) => true,
         };
         self.active.insert(
             task.id(),
@@ -141,11 +163,21 @@ impl SubscriptionJobs {
                 shutdown: self.shutdown.clone(),
             }),
             Err(err) => {
-                if matches!(task.operation, SubscriptionRequest::Import) {
-                    emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some("订阅请求异常中断".into()),
-                    });
+                match task.operation {
+                    SubscriptionRequest::Import => {
+                        emit.send(BackendEvent::SubscriptionImportFinished {
+                            ok: false,
+                            error: Some("订阅请求异常中断".into()),
+                        });
+                    }
+                    SubscriptionRequest::Edit(id) => {
+                        emit.send(BackendEvent::SubscriptionEditFinished {
+                            id,
+                            ok: false,
+                            error: Some("订阅请求异常中断".into()),
+                        });
+                    }
+                    SubscriptionRequest::Refresh(_) | SubscriptionRequest::Usage(_) => {}
                 }
                 emit.toast_formatted_error(
                     "订阅请求异常中断",
@@ -408,6 +440,171 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                 }
                 Err(e) => emit.toast_formatted_error("更新订阅失败", format_config_gen_error(&e)),
             }
+        }
+        Download::Edit {
+            id,
+            name,
+            url,
+            result,
+        } => {
+            let Some(existing) = settings.subscriptions.iter().find(|s| s.id == id).cloned() else {
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id,
+                    ok: false,
+                    error: Some("未找到对应订阅".into()),
+                });
+                return;
+            };
+            let res = match result {
+                Ok(r) => r,
+                Err(e) => {
+                    let formatted = format_config_gen_error(&e);
+                    let inline_err = formatted.summary.clone();
+                    emit.toast_formatted_error("下载订阅失败", formatted);
+                    emit.send(BackendEvent::SubscriptionEditFinished {
+                        id,
+                        ok: false,
+                        error: Some(inline_err),
+                    });
+                    return;
+                }
+            };
+            let Some(validation) = validate_download(
+                &shutdown,
+                dirs,
+                validate_candidate_profile(
+                    dirs,
+                    store,
+                    settings,
+                    active_port,
+                    mode,
+                    &res.body,
+                    settings.rule_overlay_for(Some(&id)),
+                ),
+            )
+            .await
+            else {
+                return;
+            };
+            if let Err(err) = validation {
+                let sanitized = sanitize_validation_error(&err, dirs);
+                let formatted = format_text_error(
+                    "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
+                    &sanitized,
+                );
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("订阅配置校验失败（已保留原订阅）", formatted);
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id,
+                    ok: false,
+                    error: Some(inline_err),
+                });
+                return;
+            }
+            if !settings.subscriptions.iter().any(|s| s.id == id) {
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id,
+                    ok: false,
+                    error: Some("未找到对应订阅".into()),
+                });
+                return;
+            }
+            if machine.has_live_core()
+                && let Some(c) = client.as_ref()
+            {
+                let _ = accounting
+                    .sample_from_client(c, mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
+                    .await;
+            }
+            let prev_was_remote = existing.kind == SubscriptionKind::Remote;
+            let prev_keychain = if prev_was_remote {
+                keychain.load(&format!("subscription:{id}")).ok().flatten()
+            } else {
+                None
+            };
+            if let Err(e) = keychain.store(&format!("subscription:{id}"), &url) {
+                let formatted = format_keychain_error(&e);
+                let inline_err = formatted.summary.clone();
+                emit.toast_formatted_error("写入系统钥匙串失败", formatted);
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id,
+                    ok: false,
+                    error: Some(inline_err),
+                });
+                return;
+            }
+            let now = unix_now();
+            let mut next = settings.clone();
+            let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                return;
+            };
+            sub.name = name;
+            sub.kind = SubscriptionKind::Remote;
+            sub.source_label = redact_subscription_url(&url);
+            sub.has_local_source = false;
+            sub.node_count = res.node_count;
+            sub.mark_updated("刚刚更新", now);
+            sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
+            if let Some(used_bytes) = res.userinfo.used_bytes {
+                sub.used_bytes = Some(used_bytes);
+                sub.total_bytes = res.userinfo.total_bytes;
+                sub.userinfo_synced_at_unix = Some(now);
+                sub.usage_sync_error = None;
+            } else {
+                sub.used_bytes = None;
+                sub.total_bytes = res.userinfo.total_bytes;
+                sub.userinfo_synced_at_unix = None;
+                sub.usage_sync_error = None;
+            }
+            if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                cfg.calibration = None;
+            }
+            if !commit_profile_refresh(
+                &id,
+                &res.body,
+                next,
+                dirs,
+                store,
+                settings,
+                active_port,
+                mode,
+                machine,
+                helper,
+                client,
+                streams.visibility(),
+                emit,
+            )
+            .await
+            {
+                match prev_keychain {
+                    Some(old_url) => {
+                        let _ = keychain.store(&format!("subscription:{id}"), &old_url);
+                    }
+                    None => remove_import_credential(keychain, &id, emit),
+                }
+                emit.send(BackendEvent::SubscriptionEditFinished {
+                    id,
+                    ok: false,
+                    error: Some("保存或应用订阅配置失败".into()),
+                });
+                return;
+            }
+            if !prev_was_remote {
+                let _ = std::fs::remove_file(dirs.profile_source_path(&id));
+            }
+            if let Some(used_bytes) = res.userinfo.used_bytes {
+                let reset_day = settings.usage_estimate_for(Some(&id)).reset_day;
+                accounting.anchor_provider_subscription(&id, used_bytes, reset_day, now);
+            } else {
+                accounting.reset_subscription_calibration(&id, now);
+            }
+            emit_traffic_accounting(accounting, streams.is_main_visible(), true, settings, emit);
+            emit.send(BackendEvent::SubscriptionEditFinished {
+                id,
+                ok: true,
+                error: None,
+            });
+            emit.toast(ToastLevel::Success, "订阅已更新", None);
         }
         Download::Usage { id: sub_id, result } => {
             let Some((sub_name, prev_total)) = settings
@@ -788,8 +985,123 @@ pub(super) async fn sync_local_profile_from_source<H: HelperServiceInstaller + '
     true
 }
 
+pub(super) struct ProfileValidationCtx<'a> {
+    pub(super) dirs: &'a AppDirs,
+    pub(super) store: &'a CoreStore,
+    pub(super) settings: &'a AppSettings,
+    pub(super) active_port: Port,
+    pub(super) mode: OutboundMode,
+    pub(super) overlay: Option<&'a RuleOverlay>,
+    pub(super) emit: &'a Emitter,
+}
+
+pub(super) async fn read_and_validate_local_profile(
+    raw_path: &str,
+    ctx: ProfileValidationCtx<'_>,
+    validation_fail_title: &str,
+) -> Result<(PathBuf, String, String, usize), String> {
+    let src = resolve_local_source_path(raw_path);
+    let file_name = local_file_label(&src);
+    let raw_body = std::fs::read_to_string(&src).map_err(|err| {
+        warn!(
+            source_label = %file_name,
+            error_kind = ?err.kind(),
+            "failed to read local profile"
+        );
+        let (title, summary) = match err.kind() {
+            std::io::ErrorKind::NotFound => (
+                "本地配置文件不存在",
+                format!("未找到配置文件「{file_name}」，请检查路径后重试。"),
+            ),
+            std::io::ErrorKind::PermissionDenied => (
+                "无权限读取本地配置文件",
+                format!("无权读取配置文件「{file_name}」，请检查文件权限。"),
+            ),
+            _ => (
+                "无法读取本地配置文件",
+                format!("无法读取配置文件「{file_name}」，请确认文件格式与权限。"),
+            ),
+        };
+        ctx.emit.toast(ToastLevel::Error, title, Some(summary));
+        title.to_string()
+    })?;
+    let (normalized, node_count) = normalize_profile_content(&raw_body).map_err(|e| {
+        warn!(
+            source_label = %file_name,
+            "local profile format unsupported"
+        );
+        ctx.emit.toast_formatted_error(
+            "配置文件格式不受支持",
+            FormattedError::with_detail(
+                format!("文件「{file_name}」不是有效的 Clash / mihomo YAML 或节点链接。"),
+                e.diagnostic_detail(),
+            ),
+        );
+        "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".to_string()
+    })?;
+    if let Err(err) = validate_candidate_profile(
+        ctx.dirs,
+        ctx.store,
+        ctx.settings,
+        ctx.active_port,
+        ctx.mode,
+        &normalized,
+        ctx.overlay,
+    )
+    .await
+    {
+        let sanitized = sanitize_validation_error(&err, ctx.dirs);
+        let formatted = format_text_error(
+            "本地配置校验失败，请检查 YAML 配置内容是否正确。",
+            &sanitized,
+        );
+        let inline_err = formatted.summary.clone();
+        ctx.emit
+            .toast_formatted_error(validation_fail_title, formatted);
+        return Err(inline_err);
+    }
+    Ok((src, file_name, normalized, node_count))
+}
+
+pub(super) async fn parse_and_validate_proxy_links(
+    content: &str,
+    ctx: ProfileValidationCtx<'_>,
+    validation_fail_title: &str,
+) -> Result<(String, usize), String> {
+    let (normalized, node_count) = normalize_profile_content(content).map_err(|e| {
+        let formatted = FormattedError::with_detail(
+            "无法解析剪贴板内容，支持 ss / trojan / vless / vmess / hysteria2 / anytls 链接或 Clash YAML。",
+            e.diagnostic_detail(),
+        );
+        ctx.emit.toast_formatted_error("无法解析代理链接", formatted);
+        "剪贴板内容无法解析为节点或 Clash 配置".to_string()
+    })?;
+    if let Err(err) = validate_candidate_profile(
+        ctx.dirs,
+        ctx.store,
+        ctx.settings,
+        ctx.active_port,
+        ctx.mode,
+        &normalized,
+        ctx.overlay,
+    )
+    .await
+    {
+        let sanitized = sanitize_validation_error(&err, ctx.dirs);
+        let formatted = format_text_error(
+            "节点配置校验失败，请检查导入的节点参数是否正确。",
+            &sanitized,
+        );
+        let inline_err = formatted.summary.clone();
+        ctx.emit
+            .toast_formatted_error(validation_fail_title, formatted);
+        return Err(inline_err);
+    }
+    Ok((normalized, node_count))
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn commit_profile_refresh<H: HelperServiceInstaller + 'static>(
+pub(super) async fn commit_profile_refresh<H: HelperServiceInstaller + 'static>(
     id: &str,
     body: &str,
     next: AppSettings,
@@ -902,7 +1214,7 @@ pub(super) fn spawn_group_delay_test(
     }
 }
 
-fn remove_import_credential(keychain: &impl CredentialStore, id: &str, emit: &Emitter) {
+pub(super) fn remove_import_credential(keychain: &impl CredentialStore, id: &str, emit: &Emitter) {
     if let Err(err) = keychain.delete(&format!("subscription:{id}")) {
         emit.toast_formatted_error("清理订阅钥匙串记录失败", format_keychain_error(&err));
     }
