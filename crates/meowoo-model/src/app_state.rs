@@ -208,6 +208,12 @@ pub enum UiCommand {
     },
     SwitchSubscription(String),
     RefreshSubscription(String),
+    LoadSubscriptionSource(String),
+    EditSubscription {
+        id: String,
+        name: String,
+        source: Option<String>,
+    },
     DeleteSubscription(String),
     ConfigureSubscriptionUsage {
         subscription_id: String,
@@ -280,6 +286,15 @@ pub enum BackendEvent {
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
     SubscriptionImportFinished {
+        ok: bool,
+        error: Option<String>,
+    },
+    SubscriptionSourceLoaded {
+        id: String,
+        source: Option<String>,
+    },
+    SubscriptionEditFinished {
+        id: String,
         ok: bool,
         error: Option<String>,
     },
@@ -749,6 +764,8 @@ impl AppState {
                     self.empty_sub_error = error;
                 }
             }
+            BackendEvent::SubscriptionSourceLoaded { .. }
+            | BackendEvent::SubscriptionEditFinished { .. } => {}
             BackendEvent::ConfigPath(path) => {
                 self.config_path_display = path;
             }

@@ -282,6 +282,16 @@ impl TrafficAccountingRuntime {
         }
     }
 
+    pub(crate) fn reset_subscription_calibration(&mut self, subscription_id: &str, now_unix: u64) {
+        if self
+            .ledger
+            .reset_subscription_calibration(subscription_id, now_unix)
+        {
+            self.dirty = true;
+            let _ = self.flush_if_dirty(now_unix);
+        }
+    }
+
     /// Produces a summary only when emitting is permitted and either `force` is true or
     /// semantic content (excluding `as_of_unix`) changed since the last emission.
     pub(crate) fn next_summary_to_emit(

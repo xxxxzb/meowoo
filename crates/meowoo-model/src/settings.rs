@@ -15,6 +15,38 @@ pub enum SubscriptionKind {
     LocalFile,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionSourceInputKind {
+    RemoteUrl,
+    ProxyLinks,
+    LocalPath,
+}
+
+pub const PROXY_URI_SCHEMES: &[&str] = &[
+    "ss://",
+    "trojan://",
+    "vless://",
+    "vmess://",
+    "hysteria2://",
+    "hy2://",
+    "anytls://",
+];
+
+#[must_use]
+pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        SubscriptionSourceInputKind::RemoteUrl
+    } else if PROXY_URI_SCHEMES
+        .iter()
+        .any(|scheme| lower.starts_with(scheme))
+    {
+        SubscriptionSourceInputKind::ProxyLinks
+    } else {
+        SubscriptionSourceInputKind::LocalPath
+    }
+}
+
 /// Non-secret metadata for a subscription or local profile.
 ///
 /// The actual subscription URL is treated as a credential and stored in the OS keychain

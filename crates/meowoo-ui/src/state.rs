@@ -7,9 +7,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppState, BackendEvent, CoreStatus, OutboundMode, Page, SystemProxyState, ThemePreference,
-    ToastLevel, ToastNotice, TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand,
-    UsageCalibration, UsageSourceState, evaluate_usage_alert,
+    AppState, BackendEvent, CoreStatus, OutboundMode, Page, SubscriptionKind, SubscriptionMeta,
+    SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample, TrafficWindow,
+    USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState, evaluate_usage_alert,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -58,6 +58,12 @@ enum VisibilitySync {
     PendingRetry,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubscriptionFormErrorField {
+    Name,
+    Source,
+}
+
 /// Top-level Rune window state for `meowoo-window`.
 pub struct UiState {
     pub app: AppState,
@@ -94,6 +100,17 @@ pub struct UiState {
     pub sub_source_edit: TextEdit,
     /// Inline validation error for the Settings add-subscription form (`sub-add-form`).
     pub sub_form_error: Option<String>,
+    pub editing_sub_id: Option<String>,
+    pub sub_edit_name_edit: TextEdit,
+    pub sub_edit_source_edit: TextEdit,
+    pub sub_edit_loaded_source: Option<String>,
+    pub sub_edit_source_dirty: bool,
+    pub sub_edit_saving: bool,
+    pub sub_edit_error: Option<String>,
+    pub sub_edit_error_field: Option<SubscriptionFormErrorField>,
+    pub sub_edit_session: u64,
+    pub sub_edit_active_session: Option<u64>,
+    pub sub_edit_inflight: VecDeque<(String, u64)>,
     pub empty_sub_url_edit: TextEdit,
 
     // Stats subscription usage estimation modal & inline calibration state.
@@ -181,6 +198,15 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         UiCommand::SetUpdateChannel(ch) => app.select_update_channel(*ch),
         UiCommand::SwitchSubscription(id) => {
             app.settings.active_subscription_id = Some(id.clone());
+        }
+        UiCommand::EditSubscription {
+            id,
+            name,
+            source: None,
+        } => {
+            if let Some(sub) = app.settings.subscriptions.iter_mut().find(|s| &s.id == id) {
+                sub.name = name.clone();
+            }
         }
         UiCommand::DeleteSubscription(id) => {
             app.settings.subscriptions.retain(|s| &s.id != id);
@@ -294,6 +320,17 @@ impl UiState {
             sub_name_edit: TextEdit::new(""),
             sub_source_edit: TextEdit::new(""),
             sub_form_error: None,
+            editing_sub_id: None,
+            sub_edit_name_edit: TextEdit::new(""),
+            sub_edit_source_edit: TextEdit::new(""),
+            sub_edit_loaded_source: None,
+            sub_edit_source_dirty: false,
+            sub_edit_saving: false,
+            sub_edit_error: None,
+            sub_edit_error_field: None,
+            sub_edit_session: 0,
+            sub_edit_active_session: None,
+            sub_edit_inflight: VecDeque::new(),
             empty_sub_url_edit: TextEdit::new(""),
             stats_config_modal_open: false,
             stats_modal_target_sub_id: None,
@@ -607,7 +644,55 @@ impl UiState {
             if !matches!(&ev, BackendEvent::Statistics(_)) || latest_stats == Some(index) {
                 self.exit_stability.observe(&self.app, &ev, unix_now());
             }
+            let mut loaded_source: Option<(String, Option<String>)> = None;
+            let mut edit_finished: Option<(String, bool, Option<String>)> = None;
+            match &ev {
+                BackendEvent::SubscriptionSourceLoaded { id, source } => {
+                    loaded_source = Some((id.clone(), source.clone()));
+                }
+                BackendEvent::SubscriptionEditFinished { id, ok, error } => {
+                    edit_finished = Some((id.clone(), *ok, error.clone()));
+                }
+                _ => {}
+            }
             self.app.apply_event(ev);
+            if let Some((id, source)) = loaded_source
+                && self.editing_sub_id.as_deref() == Some(id.as_str())
+            {
+                self.sub_edit_loaded_source = source.clone();
+                if !self.sub_edit_source_dirty
+                    && let Some(src) = source
+                {
+                    self.sub_edit_source_edit.replace_text(&src);
+                }
+            }
+            if let Some((id, ok, error)) = edit_finished {
+                let finished_session = self
+                    .sub_edit_inflight
+                    .iter()
+                    .position(|(eid, _)| eid == &id)
+                    .and_then(|pos| self.sub_edit_inflight.remove(pos))
+                    .map(|(_, session)| session);
+                let matches_active = self.editing_sub_id.as_deref() == Some(id.as_str())
+                    && (finished_session.is_none()
+                        || finished_session == self.sub_edit_active_session);
+                if matches_active {
+                    self.sub_edit_saving = false;
+                    if ok {
+                        self.close_subscription_edit();
+                    } else {
+                        self.sub_edit_error_field = Some(SubscriptionFormErrorField::Source);
+                        self.sub_edit_error = error;
+                    }
+                }
+            }
+            if self
+                .editing_sub_id
+                .as_ref()
+                .is_some_and(|id| !self.app.settings.subscriptions.iter().any(|s| &s.id == id))
+            {
+                self.close_subscription_edit();
+            }
             if is_running_status {
                 self.sync_live_uptime();
             }
@@ -655,6 +740,7 @@ impl UiState {
         if page != Page::Settings {
             self.port_error = None;
             self.sub_form_error = None;
+            self.close_subscription_edit();
         }
         if page != Page::Stats {
             self.stats_config_modal_open = false;
@@ -662,6 +748,36 @@ impl UiState {
             self.stats_modal_error = None;
             self.stats_calibrate_error = None;
         }
+    }
+
+    pub fn begin_subscription_edit(&mut self, sub: &SubscriptionMeta) {
+        self.app.add_sub_open = false;
+        self.sub_form_error = None;
+        self.sub_edit_session = self.sub_edit_session.wrapping_add(1);
+        self.sub_edit_active_session = Some(self.sub_edit_session);
+        self.editing_sub_id = Some(sub.id.clone());
+        self.sub_edit_name_edit.replace_text(&sub.name);
+        self.sub_edit_source_edit.clear();
+        self.sub_edit_loaded_source = None;
+        self.sub_edit_source_dirty = false;
+        self.sub_edit_saving = false;
+        self.sub_edit_error = None;
+        self.sub_edit_error_field = None;
+        if sub.kind == SubscriptionKind::Remote || sub.has_local_source {
+            self.dispatch(UiCommand::LoadSubscriptionSource(sub.id.clone()));
+        }
+    }
+
+    pub fn close_subscription_edit(&mut self) {
+        self.editing_sub_id = None;
+        self.sub_edit_active_session = None;
+        self.sub_edit_name_edit.clear();
+        self.sub_edit_source_edit.clear();
+        self.sub_edit_loaded_source = None;
+        self.sub_edit_source_dirty = false;
+        self.sub_edit_saving = false;
+        self.sub_edit_error = None;
+        self.sub_edit_error_field = None;
     }
 
     /// Evaluates quota threshold alerts on live `BackendEvent::TrafficAccounting` / `Subscriptions`
