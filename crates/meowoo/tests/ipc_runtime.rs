@@ -24,8 +24,8 @@ use meowoo_ipc::{
     write_frame,
 };
 use meowoo_model::{
-    AppState, BackendEvent, CoreStatus, OutboundMode, Page, Port, ProxiesSnapshot, ProxyNode,
-    SystemProxyState, ToastLevel, ToastNotice, TrafficSample, UiCommand,
+    AppState, BackendEvent, CoreStatus, LogEntry, OutboundMode, Page, Port, ProxiesSnapshot,
+    ProxyNode, SystemProxyState, ToastLevel, ToastNotice, TrafficSample, UiCommand,
 };
 use meowoo_platform::helper::current_effective_uid;
 
@@ -1251,13 +1251,16 @@ async fn priority_control_channel_delivers_open_main_window_under_event_flood() 
     let welcome = read_frame(&mut raw).expect("read welcome").expect("frame");
     assert!(matches!(welcome, IpcMessage::Welcome { .. }));
 
+    // Use 8 KiB log frames (~4.9 MiB total) so unread kernel Unix-socket buffers fill after a
+    // handful of frames and backpressure `event_tx` (512 slots) deterministically regardless of
+    // worker-thread scheduling.
+    let payload = "x".repeat(8192);
     for i in 0..600u64 {
-        server.publish_event(BackendEvent::Traffic(TrafficSample {
-            up: i,
-            down: i,
-            up_total: i,
-            down_total: i,
-        }));
+        server.publish_event(BackendEvent::LogsBatch(vec![LogEntry {
+            id: i,
+            message: payload.clone(),
+            ..LogEntry::default()
+        }]));
     }
 
     assert_eq!(
@@ -1266,18 +1269,33 @@ async fn priority_control_channel_delivers_open_main_window_under_event_flood() 
     );
 
     let mut saw_open_at = None;
-    for idx in 0..64 {
-        if let Ok(Some(IpcMessage::OpenMainWindow {
-            page: Some(Page::Proxies),
-        })) = read_frame(&mut raw)
-        {
-            saw_open_at = Some(idx);
-            break;
+    let mut events_after_open = 0usize;
+    for idx in 0..650 {
+        match read_frame(&mut raw) {
+            Ok(Some(IpcMessage::OpenMainWindow {
+                page: Some(Page::Proxies),
+            })) => {
+                saw_open_at = Some(idx);
+            }
+            Ok(Some(IpcMessage::Event { .. })) => {
+                if saw_open_at.is_some() {
+                    events_after_open += 1;
+                    if events_after_open >= 100 {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(_)) => {}
+            other => panic!("unexpected frame while draining priority test at {idx}: {other:?}"),
         }
     }
     assert!(
         saw_open_at.is_some(),
-        "OpenMainWindow must arrive promptly via priority control channel even under 600-event flood"
+        "OpenMainWindow must arrive via priority control channel even when event_tx is saturated"
+    );
+    assert!(
+        events_after_open >= 100,
+        "OpenMainWindow (at frame {saw_open_at:?}) must preempt backlogged events rather than queueing behind them (only {events_after_open} events followed)"
     );
 
     drop(raw);
