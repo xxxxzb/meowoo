@@ -171,7 +171,58 @@ fn format_trace(trace: &[&'static str]) -> String {
     }
 }
 
-fn check_state_invariants(m: &CoreMachine, trace: &[&'static str]) {
+fn is_expected_pre_swap_stage(stage: UpgradeStage) -> bool {
+    matches!(
+        stage,
+        UpgradeStage::Downloading
+            | UpgradeStage::Verifying
+            | UpgradeStage::Extracting
+            | UpgradeStage::Validating
+    )
+}
+
+fn check_state_invariants(
+    m: &CoreMachine,
+    pre_upgrade: ExpectedPreUpgrade,
+    trace: &[&'static str],
+) {
+    if let CoreStatus::Upgrading { stage, .. } = m.status {
+        assert_eq!(
+            stage.is_pre_swap(),
+            is_expected_pre_swap_stage(stage),
+            "UpgradeStage::is_pre_swap() mismatch for {stage:?}\nTrace: {}",
+            format_trace(trace)
+        );
+    }
+    let expected_live = match (&m.status, pre_upgrade) {
+        (CoreStatus::Running { .. }, _) => true,
+        (CoreStatus::Upgrading { stage, .. }, ExpectedPreUpgrade::Alive { .. }) => {
+            is_expected_pre_swap_stage(*stage)
+        }
+        _ => false,
+    };
+    assert_eq!(
+        m.has_live_core(),
+        expected_live,
+        "has_live_core() mismatch for status={:?}, pre_upgrade={pre_upgrade:?}\nTrace: {}",
+        m.status,
+        format_trace(trace)
+    );
+    let expected_pre_swap_helper = matches!(
+        (&m.status, pre_upgrade),
+        (
+            CoreStatus::Upgrading { stage, .. },
+            ExpectedPreUpgrade::Alive { under_helper: true }
+        ) if is_expected_pre_swap_stage(*stage)
+    );
+    assert_eq!(
+        m.is_pre_swap_under_helper(),
+        expected_pre_swap_helper,
+        "is_pre_swap_under_helper() mismatch for status={:?}, pre_upgrade={pre_upgrade:?}\nTrace: {}",
+        m.status,
+        format_trace(trace)
+    );
+
     match &m.status {
         CoreStatus::Starting { attempt } => {
             assert!(
@@ -547,7 +598,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
     let mut adj: BTreeMap<CoreMachine, Vec<CoreMachine>> = BTreeMap::new();
     let mut queue = VecDeque::new();
 
-    check_state_invariants(&init, &[]);
+    check_state_invariants(&init, ExpectedPreUpgrade::None, &[]);
     visited.insert(init.clone(), (Vec::new(), ExpectedPreUpgrade::None));
     queue.push_back(init);
 
@@ -577,8 +628,6 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
                 &effects,
                 &next_trace,
             );
-            check_state_invariants(&next, &next_trace);
-
             let next_pre = match (&cur_machine.status, ev, &next.status) {
                 (CoreStatus::Running { under_helper, .. }, _, CoreStatus::Upgrading { .. }) => {
                     ExpectedPreUpgrade::Alive {
@@ -593,6 +642,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
                 (_, _, CoreStatus::Upgrading { .. }) => cur_pre,
                 _ => ExpectedPreUpgrade::None,
             };
+            check_state_invariants(&next, next_pre, &next_trace);
 
             next_states.push(next.clone());
             if !visited.contains_key(&next) {

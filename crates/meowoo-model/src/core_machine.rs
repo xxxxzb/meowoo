@@ -19,6 +19,14 @@ pub enum UpgradeStage {
 
 impl UpgradeStage {
     #[must_use]
+    pub const fn is_pre_swap(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Verifying | Self::Extracting | Self::Validating
+        )
+    }
+
+    #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Downloading => "正在下载新内核",
@@ -211,6 +219,20 @@ impl CoreMachine {
         Self::default()
     }
 
+    /// Returns `true` while a live core process is serving traffic: either `CoreStatus::Running`
+    /// or a pre-swap upgrade stage whose pre-upgrade core has not exited.
+    #[must_use]
+    pub fn has_live_core(&self) -> bool {
+        match (&self.status, &self.pre_upgrade_core) {
+            (CoreStatus::Running { .. }, _) => true,
+            (
+                CoreStatus::Upgrading { stage, .. },
+                Some(PreUpgradeCore::Alive(CoreStatus::Running { .. })),
+            ) => stage.is_pre_swap(),
+            _ => false,
+        }
+    }
+
     /// Returns `true` when in a pre-swap upgrade stage while the still-running old core is
     /// supervised by `meowoo-helper` so helper supervision keeps watching for crashes.
     #[must_use]
@@ -218,18 +240,12 @@ impl CoreMachine {
         matches!(
             (&self.status, &self.pre_upgrade_core),
             (
-                CoreStatus::Upgrading {
-                    stage: UpgradeStage::Downloading
-                        | UpgradeStage::Verifying
-                        | UpgradeStage::Extracting
-                        | UpgradeStage::Validating,
-                    ..
-                },
+                CoreStatus::Upgrading { stage, .. },
                 Some(PreUpgradeCore::Alive(CoreStatus::Running {
                     under_helper: true,
                     ..
                 }))
-            )
+            ) if stage.is_pre_swap()
         )
     }
 
@@ -871,5 +887,78 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn has_live_core_tracks_running_pre_swap_exit_and_post_swap_stages() {
+        let mut m = CoreMachine::new();
+        assert!(!m.has_live_core());
+
+        m.step(CoreEvent::StartRequested);
+        assert!(!m.has_live_core());
+
+        m.step(CoreEvent::HealthCheckPassed {
+            version: "0.30.0".into(),
+            pid: Some(42),
+            started_at_unix: 100,
+            under_helper: false,
+        });
+        assert!(m.has_live_core());
+
+        m.step(CoreEvent::UpgradeRequested {
+            target_version: "0.31.0".into(),
+        });
+        for stage in [
+            UpgradeStage::Downloading,
+            UpgradeStage::Verifying,
+            UpgradeStage::Extracting,
+            UpgradeStage::Validating,
+        ] {
+            m.step(CoreEvent::UpgradeStageChanged(stage));
+            assert!(
+                m.has_live_core(),
+                "pre-swap stage {stage:?} with alive old core must report has_live_core == true"
+            );
+        }
+
+        let mut aborted = m.clone();
+        aborted.step(CoreEvent::UpgradeAborted {
+            reason: "network error".into(),
+        });
+        assert!(aborted.has_live_core());
+
+        let mut exited = m.clone();
+        exited.step(CoreEvent::ProcessExited {
+            code: Some(137),
+            reason: "killed".into(),
+        });
+        assert!(!exited.has_live_core());
+        exited.step(CoreEvent::UpgradeCanceled);
+        assert!(matches!(exited.status, CoreStatus::Backoff { .. }));
+        assert!(!exited.has_live_core());
+
+        for stage in [UpgradeStage::Restarting, UpgradeStage::HealthChecking] {
+            m.step(CoreEvent::UpgradeStageChanged(stage));
+            assert!(
+                !m.has_live_core(),
+                "post-swap stage {stage:?} must report has_live_core == false"
+            );
+        }
+
+        m.step(CoreEvent::UpgradeFailed {
+            reason: "health check failed".into(),
+        });
+        assert!(matches!(m.status, CoreStatus::RollingBack { .. }));
+        assert!(!m.has_live_core());
+
+        m.step(CoreEvent::RollbackFailed {
+            reason: "rollback failed".into(),
+        });
+        assert!(matches!(m.status, CoreStatus::GaveUp { .. }));
+        assert!(!m.has_live_core());
+
+        m.step(CoreEvent::StopRequested);
+        assert_eq!(m.status, CoreStatus::Stopped);
+        assert!(!m.has_live_core());
     }
 }

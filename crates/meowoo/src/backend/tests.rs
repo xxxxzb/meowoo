@@ -663,6 +663,290 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
     );
 }
 
+#[tokio::test]
+async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_level_takeover_and_abort()
+ {
+    use meowoo_model::LogLevel;
+    use tokio::net::TcpListener;
+
+    let control_server = MockControlWsServer::spawn().await;
+
+    async fn wait_for_traffic_frame(events: &mpsc::Receiver<BackendEvent>) {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < dl {
+            if drain_events(events).into_iter().any(|ev| {
+                matches!(ev, BackendEvent::Traffic(sample) if sample.up == 123 && sample.down == 456)
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for live /traffic frame");
+    }
+
+    let full_routes = [
+        ("/traffic", 1),
+        ("/memory", 1),
+        ("/connections", 1),
+        ("/logs", 1),
+    ];
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let mut settings = AppSettings {
+        mixed_port: Port::try_new(proxy_listener.local_addr().unwrap().port()).unwrap(),
+        ..Default::default()
+    };
+    let mut port = settings.mixed_port;
+    let mut mode = OutboundMode::Rule;
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(42), false);
+    let (emit, events) = test_emitter();
+    let (tx, _rx) = async_mpsc::channel(8);
+    let service = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let mut coord = SysproxyCoordinator::new(service, SystemProxyState::Ours { port: port.get() });
+    let credentials = meowoo_platform::InMemoryCredentialStore::default();
+    let store = CoreStore::new(dirs.clone(), None);
+    let mut managed_core = None;
+    let mut pending_under_helper = false;
+    let mut helper = isolated_helper();
+    let mut client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(control_server.addr),
+        Some("test-secret".into()),
+    ));
+    let mut streams = StreamSupervisor::new();
+    streams.taking_over = true;
+    streams.reconcile(client.as_ref(), true, settings.log_level, &emit);
+    control_server.wait_for_routes(&full_routes).await;
+    let mut accounting =
+        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    let mut delay_cancel = None;
+    let mut backoff_deadline = None;
+    let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
+    let mut jobs = CoreUpdateJobs::default();
+    let mut subscriptions = SubscriptionJobs::default();
+
+    macro_rules! send_cmd {
+        ($cmd:expr) => {
+            handle_command(
+                $cmd,
+                &dirs,
+                &store,
+                &mut coord,
+                &credentials,
+                &mut settings,
+                &mut port,
+                &mut mode,
+                &mut machine,
+                &mut managed_core,
+                &mut pending_under_helper,
+                &mut helper,
+                &mut client,
+                &mut streams,
+                &mut accounting,
+                &mut delay_cancel,
+                &mut backoff_deadline,
+                &tx,
+                &mut app_updater,
+                &mut jobs,
+                &mut subscriptions,
+                &emit,
+            )
+            .await
+        };
+    }
+
+    macro_rules! finish_download {
+        ($res:expr) => {
+            handle_core_upgrade_download_result(
+                $res,
+                &dirs,
+                &store,
+                &settings,
+                port,
+                mode,
+                &mut machine,
+                &mut managed_core,
+                &mut pending_under_helper,
+                &mut helper,
+                &mut client,
+                &mut streams,
+                &mut accounting,
+                &mut backoff_deadline,
+                &tx,
+                &emit,
+            )
+            .await
+        };
+    }
+
+    send_cmd!(UiCommand::StartCoreUpgrade {
+        version: "0.31.0".into(),
+        channel: UpdateChannel::Stable,
+    });
+    let (_held, _) = proxy_listener.accept().await.unwrap();
+    assert!(matches!(
+        machine.status,
+        CoreStatus::Upgrading {
+            stage: UpgradeStage::Downloading,
+            ..
+        }
+    ));
+    drain_events(&events);
+
+    send_cmd!(UiCommand::SetUiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    });
+    assert_eq!(
+        streams.active_profile(),
+        StreamProfile::TrafficOnly,
+        "closing window during pre-swap download while taking over must keep /traffic alive"
+    );
+    control_server.wait_for_routes(&[("/traffic", 1)]).await;
+    wait_for_traffic_frame(&events).await;
+
+    coord.note_observed_state(SystemProxyState::Off);
+    sync_streams_taking_over(
+        &mut streams,
+        &coord,
+        &helper,
+        client.as_ref(),
+        &machine,
+        settings.log_level,
+        &emit,
+    );
+    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    control_server.wait_for_routes(&[]).await;
+
+    coord.note_observed_state(SystemProxyState::Ours { port: port.get() });
+    sync_streams_taking_over(
+        &mut streams,
+        &coord,
+        &helper,
+        client.as_ref(),
+        &machine,
+        settings.log_level,
+        &emit,
+    );
+    assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+    control_server.wait_for_routes(&[("/traffic", 1)]).await;
+
+    send_cmd!(UiCommand::SetUiVisibility {
+        main_visible: true,
+        popover_visible: false,
+    });
+    assert_eq!(
+        streams.active_profile(),
+        StreamProfile::Full,
+        "reopening window during pre-swap download must restore full live streams"
+    );
+    control_server.wait_for_routes(&full_routes).await;
+
+    send_cmd!(UiCommand::SetLogLevel(LogLevel::Debug));
+    assert_eq!(
+        streams.active_profile(),
+        StreamProfile::Full,
+        "changing log level during pre-swap download must keep live streams connected"
+    );
+    control_server
+        .wait_for_path("/logs?level=debug&format=structured")
+        .await;
+
+    send_cmd!(UiCommand::SetUpdateChannel(UpdateChannel::Alpha));
+    assert!(
+        machine.status.is_running(),
+        "canceling pre-swap download must restore Running, got {:?}",
+        machine.status
+    );
+    assert_eq!(streams.active_profile(), StreamProfile::Full);
+    control_server.wait_for_routes(&full_routes).await;
+
+    send_cmd!(UiCommand::StartCoreUpgrade {
+        version: "0.32.0".into(),
+        channel: UpdateChannel::Alpha,
+    });
+    let (held_abort, _) = proxy_listener.accept().await.unwrap();
+    send_cmd!(UiCommand::SetUiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    });
+    assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+    control_server.wait_for_routes(&[("/traffic", 1)]).await;
+
+    drop(held_abort);
+    jobs.downloads.shutdown().await;
+    finish_download!(Ok(Err("download timed out".into())));
+    assert!(
+        machine.status.is_running(),
+        "pre-swap UpgradeAborted with live core must restore Running, got {:?}",
+        machine.status
+    );
+    assert_eq!(
+        streams.active_profile(),
+        StreamProfile::TrafficOnly,
+        "UpgradeAborted while hidden with takeover active must keep /traffic connected"
+    );
+    control_server.wait_for_routes(&[("/traffic", 1)]).await;
+
+    send_cmd!(UiCommand::StartCoreUpgrade {
+        version: "0.33.0".into(),
+        channel: UpdateChannel::Alpha,
+    });
+    let (held_exit, _) = proxy_listener.accept().await.unwrap();
+    let exit_fx = machine.step(CoreEvent::ProcessExited {
+        code: Some(137),
+        reason: "killed during download".into(),
+    });
+    assert!(!machine.has_live_core());
+    execute_effects(
+        exit_fx,
+        &dirs,
+        &store,
+        &effective_settings(&settings, port),
+        mode,
+        &emit,
+        &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &mut backoff_deadline,
+        &tx,
+    )
+    .await;
+    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    control_server.wait_for_routes(&[]).await;
+
+    send_cmd!(UiCommand::SetUiVisibility {
+        main_visible: true,
+        popover_visible: false,
+    });
+    assert_eq!(
+        streams.active_profile(),
+        StreamProfile::Hibernate,
+        "reopening window after pre-swap ProcessExited must not reconnect streams to dead core"
+    );
+    control_server.wait_for_routes(&[]).await;
+
+    drop(held_exit);
+    jobs.downloads.shutdown().await;
+    finish_download!(Ok(Err("download timed out".into())));
+    assert!(matches!(
+        machine.status,
+        CoreStatus::Backoff { attempt: 1, .. }
+    ));
+    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    control_server.wait_for_routes(&[]).await;
+
+    control_server.shutdown().await;
+}
+
 #[test]
 fn settings_json_accepts_explicit_null_dns_strategy() {
     let raw = r#"{"dns_strategy": null, "dns_upstream": "https://1.1.1.1/dns-query"}"#;
@@ -5194,144 +5478,200 @@ fn ws_text_frame(payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-#[tokio::test]
-async fn stream_supervisor_converges_three_visibility_states_and_reconciles_restarts_and_log_level()
-{
-    use std::collections::BTreeMap;
+struct MockControlWsServer {
+    addr: std::net::SocketAddr,
+    active_by_route: Arc<Mutex<std::collections::BTreeMap<String, usize>>>,
+    seen_paths: Arc<Mutex<Vec<String>>>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
 
-    use base64::Engine as _;
-    use meowoo_model::LogLevel;
-    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
-    use tokio::net::TcpListener;
+impl MockControlWsServer {
+    async fn spawn() -> Self {
+        use std::collections::BTreeMap;
 
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock ws server");
-    let addr = listener.local_addr().expect("mock ws local addr");
-    let active_by_route: Arc<Mutex<BTreeMap<String, usize>>> =
-        Arc::new(Mutex::new(BTreeMap::new()));
-    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let server_cancel = CancellationToken::new();
+        use base64::Engine as _;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
 
-    let srv_active = Arc::clone(&active_by_route);
-    let srv_paths = Arc::clone(&seen_paths);
-    let srv_cancel = server_cancel.clone();
-    let server = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                _ = srv_cancel.cancelled() => break,
-                accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let active = Arc::clone(&srv_active);
-                    let paths = Arc::clone(&srv_paths);
-                    let conn_cancel = srv_cancel.clone();
-                    tokio::spawn(async move {
-                        let (r, mut w) = stream.into_split();
-                        let mut reader = BufReader::new(r);
-                        let mut request_line = String::new();
-                        if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                        let full_path = request_line
-                            .split_whitespace()
-                            .nth(1)
-                            .unwrap_or("/")
-                            .to_string();
-                        let route = full_path
-                            .split('?')
-                            .next()
-                            .unwrap_or("/")
-                            .to_string();
-                        let mut ws_key = String::new();
-                        loop {
-                            let mut hdr = String::new();
-                            if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
-                                break;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock ws server");
+        let addr = listener.local_addr().expect("mock ws local addr");
+        let active_by_route: Arc<Mutex<BTreeMap<String, usize>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cancel = CancellationToken::new();
+
+        let srv_active = Arc::clone(&active_by_route);
+        let srv_paths = Arc::clone(&seen_paths);
+        let srv_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let active = Arc::clone(&srv_active);
+                        let paths = Arc::clone(&srv_paths);
+                        let conn_cancel = srv_cancel.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut request_line = String::new();
+                            if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                                return;
                             }
-                            let trimmed = hdr.trim();
-                            if trimmed.is_empty() {
-                                break;
-                            }
-                            if let Some((k, v)) = trimmed.split_once(':')
-                                && k.eq_ignore_ascii_case("sec-websocket-key")
-                            {
-                                ws_key = v.trim().to_string();
-                            }
-                        }
-                        if ws_key.is_empty() {
-                            return;
-                        }
-                        let accept_input = format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-                        let accept = base64::engine::general_purpose::STANDARD
-                            .encode(sha1_digest(accept_input.as_bytes()));
-                        let response = format!(
-                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-                        );
-                        if w.write_all(response.as_bytes()).await.is_err() {
-                            return;
-                        }
-
-                        paths.lock().expect("lock paths").push(full_path);
-                        {
-                            let mut map = active.lock().expect("lock active");
-                            *map.entry(route.clone()).or_insert(0) += 1;
-                        }
-
-                        if route == "/traffic" {
-                            let _ = w.write_all(&ws_text_frame(br#"{"up":123,"down":456}"#)).await;
-                        } else if route == "/memory" {
-                            let _ = w.write_all(&ws_text_frame(br#"{"inuse":4096,"oslimit":0}"#)).await;
-                        }
-                        let _ = w.flush().await;
-
-                        let mut drain = [0u8; 64];
-                        loop {
-                            tokio::select! {
-                                _ = conn_cancel.cancelled() => break,
-                                res = reader.read(&mut drain) => {
-                                    match res {
-                                        Ok(0) | Err(_) => break,
-                                        Ok(_) => {}
+                            let mut parts = request_line.split_whitespace();
+                            let method = parts.next().unwrap_or("GET").to_string();
+                            let full_path = parts.next().unwrap_or("/").to_string();
+                            let route = full_path.split('?').next().unwrap_or("/").to_string();
+                            let mut ws_key = String::new();
+                            let mut content_len: usize = 0;
+                            loop {
+                                let mut hdr = String::new();
+                                if reader.read_line(&mut hdr).await.unwrap_or(0) == 0 {
+                                    break;
+                                }
+                                let trimmed = hdr.trim();
+                                if trimmed.is_empty() {
+                                    break;
+                                }
+                                if let Some((k, v)) = trimmed.split_once(':') {
+                                    if k.eq_ignore_ascii_case("sec-websocket-key") {
+                                        ws_key = v.trim().to_string();
+                                    } else if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
                                     }
                                 }
                             }
-                        }
-
-                        let mut map = active.lock().expect("lock active");
-                        if let Some(count) = map.get_mut(&route) {
-                            *count = count.saturating_sub(1);
-                            if *count == 0 {
-                                map.remove(&route);
+                            if ws_key.is_empty() {
+                                if content_len > 0 {
+                                    let mut body = vec![0u8; content_len];
+                                    let _ = reader.read_exact(&mut body).await;
+                                }
+                                let resp = if method == "PATCH" {
+                                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                } else {
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                                };
+                                let _ = w.write_all(resp.as_bytes()).await;
+                                let _ = w.flush().await;
+                                return;
                             }
-                        }
-                    });
+                            let accept_input =
+                                format!("{ws_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+                            let accept = base64::engine::general_purpose::STANDARD
+                                .encode(sha1_digest(accept_input.as_bytes()));
+                            let response = format!(
+                                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                            );
+                            if w.write_all(response.as_bytes()).await.is_err() {
+                                return;
+                            }
+
+                            paths.lock().expect("lock paths").push(full_path);
+                            {
+                                let mut map = active.lock().expect("lock active");
+                                *map.entry(route.clone()).or_insert(0) += 1;
+                            }
+
+                            if route == "/traffic" {
+                                let _ = w
+                                    .write_all(&ws_text_frame(br#"{"up":123,"down":456}"#))
+                                    .await;
+                            } else if route == "/memory" {
+                                let _ = w
+                                    .write_all(&ws_text_frame(br#"{"inuse":4096,"oslimit":0}"#))
+                                    .await;
+                            }
+                            let _ = w.flush().await;
+
+                            let mut drain = [0u8; 64];
+                            loop {
+                                tokio::select! {
+                                    _ = conn_cancel.cancelled() => break,
+                                    res = reader.read(&mut drain) => {
+                                        match res {
+                                            Ok(0) | Err(_) => break,
+                                            Ok(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+
+                            let mut map = active.lock().expect("lock active");
+                            if let Some(count) = map.get_mut(&route) {
+                                *count = count.saturating_sub(1);
+                                if *count == 0 {
+                                    map.remove(&route);
+                                }
+                            }
+                        });
+                    }
                 }
             }
-        }
-    });
+        });
 
-    async fn wait_for_routes(
-        active: &Arc<Mutex<BTreeMap<String, usize>>>,
-        expected: &[(&str, usize)],
-    ) {
-        let target: BTreeMap<String, usize> = expected
+        Self {
+            addr,
+            active_by_route,
+            seen_paths,
+            cancel,
+            task,
+        }
+    }
+
+    async fn wait_for_routes(&self, expected: &[(&str, usize)]) {
+        let target: std::collections::BTreeMap<String, usize> = expected
             .iter()
             .filter(|(_, c)| *c > 0)
             .map(|(k, c)| ((*k).to_string(), *c))
             .collect();
         let dl = tokio::time::Instant::now() + Duration::from_secs(4);
         while tokio::time::Instant::now() < dl {
-            let current = active.lock().expect("lock active").clone();
-            if current == target {
+            if *self.active_by_route.lock().expect("lock active") == target {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let actual = active.lock().expect("lock active").clone();
+        let actual = self.active_by_route.lock().expect("lock active").clone();
         panic!("timed out waiting for routes {target:?}; actual={actual:?}");
     }
 
-    let client = CoreClient::new(ControlEndpoint::Tcp(addr), Some("test-secret".into()));
+    async fn wait_for_path(&self, expected: &str) {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < dl {
+            if self
+                .seen_paths
+                .lock()
+                .expect("lock paths")
+                .iter()
+                .any(|p| p == expected)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for WS path {expected}");
+    }
+
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        let _ = self.task.await;
+    }
+}
+
+#[tokio::test]
+async fn stream_supervisor_converges_three_visibility_states_and_reconciles_restarts_and_log_level()
+{
+    use meowoo_model::LogLevel;
+
+    let server = MockControlWsServer::spawn().await;
+    let client = CoreClient::new(
+        ControlEndpoint::Tcp(server.addr),
+        Some("test-secret".into()),
+    );
     let (emit, ev_rx) = test_emitter();
     let mut streams = StreamSupervisor::new();
 
@@ -5348,7 +5688,7 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
     assert!(!t_bg.main_became_visible);
     assert!(!t_bg.popover_became_visible_alone);
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
-    wait_for_routes(&active_by_route, &[]).await;
+    server.wait_for_routes(&[]).await;
 
     let t_pop = streams.set_visibility(
         UiVisibility {
@@ -5363,7 +5703,7 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
     assert!(!t_pop.main_became_visible);
     assert!(t_pop.popover_became_visible_alone);
     assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
-    wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+    server.wait_for_routes(&[("/traffic", 1)]).await;
 
     let dl = tokio::time::Instant::now() + Duration::from_secs(2);
     let mut saw_traffic = false;
@@ -5384,10 +5724,10 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
 
     streams.reconcile(Some(&client), true, LogLevel::Warning, &emit);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+    server.wait_for_routes(&[("/traffic", 1)]).await;
 
     streams.reconnect(Some(&client), true, LogLevel::Warning, &emit);
-    wait_for_routes(&active_by_route, &[("/traffic", 1)]).await;
+    server.wait_for_routes(&[("/traffic", 1)]).await;
 
     let t_main = streams.set_visibility(
         UiVisibility {
@@ -5402,43 +5742,27 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
     assert!(t_main.main_became_visible);
     assert!(!t_main.popover_became_visible_alone);
     assert_eq!(streams.active_profile(), StreamProfile::Full);
-    wait_for_routes(
-        &active_by_route,
-        &[
+    server
+        .wait_for_routes(&[
             ("/traffic", 1),
             ("/memory", 1),
             ("/connections", 1),
             ("/logs", 1),
-        ],
-    )
-    .await;
+        ])
+        .await;
 
     streams.reconcile(Some(&client), true, LogLevel::Debug, &emit);
-    let debug_dl = tokio::time::Instant::now() + Duration::from_secs(4);
-    let mut saw_debug_logs = false;
-    while tokio::time::Instant::now() < debug_dl {
-        if seen_paths
-            .lock()
-            .expect("lock paths")
-            .iter()
-            .any(|p| p == "/logs?level=debug&format=structured")
-        {
-            saw_debug_logs = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(saw_debug_logs, "expected /logs reconnect with level=debug");
-    wait_for_routes(
-        &active_by_route,
-        &[
+    server
+        .wait_for_path("/logs?level=debug&format=structured")
+        .await;
+    server
+        .wait_for_routes(&[
             ("/traffic", 1),
             ("/memory", 1),
             ("/connections", 1),
             ("/logs", 1),
-        ],
-    )
-    .await;
+        ])
+        .await;
 
     streams.set_visibility(
         UiVisibility {
@@ -5451,14 +5775,13 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
         &emit,
     );
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
-    wait_for_routes(&active_by_route, &[]).await;
+    server.wait_for_routes(&[]).await;
 
     streams.reconnect(Some(&client), true, LogLevel::Debug, &emit);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    wait_for_routes(&active_by_route, &[]).await;
+    server.wait_for_routes(&[]).await;
 
-    server_cancel.cancel();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -9777,6 +10100,11 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
     helper_cancel.service_state = HelperServiceState::Installed;
     helper_cancel.tun_desired = true;
     helper_cancel.tun_status = TunStatus::Running;
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(42), true);
+    let _ = machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.99.0".into(),
+    });
     let mut client = None;
     let mut streams = StreamSupervisor::new();
     let mut accounting =
@@ -9795,6 +10123,7 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
         helper_sock.clone(),
         501,
         &emit,
+        &mut machine,
         &mut helper_cancel,
         &mut client,
         &mut streams,
@@ -9805,6 +10134,10 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
 
     let ev = internal_rx.recv().await.expect("cancel event");
     assert!(matches!(ev, CoreEvent::UpgradeAborted { .. }));
+    assert!(
+        machine.has_live_core(),
+        "canceled authorization must leave machine in pre-swap Upgrading with live old core"
+    );
     assert!(
         !drain_events(&ev_rx)
             .iter()
@@ -9841,6 +10174,7 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
         helper_sock,
         501,
         &emit,
+        &mut machine,
         &mut helper_ok,
         &mut client,
         &mut streams,
@@ -9848,6 +10182,10 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
         &internal_tx,
     )
     .await;
+    assert!(
+        !machine.has_live_core(),
+        "post-swap helper sync must transition CoreMachine out of live pre-swap stages before terminal event drains"
+    );
 
     // Authorized sync reports the switch and health-check stages straight to the UI (they must
     // not be queued on the actor loop, which is still awaiting this flow), then commits the

@@ -394,6 +394,7 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
         mode,
         candidate,
         &emit,
+        &mut machine,
         &mut managed,
         &mut helper,
         &mut client,
