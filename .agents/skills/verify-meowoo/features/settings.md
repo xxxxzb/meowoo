@@ -10,20 +10,20 @@ Settings let a user configure appearance and window material, manage subscriptio
 - `settings-dns`: `set-dns-override` (default OFF preserves subscription DNS & `hosts`; ON reveals `dns-mode-fakeip`, `dns-mode-redir`, `set-dns-upstream`) and `set-ipv6` (default OFF).
 - `settings-tun-and-helper`: `set-tun-row` (`set-tun`, `set-tun-status-badge`, `set-tun-status-detail`) and `set-helper-row` (`set-helper-install`, `set-helper-repair`, `set-helper-uninstall`, `set-helper-busy`) across all 5 `TunStatus` states.
 - `settings-sysproxy-takeover`: surfaces `OtherApp` conflicts (`set-sysproxy-other-badge`, `set-sysproxy-other-status`, `tb-sysproxy-conflict-dot`) and drives the Chinese takeover modal (`sysproxy-takeover-card`, `sysproxy-takeover-confirm`, `sysproxy-takeover-cancel`) for local/remote/PAC proxies.
-- `settings-app-update`: `应用（Meowoo）` section (`app-update-row`, `app-check-update`, `app-update-busy`, `app-update-progress`, `app-restart-update`, `app-manual-download`, `app-retry-update`, `set-auto-app-update`) and sidebar pill `sb-app-update-pill` (shown only in `ReadyToRestart` / `ManualDownloadRequired`).
-- `settings-core-and-logs`: `代理内核（meow-rs）` channel (`ch-stable`, `ch-alpha`, clearing prior offer & ignoring late results on channel switch), permanent `core-check-update` alongside `core-upgrade` / `core-upgrade-busy` / `core-upgrade-progress` / `core-upgrade-shimmer`, config reveal/reload (`set-reveal-cfg`, `set-reload-cfg`), and log levels (`set-lv-dbg`..`set-lv-err`).
+- `settings-app-update`: unified `应用与内核` card (`set-app-update-card`, `settings-app-update-section`, no separate `set-core-card`) housing `app-update-row` (`app-check-update`, `app-update-busy`, `app-update-progress`, `app-restart-update`, `app-manual-download`, `app-retry-update`, `set-auto-app-update`) and sidebar pill `sb-app-update-pill` (shown only in `ReadyToRestart` / `ManualDownloadRequired`).
+- `settings-core-and-logs`: `meow-rs` core update row (`core-update-row`) inside `set-app-update-card` reusing app-update status styles (`当前已是最新版本` in `good_ink`, `正在检查 meow-rs 新版本…` / `发现新版本 vX` in `ink2`, `正在回滚` in `warn_ink`), channel (`ch-stable`, `ch-alpha`, clearing prior offer & ignoring late results on channel switch), checking shimmer/busy tag (`core-upgrade-progress` + `core-upgrade-shimmer` + `core-check-busy`), permanent `core-check-update` alongside `core-upgrade` / `core-upgrade-busy`, config reveal/reload (`set-reveal-cfg`, `set-reload-cfg`), and log levels (`set-lv-dbg`..`set-lv-err`).
 
 ## How to get to it (user POV)
 
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
-- Scroll down for Network/TUN, DNS, Application Updates, Core Updates, and Logging.
+- Scroll down for Network/TUN, DNS, Application & Core Updates, and Logging.
 
 ## Driving it with verify-meowoo
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
 - **Baseline, theme, material & channel:**
-  - Drive `--scene settings --chrome`; assert `page-Settings`, `theme-深色`, `theme-浅色`, `mat-solid`, `mat-glass`, `sub-add-btn`, `set-port-in`, `app-update-row`, `app-check-update`, `set-auto-app-update`, `ch-stable`.
+  - Drive `--scene settings --chrome`; assert `page-Settings`, `theme-深色`, `theme-浅色`, `mat-solid`, `mat-glass`, `sub-add-btn`, `set-port-in`, `set-app-update-card`, `app-update-row`, `app-check-update`, `set-auto-app-update`, `core-update-row`, `ch-stable` (and `set-core-card` absent).
   - Tap `theme-浅色` (`t=0.1`) + `ch-alpha` (`t=0.3`), `mark:end` (`t=0.9`) to confirm settled light palette and Alpha selection; tap `mat-glass` -> `mat-solid` (0.5s settle each) to confirm `sidebar-material-veil` mounts/unmounts cleanly.
 - **DNS override & IPv6 (scroll `wheel dy: -520`):** drive `--scene settings`, `--scene settings-light`, `--scene settings-dns-override`, `--scene settings-dns-override-light` at `960x640` and `1280x820` with `--chrome`. Assert `set-dns-override` / `set-ipv6` present everywhere; `dns-mode-fakeip` / `dns-mode-redir` / `set-dns-upstream` absent in default and present in override (and revealed live when tapping `set-dns-override`).
 - **TUN & helper states (scroll `wheel dy: -240`):** drive `--scene settings-tun-running`, `--scene settings-tun-running-light`, `--scene settings-tun-installing`, `--scene settings-tun-blocked`, `--scene settings-tun-mismatch`, `--scene settings-tun-mismatch-light` at `960x640` / `1280x820` with `--chrome`; assert expected row controls (`set-helper-uninstall` / `set-helper-busy` / `set-helper-repair`) and toolbar dots (`tb-tun-busy-dot` / `tb-tun-warn-dot`).
@@ -33,13 +33,13 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Invalid port validation & light caret (scroll `wheel dy: -340`):**
   - At `--size 960x640 --chrome` on `--scene settings`, enter `80` + `Enter`, `abc` + `Enter`, then `18080` + `Enter` in `set-port-in`; assert `set-port-error` present without overlapping `set-port-in` and `toast-card` absent on errors, then `set-port-error` absent after recovery.
   - On `--scene settings-light`, tap `set-port-in` and `Cmd+A`, capturing `--crop set-port-in` at both marks to verify caret/selection contrast.
-- **App self-update & core upgrade rows (scroll `wheel dy: -720`):**
-  - Drive `--scene settings-update-checking`, `--scene settings-update-downloading`, `--scene settings-update-ready`, `--scene settings-update-ready-light`, `--scene settings-update-manual`, `--scene settings-update-failed` at `960x640` / `1280x820` with `--chrome`; verify `app-update-busy` / `app-update-progress` / `app-restart-update` / `app-manual-download` / `app-retry-update` and `sb-app-update-pill` visibility.
-  - Drive `--scene settings-core-upgrade-downloading`, `--scene settings-core-upgrade-unknown-size`, `--scene settings-core-upgrade-verifying`, `--scene settings-core-rollback` with `--chrome`; verify `core-upgrade-shimmer` is absent in `downloading` (determinate bar) and present in the other three, while `core-upgrade-busy` replaces `core-check-update` / `core-upgrade`.
+- **App self-update & core check/upgrade rows (scroll `wheel dy: -720`):**
+  - Drive `--scene settings-update-checking`, `--scene settings-update-downloading`, `--scene settings-update-ready`, `--scene settings-update-ready-light`, `--scene settings-update-manual`, `--scene settings-update-failed` at `960x640` / `1280x820` with `--chrome`; verify `app-update-busy` / `app-update-progress` / `app-restart-update` / `app-manual-download` / `app-retry-update` and `sb-app-update-pill` visibility inside `set-app-update-card`.
+  - Drive `--scene settings-core-checking` (`1280x820` & `960x640`), `--scene settings-core-upgrade-downloading`, `--scene settings-core-upgrade-unknown-size`, `--scene settings-core-upgrade-verifying`, `--scene settings-core-rollback` with `--chrome`; verify `set-core-card` is absent, `core-check-busy` + `core-upgrade-shimmer` appear in `checking`, `core-upgrade-shimmer` is absent in `downloading` (determinate bar) and present in the other three, while `core-upgrade-busy` replaces `core-check-update` / `core-upgrade`.
 - **Live isolated settings & linked local-file reload:** run `live-e2e` to inspect `live-settings.png` (`内核运行中` + isolated config path); for local-source sync, import a temp YAML, edit it to V2 and tap `set-reload-cfg`, then break/delete it and confirm rollback toast preserves V2.
 
 ## Gotchas
 
 - Theme crossfade takes ~0.4s; leave at least `0.6s` after tapping `theme-浅色` / `theme-深色` before `mark:end`.
-- Scroll offsets in `1280x820` Settings: `wheel dy: -240` to `-360` for Network/TUN/Helper/port, `-520` for DNS, `-720` for App/Core updates.
+- Scroll offsets in `1280x820` Settings: `wheel dy: -240` to `-360` for Network/TUN/Helper/port, `-520` for DNS, `-720` for `应用与内核` (`set-app-update-card`).
 - Never toggle `set-sysproxy`, `set-tun`, `set-helper-install`, or `set-helper-uninstall` against a non-isolated live user session; use `MEOWOO_NO_SYSPROXY=1` and isolated `MEOWOO_DATA_DIR` (dev/headless runs block host `/Library/LaunchDaemons` and `/var/run/meowoo-helper.sock` by default).

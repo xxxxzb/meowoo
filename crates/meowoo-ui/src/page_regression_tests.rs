@@ -1412,17 +1412,81 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
         rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
         rt.frame(0.05);
 
-        // Idle: title tag, persistent 检查更新, no upgrade button before a check.
+        // Idle: merged inside set-app-update-card, title tag, persistent 检查更新, no upgrade button before a check.
         assert!(
-            rt.find("core-update-row").is_some(),
-            "{label}: core-update-row"
+            rt.find("set-core-card").is_none(),
+            "{label}: separate set-core-card should be merged into set-app-update-card"
         );
+        let ([cx, cy, cw, ch], _) = rt
+            .presented("set-app-update-card")
+            .expect("merged card presented");
+        for row_key in ["app-update-row", "core-update-row"] {
+            let ([rx, ry, rw, rh], _) = rt
+                .presented(row_key)
+                .unwrap_or_else(|| panic!("{label}: {row_key} presented"));
+            assert!(
+                cx - 0.5 <= rx && rx + rw <= cx + cw + 0.5,
+                "{label}: {row_key} x-bounds outside merged card"
+            );
+            assert!(
+                cy - 0.5 <= ry && ry + rh <= cy + ch + 0.5,
+                "{label}: {row_key} y-bounds outside merged card"
+            );
+        }
         assert!(
             rt.find("core-check-update").is_some(),
             "{label}: check button"
         );
         assert!(rt.find("core-upgrade").is_none(), "{label}: no upgrade yet");
         assert!(rt.find("core-upgrade-progress").is_none());
+
+        // Checking state: shimmer bar + checking subtitle + busy tag, matching app-update checking UI.
+        rt.update(|s, _| s.app.core_update_checking = true);
+        rt.frame(0.08);
+        assert!(
+            rt.find("core-upgrade-progress").is_some(),
+            "{label}: checking progress bar"
+        );
+        assert!(
+            rt.find("core-upgrade-shimmer").is_some(),
+            "{label}: checking shimmer"
+        );
+        assert!(
+            rt.find("core-check-busy").is_some(),
+            "{label}: checking busy tag"
+        );
+        assert!(
+            rt.find("core-check-update").is_none(),
+            "{label}: check button replaced while checking"
+        );
+        assert!(
+            texts_under_key(&rt, "core-update-row")
+                .iter()
+                .any(|t| t.contains("正在检查 meow-rs 新版本")),
+            "{label}: checking subtitle"
+        );
+
+        // Up-to-date check result clears shimmer and renders app-update style up-to-date copy.
+        rt.update(|s, _| {
+            s.app.core_update_checking = false;
+            s.app.core_update = Some(CoreUpdateInfo {
+                latest_version: "0.30.0".into(),
+                channel: UpdateChannel::Stable,
+                compatibility: meowoo_model::CompatibilityStatus::Supported,
+                is_newer: false,
+            });
+        });
+        rt.frame(0.09);
+        assert!(
+            rt.find("core-upgrade-progress").is_none(),
+            "{label}: checking progress cleared"
+        );
+        assert!(
+            texts_under_key(&rt, "core-update-row")
+                .iter()
+                .any(|t| t.contains("当前已是最新版本")),
+            "{label}: up-to-date subtitle"
+        );
 
         // Newer version found: 检查更新 stays on the same row as 升级内核.
         rt.update(|s, _| s.app.core_update = Some(newer.clone()));
@@ -4525,7 +4589,7 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     assert!(sh > 150.0 && ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
                 }
                 Page::Settings => {
-                    // Settings: all 8 section cards (including expanded subscription form & core GaveUp banner).
+                    // Settings: all 7 section cards (including expanded subscription form & core GaveUp banner; app & core merged into set-app-update-card).
                     let label = format!("settings-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Settings;
@@ -4540,13 +4604,16 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                         Env::new(dark, 2.0),
                     );
                     rt.frame(0.0);
+                    assert!(
+                        rt.find("set-core-card").is_none(),
+                        "{label}: set-core-card must remain merged into set-app-update-card"
+                    );
                     for key in [
                         "set-appearance-card",
                         "set-subscriptions-card",
                         "set-network-card",
                         "set-dns-card",
                         "set-app-update-card",
-                        "set-core-card",
                         "set-general-card",
                         "set-core-gaveup-card",
                     ] {
