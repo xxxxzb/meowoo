@@ -3,16 +3,19 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use meowoo_model::{ManualUpdateReason, UpdateCapability};
 
 use super::EMBEDDED_UPDATE_PUBLIC_KEY;
 use super::verify::parse_verifying_key_base64;
+use crate::util::{has_app_translocation_component, run_command_with_timeout};
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
+const PATH_WRITABLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Detailed evaluation of whether the current process can perform in-place `.app` replacement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,13 +146,6 @@ fn extract_bundle_from_exe(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
     ))
 }
 
-fn has_app_translocation_component(path: &Path) -> bool {
-    path.components().any(|c| match c {
-        Component::Normal(part) => part == OsStr::new("AppTranslocation"),
-        _ => false,
-    })
-}
-
 fn probe_dir_writable(dir: &Path) -> bool {
     let nonce = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let probe = dir.join(format!(
@@ -163,6 +159,11 @@ fn probe_dir_writable(dir: &Path) -> bool {
         use std::os::unix::fs::OpenOptionsExt as _;
         open.mode(0o600);
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open.custom_flags(crate::util::O_NOFOLLOW);
+    }
     match open.open(&probe) {
         Ok(file) => {
             drop(file);
@@ -174,11 +175,12 @@ fn probe_dir_writable(dir: &Path) -> bool {
 }
 
 fn is_path_writable(path: &Path) -> bool {
-    Command::new("/bin/test")
-        .arg("-w")
-        .arg(path)
-        .status()
-        .is_ok_and(|s| s.success())
+    run_command_with_timeout(
+        Command::new("/bin/test").arg("-w").arg(path),
+        None,
+        PATH_WRITABLE_PROBE_TIMEOUT,
+    )
+    .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(test)]
@@ -247,6 +249,17 @@ mod tests {
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(
             ro_eval,
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory)
+        );
+
+        let ro_bundle_parent = tmp.path().join("writable-apps");
+        let ro_bundle_exe = create_fake_bundle_exe(&ro_bundle_parent);
+        let ro_bundle = ro_bundle_parent.join("Meowoo.app");
+        fs::set_permissions(&ro_bundle, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_bundle_eval = evaluate_install_capability(&ro_bundle_exe, false, false, true);
+        fs::set_permissions(&ro_bundle, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            ro_bundle_eval,
             InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory)
         );
     }
