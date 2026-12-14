@@ -25,6 +25,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,60 +33,32 @@ use api_proxy::InternalApiTarget;
 use meowoo_core_client::{ControlEndpoint, CoreClient};
 use meowoo_core_manager::CoreStore;
 use meowoo_core_manager::paths::{AppDirs, atomic_write_private};
-use meowoo_core_manager::process::{
-    ManagedCore, ensure_secret_file, health_check, validate_config,
-};
+use meowoo_core_manager::process::{ManagedCore, ensure_secret_file, health_check};
 use meowoo_helper_proto::{
-    ALLOWED_LAN_SOURCES, HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION,
-    decode_request, encode_response, is_loopback_bind, validate_dns_listen, validate_hosts_section,
+    HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request, encode_response,
+    verify_and_canonicalize_privileged_config,
 };
 use meowoo_model::{CompatibilityStatus, CoreVersion};
-use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::process::Command as AsyncCommand;
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 const DEFAULT_SOCKET_PATH: &str = "/var/run/meowoo-helper.sock";
 const DEFAULT_ROOT_DIR: &str = "/Library/Application Support/MeowooHelper";
 const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CONCURRENT_CONTROL_CONNS: usize = 32;
 const CONTROL_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// Strict top-level YAML allowlist matching `meowoo_core_manager::build_runtime_config`.
-/// Every unlisted key (including `geodata`, `geox-url`, `geo-auto-update`, `listeners`,
-/// `external-controller*`, `external-ui*`, `secret`, `port`, `socks-port`, `subscriptions`,
-/// `tls`, `logbook`, `traffic-ledger`, `ntp`, `profile`, `tunnels`, etc.) is unconditionally rejected.
-const ALLOWED_TOP_LEVEL_KEYS: &[&str] = &[
-    "mixed-port",
-    "mode",
-    "log-level",
-    "ipv6",
-    "allow-lan",
-    "bind-address",
-    "lan-allowed-ips",
-    "dns",
-    "hosts",
-    "tun",
-    "proxies",
-    "proxy-groups",
-    "proxy-providers",
-    "rules",
-    "rule-providers",
-    "sub-rules",
-];
-
-/// In-process built-in Shadowsocks plugins supported by `meow-rs` without spawning external binaries.
-const BUILTIN_SS_PLUGINS: &[&str] = &[
-    "obfs",
-    "simple-obfs",
-    "v2ray-plugin",
-    "gost-plugin",
-    "shadow-tls",
-    "restls",
-    "jls",
-    "kcptun",
-    "ech-tls-tunnel",
-];
+const CONFIG_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(75);
+const ORPHAN_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(7);
+#[cfg(target_os = "macos")]
+const PEER_CODESIGN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CliOptions {
@@ -185,8 +158,10 @@ impl HelperDaemon {
         let api_socket_path = run_dir.join("api.sock");
         // Raw `meow` control socket and bearer secret live strictly inside root-only `priv/`
         // (short names keep canonicalized Unix `sun_path` well under macOS's 104-byte limit).
+        // `meow.pid` lives inside root-only `home/` (protected because providers are confined to `home/providers/`).
         dirs.control_sock = internal_dir.join("ctl.sock");
         dirs.secret_file = internal_dir.join("secret");
+        dirs.pid_file = dirs.home_dir.join("meow.pid");
         let store = CoreStore::new(dirs.clone(), bundled_core.clone());
         Self {
             dirs,
@@ -214,7 +189,7 @@ impl HelperDaemon {
         )
     }
 
-    fn refresh_running_state(&mut self) -> bool {
+    async fn refresh_running_state(&mut self) -> bool {
         let exited = match &mut self.core {
             Some(c) => !matches!(c.try_wait(), Ok(None)),
             None => false,
@@ -223,13 +198,15 @@ impl HelperDaemon {
             self.core = None;
             self.running_meta = None;
             self.tun_enabled = false;
+            *self.api_target.write().await = None;
+            remove_stale_socket_if_socket(&self.dirs.control_sock);
         }
         self.core.is_some()
     }
 
     #[must_use]
-    pub fn status(&mut self) -> HelperStatus {
-        let running = self.refresh_running_state();
+    pub async fn status(&mut self) -> HelperStatus {
+        let running = self.refresh_running_state().await;
         HelperStatus {
             protocol_version: PROTOCOL_VERSION,
             core_running: running,
@@ -251,10 +228,25 @@ impl HelperDaemon {
         self.tun_enabled = false;
     }
 
-    pub async fn handle(&mut self, request: HelperRequest) -> HelperResponse {
+    /// Gracefully reaps any stale orphan `meow` process recorded in `<root>/home/meow.pid`
+    /// (or legacy `<root>/meow.pid`) before serving requests, verifying process identity first.
+    pub async fn reap_orphan_core_on_startup(&mut self) {
+        let legacy_pid_file = self.dirs.root.join("meow.pid");
+        let pid_files = [self.dirs.pid_file.clone(), legacy_pid_file];
+        for pid_path in pid_files {
+            reap_verified_orphan_pid_file(&pid_path, &self.dirs.home_dir).await;
+        }
+        remove_stale_socket_if_socket(&self.dirs.control_sock);
+    }
+
+    pub async fn handle(
+        &mut self,
+        request: HelperRequest,
+        cancel: &CancellationToken,
+    ) -> HelperResponse {
         match request {
             HelperRequest::Ping | HelperRequest::Status => HelperResponse::Ok {
-                status: self.status(),
+                status: self.status().await,
             },
             HelperRequest::InstallCoreArchive {
                 version,
@@ -265,9 +257,10 @@ impl HelperDaemon {
             HelperRequest::ApplyCore {
                 config_yaml,
                 tun_enabled,
-            } => self.apply_core(&config_yaml, tun_enabled).await,
+            } => self.apply_core(&config_yaml, tun_enabled, cancel).await,
             HelperRequest::RollbackCore => match self.store.rollback() {
                 Ok(_) => {
+                    self.stop_core().await;
                     self.core_version = self
                         .store
                         .read_pointer()
@@ -275,7 +268,7 @@ impl HelperDaemon {
                         .flatten()
                         .map(|ptr| ptr.version);
                     HelperResponse::Ok {
-                        status: self.status(),
+                        status: self.status().await,
                     }
                 }
                 Err(e) => err("rollback_failed", e.to_string()),
@@ -283,7 +276,7 @@ impl HelperDaemon {
             HelperRequest::StopCore => {
                 self.stop_core().await;
                 HelperResponse::Ok {
-                    status: self.status(),
+                    status: self.status().await,
                 }
             }
         }
@@ -312,9 +305,7 @@ impl HelperDaemon {
         Err("no trusted meow core binary installed in helper store".into())
     }
 
-    /// Validates archive version/path safety checks and then fails closed before unpacking or
-    /// executing any caller-provided payload as `root` (callers must update the root-owned core
-    /// through an administrator-authorized helper reinstall/upgrade rather than arbitrary IPC).
+    // Fail closed without filesystem I/O so root `lstat` cannot act as an existence oracle.
     fn install_archive(&self, version: &str, archive_path: &Path) -> HelperResponse {
         let Ok(parsed_ver) = version.parse::<CoreVersion>() else {
             return err("invalid_version", format!("invalid version: {version}"));
@@ -328,22 +319,6 @@ impl HelperDaemon {
         if let Err(msg) = validate_abs_no_parent_dir(archive_path, "archive_path") {
             return err("unsafe_archive", msg);
         }
-        match fs::symlink_metadata(archive_path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
-            Ok(_) => {
-                return err(
-                    "unsafe_archive",
-                    format!("refused non-regular archive {}", archive_path.display()),
-                );
-            }
-            Err(e) => {
-                return err(
-                    "unsafe_archive",
-                    format!("stat {}: {e}", archive_path.display()),
-                );
-            }
-        }
-        // Fail closed: never trust a caller-supplied SHA-256 or execute unverified payloads as root.
         err(
             "untrusted_archive_origin",
             "refused to unpack or execute unverified caller archive as root; reinstall/upgrade helper with administrator authorization to update the privileged core".into(),
@@ -351,9 +326,43 @@ impl HelperDaemon {
     }
 
     fn ensure_helper_runtime_layout(&self) -> Result<String, String> {
+        let runtime_dirs = [
+            &self.dirs.root,
+            &self.run_dir,
+            &self.internal_dir,
+            &self.dirs.home_dir,
+            &self.dirs.cores_dir,
+            &self.dirs.profiles_dir,
+            &self.dirs.logs_dir,
+        ];
+        for dir in runtime_dirs {
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                    return Err(format!(
+                        "refused symlink or non-directory runtime path {}",
+                        dir.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("stat runtime dir {}: {e}", dir.display()));
+                }
+            }
+        }
         self.dirs.ensure_layout().map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.internal_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&self.run_dir).map_err(|e| e.to_string())?;
+        for dir in runtime_dirs {
+            let meta = fs::symlink_metadata(dir)
+                .map_err(|e| format!("stat runtime dir {}: {e}", dir.display()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "refused symlink or non-directory runtime path {}",
+                    dir.display()
+                ));
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -376,40 +385,51 @@ impl HelperDaemon {
                     .map_err(|e| e.to_string())?;
             }
         }
+        let verify_secret_file = |allow_missing: bool| -> Result<(), String> {
+            match fs::symlink_metadata(&self.dirs.secret_file) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => Ok(()),
+                Ok(_) => Err(format!(
+                    "refused non-regular secret file {}",
+                    self.dirs.secret_file.display()
+                )),
+                Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "stat secret {}: {e}",
+                    self.dirs.secret_file.display()
+                )),
+            }
+        };
+        verify_secret_file(true)?;
         let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
+        verify_secret_file(false)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            let meta = fs::symlink_metadata(&self.dirs.secret_file)
-                .map_err(|e| format!("stat secret {}: {e}", self.dirs.secret_file.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return Err(format!(
-                    "refused non-regular secret file {}",
-                    self.dirs.secret_file.display()
-                ));
-            }
             fs::set_permissions(&self.dirs.secret_file, fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
         }
         Ok(secret)
     }
 
-    async fn apply_core(&mut self, config_yaml: &str, tun_enabled: bool) -> HelperResponse {
-        let parsed = match verify_privileged_config_value(config_yaml) {
+    async fn apply_core(
+        &mut self,
+        config_yaml: &str,
+        tun_enabled: bool,
+        cancel: &CancellationToken,
+    ) -> HelperResponse {
+        if cancel.is_cancelled() {
+            return err("shutting_down", "helper daemon is shutting down".into());
+        }
+        let verified = match verify_and_canonicalize_privileged_config(config_yaml) {
             Ok(v) => v,
             Err(msg) => return err("config_policy_rejected", msg),
         };
-        let yaml_tun_enabled = parsed
-            .get("tun")
-            .and_then(Value::as_object)
-            .and_then(|t| t.get("enable"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        if yaml_tun_enabled != tun_enabled {
+        if verified.tun_enabled != tun_enabled {
             return err(
                 "config_policy_rejected",
                 format!(
-                    "tun_enabled flag ({tun_enabled}) does not match YAML tun.enable ({yaml_tun_enabled})"
+                    "tun_enabled flag ({tun_enabled}) does not match YAML tun.enable ({})",
+                    verified.tun_enabled
                 ),
             );
         }
@@ -418,28 +438,34 @@ impl HelperDaemon {
             Ok(s) => s,
             Err(msg) => return err("layout_failed", msg),
         };
+        if let Err(msg) =
+            ensure_provider_paths_no_symlinks(&self.dirs.home_dir, &verified.provider_paths)
+        {
+            return err("config_policy_rejected", msg);
+        }
         let binary = match self.resolve_trusted_core() {
             Ok(b) => b,
             Err(msg) => return err("core_missing", msg),
         };
 
-        // Always validate and run `meow` against the helper's own root-only `home_dir`,
-        // `priv/ctl.sock`, and `priv/secret` so root never reads/writes/chowns user paths.
-        let candidate_path = self.dirs.root.join("config.candidate.yaml");
-        if let Err(e) = atomic_write_private(&candidate_path, config_yaml.as_bytes()) {
+        let candidate_path = self.internal_dir.join("config.candidate.yaml");
+        if let Err(e) = atomic_write_private(&candidate_path, verified.canonical_yaml.as_bytes()) {
             return err("write_config_failed", e.to_string());
         }
-        let check_res = validate_config(&binary, &self.dirs.home_dir, &candidate_path).await;
+        let check_res =
+            validate_config_privileged(&binary, &self.dirs.home_dir, &candidate_path, cancel).await;
         let _ = fs::remove_file(&candidate_path);
         if let Err(e) = check_res {
-            return err("config_invalid", e.to_string());
+            if cancel.is_cancelled() {
+                return err("shutting_down", e);
+            }
+            return err("config_invalid", e);
+        }
+        if cancel.is_cancelled() {
+            return err("shutting_down", "helper daemon is shutting down".into());
         }
 
-        let mixed_port = parsed
-            .get("mixed-port")
-            .and_then(Value::as_u64)
-            .and_then(|p| u16::try_from(p).ok())
-            .filter(|&p| p > 0);
+        let mixed_port = verified.mixed_port;
         let desired_meta = RunningCoreMeta {
             binary: binary.clone(),
             mixed_port,
@@ -450,15 +476,27 @@ impl HelperDaemon {
         // Seamless hot-reload path: when the supervised core is already running on the same
         // binary and mixed-port, apply via `PUT /configs?force=true` so TUN toggles and settings
         // changes never drop active ports or WebSocket streams.
-        if self.refresh_running_state() && self.running_meta.as_ref() == Some(&desired_meta) {
+        if self.refresh_running_state().await && self.running_meta.as_ref() == Some(&desired_meta) {
             let client = CoreClient::new(ControlEndpoint::Unix(control_socket_path), Some(secret));
-            if let Err(e) = client.reload_config_yaml(config_yaml).await {
+            let reload_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return err("shutting_down", "helper daemon is shutting down".into());
+                }
+                res = client.reload_config_yaml(&verified.canonical_yaml) => res,
+            };
+            if let Err(e) = reload_res {
                 let msg = e.to_string();
                 let code = classify_tun_apply_error(tun_enabled, &msg);
                 warn!(code, error = %msg, "helper hot-reload failed; keeping existing core intact");
                 return err(code, msg);
             }
-            match client.configs().await {
+            let cfg_res = tokio::select! {
+                _ = cancel.cancelled() => {
+                    return err("shutting_down", "helper daemon is shutting down".into());
+                }
+                res = client.configs() => res,
+            };
+            match cfg_res {
                 Ok(cfg) if cfg.tun_enable == tun_enabled => {}
                 Ok(cfg) => {
                     let msg = if tun_enabled {
@@ -479,12 +517,14 @@ impl HelperDaemon {
                     );
                 }
             }
-            if let Err(e) = atomic_write_private(&self.dirs.config_yaml, config_yaml.as_bytes()) {
+            if let Err(e) =
+                atomic_write_private(&self.dirs.config_yaml, verified.canonical_yaml.as_bytes())
+            {
                 return err("write_config_failed", e.to_string());
             }
             self.tun_enabled = tun_enabled;
             return HelperResponse::Ok {
-                status: self.status(),
+                status: self.status().await,
             };
         }
 
@@ -494,8 +534,13 @@ impl HelperDaemon {
             self.stop_core().await;
             self.restart_count = self.restart_count.saturating_add(1);
         }
+        if cancel.is_cancelled() {
+            return err("shutting_down", "helper daemon is shutting down".into());
+        }
 
-        if let Err(e) = atomic_write_private(&self.dirs.config_yaml, config_yaml.as_bytes()) {
+        if let Err(e) =
+            atomic_write_private(&self.dirs.config_yaml, verified.canonical_yaml.as_bytes())
+        {
             return err("write_config_failed", e.to_string());
         }
 
@@ -512,12 +557,18 @@ impl HelperDaemon {
             &mut child,
             &control_socket_path,
             CONTROL_SOCKET_WAIT_TIMEOUT,
+            cancel,
         )
         .await
         {
             warn!(?mixed_port, tun_enabled, error = %msg, "helper control socket wait failed after spawn");
             child.stop_gracefully().await;
-            return err("spawn_failed", msg);
+            let code = if cancel.is_cancelled() {
+                "shutting_down"
+            } else {
+                "spawn_failed"
+            };
+            return err(code, msg);
         }
         // Keep `meow`'s raw internal control socket strictly `0600` owner-only inside `0700`
         // `<root>/priv/`; unprivileged callers only ever talk to `<root>/run/api.sock`.
@@ -530,11 +581,16 @@ impl HelperDaemon {
             ControlEndpoint::Unix(control_socket_path.clone()),
             Some(secret.clone()),
         );
-        let ready_ver = match mixed_port {
-            Some(port) => health_check(&client, port, HEALTH_CHECK_TIMEOUT)
-                .await
-                .map_err(|e| e.to_string()),
-            None => wait_for_api_version(&client, HEALTH_CHECK_TIMEOUT).await,
+        let ready_ver = tokio::select! {
+            _ = cancel.cancelled() => Err("helper daemon is shutting down".into()),
+            res = async {
+                match mixed_port {
+                    Some(port) => health_check(&client, port, HEALTH_CHECK_TIMEOUT)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => wait_for_api_version(&client, HEALTH_CHECK_TIMEOUT).await,
+                }
+            } => res,
         };
 
         let live_version = match ready_ver {
@@ -542,13 +598,24 @@ impl HelperDaemon {
             Err(msg) => {
                 warn!(?mixed_port, tun_enabled, error = %msg, "helper health check failed after spawn");
                 child.stop_gracefully().await;
-                return err("health_check_failed", msg);
+                let code = if cancel.is_cancelled() {
+                    "shutting_down"
+                } else {
+                    "health_check_failed"
+                };
+                return err(code, msg);
             }
         };
 
-        let effective_tun = match client.configs().await {
-            Ok(cfg) => cfg.tun_enable,
-            Err(_) => false,
+        let effective_tun = tokio::select! {
+            _ = cancel.cancelled() => {
+                child.stop_gracefully().await;
+                return err("shutting_down", "helper daemon is shutting down".into());
+            }
+            res = client.configs() => match res {
+                Ok(cfg) => cfg.tun_enable,
+                Err(_) => false,
+            },
         };
 
         self.core = Some(child);
@@ -577,7 +644,7 @@ impl HelperDaemon {
         }
 
         HelperResponse::Ok {
-            status: self.status(),
+            status: self.status().await,
         }
     }
 }
@@ -600,20 +667,256 @@ fn classify_tun_apply_error(tun_enabled: bool, msg: &str) -> &'static str {
     }
 }
 
+async fn validate_config_privileged(
+    binary: &Path,
+    home: &Path,
+    config: &Path,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    validate_config_privileged_with_timeout(binary, home, config, CONFIG_VALIDATE_TIMEOUT, cancel)
+        .await
+}
+
+async fn validate_config_privileged_with_timeout(
+    binary: &Path,
+    home: &Path,
+    config: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let child = AsyncCommand::new(binary)
+        .arg("-t")
+        .arg("--no-external-plugins")
+        .arg("-d")
+        .arg(home)
+        .arg("-f")
+        .arg(config)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("failed to spawn config validator: {e}"))?;
+
+    let out = tokio::select! {
+        _ = cancel.cancelled() => {
+            return Err("config validation aborted due to helper shutdown".into());
+        }
+        res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+            Ok(Ok(o)) => o,
+            Ok(Err(e)) => return Err(format!("config validation failed: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "core config check (-t --no-external-plugins) timed out after {timeout:?}"
+                ));
+            }
+        },
+    };
+
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let msg = if !stderr.trim().is_empty() {
+            stderr.trim().to_string()
+        } else {
+            stdout.trim().to_string()
+        };
+        Err(format!("core config check (-t) failed: {msg}"))
+    }
+}
+
+fn ensure_provider_paths_no_symlinks(
+    home_dir: &Path,
+    provider_paths: &[String],
+) -> Result<(), String> {
+    let check_not_symlink = |p: &Path| -> Result<(), String> {
+        match fs::symlink_metadata(p) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+                "refused symlink inside helper provider path: {}",
+                p.display()
+            )),
+            Ok(_) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("stat provider path {}: {e}", p.display())),
+        }
+    };
+
+    check_not_symlink(&home_dir.join("providers"))?;
+    for rel in provider_paths {
+        let mut cur = home_dir.to_path_buf();
+        for seg in rel.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            cur.push(seg);
+            check_not_symlink(&cur)?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_stale_socket_if_socket(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+#[cfg(unix)]
+async fn reap_verified_orphan_pid_file(pid_path: &Path, home_dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(pid_path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        warn!(
+            pid_file = %pid_path.display(),
+            "refusing to read symlink or non-regular PID file during startup orphan cleanup"
+        );
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(pid_path) else {
+        return;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        let _ = fs::remove_file(pid_path);
+        return;
+    };
+    if pid <= 1 || pid == std::process::id() {
+        let _ = fs::remove_file(pid_path);
+        return;
+    }
+
+    let ps_bin = if Path::new("/bin/ps").is_file() {
+        "/bin/ps"
+    } else {
+        "ps"
+    };
+    let kill_bin = if Path::new("/bin/kill").is_file() {
+        "/bin/kill"
+    } else {
+        "kill"
+    };
+
+    let ps_out = tokio::time::timeout(
+        Duration::from_secs(2),
+        AsyncCommand::new(ps_bin)
+            .args(["-p", &pid.to_string(), "-o", "command="])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+
+    let cmdline = match ps_out {
+        Ok(Ok(out)) if out.status.success() => {
+            Some(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        _ => None,
+    };
+
+    let home_str = home_dir.to_string_lossy();
+    if let Some(cmd) = cmdline
+        && cmdline_matches_helper_home(&cmd, home_str.as_ref())
+    {
+        info!(
+            pid,
+            home = %home_dir.display(),
+            "gracefully reaping stale orphan meow core from previous helper run"
+        );
+        let _ = AsyncCommand::new(kill_bin)
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        let deadline = Instant::now() + ORPHAN_STOP_WAIT_TIMEOUT;
+        let mut exited = false;
+        while Instant::now() < deadline {
+            let state_out = AsyncCommand::new(ps_bin)
+                .args(["-p", &pid.to_string(), "-o", "state="])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await;
+            let still_running = match state_out {
+                Ok(out) if out.status.success() => {
+                    let st = String::from_utf8_lossy(&out.stdout);
+                    let trimmed = st.trim();
+                    !trimmed.is_empty() && !trimmed.starts_with('Z')
+                }
+                _ => false,
+            };
+            if !still_running {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !exited {
+            warn!(
+                pid,
+                "stale orphan meow core did not exit after SIGTERM; sending SIGKILL"
+            );
+            let _ = AsyncCommand::new(kill_bin)
+                .args(["-KILL", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+
+    let _ = fs::remove_file(pid_path);
+}
+
+#[cfg(not(unix))]
+async fn reap_verified_orphan_pid_file(_pid_path: &Path, _home_dir: &Path) {}
+
+#[must_use]
+fn cmdline_matches_helper_home(cmdline: &str, home_dir: &str) -> bool {
+    !home_dir.is_empty() && cmdline.contains(home_dir)
+}
+
 async fn wait_for_control_socket(
     child: &mut ManagedCore,
     socket_path: &Path,
     timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return Err("helper daemon is shutting down".into());
+        }
         if socket_path.exists() {
             return Ok(());
         }
         if let Ok(Some(status)) = child.try_wait() {
             return Err(format!("meow exited prematurely ({status})"));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::select! {
+            _ = cancel.cancelled() => return Err("helper daemon is shutting down".into()),
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
     }
     Err(format!(
         "timed out waiting for control socket {}",
@@ -705,365 +1008,7 @@ fn validate_abs_no_parent_dir(path: &Path, field: &str) -> Result<(), String> {
 
 /// Enforces the privileged root boundary on any config the helper runs.
 pub fn verify_privileged_config(config_yaml: &str) -> Result<(), String> {
-    verify_privileged_config_value(config_yaml).map(|_| ())
-}
-
-fn verify_privileged_config_value(config_yaml: &str) -> Result<Value, String> {
-    let parsed: Value =
-        serde_saphyr::from_str(config_yaml).map_err(|e| format!("YAML parse error: {e}"))?;
-    let Some(map) = parsed.as_object() else {
-        return Err("config must be a mapping".into());
-    };
-
-    // Strict top-level allowlist: reject every directive outside the exact schema generated by
-    // `meowoo_core_manager::build_runtime_config` (blocks `geodata`, `geox-url`, `listeners`,
-    // `external-*`, `secret`, `subscriptions`, `tls`, `port`/`socks-port`, `logbook`, `ntp`, etc.).
-    for key in map.keys() {
-        if !ALLOWED_TOP_LEVEL_KEYS.contains(&key.as_str()) {
-            return Err(format!(
-                "top-level directive '{key}' is not permitted under privileged helper"
-            ));
-        }
-    }
-
-    if let Some(val) = map.get("mixed-port")
-        && !val.is_null()
-    {
-        let Some(port) = val.as_u64() else {
-            return Err("'mixed-port' must be an unsigned integer".into());
-        };
-        if port > 0 && port < 1024 {
-            return Err(format!(
-                "privileged port {port} in 'mixed-port' is forbidden under helper"
-            ));
-        }
-        if port > u64::from(u16::MAX) {
-            return Err(format!("port {port} in 'mixed-port' out of range"));
-        }
-    }
-
-    if let Some(mode_val) = map.get("mode")
-        && !mode_val.is_null()
-    {
-        let Some(mode) = mode_val.as_str() else {
-            return Err("'mode' must be a string".into());
-        };
-        if !matches!(
-            mode.trim().to_ascii_lowercase().as_str(),
-            "rule" | "global" | "direct"
-        ) {
-            return Err(format!("unsupported mode '{mode}'"));
-        }
-    }
-
-    if let Some(level_val) = map.get("log-level")
-        && !level_val.is_null()
-    {
-        let Some(level) = level_val.as_str() else {
-            return Err("'log-level' must be a string".into());
-        };
-        if !matches!(
-            level.trim().to_ascii_lowercase().as_str(),
-            "silent" | "error" | "warning" | "info" | "debug"
-        ) {
-            return Err(format!("unsupported log-level '{level}'"));
-        }
-    }
-
-    if let Some(ipv6_val) = map.get("ipv6")
-        && !ipv6_val.is_null()
-        && !ipv6_val.is_boolean()
-    {
-        return Err("'ipv6' must be a boolean".into());
-    }
-
-    if let Some(tun) = map.get("tun")
-        && !tun.is_null()
-    {
-        let Some(tun_map) = tun.as_object() else {
-            return Err("tun section must be a mapping".into());
-        };
-        if let Some(enable_val) = tun_map.get("enable")
-            && !enable_val.is_null()
-            && !enable_val.is_boolean()
-        {
-            return Err("tun.enable must be a boolean".into());
-        }
-    }
-
-    if let Some(dns) = map.get("dns")
-        && !dns.is_null()
-    {
-        let Some(dns_map) = dns.as_object() else {
-            return Err("dns section must be a mapping".into());
-        };
-        if let Some(nftset) = dns_map.get("nftset")
-            && !nftset.is_null()
-        {
-            return Err("dns.nftset is forbidden under privileged helper".into());
-        }
-        if let Some(dns_ipv6) = dns_map.get("ipv6")
-            && !dns_ipv6.is_null()
-            && !dns_ipv6.is_boolean()
-        {
-            return Err("dns.ipv6 must be a boolean".into());
-        }
-        if let Some(listen_val) = dns_map.get("listen")
-            && !is_empty_yaml_value(listen_val)
-        {
-            let Some(listen) = listen_val.as_str() else {
-                return Err("dns.listen must be a string".into());
-            };
-            validate_dns_listen(listen)?;
-        }
-    }
-
-    if let Some(hosts) = map.get("hosts")
-        && !hosts.is_null()
-    {
-        validate_hosts_section(hosts)?;
-    }
-
-    if let Some(proxies_val) = map.get("proxies")
-        && !proxies_val.is_null()
-    {
-        let Some(proxies) = proxies_val.as_array() else {
-            return Err("proxies must be an array".into());
-        };
-        for (idx, proxy) in proxies.iter().enumerate() {
-            if let Some(obj) = proxy.as_object() {
-                if let Some(plugin_val) = obj.get("plugin")
-                    && !is_empty_yaml_value(plugin_val)
-                {
-                    let Some(plugin) = plugin_val.as_str() else {
-                        return Err(format!("proxies[{idx}].plugin must be a string"));
-                    };
-                    if !BUILTIN_SS_PLUGINS.contains(&plugin.trim()) {
-                        return Err(format!(
-                            "external proxy plugin '{plugin}' in proxies[{idx}] is forbidden under privileged helper"
-                        ));
-                    }
-                }
-                if let Some(opts) = obj.get("plugin-opts")
-                    && !opts.is_null()
-                {
-                    validate_plugin_opts_no_file_paths(opts, idx)?;
-                }
-            }
-        }
-    }
-
-    for array_key in ["proxy-groups", "rules"] {
-        if let Some(val) = map.get(array_key)
-            && !val.is_null()
-            && !val.is_array()
-        {
-            return Err(format!("{array_key} must be an array"));
-        }
-    }
-
-    if let Some(sub_rules) = map.get("sub-rules")
-        && !sub_rules.is_null()
-        && !sub_rules.is_object()
-    {
-        return Err("sub-rules must be a mapping".into());
-    }
-
-    for section_key in ["proxy-providers", "rule-providers"] {
-        if let Some(providers_val) = map.get(section_key)
-            && !providers_val.is_null()
-        {
-            let Some(providers) = providers_val.as_object() else {
-                return Err(format!("{section_key} must be a mapping"));
-            };
-            for (name, entry) in providers {
-                validate_provider_name(name, section_key)?;
-                let Some(entry_map) = entry.as_object() else {
-                    return Err(format!("{section_key}.{name} must be a mapping"));
-                };
-                if section_key == "proxy-providers"
-                    && let Some(ext_val) = entry_map.get("allow-external-plugin")
-                    && !ext_val.is_null()
-                {
-                    match ext_val.as_bool() {
-                        Some(false) => {}
-                        _ => {
-                            return Err(format!(
-                                "{section_key}.{name}.allow-external-plugin must be false or omitted under privileged helper"
-                            ));
-                        }
-                    }
-                }
-                if let Some(path_val) = entry_map.get("path")
-                    && !path_val.is_null()
-                {
-                    let Some(path_str) = path_val.as_str() else {
-                        return Err(format!("{section_key}.{name}.path must be a string"));
-                    };
-                    validate_relative_provider_path(path_str, section_key, name)?;
-                }
-            }
-        }
-    }
-
-    if let Some(allowed_val) = map.get("lan-allowed-ips")
-        && !allowed_val.is_null()
-    {
-        let Some(allowed) = allowed_val.as_array() else {
-            return Err("lan-allowed-ips must be an array".into());
-        };
-        for item in allowed {
-            let Some(cidr) = item.as_str() else {
-                return Err("lan-allowed-ips entries must be strings".into());
-            };
-            if !ALLOWED_LAN_SOURCES.contains(&cidr) {
-                return Err(format!(
-                    "CIDR '{cidr}' is outside the helper's permitted private LAN ranges"
-                ));
-            }
-        }
-    }
-
-    let allow_lan = match map.get("allow-lan") {
-        Some(v) if !v.is_null() => v
-            .as_bool()
-            .ok_or_else(|| "'allow-lan' must be a boolean".to_string())?,
-        _ => false,
-    };
-    if allow_lan {
-        let Some(allowed) = map.get("lan-allowed-ips").and_then(Value::as_array) else {
-            return Err("allow-lan requires explicit lan-allowed-ips allowlist".into());
-        };
-        if allowed.is_empty() {
-            return Err("lan-allowed-ips must not be empty when allow-lan is enabled".into());
-        }
-        if let Some(bind_val) = map.get("bind-address")
-            && !bind_val.is_null()
-        {
-            let Some(bind) = bind_val.as_str() else {
-                return Err("'bind-address' must be a string".into());
-            };
-            let trimmed = bind.trim();
-            if !trimmed.is_empty()
-                && !matches!(trimmed, "*" | "0.0.0.0" | "::")
-                && !is_loopback_bind(trimmed)
-            {
-                return Err(format!(
-                    "unsupported bind-address '{trimmed}' when allow-lan is true"
-                ));
-            }
-        }
-    } else if let Some(bind_val) = map.get("bind-address")
-        && !bind_val.is_null()
-    {
-        let Some(bind) = bind_val.as_str() else {
-            return Err("'bind-address' must be a string".into());
-        };
-        let trimmed = bind.trim();
-        if !trimmed.is_empty() && !is_loopback_bind(trimmed) {
-            return Err(format!(
-                "non-loopback bind-address '{trimmed}' is forbidden when allow-lan is false"
-            ));
-        }
-    }
-
-    Ok(parsed)
-}
-
-fn validate_plugin_opts_no_file_paths(opts: &Value, proxy_idx: usize) -> Result<(), String> {
-    let check_pem_val = |key: &str, val: &str| -> Result<(), String> {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("-----BEGIN ") {
-            return Err(format!(
-                "proxies[{proxy_idx}].plugin-opts.{key} file paths are forbidden under privileged helper; only inline PEM is permitted"
-            ));
-        }
-        Ok(())
-    };
-    match opts {
-        Value::Object(map) => {
-            for (k, v) in map {
-                if matches!(
-                    k.trim().to_ascii_lowercase().as_str(),
-                    "certificate" | "private-key" | "private_key" | "cert" | "key"
-                ) && !v.is_null()
-                {
-                    let Some(s) = v.as_str() else {
-                        return Err(format!(
-                            "proxies[{proxy_idx}].plugin-opts.{k} must be an inline PEM string"
-                        ));
-                    };
-                    check_pem_val(k, s)?;
-                }
-            }
-            Ok(())
-        }
-        Value::String(raw) => {
-            for part in raw.split(';') {
-                if let Some((k, v)) = part.split_once('=')
-                    && matches!(
-                        k.trim().to_ascii_lowercase().as_str(),
-                        "certificate" | "private-key" | "private_key" | "cert" | "key"
-                    )
-                {
-                    check_pem_val(k.trim(), v)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn validate_provider_name(name: &str, section: &str) -> Result<(), String> {
-    if name.trim().is_empty()
-        || name.contains('\0')
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains("..")
-    {
-        return Err(format!(
-            "{section} provider name '{name}' contains forbidden path characters"
-        ));
-    }
-    Ok(())
-}
-
-fn validate_relative_provider_path(raw: &str, section: &str, name: &str) -> Result<(), String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('~')
-        || trimmed.starts_with('\\')
-    {
-        return Err(format!(
-            "{section}.{name}.path '{raw}' must be a relative path inside helper home_dir"
-        ));
-    }
-    let path = Path::new(trimmed);
-    if path.is_absolute()
-        || path.components().any(|c| {
-            matches!(
-                c,
-                Component::ParentDir | Component::RootDir | Component::Prefix(_)
-            )
-        })
-    {
-        return Err(format!(
-            "{section}.{name}.path '{raw}' escapes helper home_dir"
-        ));
-    }
-    Ok(())
-}
-
-fn is_empty_yaml_value(val: &Value) -> bool {
-    match val {
-        Value::Null => true,
-        Value::String(s) => s.trim().is_empty(),
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    }
+    verify_and_canonicalize_privileged_config(config_yaml).map(|_| ())
 }
 
 #[must_use]
@@ -1074,6 +1019,131 @@ pub fn is_peer_uid_authorized(peer_uid: u32, allow_uid: Option<u32>, own_uid: Op
     match allow_uid {
         Some(allowed) => peer_uid == allowed,
         None => own_uid.is_some_and(|u| peer_uid == u),
+    }
+}
+
+#[must_use]
+fn parse_codesign_team_id(codesign_stderr: &str) -> Option<String> {
+    for line in codesign_stderr.lines() {
+        if let Some(raw) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("not set")
+                && trimmed.len() <= 32
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+#[must_use]
+fn build_peer_codesign_requirement(team_id: &str) -> String {
+    format!("anchor apple generic and certificate leaf[subject.OU] = \"{team_id}\"")
+}
+
+#[cfg(target_os = "macos")]
+fn detect_own_codesign_team_id() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let out = std::process::Command::new("/usr/bin/codesign")
+        .args(["-dv", "--verbose=4"])
+        .arg(&exe)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_codesign_team_id(&stderr)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_own_codesign_team_id() -> Option<String> {
+    None
+}
+
+/// Shared Unix-socket peer authentication policy for both the helper control socket and API proxy.
+///
+/// Always enforces kernel `peer_cred().uid()` against `--allow-uid` (or own UID) and `root` (0).
+/// When `meowoo-helper` itself is Developer-ID signed (non-ad-hoc `TeamIdentifier`), non-root
+/// callers must additionally present a valid macOS `LOCAL_PEEREPID` executable signed by the same
+/// Apple Developer `TeamIdentifier`.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerAuthPolicy {
+    allow_uid: Option<u32>,
+    own_uid: Option<u32>,
+    required_team_id: Option<String>,
+}
+
+impl PeerAuthPolicy {
+    #[must_use]
+    pub(crate) fn new(allow_uid: Option<u32>, own_uid: Option<u32>) -> Self {
+        let required_team_id = if cfg!(debug_assertions) {
+            None
+        } else {
+            detect_own_codesign_team_id()
+        };
+        Self {
+            allow_uid,
+            own_uid,
+            required_team_id,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn allow_uid(&self) -> Option<u32> {
+        self.allow_uid
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn authorize_unix_stream(
+        &self,
+        stream: &tokio::net::UnixStream,
+    ) -> Result<(), String> {
+        let cred = stream
+            .peer_cred()
+            .map_err(|e| format!("failed to read unix peer_cred: {e}"))?;
+        let peer_uid = cred.uid();
+        if !is_peer_uid_authorized(peer_uid, self.allow_uid, self.own_uid) {
+            return Err(format!("peer UID {peer_uid} is not authorized"));
+        }
+
+        #[cfg(target_os = "macos")]
+        if peer_uid != 0
+            && let Some(team_id) = &self.required_team_id
+        {
+            let Some(pid) = cred.pid().filter(|&p| p > 0) else {
+                return Err("missing peer PID for codesign verification".into());
+            };
+            let peer_path = libproc::proc_pid::pidpath(pid)
+                .map_err(|e| format!("failed to resolve peer PID {pid} executable path: {e}"))?;
+            let req = build_peer_codesign_requirement(team_id);
+            let out = tokio::time::timeout(
+                PEER_CODESIGN_TIMEOUT,
+                AsyncCommand::new("/usr/bin/codesign")
+                    .args(["--verify", "--strict", "-R", &req, &peer_path])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .map_err(|_| format!("peer codesign verification timed out for PID {pid}"))?
+            .map_err(|e| format!("failed to execute /usr/bin/codesign: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "peer PID {pid} failed codesign TeamIdentifier={team_id} verification"
+                ));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -1088,6 +1158,21 @@ fn err(code: &str, message: String) -> HelperResponse {
 fn own_uid_from_socket(socket_path: &Path) -> Option<u32> {
     use std::os::unix::fs::MetadataExt as _;
     fs::symlink_metadata(socket_path).ok().map(|m| m.uid())
+}
+
+#[cfg(unix)]
+async fn write_control_response<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &HelperResponse,
+) -> io::Result<()> {
+    let encoded = encode_response(resp).map_err(io::Error::other)?;
+    let write_fut = async {
+        writer.write_all(&encoded).await?;
+        writer.flush().await
+    };
+    tokio::time::timeout(CONTROL_WRITE_TIMEOUT, write_fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control response write timed out"))?
 }
 
 #[cfg(unix)]
@@ -1123,22 +1208,72 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 #[cfg(unix)]
+async fn handle_control_connection(
+    mut stream: tokio::net::UnixStream,
+    peer_auth: Arc<PeerAuthPolicy>,
+    daemon: Arc<Mutex<HelperDaemon>>,
+    cancel: CancellationToken,
+) {
+    if let Err(reason) = peer_auth.authorize_unix_stream(&stream).await {
+        warn!(reason = %reason, "rejected unauthorized unix socket peer");
+        let resp = err("unauthorized", reason);
+        let _ = write_control_response(&mut stream, &resp).await;
+        return;
+    }
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = Vec::new();
+    loop {
+        let read_res = tokio::select! {
+            _ = cancel.cancelled() => break,
+            res = tokio::time::timeout(
+                CONTROL_READ_TIMEOUT,
+                read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES),
+            ) => res,
+        };
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => {}
+        }
+        let resp = match decode_request(&line) {
+            Ok(req) => {
+                let mut guard = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    g = daemon.lock() => g,
+                };
+                guard.handle(req, &cancel).await
+            }
+            Err(meowoo_helper_proto::ProtoError::VersionMismatch {
+                installed,
+                expected,
+            }) => HelperResponse::VersionMismatch {
+                installed,
+                expected,
+            },
+            Err(e) => err("bad_request", e.to_string()),
+        };
+        if write_control_response(&mut write_half, &resp)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn serve_unix(
     socket_path: PathBuf,
     allow_uid: Option<u32>,
     daemon: Arc<Mutex<HelperDaemon>>,
 ) -> io::Result<()> {
+    daemon.lock().await.reap_orphan_core_on_startup().await;
+
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    {
-        use std::os::unix::fs::FileTypeExt as _;
-        if let Ok(meta) = fs::symlink_metadata(&socket_path)
-            && meta.file_type().is_socket()
-        {
-            let _ = fs::remove_file(&socket_path);
-        }
-    }
+    remove_stale_socket_if_socket(&socket_path);
 
     let (run_dir, api_socket_path, api_target) = { daemon.lock().await.api_proxy_setup() };
     fs::create_dir_all(&run_dir)?;
@@ -1149,30 +1284,34 @@ async fn serve_unix(
         }
         fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755))?;
     }
-    let (proxy_shutdown_tx, proxy_shutdown_rx) = watch::channel(false);
-    let api_proxy_task = api_proxy::spawn_api_proxy(
-        api_socket_path.clone(),
-        allow_uid,
-        api_target,
-        proxy_shutdown_rx,
-    )?;
 
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
     let own_uid = own_uid_from_socket(&socket_path);
     grant_socket_access(&socket_path, allow_uid).map_err(io::Error::other)?;
 
+    let peer_auth = Arc::new(PeerAuthPolicy::new(allow_uid, own_uid));
+    let cancel = CancellationToken::new();
+    let api_proxy_task = api_proxy::spawn_api_proxy(
+        api_socket_path.clone(),
+        Arc::clone(&peer_auth),
+        api_target,
+        cancel.clone(),
+    )?;
+
     info!(
         socket = %socket_path.display(),
         api_socket = %api_socket_path.display(),
         allow_uid = ?allow_uid,
+        required_team_id = ?peer_auth.required_team_id,
         protocol_version = PROTOCOL_VERSION,
         "meowoo-helper listening"
     );
 
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONTROL_CONNS));
 
     loop {
-        tokio::select! {
+        let permit = tokio::select! {
             _ = sigterm.recv() => {
                 info!("meowoo-helper received SIGTERM; shutting down core gracefully");
                 break;
@@ -1181,70 +1320,67 @@ async fn serve_unix(
                 info!("meowoo-helper received SIGINT; shutting down core gracefully");
                 break;
             }
-            accepted = listener.accept() => {
-                let (mut stream, _) = accepted?;
-                let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
-                let authorized = peer_uid
-                    .is_some_and(|uid| is_peer_uid_authorized(uid, allow_uid, own_uid));
-                if !authorized {
-                    warn!(
-                        peer_uid = ?peer_uid,
-                        allow_uid = ?allow_uid,
-                        "rejected unauthorized unix socket peer"
-                    );
-                    let resp = err(
-                        "unauthorized",
-                        format!("peer UID {peer_uid:?} is not authorized"),
-                    );
-                    if let Ok(encoded) = encode_response(&resp) {
-                        let _ = stream.write_all(&encoded).await;
-                        let _ = stream.flush().await;
+            res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => break,
+            },
+        };
+
+        let (stream, _) = tokio::select! {
+            _ = sigterm.recv() => {
+                info!("meowoo-helper received SIGTERM; shutting down core gracefully");
+                break;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                info!("meowoo-helper received SIGINT; shutting down core gracefully");
+                break;
+            }
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => pair,
+                Err(e) => {
+                    drop(permit);
+                    warn!(error = %e, "helper control socket accept failed; backing off");
+                    tokio::select! {
+                        _ = sigterm.recv() => {
+                            info!("meowoo-helper received SIGTERM during accept backoff; shutting down");
+                            break;
+                        }
+                        _ = tokio::signal::ctrl_c() => {
+                            info!("meowoo-helper received SIGINT during accept backoff; shutting down");
+                            break;
+                        }
+                        _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
                     }
                     continue;
                 }
+            },
+        };
 
-                let daemon = Arc::clone(&daemon);
-                tokio::spawn(async move {
-                    let (read_half, mut write_half) = stream.into_split();
-                    let mut reader = BufReader::new(read_half);
-                    let mut line = Vec::new();
-                    while let Ok(n) = read_bounded_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES).await {
-                        if n == 0 {
-                            break;
-                        }
-                        let resp = match decode_request(&line) {
-                            Ok(req) => daemon.lock().await.handle(req).await,
-                            Err(meowoo_helper_proto::ProtoError::VersionMismatch {
-                                installed,
-                                expected,
-                            }) => HelperResponse::VersionMismatch {
-                                installed,
-                                expected,
-                            },
-                            Err(e) => err("bad_request", e.to_string()),
-                        };
-                        if let Ok(encoded) = encode_response(&resp)
-                            && write_half.write_all(&encoded).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
+        let peer_auth = Arc::clone(&peer_auth);
+        let daemon = Arc::clone(&daemon);
+        let conn_cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            handle_control_connection(stream, peer_auth, daemon, conn_cancel).await;
+        });
     }
 
-    daemon.lock().await.stop_core().await;
-    let _ = proxy_shutdown_tx.send(true);
+    // Cancel all in-flight ApplyCore waits, validators, and API proxy streams immediately so
+    // `daemon.lock()` and graceful `stop_core()` complete well within launchd's ExitTimeOut=10s.
+    cancel.cancel();
+    match tokio::time::timeout(SHUTDOWN_LOCK_WAIT_TIMEOUT, daemon.lock()).await {
+        Ok(mut guard) => {
+            guard.stop_core().await;
+        }
+        Err(_) => {
+            warn!(
+                timeout = ?SHUTDOWN_LOCK_WAIT_TIMEOUT,
+                "timed out waiting for daemon lock during shutdown"
+            );
+        }
+    }
     let _ = api_proxy_task.await;
-    {
-        use std::os::unix::fs::FileTypeExt as _;
-        if let Ok(meta) = fs::symlink_metadata(&socket_path)
-            && meta.file_type().is_socket()
-        {
-            let _ = fs::remove_file(&socket_path);
-        }
-    }
+    remove_stale_socket_if_socket(&socket_path);
     info!("meowoo-helper shut down cleanly");
     Ok(())
 }
@@ -1400,7 +1536,21 @@ mod tests {
         );
         assert!(
             verify_privileged_config(
-                "rule-providers:\n  ok:\n    type: http\n    path: ./rules/direct.yaml\n"
+                "rule-providers:\n  evil:\n    type: http\n    url: https://example.com/a.yaml\n    path: ./rules/direct.yaml\n"
+            )
+            .is_err(),
+            "rule-provider path outside providers/ must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "rule-providers:\n  evil:\n    type: http\n    url: https://example.com/a.yaml\n    path: Country.mmdb\n"
+            )
+            .is_err(),
+            "rule-provider path overwriting root home file must be rejected"
+        );
+        assert!(
+            verify_privileged_config(
+                "rule-providers:\n  ok:\n    type: http\n    url: https://example.com/direct.yaml\n    path: ./providers/rules/direct.yaml\n"
             )
             .is_ok()
         );
@@ -1556,38 +1706,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn helper_rejects_symlink_archive_low_version_untrusted_archive_and_symlink_core() {
+    async fn helper_eliminates_archive_lstat_oracle_and_rejects_symlink_core_and_secret() {
         let tmp = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
         let mut daemon = HelperDaemon::new(tmp.path().join("root"), None);
 
         let resp = daemon
-            .handle(HelperRequest::InstallCoreArchive {
-                version: "0.29.0".into(),
-                archive_path: "/nonexistent.tar.gz".into(),
-                expected_sha256: "00".into(),
-                proxy_port: None,
-            })
+            .handle(
+                HelperRequest::InstallCoreArchive {
+                    version: "0.29.0".into(),
+                    archive_path: "/nonexistent.tar.gz".into(),
+                    expected_sha256: "00".into(),
+                    proxy_port: None,
+                },
+                &cancel,
+            )
             .await;
         assert!(matches!(resp, HelperResponse::Error { ref code, .. } if code == "version_floor"));
 
+        let rel_resp = daemon
+            .handle(
+                HelperRequest::InstallCoreArchive {
+                    version: "0.30.0".into(),
+                    archive_path: "relative/path.tar.gz".into(),
+                    expected_sha256: "00".into(),
+                    proxy_port: None,
+                },
+                &cancel,
+            )
+            .await;
+        assert!(
+            matches!(rel_resp, HelperResponse::Error { ref code, .. } if code == "unsafe_archive")
+        );
+
         let target = tmp.path().join("real.tar.gz");
         fs::write(&target, b"hello").unwrap();
+        let missing = tmp.path().join("does-not-exist.tar.gz");
+        let subdir = tmp.path().join("adir");
+        fs::create_dir_all(&subdir).unwrap();
 
+        let mut oracle_probes = vec![target.clone(), missing, subdir];
         #[cfg(unix)]
         {
             let link = tmp.path().join("sym.tar.gz");
             std::os::unix::fs::symlink(&target, &link).unwrap();
-            let resp = daemon
-                .handle(HelperRequest::InstallCoreArchive {
-                    version: "0.30.0".into(),
-                    archive_path: link.to_string_lossy().into(),
-                    expected_sha256: meowoo_core_manager::compute_sha256_hex(b"hello"),
-                    proxy_port: None,
-                })
-                .await;
-            assert!(
-                matches!(resp, HelperResponse::Error { ref code, .. } if code == "unsafe_archive")
-            );
+            oracle_probes.push(link);
 
             // Symlink `--core` must also be refused by resolve_trusted_core.
             let core_real = tmp.path().join("meow-real");
@@ -1596,19 +1759,233 @@ mod tests {
             std::os::unix::fs::symlink(&core_real, &core_link).unwrap();
             let sym_daemon = HelperDaemon::new(tmp.path().join("sym-root"), Some(core_link));
             assert!(sym_daemon.resolve_trusted_core().is_err());
+
+            let secret_daemon = HelperDaemon::new(tmp.path().join("secret-root"), None);
+            fs::create_dir_all(&secret_daemon.internal_dir).unwrap();
+            let decoy = tmp.path().join("decoy-secret");
+            fs::write(&decoy, b"decoy-content").unwrap();
+            std::os::unix::fs::symlink(&decoy, &secret_daemon.dirs.secret_file).unwrap();
+            let layout_err = secret_daemon
+                .ensure_helper_runtime_layout()
+                .expect_err("symlink secret file must be rejected before read");
+            assert!(layout_err.contains("non-regular secret file"));
+            assert_eq!(fs::read_to_string(&decoy).unwrap(), "decoy-content");
+
+            let home = tmp.path().join("prov-home");
+            fs::create_dir_all(home.join("providers")).unwrap();
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, home.join("providers/escape")).unwrap();
+            assert!(
+                ensure_provider_paths_no_symlinks(&home, &["providers/escape/a.yaml".into()])
+                    .is_err()
+            );
         }
 
-        // Even a regular archive with caller-matched SHA-256 MUST fail closed without unpack/exec.
-        let untrusted = daemon
-            .handle(HelperRequest::InstallCoreArchive {
-                version: "0.30.9".into(),
-                archive_path: target.to_string_lossy().into(),
-                expected_sha256: meowoo_core_manager::compute_sha256_hex(b"hello"),
-                proxy_port: None,
-            })
-            .await;
-        assert!(
-            matches!(untrusted, HelperResponse::Error { ref code, .. } if code == "untrusted_archive_origin")
+        let mut responses = Vec::new();
+        for probe in oracle_probes {
+            let r = daemon
+                .handle(
+                    HelperRequest::InstallCoreArchive {
+                        version: "0.30.9".into(),
+                        archive_path: probe.to_string_lossy().into(),
+                        expected_sha256: meowoo_core_manager::compute_sha256_hex(b"hello"),
+                        proxy_port: None,
+                    },
+                    &cancel,
+                )
+                .await;
+            assert!(
+                matches!(r, HelperResponse::Error { ref code, .. } if code == "untrusted_archive_origin"),
+                "expected identical untrusted_archive_origin for {}, got {r:?}",
+                probe.display()
+            );
+            responses.push(r);
+        }
+        for resp in &responses[1..] {
+            assert_eq!(resp, &responses[0]);
+        }
+    }
+
+    #[test]
+    fn codesign_team_id_parser_and_requirement_builder() {
+        assert_eq!(
+            parse_codesign_team_id("Identifier=app.meowoo.helper\nTeamIdentifier=not set\n"),
+            None
         );
+        assert_eq!(
+            parse_codesign_team_id("Identifier=app.meowoo.helper\nTeamIdentifier=ABC1234567\n"),
+            Some("ABC1234567".into())
+        );
+        assert_eq!(parse_codesign_team_id("TeamIdentifier=bad\"quote\n"), None);
+        assert_eq!(
+            build_peer_codesign_requirement("ABC1234567"),
+            "anchor apple generic and certificate leaf[subject.OU] = \"ABC1234567\""
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_config_privileged_passes_no_external_plugins_and_honors_timeout_and_cancel() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let cfg = tmp.path().join("cfg.yaml");
+        fs::write(&cfg, "mixed-port: 7890\n").unwrap();
+
+        let args_log = tmp.path().join("args.txt");
+        let ok_script = tmp.path().join("fake-meow-ok");
+        fs::write(
+            &ok_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 0\n",
+                args_log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ok_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancellationToken::new();
+        validate_config_privileged(&ok_script, &home, &cfg, &cancel)
+            .await
+            .expect("ok validator");
+        let recorded = fs::read_to_string(&args_log).unwrap();
+        assert!(
+            recorded.lines().any(|l| l == "--no-external-plugins"),
+            "expected --no-external-plugins in args: {recorded}"
+        );
+
+        let hang_script = tmp.path().join("fake-meow-hang");
+        fs::write(&hang_script, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).unwrap();
+        let timeout_err = validate_config_privileged_with_timeout(
+            &hang_script,
+            &home,
+            &cfg,
+            Duration::from_millis(120),
+            &cancel,
+        )
+        .await
+        .expect_err("hanging validator must time out");
+        assert!(timeout_err.contains("timed out"), "{timeout_err}");
+
+        let cancel2 = CancellationToken::new();
+        let cancel_trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            cancel_trigger.cancel();
+        });
+        let started = Instant::now();
+        let cancel_err = validate_config_privileged_with_timeout(
+            &hang_script,
+            &home,
+            &cfg,
+            Duration::from_secs(10),
+            &cancel2,
+        )
+        .await
+        .expect_err("cancelled validator must abort");
+        assert!(cancel_err.contains("shutdown"), "{cancel_err}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refresh_running_state_clears_api_target_when_child_exits() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemon = HelperDaemon::new(tmp.path().join("root"), None);
+        daemon.ensure_helper_runtime_layout().unwrap();
+
+        let fast_exit = tmp.path().join("fast-exit");
+        fs::write(&fast_exit, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fast_exit, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let child = ManagedCore::spawn(&fast_exit, &daemon.dirs).unwrap();
+        daemon.core = Some(child);
+        *daemon.api_target.write().await = Some(InternalApiTarget {
+            socket_path: daemon.dirs.control_sock.clone(),
+            secret: "sec".into(),
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !daemon.refresh_running_state().await {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(daemon.core.is_none());
+        assert!(
+            daemon.api_target.read().await.is_none(),
+            "api_target must be cleared when supervised child exits"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn startup_orphan_reaper_kills_matching_orphan_and_preserves_unrelated_process() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("helper-root/home");
+        fs::create_dir_all(&home_dir).unwrap();
+
+        let orphan_script = tmp.path().join("fake-orphan-meow");
+        let ready_marker = tmp.path().join("orphan-ready.marker");
+        let sigterm_marker = tmp.path().join("orphan-sigterm.marker");
+        fs::write(
+            &orphan_script,
+            format!(
+                "#!/bin/sh\ntrap 'printf reaped > \"{}\"; exit 0' TERM\nprintf ready > \"{}\"\nwhile :; do /bin/sleep 0.05; done\n",
+                sigterm_marker.display(),
+                ready_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&orphan_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut orphan = std::process::Command::new(&orphan_script)
+            .args(["-d", &home_dir.to_string_lossy()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let wait_ready = Instant::now() + Duration::from_secs(3);
+        while !ready_marker.exists() && Instant::now() < wait_ready {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ready_marker.exists(),
+            "orphan script failed to arm SIGTERM trap"
+        );
+        let pid_file = home_dir.join("meow.pid");
+        fs::write(&pid_file, orphan.id().to_string()).unwrap();
+
+        reap_verified_orphan_pid_file(&pid_file, &home_dir).await;
+        let status = orphan.wait().unwrap();
+        assert!(status.success(), "orphan should exit cleanly on SIGTERM");
+        assert_eq!(fs::read_to_string(&sigterm_marker).unwrap(), "reaped");
+        assert!(!pid_file.exists());
+
+        let mut unrelated = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        fs::write(&pid_file, unrelated.id().to_string()).unwrap();
+        reap_verified_orphan_pid_file(&pid_file, &home_dir).await;
+        assert!(
+            unrelated.try_wait().unwrap().is_none(),
+            "unrelated process must NOT be signaled by orphan reaper"
+        );
+        let _ = unrelated.kill();
+        let _ = unrelated.wait();
     }
 }
