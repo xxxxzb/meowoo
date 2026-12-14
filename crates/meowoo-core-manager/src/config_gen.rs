@@ -656,31 +656,43 @@ fn sanitize_subscription_proxy_groups(
         {
             clean.remove("url");
         }
+        let mut dropped_all_use = false;
         if !removed_proxy_providers.is_empty()
             && let Some(Value::Array(use_list)) = clean.get_mut("use")
         {
+            let had_use = !use_list.is_empty();
             use_list.retain(|v| {
                 !v.as_str()
                     .is_some_and(|name| removed_proxy_providers.contains(name))
             });
             if use_list.is_empty() {
                 clean.remove("use");
+                dropped_all_use = had_use;
             }
         }
         let has_use = clean
             .get("use")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
+        let mut dropped_all_proxies = false;
         if !removed_proxies.is_empty()
             && let Some(Value::Array(proxies_list)) = clean.get_mut("proxies")
         {
+            let had_proxies = !proxies_list.is_empty();
             proxies_list.retain(|v| {
                 !v.as_str()
                     .is_some_and(|name| removed_proxies.contains(name))
             });
-            if proxies_list.is_empty() && !has_use {
-                proxies_list.push(Value::String("DIRECT".into()));
+            if proxies_list.is_empty() && had_proxies {
+                dropped_all_proxies = true;
             }
+        }
+        let has_proxies = clean
+            .get("proxies")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if (dropped_all_use || dropped_all_proxies) && !has_use && !has_proxies {
+            clean.insert("proxies".into(), json!(["DIRECT"]));
         }
         out.push(Value::Object(clean));
     }
@@ -1978,6 +1990,56 @@ rules:
             assert_eq!(groups[0]["name"], "节点选择");
             assert_eq!(groups[0]["proxies"], json!(["DIRECT"]));
         }
+    }
+
+    #[test]
+    fn dropping_all_group_proxy_providers_inserts_direct_fallback_when_proxies_missing_or_empty() {
+        let sub = r#"
+proxies:
+  - name: Good-Node
+    type: direct
+proxy-providers:
+  ssrf-sub:
+    type: http
+    url: http://127.0.0.1:8080/internal
+    path: ./ruleset/ssrf.yaml
+proxy-groups:
+  - name: ProviderOnly
+    type: select
+    use:
+      - ssrf-sub
+  - name: EmptyProxiesAndProvider
+    type: select
+    proxies: []
+    use:
+      - ssrf-sub
+  - name: KeptProxyAndDroppedProvider
+    type: select
+    proxies:
+      - Good-Node
+    use:
+      - ssrf-sub
+rules:
+  - MATCH,ProviderOnly
+"#;
+        let settings = AppSettings::default();
+        let yaml = build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub))
+            .expect("build runtime config");
+        let parsed: Value = serde_saphyr::from_str(&yaml).expect("parse generated yaml");
+        let groups = parsed["proxy-groups"]
+            .as_array()
+            .expect("proxy-groups array");
+
+        assert_eq!(groups.len(), 3);
+        assert!(groups[0].get("use").is_none());
+        assert_eq!(groups[0]["proxies"], json!(["DIRECT"]));
+        assert!(groups[1].get("use").is_none());
+        assert_eq!(groups[1]["proxies"], json!(["DIRECT"]));
+        assert!(groups[2].get("use").is_none());
+        assert_eq!(groups[2]["proxies"], json!(["Good-Node"]));
+
+        meowoo_helper_proto::verify_and_canonicalize_privileged_config(&yaml)
+            .expect("fallback proxy groups must satisfy privileged helper policy");
     }
 
     #[test]
