@@ -2,6 +2,7 @@
 //! blur/re-click suppression state machine, status-bar presentation diffing, and
 //! 2x Retina template RGBA rasterization.
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use meowoo_model::format::format_rate_compact;
@@ -697,15 +698,52 @@ pub struct TrayProxyGroupItem {
     pub nodes: Vec<TrayProxyNodeItem>,
 }
 
+/// Action required to synchronize the native tray `策略组` submenu against a new snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProxyMenuSyncAction {
+    /// Structure, labels, and checkmarks match with no forced reset, or both snapshots are empty.
+    Noop,
+    /// Group and node topology match; update titles, labels, and checkmarks in-place.
+    UpdateInPlace,
+    /// Group or node list structure changed; tear down and rebuild the submenu.
+    Rebuild,
+}
+
 /// Diffable snapshot of selectable proxy groups for the native tray `策略组` submenu.
-///
-/// Updates are skipped completely whenever `TrayProxyGroupsSnapshot` is unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayProxyGroupsSnapshot {
     pub groups: Vec<TrayProxyGroupItem>,
 }
 
 impl TrayProxyGroupsSnapshot {
+    #[must_use]
+    pub fn has_same_structure(&self, other: &Self) -> bool {
+        self.groups.len() == other.groups.len()
+            && self.groups.iter().zip(&other.groups).all(|(a, b)| {
+                a.name == b.name
+                    && a.nodes.len() == b.nodes.len()
+                    && a.nodes
+                        .iter()
+                        .zip(&b.nodes)
+                        .all(|(na, nb)| na.name == nb.name)
+            })
+    }
+
+    #[must_use]
+    pub fn diff_action(&self, next: &Self, force_checks: bool) -> ProxyMenuSyncAction {
+        if !self.has_same_structure(next) {
+            return ProxyMenuSyncAction::Rebuild;
+        }
+        if self.groups.is_empty() {
+            return ProxyMenuSyncAction::Noop;
+        }
+        if force_checks || self != next {
+            ProxyMenuSyncAction::UpdateInPlace
+        } else {
+            ProxyMenuSyncAction::Noop
+        }
+    }
+
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
         let mut ordered: Vec<&ProxyNode> = Vec::new();
@@ -778,7 +816,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
     match presentation {
         StatusBarPresentation::Inactive => {
             let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
-            draw_brand_paw(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
+            composite_cached_brand_paw(&mut canvas, 4, 4, INACTIVE_ALPHA_SCALE);
             canvas.into_template_bitmap()
         }
         StatusBarPresentation::Active { up, down, idle } => {
@@ -788,7 +826,7 @@ pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> Status
             let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
 
             let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
-            draw_brand_paw(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+            composite_cached_brand_paw(&mut canvas, 0, 4, 1.0);
 
             let text_alpha = if *idle {
                 IDLE_RATE_TEXT_ALPHA_SCALE
@@ -1036,6 +1074,45 @@ fn eval_cubic(
     let x = uuu * p0.0 + 3.0 * uu * t * p1.0 + 3.0 * u * tt * p2.0 + ttt * p3.0;
     let y = uuu * p0.1 + 3.0 * uu * t * p1.1 + 3.0 * u * tt * p2.1 + ttt * p3.1;
     (x, y)
+}
+
+const BRAND_PAW_BOX_PX: u32 = 36;
+
+struct BrandPawMask {
+    size: u32,
+    alpha: Vec<f32>,
+}
+
+static CACHED_BRAND_PAW_36: OnceLock<BrandPawMask> = OnceLock::new();
+
+fn cached_brand_paw_36() -> &'static BrandPawMask {
+    CACHED_BRAND_PAW_36.get_or_init(|| {
+        let mut canvas = AlphaCanvas::new(BRAND_PAW_BOX_PX, BRAND_PAW_BOX_PX);
+        draw_brand_paw(&mut canvas, 0.0, 0.0, BRAND_PAW_BOX_PX as f32, 1.0);
+        BrandPawMask {
+            size: BRAND_PAW_BOX_PX,
+            alpha: canvas.alpha,
+        }
+    })
+}
+
+fn composite_cached_brand_paw(
+    canvas: &mut AlphaCanvas,
+    origin_x: u32,
+    origin_y: u32,
+    opacity: f32,
+) {
+    let mask = cached_brand_paw_36();
+    for y in 0..mask.size {
+        let row_off = (y * mask.size) as usize;
+        let dst_y = (origin_y + y) as i32;
+        for x in 0..mask.size {
+            let cov = mask.alpha[row_off + x as usize];
+            if cov > 0.0 {
+                canvas.blend_pixel((origin_x + x) as i32, dst_y, cov * opacity);
+            }
+        }
+    }
 }
 
 /// Draws the Meowoo rounded cat paw template icon in a 24×24 viewBox.
@@ -2099,6 +2176,140 @@ mod tests {
                 down: "0K↓".into(),
                 idle: false,
             }
+        );
+    }
+
+    #[test]
+    fn cached_brand_paw_matches_fresh_rasterization_pixel_for_pixel() {
+        let cases = [
+            StatusBarPresentation::Inactive,
+            StatusBarPresentation::Active {
+                up: "1.2M↑".into(),
+                down: "18.4M↓".into(),
+                idle: false,
+            },
+            StatusBarPresentation::Active {
+                up: "0K↑".into(),
+                down: "0K↓".into(),
+                idle: true,
+            },
+        ];
+
+        for pres in &cases {
+            let cached = rasterize_status_bar_icon(pres);
+            let fresh = match pres {
+                StatusBarPresentation::Inactive => {
+                    let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
+                    draw_brand_paw(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
+                    canvas.into_template_bitmap()
+                }
+                StatusBarPresentation::Active { up, down, idle } => {
+                    let up_w = measure_line(up);
+                    let down_w = measure_line(down);
+                    let rate_col_w = up_w.max(down_w).max(ACTIVE_RATE_WIDTH_PX);
+                    let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
+                    let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
+                    draw_brand_paw(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+                    let text_alpha = if *idle {
+                        IDLE_RATE_TEXT_ALPHA_SCALE
+                    } else {
+                        RATE_TEXT_ALPHA_SCALE
+                    };
+                    let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
+                    draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0, text_alpha);
+                    draw_rate_line(
+                        &mut canvas,
+                        down,
+                        right_edge - down_w as f32,
+                        25.0,
+                        text_alpha,
+                    );
+                    canvas.into_template_bitmap()
+                }
+            };
+            assert_eq!(cached, fresh, "cached paw diverged for {pres:?}");
+        }
+    }
+
+    #[test]
+    fn proxy_menu_diff_classifies_noop_in_place_and_rebuild() {
+        let empty = TrayProxyGroupsSnapshot::default();
+        assert_eq!(empty.diff_action(&empty, false), ProxyMenuSyncAction::Noop);
+        assert_eq!(empty.diff_action(&empty, true), ProxyMenuSyncAction::Noop);
+
+        let base = TrayProxyGroupsSnapshot {
+            groups: vec![TrayProxyGroupItem {
+                name: "节点选择".into(),
+                title: "节点选择 (香港 01)".into(),
+                nodes: vec![
+                    TrayProxyNodeItem {
+                        name: "香港 01".into(),
+                        label: "香港 01  (42 ms)".into(),
+                        selected: true,
+                    },
+                    TrayProxyNodeItem {
+                        name: "日本 02".into(),
+                        label: "日本 02  (78 ms)".into(),
+                        selected: false,
+                    },
+                ],
+            }],
+        };
+
+        assert_eq!(
+            empty.diff_action(&base, false),
+            ProxyMenuSyncAction::Rebuild
+        );
+        assert_eq!(
+            base.diff_action(&empty, false),
+            ProxyMenuSyncAction::Rebuild
+        );
+        assert_eq!(base.diff_action(&base, false), ProxyMenuSyncAction::Noop);
+        assert_eq!(
+            base.diff_action(&base, true),
+            ProxyMenuSyncAction::UpdateInPlace
+        );
+
+        let mut latency_updated = base.clone();
+        latency_updated.groups[0].nodes[0].label = "香港 01  (35 ms)".into();
+        latency_updated.groups[0].nodes[1].label = "日本 02  (61 ms)".into();
+        assert_eq!(
+            base.diff_action(&latency_updated, false),
+            ProxyMenuSyncAction::UpdateInPlace
+        );
+
+        let mut selection_switched = base.clone();
+        selection_switched.groups[0].title = "节点选择 (日本 02)".into();
+        selection_switched.groups[0].nodes[0].selected = false;
+        selection_switched.groups[0].nodes[1].selected = true;
+        assert_eq!(
+            base.diff_action(&selection_switched, false),
+            ProxyMenuSyncAction::UpdateInPlace
+        );
+
+        let mut node_added = base.clone();
+        node_added.groups[0].nodes.push(TrayProxyNodeItem {
+            name: "新加坡 03".into(),
+            label: "新加坡 03".into(),
+            selected: false,
+        });
+        assert_eq!(
+            base.diff_action(&node_added, false),
+            ProxyMenuSyncAction::Rebuild
+        );
+
+        let mut node_reordered = base.clone();
+        node_reordered.groups[0].nodes.swap(0, 1);
+        assert_eq!(
+            base.diff_action(&node_reordered, false),
+            ProxyMenuSyncAction::Rebuild
+        );
+
+        let mut group_renamed = base.clone();
+        group_renamed.groups[0].name = "Proxy".into();
+        assert_eq!(
+            base.diff_action(&group_renamed, false),
+            ProxyMenuSyncAction::Rebuild
         );
     }
 }

@@ -25,9 +25,10 @@ const UPSTREAM_PRESETS: &[&str] = &[
     "https://dns.google/dns-query",
 ];
 
-pub(crate) const APP_UPDATE_SECTION_KEY: &str = "settings-app-update-section";
+const APP_UPDATE_SECTION_KEY: &str = "settings-app-update-section";
+pub(crate) const APP_UPDATE_ROW_KEY: &str = "app-update-row";
 
-pub fn view(s: &UiState, p: Palette) -> El {
+pub fn view(s: &UiState, p: &Palette) -> El {
     let mut inner = col()
         .w_full()
         .max_w(760.0)
@@ -76,7 +77,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
     row().w_full().justify_center().child(inner)
 }
 
-fn section(title: &str, trailing: Option<El>, body: El, p: Palette) -> El {
+fn section(title: &str, trailing: Option<El>, body: El, p: &Palette) -> El {
     let mut head = row()
         .w_full()
         .px(4.0)
@@ -89,7 +90,7 @@ fn section(title: &str, trailing: Option<El>, body: El, p: Palette) -> El {
     col().w_full().gap(10.0).child(head).child(body)
 }
 
-fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: Palette) -> El {
+fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: &Palette) -> El {
     let mut r = row()
         .w_full()
         .px(18.0)
@@ -113,7 +114,7 @@ fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: Palette)
     r
 }
 
-fn appearance_section(s: &UiState, p: Palette) -> El {
+fn appearance_section(s: &UiState, p: &Palette) -> El {
     let dark_p = Palette::dark();
     let light_p = Palette::light();
     let swatch = |pref: ThemePreference, label: &str| {
@@ -186,8 +187,8 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
             .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
-                st.app.settings.theme = pref;
-                let cfg = st.app.settings.clone();
+                let mut cfg = st.app.settings.clone();
+                cfg.theme = pref;
                 st.dispatch(UiCommand::SaveSettings(cfg));
             })
             .child(preview)
@@ -215,8 +216,8 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                 mat == WindowMaterial::Solid,
                 p,
                 |st| {
-                    st.app.settings.window_material = WindowMaterial::Solid;
-                    let cfg = st.app.settings.clone();
+                    let mut cfg = st.app.settings.clone();
+                    cfg.window_material = WindowMaterial::Solid;
                     st.dispatch(UiCommand::SaveSettings(cfg));
                 },
             ),
@@ -226,8 +227,8 @@ fn appearance_section(s: &UiState, p: Palette) -> El {
                 mat == WindowMaterial::Glass,
                 p,
                 |st| {
-                    st.app.settings.window_material = WindowMaterial::Glass;
-                    let cfg = st.app.settings.clone();
+                    let mut cfg = st.app.settings.clone();
+                    cfg.window_material = WindowMaterial::Glass;
                     st.dispatch(UiCommand::SaveSettings(cfg));
                 },
             ),
@@ -282,7 +283,7 @@ struct SubscriptionFormSpec<'a> {
     on_cancel: fn(&mut UiState),
 }
 
-fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: Palette) -> El {
+fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
     let name_has_err =
         spec.error.is_some() && spec.error_field == Some(SubscriptionFormErrorField::Name);
     let url_has_err =
@@ -363,8 +364,15 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: Palette) -> El {
     }
 
     let save_btn = if spec.saving {
-        button_primary_busy(spec.save_key, &icons::REFRESH, "保存中…", true, p, |_| {})
-            .opacity(0.75)
+        button_primary_busy(
+            spec.save_key,
+            &icons::REFRESH,
+            "保存中…",
+            true,
+            false,
+            p,
+            |_| {},
+        )
     } else {
         button_primary(spec.save_key, None, "保存", p, on_submit)
     };
@@ -450,7 +458,7 @@ fn edit_source_placeholder(sub: &SubscriptionMeta) -> String {
     }
 }
 
-fn subscriptions_section(s: &UiState, p: Palette) -> El {
+fn subscriptions_section(s: &UiState, p: &Palette) -> El {
     let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
         st.app.add_sub_open = !st.app.add_sub_open;
         if st.app.add_sub_open {
@@ -622,7 +630,9 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     false,
                     false,
                     p,
-                    move |st| st.dispatch(UiCommand::RefreshSubscription(sub_id.clone())),
+                    move |st| {
+                        st.dispatch(UiCommand::RefreshSubscription(sub_id.clone()));
+                    },
                 ));
             } else if !active {
                 actions = actions.child(button_ghost(
@@ -632,7 +642,9 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                     false,
                     false,
                     p,
-                    move |st| st.dispatch(UiCommand::SwitchSubscription(sub_id.clone())),
+                    move |st| {
+                        st.dispatch(UiCommand::SwitchSubscription(sub_id.clone()));
+                    },
                 ));
             }
             let edit_btn = button_ghost(
@@ -658,10 +670,11 @@ fn subscriptions_section(s: &UiState, p: Palette) -> El {
                 true,
                 p,
                 move |st| {
-                    if st.editing_sub_id.as_deref() == Some(del_id.as_str()) {
+                    if st.dispatch(UiCommand::DeleteSubscription(del_id.clone()))
+                        && st.editing_sub_id.as_deref() == Some(del_id.as_str())
+                    {
                         st.close_subscription_edit();
                     }
-                    st.dispatch(UiCommand::DeleteSubscription(del_id.clone()));
                 },
             );
             actions = actions.child(edit_btn).child(delete_btn);
@@ -746,7 +759,7 @@ fn submit_subscription(st: &mut UiState) {
     } else {
         name
     };
-    match classify_subscription_source(&src) {
+    let dispatched = match classify_subscription_source(&src) {
         SubscriptionSourceInputKind::RemoteUrl => st.dispatch(UiCommand::AddRemoteSubscription {
             name: label,
             url: src,
@@ -759,10 +772,12 @@ fn submit_subscription(st: &mut UiState) {
             name: label,
             path: src,
         }),
+    };
+    if dispatched {
+        st.sub_name_edit.clear();
+        st.sub_source_edit.clear();
+        st.app.add_sub_open = false;
     }
-    st.sub_name_edit.text.clear();
-    st.sub_source_edit.text.clear();
-    st.app.add_sub_open = false;
 }
 
 fn submit_subscription_edit(st: &mut UiState) {
@@ -804,26 +819,26 @@ fn submit_subscription_edit(st: &mut UiState) {
     st.sub_edit_error = None;
     st.sub_edit_error_field = None;
     if source_change.is_none() {
-        st.dispatch(UiCommand::EditSubscription {
+        if st.dispatch(UiCommand::EditSubscription {
             id,
             name,
             source: None,
-        });
-        st.close_subscription_edit();
-    } else {
+        }) {
+            st.close_subscription_edit();
+        }
+    } else if st.dispatch(UiCommand::EditSubscription {
+        id: id.clone(),
+        name,
+        source: source_change,
+    }) {
         st.sub_edit_saving = true;
         if let Some(session) = st.sub_edit_active_session {
-            st.sub_edit_inflight.push_back((id.clone(), session));
+            st.sub_edit_inflight.push_back((id, session));
         }
-        st.dispatch(UiCommand::EditSubscription {
-            id,
-            name,
-            source: source_change,
-        });
     }
 }
 
-fn system_proxy_row(s: &UiState, p: Palette) -> El {
+fn system_proxy_row(s: &UiState, p: &Palette) -> El {
     let sys_on = s.app.system_proxy.is_ours();
     let active_port = s.app.active_mixed_port().get();
 
@@ -892,7 +907,7 @@ fn system_proxy_row(s: &UiState, p: Palette) -> El {
         }))
 }
 
-fn tun_row(s: &UiState, p: Palette) -> El {
+fn tun_row(s: &UiState, p: &Palette) -> El {
     let tun_on = s.app.tun_status.is_active();
     let busy = s.app.tun_status.is_busy() || s.app.helper_service.is_busy();
 
@@ -993,7 +1008,7 @@ fn tun_row(s: &UiState, p: Palette) -> El {
         .child(control)
 }
 
-fn helper_service_row(s: &UiState, p: Palette) -> El {
+fn helper_service_row(s: &UiState, p: &Palette) -> El {
     let under_helper = s.app.core_status.is_under_helper();
     let effective_state = match &s.app.tun_status {
         TunStatus::InstallingHelper => HelperServiceState::Installing,
@@ -1046,7 +1061,9 @@ fn helper_service_row(s: &UiState, p: Palette) -> El {
                     false,
                     true,
                     p,
-                    |st| st.dispatch(UiCommand::UninstallHelper),
+                    |st| {
+                        st.dispatch(UiCommand::UninstallHelper);
+                    },
                 ),
             )
         }
@@ -1073,7 +1090,9 @@ fn helper_service_row(s: &UiState, p: Palette) -> El {
                     None,
                     "升级修复",
                     p,
-                    |st| st.dispatch(UiCommand::InstallHelper),
+                    |st| {
+                        st.dispatch(UiCommand::InstallHelper);
+                    },
                 ))
                 .child(button_ghost(
                     "set-helper-uninstall",
@@ -1082,7 +1101,9 @@ fn helper_service_row(s: &UiState, p: Palette) -> El {
                     false,
                     true,
                     p,
-                    |st| st.dispatch(UiCommand::UninstallHelper),
+                    |st| {
+                        st.dispatch(UiCommand::UninstallHelper);
+                    },
                 )),
         ),
     };
@@ -1122,7 +1143,7 @@ fn helper_service_row(s: &UiState, p: Palette) -> El {
         .child(actions_el)
 }
 
-fn port_row(s: &UiState, p: Palette) -> El {
+fn port_row(s: &UiState, p: &Palette) -> El {
     let has_err = s.port_error.is_some();
     let mut left_col = col()
         .grow(1.0)
@@ -1209,7 +1230,7 @@ fn port_row(s: &UiState, p: Palette) -> El {
         .child(port_box)
 }
 
-fn network_section(s: &UiState, p: Palette) -> El {
+fn network_section(s: &UiState, p: &Palette) -> El {
     let lan_on = s.app.settings.allow_lan;
 
     let body = card(p)
@@ -1262,7 +1283,7 @@ fn apply_port(st: &mut UiState) {
     }
 }
 
-fn dns_section(s: &UiState, p: Palette) -> El {
+fn dns_section(s: &UiState, p: &Palette) -> El {
     let override_enabled = s.app.settings.dns_strategy.is_override();
     let ipv6_enabled = s.app.settings.ipv6;
 
@@ -1309,14 +1330,18 @@ fn dns_section(s: &UiState, p: Palette) -> El {
                     "Fake-IP",
                     s.app.settings.dns_mode == DnsMode::FakeIp,
                     p,
-                    |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp)),
+                    |st| {
+                        st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp));
+                    },
                 ),
                 seg_item(
                     "dns-mode-redir",
                     "Redir-Host",
                     s.app.settings.dns_mode == DnsMode::RedirHost,
                     p,
-                    |st| st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost)),
+                    |st| {
+                        st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost));
+                    },
                 ),
             ],
         );
@@ -1374,7 +1399,7 @@ fn dns_section(s: &UiState, p: Palette) -> El {
     section("DNS", None, card_el.into_el(), p)
 }
 
-fn update_section(s: &UiState, p: Palette) -> El {
+fn update_section(s: &UiState, p: &Palette) -> El {
     let (app_row, auto_row) = app_update_rows(s, p);
     let body = card(p)
         .key("set-app-update-card")
@@ -1387,7 +1412,7 @@ fn update_section(s: &UiState, p: Palette) -> El {
     section("应用与内核", None, body, p).key(APP_UPDATE_SECTION_KEY)
 }
 
-fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
+fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
     let mut title_row = row()
         .items_center()
         .gap(8.0)
@@ -1420,17 +1445,22 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
             } else {
                 0.0
             };
-            progress_el = Some(
-                el().key("app-update-progress")
-                    .w_full()
-                    .pt(4.0)
-                    .child(progress_bar_fluid(ratio, false, p)),
-            );
+            progress_el = Some(el().key("app-update-progress").w_full().pt(4.0).child(
+                if *total_bytes > 0 {
+                    progress_bar_fluid(ratio, false, p)
+                } else {
+                    shimmer_bar("app-update-shimmer", p)
+                },
+            ));
+            let total_label = if *total_bytes > 0 {
+                format_bytes(*total_bytes)
+            } else {
+                "未知大小".to_string()
+            };
             (
                 format!(
-                    "正在后台下载 v{version}（{} / {}）",
-                    format_bytes(*received_bytes),
-                    format_bytes(*total_bytes)
+                    "正在后台下载 v{version}（{} / {total_label}）",
+                    format_bytes(*received_bytes)
                 ),
                 p.ink2,
             )
@@ -1498,7 +1528,9 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
             false,
             false,
             p,
-            |st| st.dispatch(UiCommand::CheckAppUpdate),
+            |st| {
+                st.dispatch(UiCommand::CheckAppUpdate);
+            },
         ),
         AppUpdateStatus::Checking { .. } => el().key("app-update-busy").child(tag("检查中…", p)),
         AppUpdateStatus::Downloading { .. } => el().key("app-update-busy").child(tag("下载中…", p)),
@@ -1508,7 +1540,7 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
         }
         AppUpdateStatus::ReadyToRestart { .. } => {
             button_primary("app-restart-update", None, "重启并更新", p, |st| {
-                st.dispatch(UiCommand::RestartToApplyAppUpdate)
+                st.dispatch(UiCommand::RestartToApplyAppUpdate);
             })
         }
         AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
@@ -1519,7 +1551,7 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
         }
         AppUpdateStatus::Failed { .. } => {
             button_tonal("app-retry-update", None, "重试", p, |st| {
-                st.dispatch(UiCommand::CheckAppUpdate)
+                st.dispatch(UiCommand::CheckAppUpdate);
             })
         }
     };
@@ -1537,7 +1569,7 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
     }
 
     let update_row = row()
-        .key("app-update-row")
+        .key(APP_UPDATE_ROW_KEY)
         .w_full()
         .px(18.0)
         .py(14.0)
@@ -1562,8 +1594,9 @@ fn app_update_rows(s: &UiState, p: Palette) -> (El, El) {
     (update_row, auto_row)
 }
 
-fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
+fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
     let ver = s.app.core_version_display();
+    let ver_label = if ver == "—" { ver } else { format!("v{ver}") };
     let compat_tag = match s.app.core_compatibility {
         CompatibilityStatus::Supported => "",
         CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
@@ -1579,7 +1612,7 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
         .items_center()
         .gap(8.0)
         .child(text("meow-rs").font(sans(13.0, 500.0)).color(p.ink))
-        .child(tag(format!("v{ver}"), p));
+        .child(tag(ver_label, p));
 
     let mut progress_el: Option<El> = None;
     let (subtitle_text, subtitle_color) = if let CoreStatus::Upgrading {
@@ -1651,6 +1684,11 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
         );
         ("正在检查 meow-rs 新版本…".to_string(), p.ink2)
     } else {
+        let compat_color = |supported_color| match s.app.core_compatibility {
+            CompatibilityStatus::BelowMinimum => p.bad_ink,
+            CompatibilityStatus::UnverifiedHigher => p.warn_ink,
+            CompatibilityStatus::Supported => supported_color,
+        };
         match &s.app.core_update {
             Some(info) if info.is_newer => {
                 title_row = title_row.child(pill(
@@ -1664,8 +1702,11 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
                     p.ink2,
                 )
             }
-            Some(_) => (format!("当前已是最新版本{compat_tag}"), p.good_ink),
-            None => (format!("独立版本化内核{compat_tag}"), p.ink3),
+            Some(_) => (
+                format!("当前已是最新版本{compat_tag}"),
+                compat_color(p.good_ink),
+            ),
+            None => (format!("独立版本化内核{compat_tag}"), compat_color(p.ink3)),
         }
     };
 
@@ -1678,14 +1719,18 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
                 "稳定版",
                 s.app.settings.update_channel == UpdateChannel::Stable,
                 p,
-                |st| st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Stable)),
+                |st| {
+                    st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Stable));
+                },
             ),
             seg_item(
                 "ch-alpha",
                 "Alpha",
                 s.app.settings.update_channel == UpdateChannel::Alpha,
                 p,
-                |st| st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Alpha)),
+                |st| {
+                    st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Alpha));
+                },
             ),
         ],
     );
@@ -1712,7 +1757,9 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
             false,
             false,
             p,
-            |st| st.dispatch(UiCommand::CheckCoreUpdate),
+            |st| {
+                st.dispatch(UiCommand::CheckCoreUpdate);
+            },
         ));
         if let Some(info) = &s.app.core_update
             && info.is_newer
@@ -1817,7 +1864,9 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
                     false,
                     false,
                     p,
-                    |st| st.dispatch(UiCommand::RevealConfigFile),
+                    |st| {
+                        st.dispatch(UiCommand::RevealConfigFile);
+                    },
                 ))
                 .child(button_tonal(
                     "set-reload-cfg",
@@ -1835,7 +1884,7 @@ fn core_rows(s: &UiState, p: Palette) -> Vec<El> {
     ]
 }
 
-fn general_section(s: &UiState, p: Palette) -> El {
+fn general_section(s: &UiState, p: &Palette) -> El {
     let login = s.app.settings.launch_at_login;
     let body = card(p)
         .key("set-general-card")

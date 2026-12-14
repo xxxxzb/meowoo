@@ -12,9 +12,9 @@ pub use app_loop::{dispatch_to_main, run_accessory_app_loop, stop_accessory_app_
 pub use native_tray::{NativeTrayEvent, current_displays, install, sync, sync_snapshot, teardown};
 pub use tray_logic::{
     AnchorPoint, AppKitScreenFrame, BLUR_SUPPRESS_WINDOW, DEFAULT_POPOVER_WIDTH_PT, DisplayBounds,
-    PopoverAction, PopoverPhase, PopoverToggleGate, RawTrayRect, STATUS_ICON_SCALE,
-    StatusBarBitmap, StatusBarPresentation, StatusBarRateSmoother, TrayAppUpdateItem,
-    TrayMenuChecks, TrayMenuSnapshot, TrayProxyGroupItem, TrayProxyGroupsSnapshot,
-    TrayProxyNodeItem, TrayStatusLine, TrayTunItem, compute_popover_anchor,
-    display_bounds_from_appkit_screens, rasterize_status_bar_icon,
+    PopoverAction, PopoverPhase, PopoverToggleGate, ProxyMenuSyncAction, RawTrayRect,
+    STATUS_ICON_SCALE, StatusBarBitmap, StatusBarPresentation, StatusBarRateSmoother,
+    TrayAppUpdateItem, TrayMenuChecks, TrayMenuSnapshot, TrayProxyGroupItem,
+    TrayProxyGroupsSnapshot, TrayProxyNodeItem, TrayStatusLine, TrayTunItem,
+    compute_popover_anchor, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
 };

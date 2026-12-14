@@ -24,7 +24,7 @@ use crate::widgets::{
     switch_control, tag, themed_text_input,
 };
 
-pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
+pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let tab_seg = seg_container(
         "stats:tab-seg",
         p,
@@ -140,7 +140,7 @@ pub fn view(s: &UiState, p: Palette, content_w: f32) -> El {
     col().w_full().gap(16.0).child(header_row).child(body)
 }
 
-fn split_tab_view(s: &UiState, p: Palette, content_w: f32) -> El {
+fn split_tab_view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let split = s.app.resolved_split_period();
     if split.is_empty() {
         return split_empty_view(s.app.stats.range, p);
@@ -159,7 +159,7 @@ fn split_tab_view(s: &UiState, p: Palette, content_w: f32) -> El {
         .child(rank_card.enter_delay(0.050))
 }
 
-fn split_empty_view(range: StatsRange, p: Palette) -> El {
+fn split_empty_view(range: StatsRange, p: &Palette) -> El {
     card(p)
         .key("stats-split-empty")
         .w_full()
@@ -195,7 +195,7 @@ fn split_empty_view(range: StatsRange, p: Palette) -> El {
         .into_el()
 }
 
-fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
+fn split_kpi_row(split: &SplitPeriodData, p: &Palette) -> El {
     let (total_val, total_unit) = format_bytes_parts(split.total_bytes);
     let (proxy_val, proxy_unit) = format_bytes_parts(split.proxy_bytes);
     let (direct_val, direct_unit) = format_bytes_parts(split.direct_bytes);
@@ -294,7 +294,7 @@ fn split_kpi_row(split: &SplitPeriodData, p: Palette) -> El {
         ))
 }
 
-fn split_charts_row(split: &SplitPeriodData, p: Palette, content_w: f32) -> El {
+fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
     let legend = row()
         .items_center()
         .gap(12.0)
@@ -420,7 +420,7 @@ fn split_charts_row(split: &SplitPeriodData, p: Palette, content_w: f32) -> El {
         .child(donut_card)
 }
 
-fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: Palette, content_w: f32) -> El {
+fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
     let dim = s.app.stats.rank_dim;
     let dim_items = StatsRankDimension::ALL
         .into_iter()
@@ -494,7 +494,7 @@ fn split_rank_row(
     dim: StatsRankDimension,
     max_bytes: u64,
     bar_w: f32,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let ratio = item.bytes as f32 / max_bytes as f32;
     let is_reject = item.name == "REJECT"
@@ -583,7 +583,7 @@ fn split_rank_row(
     )
 }
 
-fn usage_tab_view(s: &UiState, p: Palette, _content_w: f32) -> El {
+fn usage_tab_view(s: &UiState, p: &Palette, _content_w: f32) -> El {
     let resolved = s.app.resolved_stats_usage();
 
     if resolved.source_state == UsageSourceState::Unconfigured {
@@ -599,7 +599,7 @@ fn usage_tab_view(s: &UiState, p: Palette, _content_w: f32) -> El {
         .child(usage_breakdown_card(&resolved, p))
 }
 
-fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: Palette) -> El {
+fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let subtitle = if resolved.raw_proxy_bytes > 0 {
         format!(
             "当前订阅「{}」未返回机场流量头信息（本周期本地已记录代理流量 {}）。设置套餐总额与每月重置日后，即可启用本地估算、外推曲线与阈值提醒。",
@@ -651,7 +651,7 @@ fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: Palette) -> El {
         .into_el()
 }
 
-fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El {
+fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El {
     let (source_fg, source_bg) = if resolved.is_sync_degraded() {
         (p.warn_ink, p.warn_soft)
     } else {
@@ -997,7 +997,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: Palette) -> El 
     .into_el()
 }
 
-fn usage_curve_card(resolved: &ResolvedUsageView, p: Palette) -> El {
+fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let proj_pill = if resolved.projected_overage_bytes > 0 {
         pill(
             format!(
@@ -1109,7 +1109,7 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: Palette) -> El {
         .into_el()
 }
 
-fn usage_breakdown_card(resolved: &ResolvedUsageView, p: Palette) -> El {
+fn usage_breakdown_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let mult_badge = if resolved.auto_parse_multiplier {
         pill("自动倍率解析：已开启", p.good_ink, p.good_soft, false)
     } else {
@@ -1271,7 +1271,7 @@ fn usage_breakdown_card(resolved: &ResolvedUsageView, p: Palette) -> El {
 }
 
 /// Usage estimation settings modal overlay rendered at the root shell level (clear of traffic lights).
-pub fn usage_config_modal(s: &UiState, p: Palette) -> El {
+pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
     let target_sub = s
         .stats_modal_target_sub_id
         .as_deref()
@@ -1355,6 +1355,8 @@ pub fn usage_config_modal(s: &UiState, p: Palette) -> El {
                 )
                 .child(
                     el().key("stats-modal-close")
+                        .role("button")
+                        .label("关闭弹窗")
                         .size(24.0, 24.0)
                         .radius(6.0)
                         .hover(p.nav_hover)

@@ -38,9 +38,9 @@ mod imp {
 
     use super::NativeTrayEvent;
     use crate::tray_logic::{
-        AppKitScreenFrame, DisplayBounds, RawTrayRect, STATUS_ICON_SCALE, StatusBarPresentation,
-        TrayAppUpdateItem, TrayMenuChecks, TrayProxyGroupsSnapshot, TrayStatusLine, TrayTunItem,
-        display_bounds_from_appkit_screens, rasterize_status_bar_icon,
+        AppKitScreenFrame, DisplayBounds, ProxyMenuSyncAction, RawTrayRect, STATUS_ICON_SCALE,
+        StatusBarPresentation, TrayAppUpdateItem, TrayMenuChecks, TrayProxyGroupsSnapshot,
+        TrayStatusLine, TrayTunItem, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
     };
 
     const TRAY_ID: &str = "app.meowoo.status-item";
@@ -62,6 +62,11 @@ mod imp {
     static PROXY_MENU_GEN: AtomicU64 = AtomicU64::new(1);
     static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
 
+    struct ProxyGroupHandle {
+        submenu: Submenu,
+        nodes: Vec<CheckMenuItem>,
+    }
+
     struct NativeTray {
         tray: TrayIcon,
         status_item: MenuItem,
@@ -71,6 +76,7 @@ mod imp {
         mode_global_item: CheckMenuItem,
         mode_direct_item: CheckMenuItem,
         proxies_submenu: Submenu,
+        proxy_group_handles: Vec<ProxyGroupHandle>,
         app_update_item: MenuItem,
         last_presentation: StatusBarPresentation,
         last_status_line: TrayStatusLine,
@@ -159,10 +165,14 @@ mod imp {
         Icon::from_rgba_with_scale(bmp.rgba, bmp.width, bmp.height, STATUS_ICON_SCALE).ok()
     }
 
-    fn rebuild_proxies_submenu(submenu: &Submenu, snapshot: &TrayProxyGroupsSnapshot) {
+    fn rebuild_proxies_submenu(
+        submenu: &Submenu,
+        snapshot: &TrayProxyGroupsSnapshot,
+    ) -> Vec<ProxyGroupHandle> {
         while submenu.remove_at(0).is_some() {}
 
         let mut action_map = HashMap::new();
+        let mut handles = Vec::with_capacity(snapshot.groups.len());
         if snapshot.groups.is_empty() {
             let empty_item = MenuItem::new("暂无可用策略组", false, None);
             let _ = submenu.append(&empty_item);
@@ -171,6 +181,7 @@ mod imp {
             let mut next_idx = 0usize;
             for group in &snapshot.groups {
                 let group_sub = Submenu::new(&group.title, true);
+                let mut node_handles = Vec::with_capacity(group.nodes.len());
                 for node in &group.nodes {
                     let menu_id = format!("{MENU_PROXY_PREFIX}{gen_id}.{next_idx}");
                     next_idx += 1;
@@ -178,13 +189,49 @@ mod imp {
                     let item =
                         CheckMenuItem::with_id(menu_id, &node.label, true, node.selected, None);
                     let _ = group_sub.append(&item);
+                    node_handles.push(item);
                 }
                 let _ = submenu.append(&group_sub);
+                handles.push(ProxyGroupHandle {
+                    submenu: group_sub,
+                    nodes: node_handles,
+                });
             }
         }
 
         if let Ok(mut guard) = proxy_actions_slot().lock() {
             *guard = action_map;
+        }
+        handles
+    }
+
+    fn update_proxies_submenu_in_place(
+        handles: &[ProxyGroupHandle],
+        prev: &TrayProxyGroupsSnapshot,
+        next: &TrayProxyGroupsSnapshot,
+        force_checks: bool,
+    ) {
+        debug_assert_eq!(handles.len(), next.groups.len());
+        debug_assert_eq!(prev.groups.len(), next.groups.len());
+
+        for ((handle, old_group), new_group) in handles.iter().zip(&prev.groups).zip(&next.groups) {
+            if old_group.title != new_group.title {
+                handle.submenu.set_text(&new_group.title);
+            }
+            debug_assert_eq!(handle.nodes.len(), new_group.nodes.len());
+            for ((item, old_node), new_node) in handle
+                .nodes
+                .iter()
+                .zip(&old_group.nodes)
+                .zip(&new_group.nodes)
+            {
+                if old_node.label != new_node.label {
+                    item.set_text(&new_node.label);
+                }
+                if force_checks || old_node.selected != new_node.selected {
+                    item.set_checked(new_node.selected);
+                }
+            }
         }
     }
 
@@ -254,7 +301,7 @@ mod imp {
                 mode_submenu.append_items(&[&mode_rule_item, &mode_global_item, &mode_direct_item]);
 
             let proxies_submenu = Submenu::new("策略组", true);
-            rebuild_proxies_submenu(&proxies_submenu, &proxy_groups);
+            let proxy_group_handles = rebuild_proxies_submenu(&proxies_submenu, &proxy_groups);
 
             let sep_bottom = PredefinedMenuItem::separator();
             let app_update_item = MenuItem::with_id(
@@ -306,6 +353,7 @@ mod imp {
                     mode_global_item,
                     mode_direct_item,
                     proxies_submenu,
+                    proxy_group_handles,
                     app_update_item,
                     last_presentation: presentation,
                     last_status_line: status_line,
@@ -377,9 +425,25 @@ mod imp {
                 }
 
                 let proxy_groups = menu.groups;
-                if native.last_proxy_groups != proxy_groups {
-                    rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
-                    native.last_proxy_groups = proxy_groups;
+                match native
+                    .last_proxy_groups
+                    .diff_action(&proxy_groups, force_checks)
+                {
+                    ProxyMenuSyncAction::Noop => {}
+                    ProxyMenuSyncAction::UpdateInPlace => {
+                        update_proxies_submenu_in_place(
+                            &native.proxy_group_handles,
+                            &native.last_proxy_groups,
+                            &proxy_groups,
+                            force_checks,
+                        );
+                        native.last_proxy_groups = proxy_groups;
+                    }
+                    ProxyMenuSyncAction::Rebuild => {
+                        native.proxy_group_handles =
+                            rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
+                        native.last_proxy_groups = proxy_groups;
+                    }
                 }
 
                 let app_update_meta = menu.update;

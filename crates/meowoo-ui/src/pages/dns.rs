@@ -11,7 +11,7 @@ use crate::widgets::{
     button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box, themed_text_input,
 };
 
-pub fn view(s: &UiState, p: Palette) -> El {
+pub fn view(s: &UiState, p: &Palette) -> El {
     let query_card = build_query_card(s, p);
     let cache_card = build_cache_card(s, p);
 
@@ -180,7 +180,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
     )
 }
 
-fn build_query_card(s: &UiState, p: Palette) -> El {
+fn build_query_card(s: &UiState, p: &Palette) -> El {
     let input_row = row()
         .w_full()
         .gap(10.0)
@@ -329,7 +329,7 @@ fn build_query_card(s: &UiState, p: Palette) -> El {
         .into_el()
 }
 
-fn build_cache_card(s: &UiState, p: Palette) -> El {
+fn build_cache_card(s: &UiState, p: &Palette) -> El {
     let stats = s
         .app
         .capabilities

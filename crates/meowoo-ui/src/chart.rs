@@ -45,7 +45,7 @@ pub(crate) fn traffic_chart_build_count() -> usize {
 }
 
 /// Full 176pt Overview real-time traffic chart (Proxy base + Direct stacked area + grid + axis labels).
-pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: Palette) -> El {
+pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: &Palette) -> El {
     #[cfg(test)]
     TRAFFIC_CHART_BUILDS.with(|c| c.set(c.get() + 1));
 
@@ -87,7 +87,7 @@ pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: Palette) -> 
         )
 }
 
-fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: Palette) -> (Shape, f64) {
+fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) -> (Shape, f64) {
     let n = proxy.len().max(direct.len()).max(2);
     let max_val = (0..n)
         .map(|i| {
@@ -302,7 +302,7 @@ pub fn usage_ring_chart(
     ring_color: Color,
     center_label: String,
     sub_label: &str,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let size = 84.0_f32;
     let center = [size * 0.5, size * 0.5];
@@ -378,7 +378,7 @@ pub fn usage_ring_chart(
 }
 
 /// Compact 34pt sparkline used in the menubar flyout hero card.
-pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
+pub fn mini_sparkline(down: &[u64], up: &[u64], p: &Palette) -> El {
     let take_n = 40;
     let d_slice = if down.len() > take_n {
         &down[down.len() - take_n..]
@@ -402,8 +402,12 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
 
     let vb_w = 284.0_f32;
     let vb_h = 34.0_f32;
+    let pad_top = 4.0_f32;
+    let pad_bot = 2.0_f32;
+    let plot_h = vb_h - pad_top - pad_bot;
+    let baseline = vb_h - pad_bot;
     let px = |i: usize| (i as f32 / (n - 1) as f32) * vb_w;
-    let py = |v: u64| vb_h - 2.0 - ((v as f64 / top).clamp(0.0, 1.0) as f32) * (vb_h - 6.0);
+    let py = |v: u64| baseline - ((v as f64 / top).clamp(0.0, 1.0) as f32) * plot_h;
 
     let d_pts: Vec<[f32; 2]> = (0..n)
         .map(|i| [px(i), py(*d_slice.get(i).unwrap_or(&0))])
@@ -413,11 +417,11 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
         .collect();
 
     let steps = adaptive_steps_per_seg(n, 100);
-    let dense_d = sample_smooth_pts(&d_pts, steps);
-    let dense_u = sample_smooth_pts(&u_pts, steps);
+    let dense_d = sample_clamped_smooth_pts(&d_pts, steps, pad_top, baseline);
+    let dense_u = sample_clamped_smooth_pts(&u_pts, steps, pad_top, baseline);
     let fill_d = simplify_fill_curve(&dense_d, 0.5, 64);
-    let baseline = vb_h - 1.0;
-    let y_min = fill_d.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+    let fill_baseline = vb_h - 1.0;
+    let y_min = fill_d.iter().map(|pt| pt[1]).fold(fill_baseline, f32::min);
     let mut shape = Shape::new().view_box(vb_w, vb_h);
 
     let slices = 6usize;
@@ -425,7 +429,7 @@ pub fn mini_sparkline(down: &[u64], up: &[u64], p: Palette) -> El {
     let fill_color = p.accent_fill.alpha(slice_alpha);
     for s in 1..=slices {
         let t = s as f32 / slices as f32;
-        let y_cut = y_min + t * (baseline - y_min);
+        let y_cut = y_min + t * (fill_baseline - y_min);
         shape = push_fade_band_fills(shape, &fill_d, y_cut, fill_color);
     }
     shape = shape
@@ -458,7 +462,7 @@ pub fn traffic_live_waveform(
     proxy_amp: f32,
     direct_amp: f32,
     active: bool,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let shape = build_traffic_live_waveform_shape(phase, proxy_amp, direct_amp, active, p);
     el().w_full()
@@ -473,7 +477,7 @@ fn build_traffic_live_waveform_shape(
     proxy_amp: f32,
     direct_amp: f32,
     active: bool,
-    p: Palette,
+    p: &Palette,
 ) -> Shape {
     const VB_W: f32 = 640.0;
     const VB_H: f32 = 176.0;
@@ -706,6 +710,19 @@ fn sample_smooth_pts(pts: &[[f32; 2]], steps_per_seg: usize) -> Vec<[f32; 2]> {
     }
     if let Some(&last) = pts.last() {
         out.push(last);
+    }
+    out
+}
+
+fn sample_clamped_smooth_pts(
+    pts: &[[f32; 2]],
+    steps_per_seg: usize,
+    min_y: f32,
+    max_y: f32,
+) -> Vec<[f32; 2]> {
+    let mut out = sample_smooth_pts(pts, steps_per_seg);
+    for pt in &mut out {
+        pt[1] = pt[1].clamp(min_y, max_y);
     }
     out
 }
@@ -997,7 +1014,7 @@ fn bar_rect_poly(x0: f32, y_top: f32, x1: f32, y_bot: f32, round_top: bool) -> V
 }
 
 /// Rune native vector stacked bar chart for proxy + direct traffic per time bucket.
-pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: Palette) -> El {
+pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: &Palette) -> El {
     let n = buckets.len().max(1);
     let max_bucket = buckets
         .iter()
@@ -1101,7 +1118,7 @@ pub fn split_donut_chart(
     direct_bytes: u64,
     unclassified_bytes: u64,
     total_label: String,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let size = 136.0_f32;
     let center = [size * 0.5, size * 0.5];
@@ -1230,7 +1247,7 @@ pub fn usage_projection_chart(
     cycle_days: u16,
     projected_end: u64,
     quota_bytes: Option<u64>,
-    p: Palette,
+    p: &Palette,
 ) -> El {
     let cycle_days = cycle_days.max(2);
     let actual_max = actual_curve.iter().copied().max().unwrap_or(0);
@@ -1292,7 +1309,7 @@ pub fn usage_projection_chart(
             .collect()
     };
 
-    let dense = sample_smooth_pts(&pts, 4);
+    let dense = sample_clamped_smooth_pts(&pts, 4, pad_top, baseline);
     let y_min = dense.iter().map(|pt| pt[1]).fold(baseline, f32::min);
     let slices = 14usize;
     let slice_alpha = if p.dark { 0.010 } else { 0.016 };
@@ -1472,7 +1489,7 @@ mod tests {
         ];
 
         for (label, proxy, direct) in cases {
-            for p in [dark, light] {
+            for p in [&dark, &light] {
                 let (shape, step) = build_proxy_direct_stacked_shape(proxy, direct, p);
                 assert!(
                     step.is_finite() && step > 0.0,
@@ -1507,7 +1524,7 @@ mod tests {
 
         // Usage ring across None / 0% / 50% / 99.8% / 130% never panics.
         for pct in [None, Some(0.0), Some(50.0), Some(99.8), Some(130.0)] {
-            let _el = usage_ring_chart(pct, dark.accent_fill, "50%".into(), "已用", dark);
+            let _el = usage_ring_chart(pct, dark.accent_fill, "50%".into(), "已用", &dark);
         }
     }
 
@@ -1525,7 +1542,7 @@ mod tests {
         assert!(light_flow < heavy_flow);
         assert!(heavy_flow <= 64.0);
 
-        for p in [dark, light] {
+        for p in [&dark, &light] {
             for (phase, p_amp, d_amp, active) in [
                 (0.0, 0.7, 0.7, false),
                 (1.25, idle, 2.0, true),
@@ -1540,5 +1557,44 @@ mod tests {
                 let _el = traffic_live_waveform(phase, p_amp, d_amp, active, p);
             }
         }
+    }
+
+    #[test]
+    fn clamped_spline_prevents_catmull_rom_vertical_overshoot() {
+        let pad_top = 4.0_f32;
+        let baseline = 32.0_f32;
+        let step_pts = [
+            [0.0, baseline],
+            [40.0, baseline],
+            [80.0, pad_top],
+            [120.0, pad_top],
+            [160.0, baseline],
+            [200.0, baseline],
+        ];
+        let raw = sample_smooth_pts(&step_pts, 4);
+        assert!(
+            raw.iter().any(|pt| pt[1] < pad_top || pt[1] > baseline),
+            "raw spline on steep step should exhibit vertical overshoot"
+        );
+
+        let clamped = sample_clamped_smooth_pts(&step_pts, 4, pad_top, baseline);
+        assert_eq!(clamped.len(), raw.len());
+        for pt in &clamped {
+            assert!(
+                (pad_top..=baseline).contains(&pt[1]),
+                "clamped spline point y={} escaped [{pad_top}, {baseline}]",
+                pt[1]
+            );
+        }
+
+        let dark = Palette::dark();
+        let _spark = mini_sparkline(&[0, 0, 10_000_000, 10_000_000, 0, 0], &[0; 6], &dark);
+        let _proj = usage_projection_chart(
+            &[0, 0, 200_000_000_000, 200_000_000_000],
+            30,
+            250_000_000_000,
+            Some(200_000_000_000),
+            &dark,
+        );
     }
 }

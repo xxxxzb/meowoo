@@ -6,13 +6,39 @@
 //! - Row 3: Today's top destination hosts with Proxy/Direct/Reject route tags (left) & Today's
 //!   rule hits ranked by connection count (right).
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 
 use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_rate};
 use meowoo_model::{
-    CoreStatus, Page, StatsTab, TrafficRoute, TrafficWindow, UsageAlertLevel, UsageSourceState,
+    CoreStatus, Page, SplitPeriodData, SplitRankItem, StatsTab, TrafficRoute, TrafficWindow,
+    UsageAlertLevel, UsageSourceState,
 };
 use rune::{Cursor, El, MotionIntent, Transition, col, el, icon, memo, row, text};
+
+#[cfg(test)]
+thread_local! {
+    static OVERVIEW_NON_WAVE_BUILDS: Cell<usize> = const { Cell::new(0) };
+    static OVERVIEW_TODAY_SPLIT_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_overview_build_counts() {
+    OVERVIEW_NON_WAVE_BUILDS.with(|c| c.set(0));
+    OVERVIEW_TODAY_SPLIT_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn overview_non_wave_build_count() -> usize {
+    OVERVIEW_NON_WAVE_BUILDS.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn overview_today_split_call_count() -> usize {
+    OVERVIEW_TODAY_SPLIT_CALLS.with(Cell::get)
+}
 
 use crate::chart::{
     proxy_direct_stacked_chart, target_traffic_wave_amplitude, traffic_live_waveform,
@@ -52,9 +78,11 @@ fn traffic_history_hash(proxy: &VecDeque<u64>, direct: &VecDeque<u64>, sample_n:
     h
 }
 
-pub fn view(s: &UiState, p: Palette) -> El {
+pub fn view(s: &UiState, p: &Palette) -> El {
     let (proxy_num, proxy_unit) = format_rate(s.app.current_proxy_bps);
     let (direct_num, direct_unit) = format_rate(s.app.current_direct_bps);
+    let palette_key = (p.dark, p.translucent, p.appearance_matched);
+    let ov_base = (s.overview_data_rev, palette_key);
 
     let chart_el = if s.app.traffic_window == TrafficWindow::Wave {
         let wave_active = matches!(s.app.core_status, CoreStatus::Running { .. });
@@ -83,7 +111,7 @@ pub fn view(s: &UiState, p: Palette) -> El {
         let sample_n = s.app.traffic_window.sample_count();
         let history_hash =
             traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
-        let chart_version = (s.app.traffic_window, p.dark, history_hash);
+        let chart_version = (s.app.traffic_window, palette_key, history_hash);
         memo("ov-traffic-chart", chart_version, || {
             let proxy_slice: Vec<u64> = s
                 .app
@@ -270,13 +298,35 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .child(chart_stage);
 
-    let right_stats = col()
-        .w(292.0)
-        .my(14.0)
-        .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
-        .child(today_traffic_cell(s, p))
-        .child(compact_connections_cell(s, p))
-        .child(compact_memory_cell(s, p));
+    let today_cell: OnceCell<SplitPeriodData> = OnceCell::new();
+    let get_today = || -> &SplitPeriodData {
+        today_cell.get_or_init(|| {
+            #[cfg(test)]
+            OVERVIEW_TODAY_SPLIT_CALLS.with(|c| c.set(c.get() + 1));
+            s.app.resolved_today_split()
+        })
+    };
+
+    let right_stats_version = (
+        ov_base,
+        s.app.connections.connections.len(),
+        s.app.client_memory_bytes,
+        s.app.core_memory_bytes,
+        s.app.memory_peak_bytes,
+        s.app.traffic_accounting.as_of_unix,
+    );
+    let right_stats = memo("ov-right-stats", right_stats_version, || {
+        #[cfg(test)]
+        OVERVIEW_NON_WAVE_BUILDS.with(|c| c.set(c.get() + 1));
+        col()
+            .key("ov-right-stats")
+            .w(292.0)
+            .my(14.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], p.line)
+            .child(today_traffic_cell(get_today(), p))
+            .child(compact_connections_cell(s, p))
+            .child(compact_memory_cell(s, p))
+    });
 
     let traffic_card = card(p)
         .key("ov-traffic-card")
@@ -295,32 +345,68 @@ pub fn view(s: &UiState, p: Palette) -> El {
         )
         .into_el();
 
-    let mid_row = row()
-        .key("ov-mid-row")
-        .w_full()
-        .gap(16.0)
-        .items_stretch()
-        .child(exit_card(s, p))
-        .child(subscription_usage_card(s, p));
+    let active_sub_key = s.app.active_subscription().map(|sub| {
+        (
+            sub.id.as_str(),
+            sub.name.as_str(),
+            sub.used_bytes,
+            sub.total_bytes,
+            sub.updated_at_unix,
+        )
+    });
+    let mid_row_version = (
+        ov_base,
+        s.app.mode,
+        (
+            s.app.settings.subscriptions.len(),
+            s.app.settings.active_subscription_id.as_deref(),
+            active_sub_key,
+        ),
+        s.app.proxies.proxies.len(),
+        s.app.traffic_accounting.as_of_unix,
+        (s.app.exit_ip.as_deref(), s.app.exit_location.as_deref()),
+    );
+    let mid_row = memo("ov-mid-row", mid_row_version, || {
+        #[cfg(test)]
+        OVERVIEW_NON_WAVE_BUILDS.with(|c| c.set(c.get() + 1));
+        row()
+            .key("ov-mid-row")
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .enter_delay(0.025)
+            .child(exit_card(s, p))
+            .child(subscription_usage_card(s, p))
+    });
 
-    let bottom_row = row()
-        .key("ov-bottom-row")
-        .w_full()
-        .gap(16.0)
-        .items_stretch()
-        .child(top_hosts_card(s, p))
-        .child(rule_hits_card(s, p));
+    let bottom_row_version = (
+        ov_base,
+        s.app.connections.connections.len(),
+        s.app.rules.rules.len(),
+        s.app.traffic_accounting.as_of_unix,
+    );
+    let bottom_row = memo("ov-bottom-row", bottom_row_version, || {
+        #[cfg(test)]
+        OVERVIEW_NON_WAVE_BUILDS.with(|c| c.set(c.get() + 1));
+        row()
+            .key("ov-bottom-row")
+            .w_full()
+            .gap(16.0)
+            .items_stretch()
+            .enter_delay(0.050)
+            .child(top_hosts_card(get_today(), p))
+            .child(rule_hits_card(s, p))
+    });
 
     col()
         .w_full()
         .gap(16.0)
         .child(traffic_card)
-        .child(mid_row.enter_delay(0.025))
-        .child(bottom_row.enter_delay(0.050))
+        .child(mid_row)
+        .child(bottom_row)
 }
 
-fn today_traffic_cell(s: &UiState, p: Palette) -> El {
-    let today = s.app.resolved_today_split();
+fn today_traffic_cell(today: &SplitPeriodData, p: &Palette) -> El {
     let (total_val, total_unit) = format_bytes_parts(today.total_bytes);
     let proxy_pct = today.proxy_share_pct();
     let direct_pct = today.direct_share_pct();
@@ -467,7 +553,7 @@ fn today_traffic_cell(s: &UiState, p: Palette) -> El {
         )
 }
 
-fn compact_connections_cell(s: &UiState, p: Palette) -> El {
+fn compact_connections_cell(s: &UiState, p: &Palette) -> El {
     let (tcp_count, udp_count) = s.app.tcp_udp_counts();
     row()
         .key("ov-conn-cell")
@@ -505,7 +591,7 @@ fn compact_connections_cell(s: &UiState, p: Palette) -> El {
         )
 }
 
-fn compact_memory_cell(s: &UiState, p: Palette) -> El {
+fn compact_memory_cell(s: &UiState, p: &Palette) -> El {
     let (mem_val, mem_unit) = if s.app.has_memory_sample() {
         format_bytes_parts(s.app.total_memory_bytes())
     } else {
@@ -592,7 +678,7 @@ fn compact_memory_cell(s: &UiState, p: Palette) -> El {
         .child(breakdown_row)
 }
 
-fn exit_card(s: &UiState, p: Palette) -> El {
+fn exit_card(s: &UiState, p: &Palette) -> El {
     let exit = s.app.resolved_exit();
     let observed = s.exit_stability.status(&s.app, &exit.name);
     let (label, value, color) = match (observed, exit.stability) {
@@ -755,7 +841,7 @@ fn exit_card(s: &UiState, p: Palette) -> El {
         .into_el()
 }
 
-fn subscription_usage_card(s: &UiState, p: Palette) -> El {
+fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
     let usage = s.app.resolved_active_subscription_usage();
     let active_sub_id = s.app.active_subscription().map(|sub| sub.id.clone());
 
@@ -1010,7 +1096,7 @@ fn subscription_usage_card(s: &UiState, p: Palette) -> El {
     c.child(header).child(body).into_el()
 }
 
-fn route_pill(key: String, route: TrafficRoute, p: Palette) -> El {
+fn route_pill(key: String, route: TrafficRoute, p: &Palette) -> El {
     let (label, fg, bg) = match route {
         TrafficRoute::Proxy => ("代理", p.accent_text, p.accent_soft),
         TrafficRoute::Direct => (
@@ -1030,9 +1116,28 @@ fn route_pill(key: String, route: TrafficRoute, p: Palette) -> El {
     )
 }
 
-fn top_hosts_card(s: &UiState, p: Palette) -> El {
-    let hosts = s.app.today_top_hosts();
-    let rows: Vec<El> = if hosts.is_empty() {
+fn classify_rank_item_route(item: &SplitRankItem) -> TrafficRoute {
+    if (item.blocked_count > 0 && item.proxy_bytes == 0 && item.direct_bytes == 0)
+        || item.badge.eq_ignore_ascii_case("RJ")
+        || item.subtitle.eq_ignore_ascii_case("REJECT")
+        || item.name.eq_ignore_ascii_case("REJECT")
+    {
+        return TrafficRoute::Reject;
+    }
+    if item.direct_bytes > item.proxy_bytes
+        || (item.direct_bytes == 0
+            && item.proxy_bytes == 0
+            && (item.badge.eq_ignore_ascii_case("CN")
+                || item.subtitle.eq_ignore_ascii_case("DIRECT")
+                || item.name.eq_ignore_ascii_case("DIRECT")))
+    {
+        return TrafficRoute::Direct;
+    }
+    TrafficRoute::Proxy
+}
+
+fn top_hosts_card(today: &SplitPeriodData, p: &Palette) -> El {
+    let rows: Vec<El> = if today.top_domains.is_empty() {
         vec![
             el().key("ov-hosts-empty").py(24.0).center().child(
                 text("今天暂无目标流量记录")
@@ -1041,39 +1146,42 @@ fn top_hosts_card(s: &UiState, p: Palette) -> El {
             ),
         ]
     } else {
-        hosts
-            .into_iter()
+        today
+            .top_domains
+            .iter()
+            .take(5)
             .enumerate()
-            .map(|(idx, h)| {
+            .map(|(idx, item)| {
+                let route = classify_rank_item_route(item);
                 row()
                     .key(format!("ov-host-row-{idx}"))
                     .w_full()
                     .items_center()
                     .gap(10.0)
-                    .child(tag(&h.badge, p))
+                    .child(tag(&item.badge, p))
                     .child(
                         col()
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(1.0)
                             .child(
-                                text(&h.host)
+                                text(&item.name)
                                     .font(mono(12.0, 500.0))
                                     .color(p.ink)
                                     .truncate()
                                     .min_w(0.0),
                             )
                             .child(
-                                text(&h.subtitle)
+                                text(&item.subtitle)
                                     .font(sans(11.0, 400.0))
                                     .color(p.ink3)
                                     .truncate()
                                     .min_w(0.0),
                             ),
                     )
-                    .child(route_pill(format!("ov-host-route-{idx}"), h.route, p))
+                    .child(route_pill(format!("ov-host-route-{idx}"), route, p))
                     .child(
-                        text(format_bytes(h.total_bytes))
+                        text(format_bytes(item.bytes))
                             .font(mono(12.0, 500.0))
                             .color(p.ink2),
                     )
@@ -1099,7 +1207,7 @@ fn top_hosts_card(s: &UiState, p: Palette) -> El {
         .into_el()
 }
 
-fn rule_hits_card(s: &UiState, p: Palette) -> El {
+fn rule_hits_card(s: &UiState, p: &Palette) -> El {
     let hits = s.app.today_top_rule_hits();
     let rows: Vec<El> = if hits.is_empty() {
         vec![
