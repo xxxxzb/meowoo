@@ -4,6 +4,7 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 
 ## Sub-features
 
+- `menubar-rate-refresh`: keeps speed-only updates independent of the full app state and retains pending menu changes when updates coalesce (`cargo test -p meowoo --bin meowoo rate_refresh_skips_menu_work_and_preserves_queued_checks`).
 - `menubar-status-item`: monochrome `M` + stacked `↑`/`↓` rates during traffic takeover (kept alive over `/traffic`-only stream while main window is closed); dimmed `M` without rates when off (hibernated).
 - `menubar-native-menu`: unified left/right-click native `NSMenu` with status summary, checkable `系统代理` / `TUN 模式`, `出站模式` submenu, dynamic `策略组` node submenu, app update action, `打开 Meowoo`, and `退出 Meowoo`.
 - `menubar-window-lifecycle`: `打开 Meowoo` (or relaunching `meowoo`) spawns/focuses `meowoo-window`; `Cmd+W` exits `meowoo-window` cleanly while resident `meowoo` and `meow` stay running; `Cmd+Q` or `退出 Meowoo` shuts down both binaries and `meow`.

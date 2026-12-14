@@ -864,8 +864,15 @@ pub fn resolve_usage_view_with_node_bytes(
                 "{:04}-{:02}-{:02}",
                 cycle.start.year, cycle.start.month, cycle.start.day
             );
+            let history = if acc.subscription_daily_history.is_empty() {
+                acc.daily_history.as_slice()
+            } else {
+                acc.subscription_daily_history
+                    .get(&sub_id)
+                    .map_or(&[][..], Vec::as_slice)
+            };
             let (curve, cycle_proxy_sum) =
-                build_cycle_daily_curve(&acc.daily_history, cycle, elapsed_d as usize);
+                build_cycle_daily_curve(history, cycle, elapsed_d as usize);
             (c_key, total_d, elapsed_d, rem_d, curve, cycle_proxy_sum)
         } else if let Some(tel) = telemetry {
             let cd = tel.cycle_days.max(1);
@@ -950,8 +957,16 @@ pub fn resolve_usage_view_with_node_bytes(
     } else {
         0
     };
-    let raw_proxy_bytes = node_raw_sum.max(live_cycle_proxy);
-    let weighted_proxy_bytes = if ledger_cycle_weighted > 0 {
+    let scoped =
+        accounting.is_some_and(|summary| summary.subscription_daily_history.contains_key(&sub_id));
+    let raw_proxy_bytes = if scoped {
+        live_cycle_proxy
+    } else {
+        node_raw_sum.max(live_cycle_proxy)
+    };
+    let weighted_proxy_bytes = if scoped {
+        ledger_cycle_weighted
+    } else if ledger_cycle_weighted > 0 {
         ledger_cycle_weighted.max(node_weighted_sum)
     } else if node_raw_sum > 0 && node_raw_sum >= live_cycle_proxy {
         node_weighted_sum

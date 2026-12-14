@@ -319,7 +319,11 @@ mod imp {
         });
     }
 
-    pub fn sync(app: &AppState, presentation: &StatusBarPresentation, force_checks: bool) {
+    pub fn sync(
+        menu: Option<crate::TrayMenuSnapshot>,
+        presentation: &StatusBarPresentation,
+        force_checks: bool,
+    ) {
         // Drain Cocoa autoreleased objects (`NSImage` / `NSBitmapImageRep` created when the
         // formatted rate string changes) immediately on each GCD main-queue sync tick.
         autoreleasepool(|_| {
@@ -336,19 +340,22 @@ mod imp {
                     native.last_presentation = presentation.clone();
                 }
 
-                let status_line = TrayStatusLine::from_app(app);
+                let Some(menu) = menu else {
+                    return;
+                };
+                let status_line = menu.status_line;
                 if status_line != native.last_status_line {
                     native.status_item.set_text(&status_line.title);
                     native.last_status_line = status_line;
                 }
 
-                let checks = TrayMenuChecks::from_app(app);
+                let checks = menu.checks;
                 if force_checks || native.last_checks != Some(checks) {
                     native.sysproxy_item.set_checked(checks.system_proxy);
                     native.last_checks = Some(checks);
                 }
 
-                let tun_meta = TrayTunItem::from_status(&app.tun_status, app.helper_service);
+                let tun_meta = menu.tun;
                 if force_checks || native.last_tun.as_ref() != Some(&tun_meta) {
                     native.tun_item.set_text(&tun_meta.title);
                     native.tun_item.set_checked(tun_meta.checked);
@@ -356,26 +363,26 @@ mod imp {
                     native.last_tun = Some(tun_meta);
                 }
 
-                if force_checks || native.last_mode != app.mode {
+                if force_checks || native.last_mode != menu.mode {
                     native
                         .mode_rule_item
-                        .set_checked(app.mode == OutboundMode::Rule);
+                        .set_checked(menu.mode == OutboundMode::Rule);
                     native
                         .mode_global_item
-                        .set_checked(app.mode == OutboundMode::Global);
+                        .set_checked(menu.mode == OutboundMode::Global);
                     native
                         .mode_direct_item
-                        .set_checked(app.mode == OutboundMode::Direct);
-                    native.last_mode = app.mode;
+                        .set_checked(menu.mode == OutboundMode::Direct);
+                    native.last_mode = menu.mode;
                 }
 
-                let proxy_groups = TrayProxyGroupsSnapshot::from_app(app);
+                let proxy_groups = menu.groups;
                 if native.last_proxy_groups != proxy_groups {
                     rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
                     native.last_proxy_groups = proxy_groups;
                 }
 
-                let app_update_meta = TrayAppUpdateItem::from_status(&app.app_update);
+                let app_update_meta = menu.update;
                 if native.last_app_update.as_ref() != Some(&app_update_meta) {
                     native.app_update_item.set_text(&app_update_meta.title);
                     native.app_update_item.set_enabled(app_update_meta.enabled);
@@ -432,7 +439,12 @@ mod imp {
     ) {
     }
 
-    pub fn sync(_app: &AppState, _presentation: &StatusBarPresentation, _force_checks: bool) {}
+    pub fn sync(
+        _menu: Option<crate::TrayMenuSnapshot>,
+        _presentation: &StatusBarPresentation,
+        _force_checks: bool,
+    ) {
+    }
 
     pub fn current_displays() -> Vec<DisplayBounds> {
         Vec::new()
@@ -448,7 +460,19 @@ pub fn install(initial_app: &AppState, on_event: impl Fn(NativeTrayEvent) + Send
 
 /// Updates the status bar bitmap and extended menu items only when derived state changed.
 pub fn sync(app: &AppState, presentation: &StatusBarPresentation, force_checks: bool) {
-    imp::sync(app, presentation, force_checks);
+    imp::sync(
+        Some(crate::TrayMenuSnapshot::from_app(app)),
+        presentation,
+        force_checks,
+    );
+}
+
+pub fn sync_snapshot(
+    menu: Option<crate::TrayMenuSnapshot>,
+    presentation: &StatusBarPresentation,
+    force_checks: bool,
+) {
+    imp::sync(menu, presentation, force_checks);
 }
 
 /// Queries live display bounds on the AppKit main thread (`NSScreen::screens`), returning an empty

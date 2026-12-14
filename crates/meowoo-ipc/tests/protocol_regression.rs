@@ -399,6 +399,10 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         }],
         active_subscription_usage: Some(sub_summary),
         subscription_usages: sub_usages,
+        subscription_daily_history: BTreeMap::from([(
+            "sub-1".into(),
+            vec![DailyTrafficBucket::default()],
+        )]),
     };
 
     let primary_samples = vec![

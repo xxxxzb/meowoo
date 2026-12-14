@@ -23,6 +23,7 @@ pub(crate) struct TrafficAccountingRuntime {
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sampler: TrafficSampler,
+    unassigned_interval: bool,
     dirty: bool,
     last_emitted: Option<TrafficAccountingSummary>,
 }
@@ -57,6 +58,7 @@ impl TrafficAccountingRuntime {
             ledger_path,
             ledger,
             sampler: TrafficSampler::new(),
+            unassigned_interval: false,
             dirty: pruned > 0,
             last_emitted: None,
         };
@@ -72,6 +74,23 @@ impl TrafficAccountingRuntime {
 
     pub(crate) fn reset_core_cursor(&mut self) {
         self.sampler.reset_for_core_restart();
+        self.unassigned_interval = false;
+    }
+
+    pub(crate) async fn finish_subscription_interval(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        previous: &AppSettings,
+        now_unix: u64,
+    ) {
+        if self
+            .sample_interval(client, mode, previous, now_unix, ACCOUNTING_RPC_TIMEOUT)
+            .await
+            .is_none()
+        {
+            self.unassigned_interval = true;
+        }
     }
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
@@ -87,11 +106,26 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         timeout: Duration,
     ) -> bool {
+        self.sample_interval(client, mode, settings, now_unix, timeout)
+            .await
+            .unwrap_or(false)
+    }
+
+    async fn sample_interval(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now_unix: u64,
+        timeout: Duration,
+    ) -> Option<bool> {
         let client = client.clone().with_timeout(timeout);
-        let Ok(snap) = client.connections().await else {
-            return false;
+        let snap = client.connections().await.ok()?;
+        let active_subscription_id = if std::mem::take(&mut self.unassigned_interval) {
+            None
+        } else {
+            settings.active_subscription_id.as_deref()
         };
-        let active_subscription_id = settings.active_subscription_id.as_deref();
         let usage_cfg = settings.usage_estimate_for(active_subscription_id);
         let sampled = match self
             .sampler
@@ -114,7 +148,7 @@ impl TrafficAccountingRuntime {
         if changed {
             self.dirty = true;
         }
-        changed
+        Some(changed)
     }
 
     /// Performs a best-effort final sample before a core stop/restart/teardown, flushes
@@ -290,6 +324,7 @@ fn summaries_semantically_equal(
         && a.last_90d == b.last_90d
         && a.hourly_bucket_count == b.hourly_bucket_count
         && a.daily_history == b.daily_history
+        && a.subscription_daily_history == b.subscription_daily_history
         && a.active_subscription_usage == b.active_subscription_usage
         && a.subscription_usages == b.subscription_usages
 }
@@ -301,6 +336,38 @@ mod tests {
     use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    #[test]
+    fn legacy_global_traffic_stays_unassigned_and_scoped_traffic_survives_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("traffic_ledger.json");
+        let now = 1_796_390_400;
+        let old = serde_json::json!({"hourly_buckets":{(now / SECS_PER_HOUR).to_string():{"proxy_down":2048}}, "subscription_usage":{"first":{},"second":{}}});
+        atomic_write_private(&path, old.to_string().as_bytes()).unwrap();
+        let mut accounting = TrafficAccountingRuntime::load(path.clone(), now);
+        accounting.dirty = accounting.ledger.record_delta_weighted(
+            now,
+            TrafficSplitBytes {
+                proxy_down: 1024,
+                ..Default::default()
+            },
+            512,
+            Some("first"),
+            1,
+        );
+        assert!(accounting.flush_if_dirty(now));
+        let restored = TrafficAccountingRuntime::load(path, now);
+        let summary = restored.ledger.summarize(now, &[], Some("first"));
+        assert_eq!(summary.today.proxy_down, 3072);
+        assert_eq!(
+            summary.subscription_usages["first"].cycle_weighted_proxy_bytes,
+            512
+        );
+        assert_eq!(
+            summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+            0
+        );
+    }
 
     #[test]
     fn load_prunes_expired_buckets_on_disk_and_sets_0600_permissions() {

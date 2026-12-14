@@ -508,6 +508,15 @@ impl IpcServerHandle {
         self.shared.tray_traffic_snapshot()
     }
 
+    #[must_use]
+    pub fn tray_menu_snapshot(&self) -> Option<meowoo_tray::TrayMenuSnapshot> {
+        self.shared
+            .hub
+            .lock()
+            .ok()
+            .map(|hub| meowoo_tray::TrayMenuSnapshot::from_app(&hub.state))
+    }
+
     /// Returns the number of currently connected `UiWindow` clients.
     #[must_use]
     pub fn connected_ui_count(&self) -> usize {
