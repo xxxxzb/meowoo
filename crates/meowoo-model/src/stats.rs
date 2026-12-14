@@ -9,15 +9,14 @@ use serde::{Deserialize, Serialize};
 use crate::api::ConnectionsSnapshot;
 use crate::app_state::{ToastLevel, ToastNotice};
 use crate::format::{country_badge, format_bytes};
-use crate::settings::{SubscriptionKind, SubscriptionMeta};
+use crate::settings::{AppSettings, SubscriptionKind, SubscriptionMeta};
 use crate::subscription_usage::{BillingCycle, BillingCycleRule};
 use crate::traffic_ledger::{
     DailyTrafficBucket, LedgerCalibrationSource, SubscriptionUsageConfig, TrafficAccountingSummary,
     billing_cycle_key_utc,
 };
 use crate::traffic_stats::{
-    CivilDate, NodeMultiplier, TrafficCategory, classify_chains, local_date_from_hour,
-    local_hour_from_unix, parse_node_multiplier,
+    NodeMultiplier, TrafficCategory, classify_chains, parse_node_multiplier, utc_date_from_unix_u64,
 };
 
 /// Local split-routing history retention horizon in days.
@@ -516,11 +515,9 @@ fn build_buckets_from_daily_history(
 }
 
 fn short_mm_dd(yyyy_mm_dd: &str) -> String {
-    if yyyy_mm_dd.len() >= 10 {
-        yyyy_mm_dd[5..10].replace('-', "/")
-    } else {
-        yyyy_mm_dd.to_string()
-    }
+    yyyy_mm_dd
+        .get(5..10)
+        .map_or_else(|| yyyy_mm_dd.to_string(), |s| s.replace('-', "/"))
 }
 
 /// Provenance of a node's effective billing multiplier.
@@ -824,6 +821,30 @@ pub fn resolve_usage_view(
     resolve_usage_view_with_node_bytes(sub, cfg, telemetry, accounting, conn_nodes.as_deref())
 }
 
+struct ResolvedCycleWindow {
+    cycle_key: String,
+    cycle_days: u16,
+    elapsed_days: u16,
+    days_remaining: u16,
+    daily_curve: Vec<u64>,
+    cycle_proxy_bytes: u64,
+}
+
+impl ResolvedCycleWindow {
+    const DEFAULT_CYCLE_DAYS: u16 = 30;
+
+    fn clock_neutral() -> Self {
+        Self {
+            cycle_key: String::new(),
+            cycle_days: Self::DEFAULT_CYCLE_DAYS,
+            elapsed_days: 0,
+            days_remaining: Self::DEFAULT_CYCLE_DAYS,
+            daily_curve: Vec::new(),
+            cycle_proxy_bytes: 0,
+        }
+    }
+}
+
 /// Resolves the subscription usage view model using pre-aggregated per-node raw proxy bytes
 /// (allowing lightweight surfaces such as the menu bar popover snapshot to preserve exact
 /// multiplier-weighted parity without cloning full connection tables).
@@ -836,6 +857,7 @@ pub fn resolve_usage_view_with_node_bytes(
     fallback_node_raw_bytes: Option<&[(String, u64)]>,
 ) -> ResolvedUsageView {
     let sub_id = sub.map(|s| s.id.clone()).unwrap_or_default();
+    let scope_key = AppSettings::rule_scope_key(sub.map(|s| s.id.as_str()));
     let sub_name = sub
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "默认配置".into());
@@ -843,67 +865,63 @@ pub fn resolve_usage_view_with_node_bytes(
 
     let reset_day = cfg.reset_day.clamp(1, 31);
     let ledger_sub = accounting.and_then(|acc| {
-        if !sub_id.is_empty() {
-            acc.subscription_usages.get(&sub_id)
-        } else {
-            acc.active_subscription_usage.as_ref()
-        }
+        acc.subscription_usages.get(scope_key).or_else(|| {
+            sub_id
+                .is_empty()
+                .then_some(acc.active_subscription_usage.as_ref())
+                .flatten()
+        })
     });
 
-    // Derive real billing cycle boundaries from backend `as_of_unix` + `reset_day` whenever live
-    // accounting data is present; otherwise honor explicit fixture telemetry or a safe fallback.
-    let (cycle_key, cycle_days, elapsed_days, days_remaining, live_daily_curve, live_cycle_proxy) =
-        if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
-            let today = local_date_from_hour(local_hour_from_unix(acc.as_of_unix as i64, 0));
-            let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
-            let total_d = cycle.total_days().clamp(1, 366) as u16;
-            let elapsed_d =
-                (cycle.elapsed_days(today).saturating_add(1)).clamp(1, total_d as u32) as u16;
-            let rem_d = cycle.remaining_days(today).min(u32::from(u16::MAX)) as u16;
-            let c_key = format!(
-                "{:04}-{:02}-{:02}",
-                cycle.start.year, cycle.start.month, cycle.start.day
-            );
-            let history = if acc.subscription_daily_history.is_empty() {
-                acc.daily_history.as_slice()
-            } else {
-                acc.subscription_daily_history
-                    .get(&sub_id)
-                    .map_or(&[][..], Vec::as_slice)
-            };
-            let (curve, cycle_proxy_sum) =
-                build_cycle_daily_curve(history, cycle, elapsed_d as usize);
-            (c_key, total_d, elapsed_d, rem_d, curve, cycle_proxy_sum)
-        } else if let Some(tel) = telemetry {
-            let cd = tel.cycle_days.max(1);
-            let ed = tel.elapsed_days.clamp(1, cd);
-            (
-                tel.cycle_key.clone(),
-                cd,
-                ed,
-                cd.saturating_sub(ed),
-                tel.daily_cumulative_raw_bytes.clone(),
-                0u64,
-            )
+    let ResolvedCycleWindow {
+        cycle_key,
+        cycle_days,
+        elapsed_days,
+        days_remaining,
+        daily_curve: live_daily_curve,
+        cycle_proxy_bytes: live_cycle_proxy,
+    } = if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
+        let today = utc_date_from_unix_u64(acc.as_of_unix);
+        let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
+        let cycle_days = cycle.total_days().clamp(1, 366) as u16;
+        let elapsed_days =
+            (cycle.elapsed_days(today).saturating_add(1)).clamp(1, cycle_days as u32) as u16;
+        let days_remaining = cycle_days.saturating_sub(elapsed_days);
+        let cycle_key = format!(
+            "{:04}-{:02}-{:02}",
+            cycle.start.year, cycle.start.month, cycle.start.day
+        );
+        let history = if acc.subscription_daily_history.is_empty() {
+            acc.daily_history.as_slice()
         } else {
-            let fallback_today = CivilDate {
-                year: 2026,
-                month: 12,
-                day: 4,
-            };
-            let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(fallback_today);
-            let total_d = cycle.total_days().clamp(1, 366) as u16;
-            let elapsed_d = (cycle.elapsed_days(fallback_today).saturating_add(1))
-                .clamp(1, total_d as u32) as u16;
-            let rem_d = cycle
-                .remaining_days(fallback_today)
-                .min(u32::from(u16::MAX)) as u16;
-            let c_key = format!(
-                "{:04}-{:02}-{:02}",
-                cycle.start.year, cycle.start.month, cycle.start.day
-            );
-            (c_key, total_d, elapsed_d, rem_d, Vec::new(), 0u64)
+            acc.subscription_daily_history
+                .get(scope_key)
+                .map_or(&[][..], Vec::as_slice)
         };
+        let (daily_curve, cycle_proxy_bytes) =
+            build_cycle_daily_curve(history, cycle, elapsed_days as usize);
+        ResolvedCycleWindow {
+            cycle_key,
+            cycle_days,
+            elapsed_days,
+            days_remaining,
+            daily_curve,
+            cycle_proxy_bytes,
+        }
+    } else if let Some(tel) = telemetry {
+        let cycle_days = tel.cycle_days.max(1);
+        let elapsed_days = tel.elapsed_days.clamp(1, cycle_days);
+        ResolvedCycleWindow {
+            cycle_key: tel.cycle_key.clone(),
+            cycle_days,
+            elapsed_days,
+            days_remaining: cycle_days.saturating_sub(elapsed_days),
+            daily_curve: tel.daily_cumulative_raw_bytes.clone(),
+            cycle_proxy_bytes: 0,
+        }
+    } else {
+        ResolvedCycleWindow::clock_neutral()
+    };
 
     // Per-node breakdown: prefer fixture telemetry when provided, else use pre-aggregated active proxy nodes.
     let raw_nodes: Vec<(String, u64)> = if let Some(tel) = telemetry
@@ -941,7 +959,7 @@ pub fn resolve_usage_view_with_node_bytes(
 
     // When live backend accounting has accumulated more cycle proxy traffic than active connections,
     // use the persisted ledger totals so local estimates survive restarts and idle windows.
-    let ledger_cycle_weighted = ledger_sub.map_or(0, |s| s.cycle_weighted_proxy_bytes);
+    let ledger_cycle_weighted: Option<u64> = ledger_sub.map(|s| s.cycle_weighted_proxy_bytes);
     let ledger_in_cycle = ledger_sub.is_some_and(|ls| {
         ls.calibration.calibrated_at_unix > 0
             && (ls.calibration_in_current_cycle
@@ -957,17 +975,17 @@ pub fn resolve_usage_view_with_node_bytes(
     } else {
         0
     };
-    let scoped =
-        accounting.is_some_and(|summary| summary.subscription_daily_history.contains_key(&sub_id));
+    let scoped = accounting
+        .is_some_and(|summary| summary.subscription_daily_history.contains_key(scope_key));
     let raw_proxy_bytes = if scoped {
         live_cycle_proxy
     } else {
         node_raw_sum.max(live_cycle_proxy)
     };
     let weighted_proxy_bytes = if scoped {
-        ledger_cycle_weighted
-    } else if ledger_cycle_weighted > 0 {
-        ledger_cycle_weighted.max(node_weighted_sum)
+        ledger_cycle_weighted.unwrap_or(0)
+    } else if let Some(ledger_weighted) = ledger_cycle_weighted {
+        ledger_weighted.max(node_weighted_sum)
     } else if node_raw_sum > 0 && node_raw_sum >= live_cycle_proxy {
         node_weighted_sum
     } else if node_raw_sum > 0 && raw_proxy_bytes > node_raw_sum {
@@ -1010,6 +1028,7 @@ pub fn resolve_usage_view_with_node_bytes(
         calibration_delta_bytes,
         base_calibration_label,
         anchor_is_manual,
+        anchor_ts,
     ) = if use_cfg_cal && let Some(cal) = active_cfg_cal {
         let post_cal_delta = weighted_proxy_bytes.saturating_sub(cal.baseline_weighted_bytes);
         let used = cal.calibrated_used_bytes.saturating_add(post_cal_delta);
@@ -1031,6 +1050,7 @@ pub fn resolve_usage_view_with_node_bytes(
             offset,
             Some(label),
             true,
+            cal.anchored_at_unix,
         )
     } else if let Some(ls) = active_ledger_cal {
         let baseline = ls.calibration.baseline_used_bytes;
@@ -1047,13 +1067,22 @@ pub fn resolve_usage_view_with_node_bytes(
         } else {
             format!("已校准至 {}（本地账本）", format_bytes(baseline))
         };
-        (used, Some(baseline), delta, offset, Some(label), is_manual)
+        (
+            used,
+            Some(baseline),
+            delta,
+            offset,
+            Some(label),
+            is_manual,
+            ls.calibration.calibrated_at_unix,
+        )
     } else {
-        (weighted_proxy_bytes, None, ledger_delta, 0, None, false)
+        (weighted_proxy_bytes, None, ledger_delta, 0, None, false, 0)
     };
 
     let provider_used = sub.and_then(|s| s.used_bytes);
     let provider_quota = sub.and_then(|s| s.total_bytes).filter(|&total| total > 0);
+    let provider_synced_at = sub.and_then(|s| s.userinfo_synced_at_unix).unwrap_or(0);
     let provider_valid = provider_used.is_some()
         && provider_quota.is_some()
         && sync_error.is_none()
@@ -1071,37 +1100,52 @@ pub fn resolve_usage_view_with_node_bytes(
         quota_bytes,
         final_baseline,
         final_post_delta,
+        final_calibration_delta,
         calibration_label,
     ) = if provider_valid && let (Some(p_used), Some(p_total)) = (provider_used, provider_quota) {
-        let (used, baseline, delta) = if let Some(anchor_base) = anchor_baseline_bytes {
-            (
-                anchored_used_bytes,
-                Some(anchor_base),
-                post_anchor_delta_bytes,
-            )
-        } else {
-            (p_used, Some(p_used), 0)
-        };
-        let label = if delta > 0 {
-            Some(format!(
-                "机场基准 {} + 本地代理增量 {}",
-                format_bytes(baseline.unwrap_or(p_used)),
-                format_bytes(delta)
-            ))
-        } else if active_ledger_cal.is_some() || active_cfg_cal.is_some() {
-            Some(format!(
-                "已同步机场基准 {}，新代理流量将实时叠加",
-                format_bytes(baseline.unwrap_or(p_used))
-            ))
-        } else {
-            None
-        };
+        let anchor_is_fresh = provider_synced_at == 0 || anchor_ts >= provider_synced_at;
+        let (used, baseline, delta, cal_delta, label) =
+            if anchor_is_fresh && let Some(anchor_base) = anchor_baseline_bytes {
+                let label = if anchor_is_manual {
+                    if post_anchor_delta_bytes > 0 {
+                        Some(format!(
+                            "手动校准基准 {} + 本地代理增量 {}",
+                            format_bytes(anchor_base),
+                            format_bytes(post_anchor_delta_bytes)
+                        ))
+                    } else {
+                        base_calibration_label
+                            .or_else(|| Some(format!("已手动校准至 {}", format_bytes(anchor_base))))
+                    }
+                } else if post_anchor_delta_bytes > 0 {
+                    Some(format!(
+                        "机场基准 {} + 本地代理增量 {}",
+                        format_bytes(anchor_base),
+                        format_bytes(post_anchor_delta_bytes)
+                    ))
+                } else {
+                    Some(format!(
+                        "已同步机场基准 {}，新代理流量将实时叠加",
+                        format_bytes(anchor_base)
+                    ))
+                };
+                (
+                    anchored_used_bytes,
+                    Some(anchor_base),
+                    post_anchor_delta_bytes,
+                    calibration_delta_bytes,
+                    label,
+                )
+            } else {
+                (p_used, Some(p_used), 0, 0, None)
+            };
         (
             UsageSourceState::ProviderData,
             used,
             Some(p_total),
             baseline,
             delta,
+            cal_delta,
             label,
         )
     } else if let Some(quota) = effective_local_quota {
@@ -1149,6 +1193,7 @@ pub fn resolve_usage_view_with_node_bytes(
             Some(quota),
             baseline,
             delta,
+            calibration_delta_bytes,
             label,
         )
     } else {
@@ -1158,6 +1203,7 @@ pub fn resolve_usage_view_with_node_bytes(
             None,
             anchor_baseline_bytes,
             post_anchor_delta_bytes,
+            calibration_delta_bytes,
             base_calibration_label,
         )
     };
@@ -1174,9 +1220,9 @@ pub fn resolve_usage_view_with_node_bytes(
     let actual_curve_bytes =
         build_scaled_cumulative_curve(&live_daily_curve, elapsed_days as usize, used_bytes);
 
-    let projected_end_bytes = if elapsed_days == 0 || used_bytes == 0 {
+    let projected_end_bytes = if used_bytes == 0 {
         0
-    } else if elapsed_days >= cycle_days {
+    } else if elapsed_days == 0 || elapsed_days >= cycle_days {
         used_bytes
     } else {
         let daily_avg = used_bytes as f64 / f64::from(elapsed_days);
@@ -1209,7 +1255,7 @@ pub fn resolve_usage_view_with_node_bytes(
         actual_curve_bytes,
         raw_proxy_bytes,
         weighted_proxy_bytes,
-        calibration_delta_bytes,
+        calibration_delta_bytes: final_calibration_delta,
         calibration_label,
         auto_parse_multiplier: cfg.auto_parse_multiplier,
         node_breakdown,
@@ -1230,7 +1276,9 @@ fn build_cycle_daily_curve(
     let end_day = cycle.end.to_unix_days();
     let mut per_day = vec![0u64; elapsed_days.max(1)];
     for bucket in daily_history {
-        let day = bucket.day_epoch as i64;
+        let Ok(day) = i64::try_from(bucket.day_epoch) else {
+            continue;
+        };
         if day >= start_day && day < end_day {
             let offset = (day - start_day) as usize;
             if offset < per_day.len() {
@@ -1296,6 +1344,9 @@ fn compute_alert_level(usage_pct: Option<f64>, cfg: &StatsUsageConfig) -> UsageA
     };
     let mut crossed: Option<u8> = None;
     for &threshold in &cfg.alert_thresholds_pct {
+        if !(1..=100).contains(&threshold) {
+            continue;
+        }
         if pct + 1e-6 >= f64::from(threshold) && crossed.is_none_or(|cur| threshold > cur) {
             crossed = Some(threshold);
         }
@@ -1319,24 +1370,32 @@ pub fn evaluate_usage_alert(
     quota_bytes: Option<u64>,
     cfg: &mut StatsUsageConfig,
 ) -> Option<ToastNotice> {
-    if !cfg.alerts_enabled {
+    if !cfg.alerts_enabled || cycle_key.is_empty() {
         return None;
     }
     let quota = quota_bytes.filter(|&q| q > 0)?;
     let pct = (used_bytes as f64 / quota as f64) * 100.0;
 
-    let mut thresholds = cfg.alert_thresholds_pct.clone();
+    let mut thresholds: Vec<u8> = cfg
+        .alert_thresholds_pct
+        .iter()
+        .copied()
+        .filter(|&t| (1..=100).contains(&t))
+        .collect();
     thresholds.sort_unstable();
     thresholds.dedup();
 
-    let fired = cfg
+    cfg.fired_alerts_by_cycle
+        .retain(|k, v| k == cycle_key && !v.is_empty());
+
+    let existing_fired = cfg
         .fired_alerts_by_cycle
-        .entry(cycle_key.to_string())
-        .or_default();
+        .get(cycle_key)
+        .map_or(&[][..], Vec::as_slice);
 
     let mut newly_crossed: Vec<u8> = Vec::new();
     for threshold in thresholds {
-        if pct + 1e-6 >= f64::from(threshold) && !fired.contains(&threshold) {
+        if pct + 1e-6 >= f64::from(threshold) && !existing_fired.contains(&threshold) {
             newly_crossed.push(threshold);
         }
     }
@@ -1344,6 +1403,10 @@ pub fn evaluate_usage_alert(
         return None;
     }
 
+    let fired = cfg
+        .fired_alerts_by_cycle
+        .entry(cycle_key.to_string())
+        .or_default();
     for &t in &newly_crossed {
         fired.push(t);
     }
@@ -2513,6 +2576,7 @@ mod tests {
     use super::*;
     use crate::settings::SubscriptionKind;
     use crate::traffic_ledger::{SECS_PER_DAY, TrafficSplitBytes};
+    use crate::traffic_stats::CivilDate;
 
     #[test]
     fn resolve_multiplier_uses_hardened_parser_zero_x_override_and_master_switch() {
@@ -2760,5 +2824,215 @@ mod tests {
         for pair in demo.top_nodes.windows(2) {
             assert!(pair[0].bytes >= pair[1].bytes);
         }
+    }
+
+    #[test]
+    fn short_mm_dd_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(short_mm_dd("2026-12-04"), "12/04");
+        assert_eq!(short_mm_dd("2026年12月04日"), "2026年12月04日");
+        assert_eq!(short_mm_dd("中文日期字符串"), "中文日期字符串");
+        assert_eq!(short_mm_dd("short"), "short");
+    }
+
+    #[test]
+    fn usage_alert_does_not_pollute_config_and_ignores_zero_threshold() {
+        let mut cfg = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            alert_thresholds_pct: vec![0, 80, 90, 100, 101],
+            ..StatsUsageConfig::default()
+        };
+        assert_eq!(compute_alert_level(Some(0.0), &cfg), UsageAlertLevel::None);
+        assert!(
+            evaluate_usage_alert("Main", "2026-12-01", 0, cfg.quota_bytes, &mut cfg).is_none(),
+            "threshold 0 must never fire on 0 usage"
+        );
+        assert!(
+            cfg.fired_alerts_by_cycle.is_empty(),
+            "non-firing check must not insert empty cycle entry"
+        );
+
+        let mut default_cfg = StatsUsageConfig::default();
+        assert!(default_cfg.is_default_empty());
+        assert!(
+            evaluate_usage_alert(
+                "Main",
+                "2026-12-01",
+                10 * GIB,
+                Some(100 * GIB),
+                &mut default_cfg
+            )
+            .is_none()
+        );
+        assert!(
+            default_cfg.is_default_empty(),
+            "default config must remain default-empty when no threshold fires"
+        );
+
+        let mut rolling = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            ..StatsUsageConfig::default()
+        };
+        assert!(
+            evaluate_usage_alert(
+                "Main",
+                "2026-11-01",
+                85 * GIB,
+                rolling.quota_bytes,
+                &mut rolling
+            )
+            .is_some()
+        );
+        assert!(rolling.fired_alerts_by_cycle.contains_key("2026-11-01"));
+        assert!(
+            evaluate_usage_alert(
+                "Main",
+                "2026-12-01",
+                10 * GIB,
+                rolling.quota_bytes,
+                &mut rolling
+            )
+            .is_none()
+        );
+        assert!(
+            rolling.fired_alerts_by_cycle.is_empty(),
+            "expired cycle keys must be pruned"
+        );
+    }
+
+    #[test]
+    fn cycle_days_sum_invariant_and_no_hardcoded_2026_fallback() {
+        let dec18 = CivilDate::try_new(2026, 12, 18).expect("valid date");
+        let as_of_unix = (dec18.to_unix_days() as u64) * SECS_PER_DAY + 43_200;
+        let accounting = TrafficAccountingSummary {
+            as_of_unix,
+            ..TrafficAccountingSummary::default()
+        };
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            reset_day: 1,
+            ..StatsUsageConfig::default()
+        };
+        let live = resolve_usage_view(None, &cfg, None, Some(&accounting), None);
+        assert_eq!(live.cycle_days, 31);
+        assert_eq!(live.elapsed_days, 18);
+        assert_eq!(live.days_remaining, 13);
+        assert_eq!(live.elapsed_days + live.days_remaining, live.cycle_days);
+
+        let offline = resolve_usage_view(None, &cfg, None, None, None);
+        assert_ne!(offline.cycle_key, "2026-12-01");
+        assert!(offline.cycle_key.is_empty());
+        assert_eq!(
+            offline.elapsed_days + offline.days_remaining,
+            offline.cycle_days
+        );
+    }
+
+    #[test]
+    fn provider_data_respects_manual_label_and_fresher_provider_sync() {
+        let ts_old = 1_796_304_000u64;
+        let ts_new = ts_old + 3_600;
+        let ts_manual = ts_new + 3_600;
+        let accounting_with =
+            |calibrated_at: u64, baseline: u64, source: LedgerCalibrationSource| {
+                let mut usages = BTreeMap::new();
+                usages.insert(
+                    "sub-a".into(),
+                    crate::traffic_ledger::SubscriptionUsageSummary {
+                        subscription_id: "sub-a".into(),
+                        calibration: crate::traffic_ledger::SubscriptionUsageCalibration {
+                            baseline_used_bytes: baseline,
+                            calibrated_at_unix: calibrated_at,
+                            delta_since_calibration_bytes: 2 * GIB,
+                            cycle_key: Some("2026-12-01".into()),
+                            source,
+                        },
+                        current_cycle_key: Some("2026-12-01".into()),
+                        calibration_in_current_cycle: true,
+                        ..Default::default()
+                    },
+                );
+                TrafficAccountingSummary {
+                    as_of_unix: ts_manual + 60,
+                    subscription_usages: usages,
+                    ..Default::default()
+                }
+            };
+
+        let sub = SubscriptionMeta {
+            id: "sub-a".into(),
+            name: "Sub A".into(),
+            kind: SubscriptionKind::Remote,
+            used_bytes: Some(50 * GIB),
+            total_bytes: Some(200 * GIB),
+            userinfo_synced_at_unix: Some(ts_new),
+            ..Default::default()
+        };
+        let cfg = StatsUsageConfig::default();
+
+        let stale_acc = accounting_with(ts_old, 30 * GIB, LedgerCalibrationSource::Manual);
+        let stale_view = resolve_usage_view(Some(&sub), &cfg, None, Some(&stale_acc), None);
+        assert_eq!(stale_view.source_state, UsageSourceState::ProviderData);
+        assert_eq!(stale_view.used_bytes, 50 * GIB);
+        assert_eq!(stale_view.post_anchor_delta_bytes, 0);
+
+        let manual_acc = accounting_with(ts_manual, 60 * GIB, LedgerCalibrationSource::Manual);
+        let manual_view = resolve_usage_view(Some(&sub), &cfg, None, Some(&manual_acc), None);
+        assert_eq!(manual_view.source_state, UsageSourceState::ProviderData);
+        assert_eq!(manual_view.used_bytes, 62 * GIB);
+        let label = manual_view
+            .calibration_label
+            .as_deref()
+            .expect("manual calibration label");
+        assert!(label.contains("手动校准"), "unexpected label: {label}");
+        assert!(
+            !label.contains("机场基准"),
+            "must not mislabel manual as provider: {label}"
+        );
+    }
+
+    #[test]
+    fn unscoped_zero_x_free_node_is_not_billed_as_one_x() {
+        let dec18 = CivilDate::try_new(2026, 12, 18).expect("valid date");
+        let as_of_unix = (dec18.to_unix_days() as u64) * SECS_PER_DAY + 43_200;
+        let dec18_epoch = dec18.to_unix_days() as u64;
+
+        let mut usages = BTreeMap::new();
+        usages.insert(
+            crate::BOOTSTRAP_RULE_SCOPE.into(),
+            crate::traffic_ledger::SubscriptionUsageSummary {
+                subscription_id: crate::BOOTSTRAP_RULE_SCOPE.into(),
+                cycle_weighted_proxy_bytes: 0,
+                current_cycle_key: Some("2026-12-01".into()),
+                ..Default::default()
+            },
+        );
+        let accounting = TrafficAccountingSummary {
+            as_of_unix,
+            daily_history: vec![DailyTrafficBucket {
+                day_epoch: dec18_epoch,
+                date: "2026-12-18".into(),
+                split: TrafficSplitBytes {
+                    proxy_up: 2 * GIB,
+                    proxy_down: 8 * GIB,
+                    direct_up: 0,
+                    direct_down: 0,
+                },
+            }],
+            subscription_usages: usages,
+            ..Default::default()
+        };
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..Default::default()
+        };
+        let view = resolve_usage_view(None, &cfg, None, Some(&accounting), None);
+        assert_eq!(view.raw_proxy_bytes, 10 * GIB);
+        assert_eq!(
+            view.weighted_proxy_bytes, 0,
+            "0x free node traffic must stay 0 weighted bytes even when unscoped"
+        );
+        assert_eq!(view.used_bytes, 0);
     }
 }

@@ -128,27 +128,26 @@ pub fn format_count(n: u64) -> String {
 /// Classifies a proxy node name into a region bucket using provider-agnostic keyword matching.
 #[must_use]
 pub fn classify_region(name: &str) -> RegionCode {
-    let upper = name.to_ascii_uppercase();
     if name.contains("香港")
         || name.contains("🇭🇰")
-        || contains_word(&upper, "HK")
-        || upper.contains("HONG KONG")
+        || contains_word_ignore_case(name, "HK")
+        || contains_ascii_ignore_case(name, "HONG KONG")
     {
         RegionCode::Hk
     } else if name.contains("日本")
         || name.contains("东京")
         || name.contains("大阪")
         || name.contains("🇯🇵")
-        || contains_word(&upper, "JP")
-        || upper.contains("TOKYO")
-        || upper.contains("JAPAN")
+        || contains_word_ignore_case(name, "JP")
+        || contains_ascii_ignore_case(name, "TOKYO")
+        || contains_ascii_ignore_case(name, "JAPAN")
     {
         RegionCode::Jp
     } else if name.contains("新加坡")
         || name.contains("狮城")
         || name.contains("🇸🇬")
-        || contains_word(&upper, "SG")
-        || upper.contains("SINGAPORE")
+        || contains_word_ignore_case(name, "SG")
+        || contains_ascii_ignore_case(name, "SINGAPORE")
     {
         RegionCode::Sg
     } else if name.contains("美国")
@@ -157,15 +156,15 @@ pub fn classify_region(name: &str) -> RegionCode {
         || name.contains("纽约")
         || name.contains("西雅图")
         || name.contains("🇺🇸")
-        || contains_word(&upper, "US")
-        || upper.contains("AMERICA")
+        || contains_word_ignore_case(name, "US")
+        || contains_ascii_ignore_case(name, "AMERICA")
     {
         RegionCode::Us
     } else if name.contains("台湾")
         || name.contains("台北")
         || name.contains("🇹🇼")
-        || contains_word(&upper, "TW")
-        || upper.contains("TAIWAN")
+        || contains_word_ignore_case(name, "TW")
+        || contains_ascii_ignore_case(name, "TAIWAN")
     {
         RegionCode::Tw
     } else if name.contains("英国")
@@ -177,12 +176,12 @@ pub fn classify_region(name: &str) -> RegionCode {
         || name.contains("欧洲")
         || name.contains("🇬🇧")
         || name.contains("🇩🇪")
-        || contains_word(&upper, "GB")
-        || contains_word(&upper, "UK")
-        || contains_word(&upper, "DE")
-        || contains_word(&upper, "NL")
-        || contains_word(&upper, "FR")
-        || contains_word(&upper, "EU")
+        || contains_word_ignore_case(name, "GB")
+        || contains_word_ignore_case(name, "UK")
+        || contains_word_ignore_case(name, "DE")
+        || contains_word_ignore_case(name, "NL")
+        || contains_word_ignore_case(name, "FR")
+        || contains_word_ignore_case(name, "EU")
     {
         RegionCode::Eu
     } else {
@@ -193,35 +192,47 @@ pub fn classify_region(name: &str) -> RegionCode {
 /// Two-letter badge shown on node tiles and exit cards (e.g. `JP`, `HK`, `GB`, `DE`).
 #[must_use]
 pub fn country_badge(name: &str) -> &'static str {
-    let upper = name.to_ascii_uppercase();
     if name.contains("伦敦")
         || name.contains("英国")
         || name.contains("🇬🇧")
-        || contains_word(&upper, "GB")
-        || contains_word(&upper, "UK")
+        || contains_word_ignore_case(name, "GB")
+        || contains_word_ignore_case(name, "UK")
     {
         return "GB";
     }
     if name.contains("法兰克福")
         || name.contains("德国")
         || name.contains("🇩🇪")
-        || contains_word(&upper, "DE")
+        || contains_word_ignore_case(name, "DE")
     {
         return "DE";
     }
-    if name.contains("荷兰") || name.contains("🇳🇱") || contains_word(&upper, "NL") {
+    if name.contains("荷兰") || name.contains("🇳🇱") || contains_word_ignore_case(name, "NL")
+    {
         return "NL";
     }
-    if name.contains("法国") || name.contains("🇫🇷") || contains_word(&upper, "FR") {
+    if name.contains("法国") || name.contains("🇫🇷") || contains_word_ignore_case(name, "FR")
+    {
         return "FR";
     }
     classify_region(name).badge()
 }
 
-fn contains_word(haystack: &str, needle: &str) -> bool {
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn contains_word_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == needle)
+        .any(|part| part.eq_ignore_ascii_case(needle))
 }
 
 /// Returns true if an IPv4 string falls in RFC 2544 benchmark range `198.18.0.0/15` (standard Fake-IP pool).
@@ -389,11 +400,17 @@ pub fn format_relative_time(raw: &str, now_unix_secs: i64) -> String {
 /// [`format_relative_time`] for a Unix timestamp; older than 30 days shows the UTC date.
 #[must_use]
 pub fn format_relative_unix(ts: u64, now_unix_secs: u64) -> String {
+    format_relative_unix_opt(ts, now_unix_secs).unwrap_or_else(|| "—".into())
+}
+
+#[must_use]
+pub(crate) fn format_relative_unix_opt(ts: u64, now_unix_secs: u64) -> Option<String> {
+    if ts == 0 {
+        return None;
+    }
     let ts_i = i64::try_from(ts).unwrap_or(i64::MAX);
     let now_i = i64::try_from(now_unix_secs).unwrap_or(i64::MAX);
-    relative_within_month(ts_i, now_i)
-        .or_else(|| format_unix_date_utc(ts))
-        .unwrap_or_else(|| "—".into())
+    relative_within_month(ts_i, now_i).or_else(|| format_unix_date_utc(ts))
 }
 
 fn relative_within_month(ts: i64, now_unix_secs: i64) -> Option<String> {

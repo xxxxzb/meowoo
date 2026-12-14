@@ -332,7 +332,7 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                         );
                         return;
                     }
-                    if machine.status.is_running()
+                    if machine.has_live_core()
                         && let Some(c) = client.as_ref()
                     {
                         let _ = accounting
@@ -427,7 +427,7 @@ pub(super) async fn finish_subscription<H: HelperServiceInstaller + 'static>(
                     if let (Some(used_bytes), Some(total_bytes)) =
                         (userinfo.used_bytes, effective_total)
                     {
-                        if machine.status.is_running()
+                        if machine.has_live_core()
                             && let Some(c) = client.as_ref()
                         {
                             let _ = accounting

@@ -1,6 +1,6 @@
 //! Structured per-subscription user rule overlay (add, reorder, disable) and deterministic merge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -214,10 +214,11 @@ pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) 
     let ov = overlay.unwrap_or(&empty);
     let tagged = build_base_with_added(base_rules, &ov.added_rules);
     let ordered = apply_moves(tagged, &ov.moves);
+    let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
     let entries = ordered
         .into_iter()
         .map(|id| {
-            let disabled = ov.disabled_rules.contains(&id);
+            let disabled = disabled_set.contains(&id);
             let raw = id.rule.clone();
             ResolvedRule { id, raw, disabled }
         })

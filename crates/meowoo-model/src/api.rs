@@ -398,13 +398,8 @@ pub struct ConnectionEntry {
 impl ConnectionEntry {
     #[must_use]
     pub fn is_direct(&self) -> bool {
-        self.chains
-            .first()
-            .is_some_and(|c| c.eq_ignore_ascii_case("DIRECT"))
-            || self
-                .chains
-                .last()
-                .is_some_and(|c| c.eq_ignore_ascii_case("DIRECT"))
+        crate::traffic_stats::classify_chains(&self.chains).0
+            == crate::traffic_stats::TrafficCategory::Direct
     }
 
     #[must_use]

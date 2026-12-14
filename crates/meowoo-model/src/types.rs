@@ -74,16 +74,90 @@ impl CoreVersion {
     }
 }
 
+pub(crate) fn compare_semver(
+    a: (u64, u64, u64, Option<&str>),
+    b: (u64, u64, u64, Option<&str>),
+) -> Ordering {
+    (a.0, a.1, a.2)
+        .cmp(&(b.0, b.1, b.2))
+        .then_with(|| match (a.3, b.3) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(lhs), Some(rhs)) => compare_prerelease(lhs, rhs),
+        })
+}
+
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    for (lhs, rhs) in a.split('.').zip(b.split('.')) {
+        let ord = match (parse_semver_num(lhs, ""), parse_semver_num(rhs, "")) {
+            (Ok(ln), Ok(rn)) => ln.cmp(&rn),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => lhs.cmp(rhs),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.split('.').count().cmp(&b.split('.').count())
+}
+
+fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> {
+    if part.is_empty()
+        || !part.bytes().all(|b| b.is_ascii_digit())
+        || (part.len() > 1 && part.starts_with('0'))
+    {
+        return Err(err);
+    }
+    part.parse::<u64>().map_err(|_| err)
+}
+
+pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
+    let s = s.trim();
+    let s = s.strip_prefix('v').unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p))
+            if !p.is_empty()
+                && p.split('.').all(|part| {
+                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) =>
+        {
+            (c, Some(p.to_string()))
+        }
+        Some(_) => return Err("invalid prerelease tag"),
+        None => (s, None),
+    };
+    let mut parts = core.split('.');
+    let major = parse_semver_num(parts.next().ok_or("missing major")?, "invalid major")?;
+    let minor = parse_semver_num(parts.next().ok_or("missing minor")?, "invalid minor")?;
+    let patch = parse_semver_num(parts.next().ok_or("missing patch")?, "invalid patch")?;
+    if parts.next().is_some() {
+        return Err("unexpected extra version component");
+    }
+    Ok((major, minor, patch, pre))
+}
+
+pub(crate) fn fmt_semver(
+    f: &mut fmt::Formatter<'_>,
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Option<&str>,
+) -> fmt::Result {
+    write!(f, "{major}.{minor}.{patch}")?;
+    if let Some(pre) = pre {
+        write!(f, "-{pre}")?;
+    }
+    Ok(())
+}
+
 impl Ord for CoreVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
-            })
+        compare_semver(
+            (self.major, self.minor, self.patch, self.pre.as_deref()),
+            (other.major, other.minor, other.patch, other.pre.as_deref()),
+        )
     }
 }
 
@@ -95,11 +169,7 @@ impl PartialOrd for CoreVersion {
 
 impl fmt::Display for CoreVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
-        if let Some(pre) = &self.pre {
-            write!(f, "-{pre}")?;
-        }
-        Ok(())
+        fmt_semver(f, self.major, self.minor, self.patch, self.pre.as_deref())
     }
 }
 
@@ -107,32 +177,7 @@ impl FromStr for CoreVersion {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        let s = s.strip_prefix('v').unwrap_or(s);
-        let (core, pre) = match s.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_string())),
-            Some(_) => return Err("empty prerelease tag"),
-            None => (s, None),
-        };
-        let mut parts = core.split('.');
-        let major = parts
-            .next()
-            .ok_or("missing major")?
-            .parse::<u64>()
-            .map_err(|_| "invalid major")?;
-        let minor = parts
-            .next()
-            .ok_or("missing minor")?
-            .parse::<u64>()
-            .map_err(|_| "invalid minor")?;
-        let patch = parts
-            .next()
-            .ok_or("missing patch")?
-            .parse::<u64>()
-            .map_err(|_| "invalid patch")?;
-        if parts.next().is_some() {
-            return Err("unexpected extra version component");
-        }
+        let (major, minor, patch, pre) = parse_semver(s)?;
         Ok(Self {
             major,
             minor,
@@ -527,6 +572,19 @@ mod tests {
         let old = CoreVersion::new(0, 29, 9);
         assert_eq!(old.compatibility(), CompatibilityStatus::BelowMinimum);
         assert!(CoreVersion::new(0, 30, 0) > "0.30.0-alpha.1".parse().unwrap());
+    }
+
+    #[test]
+    fn core_version_compares_numeric_prerelease_identifiers_numerically() {
+        let a2: CoreVersion = "0.30.0-alpha.2".parse().unwrap();
+        let a10: CoreVersion = "0.30.0-alpha.10".parse().unwrap();
+        let rc1: CoreVersion = "0.30.0-rc.1".parse().unwrap();
+        let stable: CoreVersion = "0.30.0".parse().unwrap();
+        assert!(a10 > a2);
+        assert!(rc1 > a10);
+        assert!(stable > rc1);
+        assert!("01.30.0".parse::<CoreVersion>().is_err());
+        assert!("0.30.0-alpha..1".parse::<CoreVersion>().is_err());
     }
 
     #[test]

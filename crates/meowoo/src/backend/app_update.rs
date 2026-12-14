@@ -316,7 +316,7 @@ pub(super) async fn step_app_update<
         match effect {
             AppUpdateEffect::StartCheck { op_id, .. } => {
                 let tx = app_updater.tx.clone();
-                let core_running = machine.status.is_running();
+                let core_running = machine.has_live_core();
                 let port = active_port.get();
                 tokio::spawn(async move {
                     let Some(arch) = current_macos_arch() else {
@@ -422,7 +422,7 @@ pub(super) async fn step_app_update<
 
                 let tx = app_updater.tx.clone();
                 let updates_dir = app_updater.updates_dir.clone();
-                let core_running = machine.status.is_running();
+                let core_running = machine.has_live_core();
                 let port = active_port.get();
                 tokio::spawn(async move {
                     let zip_path =

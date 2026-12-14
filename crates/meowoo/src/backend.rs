@@ -458,7 +458,7 @@ async fn run_backend_with_deps_and_hook<
     if streams.is_main_visible() {
         emit_traffic_accounting(&mut accounting, true, false, &settings, &emit);
         sample_and_emit_memory(
-            machine.status.is_running(),
+            machine.has_live_core(),
             active_core_pid(managed_core.as_ref(), &helper),
             &streams,
             &mut last_emitted_memory,
@@ -556,10 +556,12 @@ async fn run_backend_with_deps_and_hook<
                         &mut subscriptions,
                         &emit,
                     ).await;
-                    streams.set_taking_over(
-                        sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                    sync_streams_taking_over(
+                        &mut streams,
+                        &sysproxy_coord,
+                        &helper,
                         client.as_ref(),
-                        machine.status.is_running(),
+                        &machine,
                         settings.log_level,
                         &emit,
                     );
@@ -582,7 +584,7 @@ async fn run_backend_with_deps_and_hook<
                 }
                 if should_sample_memory && streams.is_main_visible() {
                     sample_and_emit_memory(
-                        machine.status.is_running(),
+                        machine.has_live_core(),
                         active_core_pid(managed_core.as_ref(), &helper),
                         &streams,
                         &mut last_emitted_memory,
@@ -625,39 +627,34 @@ async fn run_backend_with_deps_and_hook<
                 }
             }
             Some(result) = core_updates.downloads.join_next() => {
-                let prepared = result.map_err(|err| err.to_string()).and_then(|result| result);
-                match prepared {
-                    Ok(prepared) if prepared.channel == settings.update_channel && machine.status.is_running() => {
-                        let effects = machine.step(CoreEvent::UpgradeRequested {
-                            target_version: prepared.version.clone(),
-                        });
-                        if let [CoreEffect::RunUpgrade { .. }] = effects.as_slice() {
-                            let eff = effective_settings(&settings, active_port);
-                            run_upgrade_flow(
-                                &dirs, &store, &eff, mode, prepared, &emit,
-                                &mut managed_core, &mut helper, &mut client, &mut streams,
-                                &mut accounting, &internal_tx,
-                            ).await;
-                        }
-                    }
-                    result => {
-                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
-                        let reason = result
-                            .err()
-                            .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                        emit.toast_formatted_error(
-                            "内核升级未执行",
-                            format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
-                        );
-                    }
-                }
+                handle_core_upgrade_download_result(
+                    result,
+                    &dirs,
+                    &store,
+                    &settings,
+                    active_port,
+                    mode,
+                    &mut machine,
+                    &mut managed_core,
+                    &mut pending_under_helper,
+                    &mut helper,
+                    &mut client,
+                    &mut streams,
+                    &mut accounting,
+                    &mut backoff_deadline,
+                    &internal_tx,
+                    &emit,
+                )
+                .await;
             }
             Some(done) = sysproxy_coord.done_rx.recv() => {
                 sysproxy_coord.finish_task(done, &mut settings, &dirs, &emit);
-                streams.set_taking_over(
-                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                sync_streams_taking_over(
+                    &mut streams,
+                    &sysproxy_coord,
+                    &helper,
                     client.as_ref(),
-                    machine.status.is_running(),
+                    &machine,
                     settings.log_level,
                     &emit,
                 );
@@ -675,10 +672,12 @@ async fn run_backend_with_deps_and_hook<
                     policy,
                     &emit,
                 );
-                streams.set_taking_over(
-                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                sync_streams_taking_over(
+                    &mut streams,
+                    &sysproxy_coord,
+                    &helper,
                     client.as_ref(),
-                    machine.status.is_running(),
+                    &machine,
                     settings.log_level,
                     &emit,
                 );
@@ -734,7 +733,7 @@ async fn run_backend_with_deps_and_hook<
                 .await;
                 if streams.is_main_visible() {
                     sample_and_emit_memory(
-                        machine.status.is_running(),
+                        machine.has_live_core(),
                         active_core_pid(managed_core.as_ref(), &helper),
                         &streams,
                         &mut last_emitted_memory,
@@ -764,7 +763,7 @@ async fn run_backend_with_deps_and_hook<
                     && streams.is_main_visible()
                 {
                     sample_and_emit_memory(
-                        machine.status.is_running(),
+                        machine.has_live_core(),
                         active_core_pid(managed_core.as_ref(), &helper),
                         &streams,
                         &mut last_emitted_memory,
@@ -772,7 +771,7 @@ async fn run_backend_with_deps_and_hook<
                     );
                 }
             }
-            _ = helper_supervise_ticker.tick(), if machine.status.is_under_helper() && !helper.op_in_flight => {
+            _ = helper_supervise_ticker.tick(), if (machine.status.is_under_helper() || machine.is_pre_swap_under_helper()) && !helper.op_in_flight => {
                 if let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await {
                     let _ = accounting.flush_if_dirty(unix_now());
                     accounting.reset_core_cursor();
@@ -801,7 +800,7 @@ async fn run_backend_with_deps_and_hook<
                     .await;
                     if streams.is_main_visible() {
                         sample_and_emit_memory(
-                            machine.status.is_running(),
+                            machine.has_live_core(),
                             active_core_pid(managed_core.as_ref(), &helper),
                             &streams,
                             &mut last_emitted_memory,
@@ -812,7 +811,7 @@ async fn run_backend_with_deps_and_hook<
             }
             _ = streams.ws_memory_ready.notified(), if streams.is_main_visible() => {
                 sample_and_emit_memory(
-                    machine.status.is_running(),
+                    machine.has_live_core(),
                     active_core_pid(managed_core.as_ref(), &helper),
                     &streams,
                     &mut last_emitted_memory,
@@ -839,26 +838,26 @@ async fn run_backend_with_deps_and_hook<
                 )
                 .await;
                 sample_and_emit_memory(
-                    machine.status.is_running(),
+                    machine.has_live_core(),
                     active_core_pid(managed_core.as_ref(), &helper),
                     &streams,
                     &mut last_emitted_memory,
                     &emit,
                 );
             }
-            _ = snapshot_ticker.tick(), if streams.is_main_visible() && machine.status.is_running() => {
+            _ = snapshot_ticker.tick(), if streams.is_main_visible() && machine.has_live_core() => {
                 if let Some(c) = client.as_ref() {
                     streams.poll_snapshots(c);
                 }
             }
             Some(result) = streams.snapshots.join_next() => {
-                if let Ok(events) = result && streams.is_main_visible() && machine.status.is_running() {
+                if let Ok(events) = result && streams.is_main_visible() && machine.has_live_core() {
                     for event in events {
                         emit.send(event);
                     }
                 }
             }
-            _ = accounting_poll_ticker.tick(), if machine.status.is_running() => {
+            _ = accounting_poll_ticker.tick(), if machine.has_live_core() => {
                 if let Some(c) = client.as_ref() {
                     let now = unix_now();
                     let _ = accounting
@@ -907,9 +906,15 @@ async fn run_backend_with_deps_and_hook<
                     &mut backoff_deadline,
                     &internal_tx,
                 ).await;
+                streams.reconcile(
+                    client.as_ref(),
+                    machine.has_live_core(),
+                    settings.log_level,
+                    &emit,
+                );
                 if streams.is_main_visible() {
                     sample_and_emit_memory(
-                        machine.status.is_running(),
+                        machine.has_live_core(),
                         active_core_pid(managed_core.as_ref(), &helper),
                         &streams,
                         &mut last_emitted_memory,
@@ -938,16 +943,18 @@ async fn run_backend_with_deps_and_hook<
                 )
                 .await;
                 persist_session_tun_expectation(&mut settings, &helper, &dirs, &emit);
-                streams.set_taking_over(
-                    sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+                sync_streams_taking_over(
+                    &mut streams,
+                    &sysproxy_coord,
+                    &helper,
                     client.as_ref(),
-                    machine.status.is_running(),
+                    &machine,
                     settings.log_level,
                     &emit,
                 );
                 if streams.is_main_visible() {
                     sample_and_emit_memory(
-                        machine.status.is_running(),
+                        machine.has_live_core(),
                         active_core_pid(managed_core.as_ref(), &helper),
                         &streams,
                         &mut last_emitted_memory,
@@ -1025,6 +1032,115 @@ async fn recv_opt<T>(rx: &mut Option<async_mpsc::Receiver<T>>) -> Option<T> {
     match rx {
         Some(r) => r.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+fn sync_streams_taking_over<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+>(
+    streams: &mut StreamSupervisor,
+    sysproxy_coord: &SysproxyCoordinator<B>,
+    helper: &HelperBridge<H>,
+    client: Option<&CoreClient>,
+    machine: &CoreMachine,
+    log_level: meowoo_model::LogLevel,
+    emit: &Arc<Emitter>,
+) {
+    streams.set_taking_over(
+        sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active(),
+        client,
+        machine.has_live_core(),
+        log_level,
+        emit,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_core_upgrade_download_result<H: HelperServiceInstaller + 'static>(
+    result: Result<Result<PreparedCore, String>, tokio::task::JoinError>,
+    dirs: &AppDirs,
+    store: &CoreStore,
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+    machine: &mut CoreMachine,
+    managed_core: &mut Option<ManagedCore>,
+    pending_under_helper: &mut bool,
+    helper: &mut HelperBridge<H>,
+    client: &mut Option<CoreClient>,
+    streams: &mut StreamSupervisor,
+    accounting: &mut TrafficAccountingRuntime,
+    backoff_deadline: &mut Option<tokio::time::Instant>,
+    internal_tx: &async_mpsc::Sender<CoreEvent>,
+    emit: &Arc<Emitter>,
+) {
+    let prepared = result
+        .map_err(|err| err.to_string())
+        .and_then(|result| result);
+    match prepared {
+        Ok(prepared)
+            if prepared.channel == settings.update_channel
+                && matches!(machine.status, CoreStatus::Upgrading { .. }) =>
+        {
+            let eff = effective_settings(settings, active_port);
+            run_upgrade_flow(
+                dirs,
+                store,
+                &eff,
+                mode,
+                prepared,
+                emit,
+                machine,
+                managed_core,
+                helper,
+                client,
+                streams,
+                accounting,
+                internal_tx,
+            )
+            .await;
+        }
+        result => {
+            let reason = result
+                .err()
+                .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
+            let fx = machine.step(CoreEvent::UpgradeAborted {
+                reason: reason.clone(),
+            });
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+            if fx.is_empty() {
+                emit.toast_formatted_error(
+                    "内核升级未执行",
+                    format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
+                );
+            } else {
+                let eff = effective_settings(settings, active_port);
+                execute_effects(
+                    fx,
+                    dirs,
+                    store,
+                    &eff,
+                    mode,
+                    emit,
+                    managed_core,
+                    pending_under_helper,
+                    helper,
+                    client,
+                    streams,
+                    accounting,
+                    backoff_deadline,
+                    internal_tx,
+                )
+                .await;
+            }
+            streams.reconcile(
+                client.as_ref(),
+                machine.has_live_core(),
+                settings.log_level,
+                emit,
+            );
+        }
     }
 }
 
@@ -1621,7 +1737,7 @@ async fn handle_command<
                 if let Err(e) = c.set_log_level(level).await {
                     emit.toast_formatted_error("切换日志级别失败", format_client_error(&e));
                 } else {
-                    streams.reconcile(Some(c), machine.status.is_running(), level, emit);
+                    streams.reconcile(Some(c), machine.has_live_core(), level, emit);
                 }
             }
         }
@@ -1715,7 +1831,34 @@ async fn handle_command<
                 emit.send(BackendEvent::CoreUpdateChecking(false));
                 if !core_updates.downloads.is_empty() {
                     core_updates.downloads.shutdown().await;
+                    let fx = machine.step(CoreEvent::UpgradeCanceled);
                     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    if !fx.is_empty() {
+                        let eff = effective_settings(settings, *active_port);
+                        execute_effects(
+                            fx,
+                            dirs,
+                            store,
+                            &eff,
+                            *mode,
+                            emit,
+                            managed_core,
+                            pending_under_helper,
+                            helper,
+                            client,
+                            streams,
+                            accounting,
+                            backoff_deadline,
+                            internal_tx,
+                        )
+                        .await;
+                    }
+                    streams.reconcile(
+                        client.as_ref(),
+                        machine.has_live_core(),
+                        settings.log_level,
+                        emit,
+                    );
                     emit.toast(ToastLevel::Info, "更新通道已切换，已取消原通道升级", None);
                 }
             }
@@ -1744,18 +1887,14 @@ async fn handle_command<
             if !core_updates.downloads.is_empty() || !core_updates.checks.is_empty() {
                 return;
             }
-            let CoreStatus::Running {
-                version: current, ..
-            } = &machine.status
-            else {
+            let effects = machine.step(CoreEvent::UpgradeRequested {
+                target_version: version.clone(),
+            });
+            if !matches!(effects.as_slice(), [CoreEffect::RunUpgrade { .. }]) {
                 emit.toast(ToastLevel::Warning, "请等待内核运行后再升级", None);
                 return;
-            };
-            emit.send(BackendEvent::CoreStatus(CoreStatus::Upgrading {
-                from_version: current.clone(),
-                to_version: version.clone(),
-                stage: UpgradeStage::Downloading,
-            }));
+            }
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
             emit.toast(
                 ToastLevel::Info,
                 format!("开始升级内核到 {version}"),
@@ -1767,6 +1906,7 @@ async fn handle_command<
                 channel,
                 version,
                 Arc::clone(emit),
+                internal_tx.clone(),
             ));
         }
         UiCommand::ReloadConfig => {
@@ -2281,7 +2421,7 @@ async fn handle_command<
             }
             // Drain any pending /connections delta before anchoring calibration so traffic that
             // occurred prior to calibration is never attributed to `delta_since_calibration_bytes`.
-            if machine.status.is_running()
+            if machine.has_live_core()
                 && let Some(c) = client.as_ref()
             {
                 let _ = accounting
@@ -2331,7 +2471,7 @@ async fn handle_command<
 
             subscriptions.cancel_usage(&sub_id);
             // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
-            if machine.status.is_running()
+            if machine.has_live_core()
                 && let Some(c) = client.as_ref()
             {
                 let _ = accounting
@@ -2450,20 +2590,19 @@ async fn handle_command<
             main_visible,
             popover_visible,
         } => {
+            let core_live = machine.has_live_core();
             let transition = streams.set_visibility(
                 UiVisibility {
                     main_visible,
                     popover_visible,
                 },
                 client.as_ref(),
-                machine.status.is_running(),
+                core_live,
                 settings.log_level,
                 emit,
             );
             if transition.main_became_visible {
-                if machine.status.is_running()
-                    && let Some(c) = client.clone()
-                {
+                if core_live && let Some(c) = client.clone() {
                     let _ = accounting
                         .sample_from_client(&c, *mode, settings, unix_now(), ACCOUNTING_RPC_TIMEOUT)
                         .await;
@@ -2486,7 +2625,7 @@ async fn handle_command<
                 }
                 emit_traffic_accounting(accounting, true, true, settings, emit);
             } else if transition.popover_became_visible_alone
-                && machine.status.is_running()
+                && core_live
                 && let Some(c) = client.clone()
             {
                 let emit_c = Arc::clone(emit);

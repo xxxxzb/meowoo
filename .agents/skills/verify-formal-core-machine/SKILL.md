@@ -5,11 +5,11 @@ description: "Formally verify the Meowoo core-supervisor state machine (crates/m
 
 # Formally Verify `CoreMachine`
 
-`crates/meowoo-model/tests/formal_core_machine.rs` runs an exhaustive finite-state BFS model checker directly against `CoreMachine::step` (`crates/meowoo-model/src/core_machine.rs`), enforcing compile-time and runtime coverage of all `CoreEvent`, `CoreStatus`, and `UpgradeStage` variants plus invariants `I1`–`I8` (quiet/idempotent `Stopped`, bounded retries/backoff, pre-swap `UpgradeAborted` preservation, post-swap `UpgradeFailed` rollback, single-spawn discipline, and no wedged state).
+`crates/meowoo-model/tests/formal_core_machine.rs` runs an exhaustive finite-state BFS model checker directly against `CoreMachine::step` (`crates/meowoo-model/src/core_machine.rs`), enforcing compile-time and runtime coverage of all `CoreEvent`, `CoreStatus`, and `UpgradeStage` variants plus invariants `I1`–`I8` (quiet/idempotent `Stopped`, bounded retries/backoff, pre-swap `ProcessExited` stream disconnect and `Backoff` recovery on `UpgradeAborted`/`UpgradeCanceled`, live pre-swap `UpgradeAborted`/`UpgradeCanceled` preservation, post-swap `UpgradeFailed` rollback, single-spawn discipline, and no wedged state).
 
 ## Scope
 
-- **Covered**: Every reachable `CoreMachine` state across `CoreStatus` (user-mode and `under_helper`), `UpgradeStage`, retry attempts, and `pre_upgrade_running`.
+- **Covered**: Every reachable `CoreMachine` state across `CoreStatus` (user-mode and `under_helper`), `UpgradeStage` (including `Downloading` through `HealthChecking`), retry attempts, and `pre_upgrade_core` (alive vs exited).
 - **Not covered**: Real OS process spawning, Tokio scheduling, Unix socket I/O, or filesystem atomicity in `crates/meowoo-core-manager` (covered by `verify-meowoo`'s `live-backend` suite).
 
 ## Command

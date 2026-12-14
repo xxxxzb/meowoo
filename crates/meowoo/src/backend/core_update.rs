@@ -21,6 +21,7 @@ pub(super) async fn prepare_core_update(
     channel: UpdateChannel,
     version: String,
     emit: Arc<Emitter>,
+    internal_tx: async_mpsc::Sender<CoreEvent>,
 ) -> Result<PreparedCore, String> {
     let describe = |err| format_release_error(&err).summary;
     let client = ReleaseClient::new(Some(port)).map_err(describe)?;
@@ -37,7 +38,13 @@ pub(super) async fn prepare_core_update(
         })
         .await
         .map_err(describe)?;
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
     let prepared = tokio::task::spawn_blocking(move || {
         let binary = store
@@ -52,6 +59,9 @@ pub(super) async fn prepare_core_update(
     })
     .await
     .map_err(|err| err.to_string())??;
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
     let actual = validate_version(&prepared.binary)
         .await
@@ -73,6 +83,7 @@ pub(super) async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     mode: OutboundMode,
     prepared: PreparedCore,
     emit: &Arc<Emitter>,
+    machine: &mut CoreMachine,
     managed_core: &mut Option<ManagedCore>,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
@@ -176,6 +187,7 @@ pub(super) async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
             socket_path,
             allow_uid,
             emit,
+            machine,
             helper,
             client,
             streams,
@@ -187,6 +199,7 @@ pub(super) async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     }
 
     // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
+    let _ = machine.step(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting));
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
     accounting
         .finalize_before_core_stop(client.as_ref(), mode, settings, unix_now())
@@ -210,6 +223,7 @@ pub(super) async fn run_upgrade_flow<H: HelperServiceInstaller + 'static>(
     let pid = core.pid();
     *managed_core = Some(core);
 
+    let _ = machine.step(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking));
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
 
     let Some(c) = client.as_ref() else {
@@ -282,6 +296,7 @@ pub(super) async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'st
     socket_path: PathBuf,
     allow_uid: u32,
     emit: &Arc<Emitter>,
+    machine: &mut CoreMachine,
     helper: &mut HelperBridge<H>,
     client: &mut Option<CoreClient>,
     streams: &mut StreamSupervisor,
@@ -306,6 +321,7 @@ pub(super) async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'st
         Ok(Ok(())) => {
             // Only now is the core actually being switched; a canceled authorization must not
             // report a Restarting stage.
+            let _ = machine.step(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting));
             emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
         }
         Ok(Err(HelperInstallError::UserCanceled)) => {
@@ -361,6 +377,7 @@ pub(super) async fn sync_verified_core_to_helper<H: HelperServiceInstaller + 'st
         return;
     };
     let preserve_tun = helper.tun_desired;
+    let _ = machine.step(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking));
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
     let active_sub_yaml = match load_active_profile_yaml(dirs, settings) {
         Ok(profile) => profile,
