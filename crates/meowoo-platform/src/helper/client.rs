@@ -12,6 +12,8 @@ use thiserror::Error;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
 
+use crate::helper::install::{HelperEndpointPolicy, current_effective_uid};
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const APPLY_CORE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
@@ -22,6 +24,11 @@ pub enum HelperClientError {
     SocketMissing(PathBuf),
     #[error("连接特权助手失败: {0}")]
     Connect(String),
+    #[error("特权助手对端身份不受信任（实际 UID={actual_uid:?}，期望 UID={expected_uid}）")]
+    UntrustedPeer {
+        actual_uid: Option<u32>,
+        expected_uid: u32,
+    },
     #[error("特权助手请求超时 ({0:?})")]
     Timeout(Duration),
     #[error("特权助手协议版本不匹配（已安装 v{installed}，需要 v{expected}）")]
@@ -57,15 +64,56 @@ impl HelperClientError {
 pub struct HelperClient {
     socket_path: PathBuf,
     custom_timeout: Option<Duration>,
+    expected_peer_uid: u32,
 }
 
 impl HelperClient {
+    /// Creates a client that verifies the helper Unix socket peer runs as `root` (UID `0`) before
+    /// sending any request payload.
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
             custom_timeout: None,
+            expected_peer_uid: 0,
         }
+    }
+
+    /// Creates a client for a resolved [`HelperEndpointPolicy`].
+    ///
+    /// Production endpoints always require peer UID `0` (`root`). Isolated overrides only relax the
+    /// expected peer UID to the current user in debug/test builds (`cfg!(debug_assertions)`).
+    #[must_use]
+    pub fn for_policy(policy: &HelperEndpointPolicy) -> Option<Self> {
+        match policy {
+            HelperEndpointPolicy::Production { socket_path, .. } => {
+                Some(Self::new(socket_path.clone()))
+            }
+            HelperEndpointPolicy::IsolatedOverride(socket_path) => {
+                let mut client = Self::new(socket_path.clone());
+                if cfg!(debug_assertions)
+                    && let Ok(uid) = current_effective_uid()
+                {
+                    client.expected_peer_uid = uid;
+                }
+                Some(client)
+            }
+            HelperEndpointPolicy::DisabledForIsolation { .. } => None,
+        }
+    }
+
+    /// Overrides the required Unix peer UID (defaults to `0` / `root`).
+    ///
+    /// Intended for isolated tests where `meowoo-helper` runs under the current non-root user.
+    #[must_use]
+    pub fn with_expected_peer_uid(mut self, uid: u32) -> Self {
+        self.expected_peer_uid = uid;
+        self
+    }
+
+    #[must_use]
+    pub fn expected_peer_uid(&self) -> u32 {
+        self.expected_peer_uid
     }
 
     #[must_use]
@@ -116,6 +164,7 @@ impl HelperClient {
             return Err(HelperClientError::SocketMissing(self.socket_path.clone()));
         }
         let socket_path = self.socket_path.clone();
+        let expected_peer_uid = self.expected_peer_uid;
         tokio::time::timeout(timeout, async move {
             let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
@@ -124,6 +173,16 @@ impl HelperClient {
                     HelperClientError::Connect(e.to_string())
                 }
             })?;
+            #[cfg(unix)]
+            {
+                let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+                if peer_uid != Some(expected_peer_uid) {
+                    return Err(HelperClientError::UntrustedPeer {
+                        actual_uid: peer_uid,
+                        expected_uid: expected_peer_uid,
+                    });
+                }
+            }
             let (read_half, mut write_half) = stream.into_split();
             write_half.write_all(&payload).await?;
             write_half.flush().await?;
@@ -277,5 +336,101 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
         if done {
             return Ok(total);
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+
+    use super::*;
+    use meowoo_helper_proto::encode_response;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn client_verifies_peer_uid_before_writing_config_payload() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("fake-helper.sock");
+        let listener = UnixListener::bind(&sock).expect("bind unix sock");
+
+        let my_uid = current_effective_uid().expect("current uid");
+        let wrong_uid = if my_uid == 0 { 1 } else { 0 };
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut received = Vec::new();
+            let _ = stream.read_to_end(&mut received).await;
+            received
+        });
+
+        let client = if wrong_uid == 0 {
+            HelperClient::new(sock.clone())
+        } else {
+            HelperClient::new(sock.clone()).with_expected_peer_uid(wrong_uid)
+        };
+        assert_eq!(client.expected_peer_uid(), wrong_uid);
+
+        let secret_yaml = "proxies:\n  - name: secret\n    password: super-secret-password\n";
+        let err = client
+            .apply_core(secret_yaml.into(), false)
+            .await
+            .expect_err("untrusted peer UID must be rejected");
+        assert!(matches!(
+            err,
+            HelperClientError::UntrustedPeer {
+                actual_uid: Some(uid),
+                expected_uid,
+            } if uid == my_uid && expected_uid == wrong_uid
+        ));
+        assert!(!err.is_unavailable());
+
+        let received = srv.await.expect("server join");
+        assert!(
+            received.is_empty(),
+            "client must NOT transmit any YAML/credentials before peer UID verification passes"
+        );
+    }
+
+    #[tokio::test]
+    async fn client_succeeds_when_peer_uid_matches_and_production_policy_pins_root() {
+        let prod_policy = HelperEndpointPolicy::Production {
+            socket_path: PathBuf::from("/var/run/meowoo-helper.sock"),
+            plist_path: PathBuf::from("/Library/LaunchDaemons/app.meowoo.helper.plist"),
+        };
+        let prod_client = HelperClient::for_policy(&prod_policy).expect("prod client");
+        assert_eq!(prod_client.expected_peer_uid(), 0);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock = dir.path().join("ok-helper.sock");
+        let listener = UnixListener::bind(&sock).expect("bind unix sock");
+        let my_uid = current_effective_uid().expect("current uid");
+
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read req");
+            assert!(n > 0);
+            let resp = HelperResponse::Ok {
+                status: HelperStatus {
+                    protocol_version: PROTOCOL_VERSION,
+                    core_running: false,
+                    core_version: None,
+                    core_pid: None,
+                    tun_enabled: false,
+                    restart_count: 0,
+                    gave_up: false,
+                    control_socket_path: None,
+                },
+            };
+            let encoded = encode_response(&resp).unwrap();
+            stream.write_all(&encoded).await.unwrap();
+            stream.flush().await.unwrap();
+        });
+
+        let client = HelperClient::new(sock).with_expected_peer_uid(my_uid);
+        let status = client.ping().await.expect("ping succeeds on matching UID");
+        assert_eq!(status.protocol_version, PROTOCOL_VERSION);
+        srv.await.expect("server join");
     }
 }

@@ -326,7 +326,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             HelperProcessGuard::spawn(sock.clone(), &tmp.path().join("root"), None, other_uid);
         guard.wait_socket_ready().await;
 
-        let client = HelperClient::new(sock);
+        let client = HelperClient::new(sock).with_expected_peer_uid(my_uid);
         let err = client
             .ping()
             .await
@@ -382,7 +382,16 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             HelperProcessGuard::spawn(sock.clone(), &helper_root, Some(&stub_core), my_uid);
         guard.wait_socket_ready().await;
 
-        let client = HelperClient::new(sock.clone());
+        if my_uid != 0 {
+            let strict_root_client = HelperClient::new(sock.clone());
+            let peer_err = strict_root_client
+                .ping()
+                .await
+                .expect_err("default HelperClient::new must reject non-root peer UID");
+            assert!(matches!(peer_err, HelperClientError::UntrustedPeer { .. }));
+        }
+
+        let client = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
 
         // 1. Ping & Status succeed when authorized and advertise ONLY the allowlisting API proxy socket
         let status = client.ping().await.expect("ping");
@@ -464,9 +473,10 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                 None,
             )
             .await
-            .expect_err("symlink archive rejected");
+            .expect_err("symlink archive rejected without lstat oracle");
         assert!(
-            matches!(sym_err, HelperClientError::Remote { ref code, .. } if code == "unsafe_archive")
+            matches!(sym_err, HelperClientError::Remote { ref code, .. } if code == "untrusted_archive_origin"),
+            "expected untrusted_archive_origin (no root lstat oracle), got {sym_err:?}"
         );
 
         let pwn_stage = tmp.path().join("pwn-stage");
@@ -542,9 +552,15 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "hosts:\n  a.test: []\n",
             "proxy-providers:\n  evil:\n    type: file\n    path: /etc/passwd\n",
             "proxy-providers:\n  ../escape:\n    type: http\n    url: https://example.com\n",
-            "proxy-providers:\n  ext:\n    type: http\n    allow-external-plugin: true\n",
-            "rule-providers:\n  evil:\n    type: http\n    path: ../../etc/hosts\n",
+            "proxy-providers:\n  ext:\n    type: http\n    url: https://example.com/p.yaml\n    allow-external-plugin: true\n",
+            "proxy-providers:\n  ssrf:\n    type: http\n    url: http://169.254.169.254/latest/meta-data/\n",
+            "rule-providers:\n  evil:\n    type: http\n    url: https://example.com/r.yaml\n    path: ../../etc/hosts\n",
+            "rule-providers:\n  overwrite:\n    type: http\n    url: https://example.com/r.yaml\n    path: Country.mmdb\n",
             "proxies:\n  - name: pwn\n    type: ss\n    plugin: /tmp/evil.sh\n",
+            "proxies:\n  - name: pwn-ca\n    type: trojan\n    ca-file: /etc/passwd\n",
+            "mixed-port: 7890\nmixed-port: 80\n",
+            "tun:\n  enable: false\n  post-up: /tmp/evil.sh\n",
+            "dns:\n  enable: true\n  hosts-file: /etc/passwd\n",
             "geox-url:\n  geoip: http://127.0.0.1:9/p\n",
             "subscriptions: []\n",
             bad_geodata.as_str(),
@@ -584,10 +600,23 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         );
 
         // 5. Initial ApplyCore (TUN off) spawns core using root-only internal/ socket & secret
+        let unnormalized_yaml_off = format!(
+            "# raw-user-comment-must-be-stripped\n{}",
+            yaml_tun_off.replace("mode: rule", "mode: Rule")
+        );
         let st_off = client
-            .apply_core(yaml_tun_off.clone(), false)
+            .apply_core(unnormalized_yaml_off, false)
             .await
             .expect("initial ApplyCore (TUN off)");
+        let written_cfg = fs::read_to_string(helper_root.join("config.yaml")).expect("read config");
+        assert!(
+            !written_cfg.contains("raw-user-comment-must-be-stripped"),
+            "helper must persist canonically re-serialized YAML, never raw caller text"
+        );
+        assert!(
+            written_cfg.contains("mode: rule"),
+            "canonical YAML must normalize mode to lowercase"
+        );
         assert!(st_off.core_running);
         assert!(!st_off.tun_enabled);
         let initial_pid = st_off.core_pid.expect("core pid");
@@ -650,7 +679,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         // 7. Toggle TUN OFF via ApplyCore -> hot-reloads back to OFF with IDENTICAL PID!
         let st_back_off = client
-            .apply_core(yaml_tun_off, false)
+            .apply_core(yaml_tun_off.clone(), false)
             .await
             .expect("hot reload TUN OFF");
         assert!(st_back_off.core_running);
@@ -661,8 +690,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "disabling TUN under helper must hot-reload without restarting core PID"
         );
 
-        // 7b. RollbackCore against real helper process: fails cleanly with no pointer, then succeeds
-        // when a previous version exists in helper's core store.
         let rb_err = client
             .rollback_core()
             .await
@@ -687,6 +714,22 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             .await
             .expect("rollback with previous_version should succeed");
         assert_eq!(rb_ok.core_version.as_deref(), Some("0.30.0"));
+        assert!(
+            !rb_ok.core_running && rb_ok.core_pid.is_none(),
+            "RollbackCore must stop the currently running core so the next ApplyCore launches the rolled-back binary"
+        );
+        assert_eq!(
+            fs::read_to_string(&marker).expect("rollback sigterm marker"),
+            "sigterm_graceful",
+            "RollbackCore must gracefully SIGTERM the running core"
+        );
+        let _ = fs::remove_file(&marker);
+
+        let st_respawned = client
+            .apply_core(yaml_tun_off, false)
+            .await
+            .expect("respawn rolled-back core");
+        assert!(st_respawned.core_running);
 
         // 8. SIGTERM to meowoo-helper gracefully SIGTERMs core (letting meow restore routes/DNS) and cleans sockets
         guard.send_sigterm();
@@ -719,8 +762,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             eprintln!("skipping real meow helper test: no meow binary installed");
             return;
         };
-        // Production install copies core via `cp -L` into a non-symlink regular file; resolve any
-        // Homebrew symlink here since hardened `resolve_trusted_core` refuses symlink `--core`.
+        // Resolve Homebrew symlink because resolve_trusted_core refuses symlink --core.
         let real_meow = fs::canonicalize(&raw_meow).expect("canonicalize real meow binary");
 
         let my_uid = current_effective_uid().expect("current uid");
@@ -739,7 +781,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         let yaml_global =
             build_runtime_config(&settings, OutboundMode::Global, false, None).unwrap();
 
-        let helper = HelperClient::new(sock.clone());
+        let helper = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
 
         // P0 #1 live exploit regression: local HTTP server serving payload + geodata.mmdb-path
         // MUST be rejected before meow is ever invoked and MUST NOT write the target file.
@@ -968,6 +1010,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 hosts:
   edge-alias.example.test: edge-origin.example.test
   static.example.test: 198.51.100.20
+  delay.example.test: 127.0.0.1
 dns:
   enable: true
   use-hosts: true
@@ -1000,7 +1043,7 @@ rules:
         let yaml =
             build_runtime_config(&settings, OutboundMode::Rule, false, Some(&sub_yaml)).unwrap();
 
-        let helper = HelperClient::new(sock.clone());
+        let helper = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
         let st = helper
             .apply_core(yaml, false)
             .await
@@ -1009,7 +1052,29 @@ rules:
         let api_sock = PathBuf::from(st.control_socket_path.expect("api.sock path"));
 
         let core_client = CoreClient::new(ControlEndpoint::Unix(api_sock.clone()), None);
-        let test_url = format!("http://127.0.0.1:{delay_srv_port}/generate_204");
+        let test_url = format!("http://delay.example.test:{delay_srv_port}/generate_204");
+
+        for ssrf_req in [
+            format!(
+                "GET /proxies/DIRECT/delay?url=http%3A%2F%2F127.0.0.1%3A{delay_srv_port}%2Fgenerate_204&timeout=3000 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            ),
+            "GET /group/Auto/delay?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F&timeout=3000 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_string(),
+        ] {
+            let resp = send_raw_unix_http(&api_sock, &ssrf_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 "),
+                "expected 403 for SSRF delay request {ssrf_req:?}, got: {resp}"
+            );
+        }
+        let extra_param_resp = send_raw_unix_http(
+            &api_sock,
+            "GET /proxies/DIRECT/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=3000&extra=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .await;
+        assert!(
+            extra_param_resp.starts_with("HTTP/1.1 400 "),
+            "expected 400 for unknown delay query param, got: {extra_param_resp}"
+        );
 
         core_client
             .select_proxy("节点 / 分组 1.0", "流量：10.5G / 100G")
@@ -1049,5 +1114,84 @@ rules:
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(6));
         assert!(exit.success());
+    }
+
+    #[tokio::test]
+    async fn real_helper_sigterm_interrupts_inflight_apply_core_and_reaps_orphan_on_startup() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let my_uid = current_effective_uid().expect("current uid");
+        let helper_root = tmp.path().join("helper-root");
+        let helper_home = helper_root.join("home");
+        fs::create_dir_all(&helper_home).expect("create helper home");
+
+        let orphan_ready = tmp.path().join("orphan-ready.marker");
+        let orphan_marker = tmp.path().join("orphan-reaped.marker");
+        let orphan_bin = tmp.path().join("fake-orphan-core");
+        fs::write(
+            &orphan_bin,
+            format!(
+                "#!/bin/sh\ntrap 'printf reaped > \"{}\"; exit 0' TERM\nprintf ready > \"{}\"\nwhile :; do /bin/sleep 0.05; done\n",
+                orphan_marker.display(),
+                orphan_ready.display()
+            ),
+        )
+        .expect("write orphan script");
+        fs::set_permissions(&orphan_bin, fs::Permissions::from_mode(0o755)).expect("chmod orphan");
+        let mut orphan_child = Command::new(&orphan_bin)
+            .args(["-d", &helper_home.to_string_lossy()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn orphan");
+        let wait_ready = Instant::now() + Duration::from_secs(3);
+        while !orphan_ready.exists() && Instant::now() < wait_ready {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(orphan_ready.exists(), "orphan failed to arm SIGTERM trap");
+        fs::write(helper_home.join("meow.pid"), orphan_child.id().to_string())
+            .expect("write stale meow.pid");
+
+        let hanging_core = tmp.path().join("hanging-meow");
+        fs::write(&hanging_core, "#!/bin/sh\nexec /bin/sleep 30\n").expect("write hanging core");
+        fs::set_permissions(&hanging_core, fs::Permissions::from_mode(0o755))
+            .expect("chmod hanging core");
+
+        let sock = tmp.path().join("cancel-helper.sock");
+        let mut guard =
+            HelperProcessGuard::spawn(sock.clone(), &helper_root, Some(&hanging_core), my_uid);
+        guard.wait_socket_ready().await;
+
+        let orphan_exit = orphan_child.wait().expect("wait reaped orphan");
+        assert!(
+            orphan_exit.success(),
+            "orphan should exit cleanly on SIGTERM"
+        );
+        assert_eq!(
+            fs::read_to_string(&orphan_marker).expect("orphan marker"),
+            "reaped"
+        );
+
+        let client = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
+        let apply_task = tokio::spawn(async move {
+            let _ = client
+                .apply_core("mixed-port: 17899\nmode: rule\n".into(), false)
+                .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sigterm_at = Instant::now();
+        guard.send_sigterm();
+        let exit = guard.wait_exit_within(Duration::from_secs(4));
+        assert!(
+            exit.success(),
+            "SIGTERM must interrupt in-flight ApplyCore and exit cleanly"
+        );
+        assert!(
+            sigterm_at.elapsed() < Duration::from_secs(4),
+            "shutdown took {:?}, must stay well below launchd ExitTimeOut=10s",
+            sigterm_at.elapsed()
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), apply_task).await;
     }
 }

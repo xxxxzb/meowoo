@@ -9,14 +9,16 @@
 //!   plist output is validated via `/usr/bin/plutil -lint`, and install/uninstall actions are logged.
 
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -30,23 +32,28 @@ pub const DEFAULT_HELPER_BUNDLED_CORE_PATH: &str =
 pub const ENV_HELPER_SOCKET: &str = "MEOWOO_HELPER_SOCKET";
 pub const ENV_HELPER_BINARY: &str = "MEOWOO_HELPER_BINARY";
 
+// Lowercase for case-insensitive macOS APFS matching.
 const FORBIDDEN_REMOVAL_ROOTS: &[&str] = &[
     "/",
-    "/Library",
-    "/Library/LaunchDaemons",
-    "/Library/Application Support",
-    "/Library/PrivilegedHelperTools",
-    "/System",
-    "/Users",
-    "/Applications",
+    "/library",
+    "/library/launchdaemons",
+    "/library/application support",
+    "/library/privilegedhelpertools",
+    "/system",
+    "/users",
+    "/applications",
     "/var",
     "/var/run",
     "/private",
     "/private/var",
     "/private/var/run",
     "/tmp",
+    "/private/tmp",
     "/usr",
 ];
+
+const UID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
+static CACHED_EFFECTIVE_UID: OnceLock<u32> = OnceLock::new();
 
 #[derive(Debug, Error)]
 pub enum HelperInstallError {
@@ -159,41 +166,104 @@ pub fn resolve_helper_endpoint_from_env(
     )
 }
 
-/// Locates the `meowoo-helper` binary to install:
-/// `MEOWOO_HELPER_BINARY` -> `Meowoo.app/Contents/Resources/helper/meowoo-helper` -> sibling of `current_exe`.
 #[must_use]
-pub fn locate_helper_binary() -> Option<PathBuf> {
-    if let Some(env_bin) = std::env::var_os(ENV_HELPER_BINARY)
-        && !env_bin.to_string_lossy().trim().is_empty()
+fn is_non_symlink_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .ok()
+        .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+}
+
+#[must_use]
+fn locate_helper_binary_with_policy(
+    env_bin: Option<&OsStr>,
+    current_exe: Option<&Path>,
+    allow_env_override: bool,
+) -> Option<PathBuf> {
+    if allow_env_override
+        && let Some(raw) = env_bin
+        && !raw.to_string_lossy().trim().is_empty()
     {
-        let p = PathBuf::from(env_bin);
-        return p.is_file().then_some(p);
+        let p = PathBuf::from(raw);
+        return is_non_symlink_regular_file(&p).then_some(p);
     }
-    let exe = std::env::current_exe().ok()?;
+    let exe = current_exe?;
     if let Some(contents) = exe.parent().and_then(Path::parent) {
         let bundled = contents.join("Resources/helper/meowoo-helper");
-        if bundled.is_file() {
+        if is_non_symlink_regular_file(&bundled) {
             return Some(bundled);
         }
     }
     let sibling = exe.parent()?.join("meowoo-helper");
-    sibling.is_file().then_some(sibling)
+    is_non_symlink_regular_file(&sibling).then_some(sibling)
 }
 
-/// Returns the current process's effective UID without `unsafe` code.
+/// Locates the `meowoo-helper` binary to install:
+/// `MEOWOO_HELPER_BINARY` (debug builds only) -> `Meowoo.app/Contents/Resources/helper/meowoo-helper`
+/// -> sibling of `current_exe`, rejecting symlinks on every candidate.
+#[must_use]
+pub fn locate_helper_binary() -> Option<PathBuf> {
+    let env_bin = if cfg!(debug_assertions) {
+        std::env::var_os(ENV_HELPER_BINARY)
+    } else {
+        None
+    };
+    let exe = std::env::current_exe().ok();
+    locate_helper_binary_with_policy(env_bin.as_deref(), exe.as_deref(), cfg!(debug_assertions))
+}
+
+/// Returns the current process's effective UID without `unsafe` code, caching the resolved UID
+/// in a process-wide [`OnceLock`] after a bounded subprocess lookup.
 ///
 /// # Errors
-/// Returns [`HelperInstallError::UidLookupFailed`] if `/usr/bin/id -u` fails or returns non-numeric output.
+/// Returns [`HelperInstallError::UidLookupFailed`] if `/usr/bin/id -u` fails, times out, or
+/// returns non-numeric output.
 pub fn current_effective_uid() -> Result<u32, HelperInstallError> {
-    let id_bin = if Path::new("/usr/bin/id").is_file() {
+    if let Some(&uid) = CACHED_EFFECTIVE_UID.get() {
+        return Ok(uid);
+    }
+    let id_bin = if is_non_symlink_regular_file(Path::new("/usr/bin/id")) {
         "/usr/bin/id"
     } else {
         "id"
     };
-    let out = Command::new(id_bin)
+    let uid = lookup_uid_with_timeout(id_bin, UID_LOOKUP_TIMEOUT)?;
+    let _ = CACHED_EFFECTIVE_UID.set(uid);
+    Ok(uid)
+}
+
+fn lookup_uid_with_timeout(id_bin: &str, timeout: Duration) -> Result<u32, HelperInstallError> {
+    let mut child = Command::new(id_bin)
         .arg("-u")
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| HelperInstallError::UidLookupFailed(e.to_string()))?;
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(HelperInstallError::UidLookupFailed(format!(
+                        "{id_bin} -u timed out after {timeout:?}"
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(HelperInstallError::UidLookupFailed(e.to_string()));
+            }
+        }
+    }
+
+    let out = child
+        .wait_with_output()
         .map_err(|e| HelperInstallError::UidLookupFailed(e.to_string()))?;
     if !out.status.success() {
         return Err(HelperInstallError::UidLookupFailed(
@@ -356,12 +426,19 @@ pub fn collect_seed_geodata_files(home_dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Non-symlink regular source file paired with its pre-elevation SHA-256 digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedInstallFile {
+    pub source_path: PathBuf,
+    pub expected_sha256: String,
+}
+
 /// Full specification for generating the one-time privileged install script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HelperInstallSpec {
-    pub source_helper_binary: PathBuf,
-    pub source_core_binary: Option<PathBuf>,
-    pub source_geodata_files: Vec<PathBuf>,
+    pub source_helper_binary: StagedInstallFile,
+    pub source_core_binary: Option<StagedInstallFile>,
+    pub source_geodata_files: Vec<StagedInstallFile>,
     pub plist_path: PathBuf,
     pub launchd: HelperLaunchdSpec,
 }
@@ -427,18 +504,147 @@ fn validate_abs_path<'a>(path: &'a Path, field: &str) -> Result<&'a str, HelperI
     Ok(s)
 }
 
+fn validate_sha256_hex(raw: &str, field: &str) -> Result<String, HelperInstallError> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(HelperInstallError::InvalidInput(format!(
+            "{field} must be a 64-character hex SHA-256 digest"
+        )));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn hash_regular_non_symlink_file(path: &Path, field: &str) -> Result<String, HelperInstallError> {
+    let _ = validate_abs_path(path, field)?;
+    let lstat = fs::symlink_metadata(path).map_err(|e| {
+        HelperInstallError::InvalidInput(format!("failed to stat {field} {}: {e}", path.display()))
+    })?;
+    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
+        return Err(HelperInstallError::InvalidInput(format!(
+            "refusing symlink or non-regular file for {field}: {}",
+            path.display()
+        )));
+    }
+    let mut file = File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.is_file() {
+        return Err(HelperInstallError::InvalidInput(format!(
+            "refusing non-regular open file for {field}: {}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
+            return Err(HelperInstallError::InvalidInput(format!(
+                "concurrent file replacement detected while hashing {field}: {}",
+                path.display()
+            )));
+        }
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Rejects symlinks and pre-computes SHA-256 digests for the helper binary, optional core binary,
+/// and optional seed geodata files BEFORE requesting macOS administrator privileges.
+///
+/// # Errors
+/// Returns [`HelperInstallError::InvalidInput`] or [`HelperInstallError::Io`] if any source file
+/// is missing, is a symlink/non-regular file, or has a disallowed geodata filename.
+pub fn prepare_install_spec(
+    req: &HelperInstallRequest,
+) -> Result<HelperInstallSpec, HelperInstallError> {
+    let helper_sha =
+        hash_regular_non_symlink_file(&req.source_helper_binary, "source_helper_binary")?;
+    let source_helper_binary = StagedInstallFile {
+        source_path: req.source_helper_binary.clone(),
+        expected_sha256: helper_sha,
+    };
+
+    let source_core_binary = match req.source_core_binary.as_deref() {
+        Some(core_path) => {
+            let core_sha = hash_regular_non_symlink_file(core_path, "source_core_binary")?;
+            Some(StagedInstallFile {
+                source_path: core_path.to_path_buf(),
+                expected_sha256: core_sha,
+            })
+        }
+        None => None,
+    };
+
+    let mut source_geodata_files = Vec::with_capacity(req.source_geodata_files.len());
+    for geo_path in &req.source_geodata_files {
+        let file_name = geo_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| {
+                HelperInstallError::InvalidInput(format!(
+                    "source_geodata_file missing filename: {}",
+                    geo_path.display()
+                ))
+            })?;
+        if !ALLOWED_SEED_GEODATA_FILES.contains(&file_name) {
+            return Err(HelperInstallError::InvalidInput(format!(
+                "disallowed geodata seed filename '{file_name}'"
+            )));
+        }
+        let geo_sha = hash_regular_non_symlink_file(geo_path, "source_geodata_file")?;
+        source_geodata_files.push(StagedInstallFile {
+            source_path: geo_path.clone(),
+            expected_sha256: geo_sha,
+        });
+    }
+
+    Ok(HelperInstallSpec {
+        source_helper_binary,
+        source_core_binary: source_core_binary.clone(),
+        source_geodata_files,
+        plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
+        launchd: HelperLaunchdSpec::production(req.allow_uid, source_core_binary.is_some()),
+    })
+}
+
 fn ensure_safe_removal_target<'a>(
     path: &'a Path,
     field: &str,
 ) -> Result<&'a str, HelperInstallError> {
     let s = validate_abs_path(path, field)?;
-    let normalized = s.trim_end_matches('/');
-    let check = if normalized.is_empty() {
-        "/"
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                if let Some(seg_str) = seg.to_str()
+                    && !seg_str.is_empty()
+                {
+                    segments.push(seg_str);
+                }
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(HelperInstallError::InvalidInput(format!(
+                    "{field} contains forbidden path component: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let canonical = if segments.is_empty() {
+        "/".into()
     } else {
-        normalized
+        format!("/{}", segments.join("/"))
     };
-    if FORBIDDEN_REMOVAL_ROOTS.contains(&check) {
+    if FORBIDDEN_REMOVAL_ROOTS.contains(&canonical.to_ascii_lowercase().as_str()) {
         return Err(HelperInstallError::InvalidInput(format!(
             "refusing unsafe removal target for {field}: {s}"
         )));
@@ -512,14 +718,47 @@ pub fn render_launchd_plist(spec: &HelperLaunchdSpec) -> Result<String, HelperIn
     ))
 }
 
+fn push_verified_stage_copy_lines(
+    lines: &mut Vec<String>,
+    src: &str,
+    expected_sha: &str,
+    stage_name: &str,
+    dst: &str,
+    mode: &str,
+) -> Result<(), HelperInstallError> {
+    let q_src = shell_single_quote(src)?;
+    let q_sha = shell_single_quote(expected_sha)?;
+    let q_dst = shell_single_quote(dst)?;
+    let stage_file = format!("\"$STAGE_DIR/{stage_name}\"");
+    lines.push(format!("[ ! -L {q_src} ] && [ -f {q_src} ]"));
+    lines.push(format!("/bin/cp -P {q_src} {stage_file}"));
+    lines.push(format!("[ ! -L {stage_file} ] && [ -f {stage_file} ]"));
+    lines.push(format!(
+        "ACTUAL_SHA=$(/usr/bin/shasum -a 256 {stage_file} | /usr/bin/awk '{{print $1}}')"
+    ));
+    lines.push(format!("[ \"$ACTUAL_SHA\" = {q_sha} ]"));
+    lines.push(format!("/usr/sbin/chown root:wheel {stage_file}"));
+    lines.push(format!("/bin/chmod {mode} {stage_file}"));
+    lines.push(format!("/bin/mv -f {stage_file} {q_dst}"));
+    Ok(())
+}
+
 /// Builds a strictly single-quoted POSIX shell script to install or upgrade `meowoo-helper`
-/// as a `root:wheel` LaunchDaemon with `--allow-uid` and `plutil -lint` validation.
+/// as a `root:wheel` LaunchDaemon with `--allow-uid`, SHA-256 verification inside a root-owned
+/// `0700` staging directory, and `plutil -lint` validation.
 ///
 /// # Errors
-/// Returns [`HelperInstallError::InvalidInput`] if any path or label is invalid.
+/// Returns [`HelperInstallError::InvalidInput`] if any path, digest, or label is invalid.
 pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperInstallError> {
     validate_label(&spec.launchd.label)?;
-    let src_helper = validate_abs_path(&spec.source_helper_binary, "source_helper_binary")?;
+    let src_helper = validate_abs_path(
+        &spec.source_helper_binary.source_path,
+        "source_helper_binary",
+    )?;
+    let helper_sha = validate_sha256_hex(
+        &spec.source_helper_binary.expected_sha256,
+        "source_helper_binary.expected_sha256",
+    )?;
     let plist_path = validate_abs_path(&spec.plist_path, "plist_path")?;
     let dst_bin = validate_abs_path(&spec.launchd.binary_path, "binary_path")?;
     let sock_path = validate_abs_path(&spec.launchd.socket_path, "socket_path")?;
@@ -543,63 +782,71 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
 
     let service_target = format!("system/{}", spec.launchd.label);
     let q_service = shell_single_quote(&service_target)?;
-    let q_src_helper = shell_single_quote(src_helper)?;
-    let q_dst_bin = shell_single_quote(dst_bin)?;
     let q_bin_parent = shell_single_quote(bin_parent_str)?;
     let q_plist_parent = shell_single_quote(plist_parent_str)?;
     let q_plist = shell_single_quote(plist_path)?;
     let q_sock = shell_single_quote(sock_path)?;
     let q_root = shell_single_quote(root_dir)?;
     let q_plist_b64 = shell_single_quote(&plist_b64)?;
+    let stage_template = format!("{root_dir}/.install-stage.XXXXXX");
+    let q_stage_template = shell_single_quote(&stage_template)?;
 
     let mut lines = vec![
         "set -eu".to_string(),
-        "umask 022".to_string(),
-        "HELPER_TMP=''".to_string(),
-        "CORE_TMP=''".to_string(),
-        "GEO_TMP=''".to_string(),
-        "PLIST_TMP=''".to_string(),
-        "cleanup_tmp() { [ -n \"$HELPER_TMP\" ] && /bin/rm -f \"$HELPER_TMP\"; [ -n \"$CORE_TMP\" ] && /bin/rm -f \"$CORE_TMP\"; [ -n \"$GEO_TMP\" ] && /bin/rm -f \"$GEO_TMP\"; [ -n \"$PLIST_TMP\" ] && /bin/rm -f \"$PLIST_TMP\"; }".to_string(),
+        "umask 077".to_string(),
+        "STAGE_DIR=''".to_string(),
+        "cleanup_tmp() { [ -n \"$STAGE_DIR\" ] && /bin/rm -rf \"$STAGE_DIR\"; }".to_string(),
         "trap cleanup_tmp EXIT".to_string(),
-        format!("[ -f {q_src_helper} ]"),
         format!(
             "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
         ),
+        // Wait up to 13s (26 x 0.5s), strictly exceeding the LaunchDaemon plist ExitTimeOut=10s.
         format!(
-            "for _ in 1 2 3 4 5 6 7 8 9 10; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; done"
+            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; i=$((i + 1)); done"
         ),
         format!(
             "/usr/bin/install -d -m 0755 -o root -g wheel {q_bin_parent} {q_plist_parent} {q_root}"
         ),
-        format!("HELPER_TMP={q_dst_bin}\".tmp.$$\""),
-        format!("/bin/cp -L {q_src_helper} \"$HELPER_TMP\""),
-        "/usr/sbin/chown root:wheel \"$HELPER_TMP\"".to_string(),
-        "/bin/chmod 0755 \"$HELPER_TMP\"".to_string(),
-        format!("/bin/mv -f \"$HELPER_TMP\" {q_dst_bin}"),
+        format!("STAGE_DIR=$(/usr/bin/mktemp -d {q_stage_template})"),
+        "/usr/sbin/chown root:wheel \"$STAGE_DIR\"".to_string(),
+        "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
     ];
 
+    push_verified_stage_copy_lines(
+        &mut lines,
+        src_helper,
+        &helper_sha,
+        "helper.bin",
+        dst_bin,
+        "0755",
+    )?;
+
     if let (Some(src_core), Some(dst_core)) = (
-        spec.source_core_binary.as_deref(),
+        spec.source_core_binary.as_ref(),
         spec.launchd.bundled_core_path.as_deref(),
     ) {
-        let src_core_str = validate_abs_path(src_core, "source_core_binary")?;
+        let src_core_str = validate_abs_path(&src_core.source_path, "source_core_binary")?;
+        let core_sha = validate_sha256_hex(
+            &src_core.expected_sha256,
+            "source_core_binary.expected_sha256",
+        )?;
         let dst_core_str = validate_abs_path(dst_core, "bundled_core_path")?;
         let core_parent = dst_core.parent().ok_or_else(|| {
             HelperInstallError::InvalidInput("bundled_core_path missing parent".into())
         })?;
         let core_parent_str = validate_abs_path(core_parent, "bundled_core_parent")?;
-        let q_src_core = shell_single_quote(src_core_str)?;
-        let q_dst_core = shell_single_quote(dst_core_str)?;
         let q_core_parent = shell_single_quote(core_parent_str)?;
-        lines.push(format!("[ -f {q_src_core} ]"));
         lines.push(format!(
             "/usr/bin/install -d -m 0700 -o root -g wheel {q_core_parent}"
         ));
-        lines.push(format!("CORE_TMP={q_dst_core}\".tmp.$$\""));
-        lines.push(format!("/bin/cp -L {q_src_core} \"$CORE_TMP\""));
-        lines.push("/usr/sbin/chown root:wheel \"$CORE_TMP\"".to_string());
-        lines.push("/bin/chmod 0755 \"$CORE_TMP\"".to_string());
-        lines.push(format!("/bin/mv -f \"$CORE_TMP\" {q_dst_core}"));
+        push_verified_stage_copy_lines(
+            &mut lines,
+            src_core_str,
+            &core_sha,
+            "core.bin",
+            dst_core_str,
+            "0755",
+        )?;
     }
 
     if !spec.source_geodata_files.is_empty() {
@@ -609,15 +856,20 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         lines.push(format!(
             "/usr/bin/install -d -m 0700 -o root -g wheel {q_helper_home}"
         ));
-        for src_geo in &spec.source_geodata_files {
-            let src_geo_str = validate_abs_path(src_geo, "source_geodata_file")?;
+        for (idx, src_geo) in spec.source_geodata_files.iter().enumerate() {
+            let src_geo_str = validate_abs_path(&src_geo.source_path, "source_geodata_file")?;
+            let geo_sha = validate_sha256_hex(
+                &src_geo.expected_sha256,
+                "source_geodata_file.expected_sha256",
+            )?;
             let file_name = src_geo
+                .source_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| {
                     HelperInstallError::InvalidInput(format!(
                         "source_geodata_file missing filename: {}",
-                        src_geo.display()
+                        src_geo.source_path.display()
                     ))
                 })?;
             if !ALLOWED_SEED_GEODATA_FILES.contains(&file_name) {
@@ -627,32 +879,26 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
             }
             let dst_geo = helper_home.join(file_name);
             let dst_geo_str = validate_abs_path(&dst_geo, "dest_geodata_file")?;
-            let q_src_geo = shell_single_quote(src_geo_str)?;
-            let q_dst_geo = shell_single_quote(dst_geo_str)?;
-            lines.push(format!(
-                "if [ -f {q_src_geo} ] && [ ! -L {q_src_geo} ]; then"
-            ));
-            lines.push(format!("  GEO_TMP={q_dst_geo}\".tmp.$$\""));
-            lines.push(format!("  /bin/cp {q_src_geo} \"$GEO_TMP\""));
-            lines.push("  /usr/sbin/chown root:wheel \"$GEO_TMP\"".to_string());
-            lines.push("  /bin/chmod 0644 \"$GEO_TMP\"".to_string());
-            lines.push(format!("  /bin/mv -f \"$GEO_TMP\" {q_dst_geo}"));
-            lines.push("  GEO_TMP=''".to_string());
-            lines.push("fi".to_string());
+            push_verified_stage_copy_lines(
+                &mut lines,
+                src_geo_str,
+                &geo_sha,
+                &format!("geo-{idx}.dat"),
+                dst_geo_str,
+                "0644",
+            )?;
         }
     }
 
     lines.extend([
-        format!("PLIST_TMP={q_plist}\".tmp.$$\""),
-        format!("printf '%s' {q_plist_b64} | /usr/bin/base64 -D > \"$PLIST_TMP\""),
-        "/usr/bin/plutil -lint \"$PLIST_TMP\" >/dev/null".to_string(),
-        "/usr/sbin/chown root:wheel \"$PLIST_TMP\"".to_string(),
-        "/bin/chmod 0644 \"$PLIST_TMP\"".to_string(),
-        format!("/bin/mv -f \"$PLIST_TMP\" {q_plist}"),
+        format!("printf '%s' {q_plist_b64} | /usr/bin/base64 -D > \"$STAGE_DIR/launchd.plist\""),
+        "/usr/bin/plutil -lint \"$STAGE_DIR/launchd.plist\" >/dev/null".to_string(),
+        "/usr/sbin/chown root:wheel \"$STAGE_DIR/launchd.plist\"".to_string(),
+        "/bin/chmod 0644 \"$STAGE_DIR/launchd.plist\"".to_string(),
+        format!("/bin/mv -f \"$STAGE_DIR/launchd.plist\" {q_plist}"),
         format!("/bin/rm -f {q_sock}"),
         format!("/bin/launchctl enable {q_service} >/dev/null 2>&1 || true"),
         format!("/bin/launchctl bootstrap system {q_plist}"),
-        format!("/bin/launchctl kickstart -k {q_service} >/dev/null 2>&1 || true"),
         "printf '%s\\n' 'meowoo-helper installed'".to_string(),
     ]);
 
@@ -684,7 +930,7 @@ pub fn build_uninstall_script(spec: &HelperUninstallSpec) -> Result<String, Help
             "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
         ),
         format!(
-            "for _ in 1 2 3 4 5 6 7 8 9 10; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; done"
+            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; i=$((i + 1)); done"
         ),
         format!("/bin/launchctl disable {q_service} >/dev/null 2>&1 || true"),
         format!("/bin/rm -f {q_plist} {q_bin} {q_sock}"),
@@ -798,13 +1044,7 @@ pub struct MacHelperInstaller;
 
 impl HelperServiceInstaller for MacHelperInstaller {
     fn install(&self, req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
-        let spec = HelperInstallSpec {
-            source_helper_binary: req.source_helper_binary.clone(),
-            source_core_binary: req.source_core_binary.clone(),
-            source_geodata_files: req.source_geodata_files.clone(),
-            plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
-            launchd: HelperLaunchdSpec::production(req.allow_uid, req.source_core_binary.is_some()),
-        };
+        let spec = prepare_install_spec(req)?;
         let script = build_install_script(&spec)?;
         run_authorized_shell_script(
             "install_helper",
@@ -914,16 +1154,37 @@ mod tests {
     }
 
     #[test]
-    fn install_and_uninstall_scripts_are_quoted_never_use_sudo_and_guard_dangerous_roots() {
+    fn install_and_uninstall_scripts_are_quoted_verify_sha256_never_use_sudo_or_cp_l() {
+        let helper_sha = "a".repeat(64);
+        let core_sha = "b".repeat(64);
+        let geo_sha = "c".repeat(64);
         let install_spec = HelperInstallSpec {
-            source_helper_binary: PathBuf::from("/tmp/Meowoo's Build/meowoo-helper"),
-            source_core_binary: Some(PathBuf::from("/tmp/Meowoo's Build/meow")),
-            source_geodata_files: vec![PathBuf::from("/tmp/Meowoo's Build/Country.mmdb")],
+            source_helper_binary: StagedInstallFile {
+                source_path: PathBuf::from("/tmp/Meowoo's Build/meowoo-helper"),
+                expected_sha256: helper_sha.clone(),
+            },
+            source_core_binary: Some(StagedInstallFile {
+                source_path: PathBuf::from("/tmp/Meowoo's Build/meow"),
+                expected_sha256: core_sha.clone(),
+            }),
+            source_geodata_files: vec![StagedInstallFile {
+                source_path: PathBuf::from("/tmp/Meowoo's Build/Country.mmdb"),
+                expected_sha256: geo_sha.clone(),
+            }],
             plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
             launchd: HelperLaunchdSpec::production(501, true),
         };
         let install_script = build_install_script(&install_spec).expect("build install script");
         assert!(!install_script.contains("sudo"));
+        assert!(!install_script.contains("/bin/cp -L"));
+        assert!(!install_script.contains("kickstart"));
+        assert!(install_script.contains("/bin/cp -P"));
+        assert!(install_script.contains("/usr/bin/mktemp -d"));
+        assert!(install_script.contains("/bin/chmod 0700 \"$STAGE_DIR\""));
+        assert!(install_script.contains("/usr/bin/shasum -a 256"));
+        assert!(install_script.contains(&format!("'{helper_sha}'")));
+        assert!(install_script.contains(&format!("'{core_sha}'")));
+        assert!(install_script.contains(&format!("'{geo_sha}'")));
         assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/meowoo-helper'"));
         assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/meow'"));
         assert!(install_script.contains("'/tmp/Meowoo'\\''s Build/Country.mmdb'"));
@@ -931,16 +1192,39 @@ mod tests {
             install_script
                 .contains("'/Library/Application Support/MeowooHelper/home/Country.mmdb'")
         );
+        assert!(install_script.contains("[ ! -L '/tmp/Meowoo'\\''s Build/meowoo-helper' ]"));
         assert!(install_script.contains("[ ! -L '/tmp/Meowoo'\\''s Build/Country.mmdb' ]"));
+        assert!(install_script.contains("-lt 26"));
         assert!(install_script.contains("/usr/bin/plutil -lint"));
         assert!(install_script.contains("/usr/sbin/chown root:wheel"));
         assert!(install_script.contains("/bin/launchctl bootstrap system"));
-        assert!(install_script.contains("/bin/cp -L"));
         assert!(install_script.contains("trap cleanup_tmp EXIT"));
 
-        // Safety guard: reject non-allowlisted geodata filenames.
+        #[cfg(unix)]
+        {
+            let sh_check = Command::new("/bin/sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&install_script)
+                .status()
+                .expect("run sh -n on install script");
+            assert!(sh_check.success(), "install script failed /bin/sh -n");
+        }
+
+        let bad_sha = HelperInstallSpec {
+            source_helper_binary: StagedInstallFile {
+                source_path: PathBuf::from("/tmp/meowoo-helper"),
+                expected_sha256: "not-a-sha256".into(),
+            },
+            ..install_spec.clone()
+        };
+        assert!(build_install_script(&bad_sha).is_err());
+
         let bad_geo = HelperInstallSpec {
-            source_geodata_files: vec![PathBuf::from("/tmp/etc/passwd")],
+            source_geodata_files: vec![StagedInstallFile {
+                source_path: PathBuf::from("/tmp/etc/passwd"),
+                expected_sha256: geo_sha,
+            }],
             ..install_spec
         };
         assert!(build_install_script(&bad_geo).is_err());
@@ -949,17 +1233,44 @@ mod tests {
             build_uninstall_script(&HelperUninstallSpec::default()).expect("build uninstall");
         assert!(!uninstall_script.contains("sudo"));
         assert!(uninstall_script.contains("/bin/launchctl bootout"));
+        assert!(uninstall_script.contains("-lt 26"));
         assert!(uninstall_script.contains("'/Library/LaunchDaemons/app.meowoo.helper.plist'"));
         assert!(uninstall_script.contains("'/Library/PrivilegedHelperTools/app.meowoo.helper'"));
         assert!(uninstall_script.contains("'/var/run/meowoo-helper.sock'"));
         assert!(uninstall_script.contains("'/Library/Application Support/MeowooHelper'"));
 
-        // Safety guard: never allow deleting system roots.
-        let bad_uninstall = HelperUninstallSpec {
-            root_dir: PathBuf::from("/Library"),
-            ..HelperUninstallSpec::default()
-        };
-        assert!(build_uninstall_script(&bad_uninstall).is_err());
+        #[cfg(unix)]
+        {
+            let sh_check = Command::new("/bin/sh")
+                .arg("-n")
+                .arg("-c")
+                .arg(&uninstall_script)
+                .status()
+                .expect("run sh -n on uninstall script");
+            assert!(sh_check.success(), "uninstall script failed /bin/sh -n");
+        }
+
+        for bad_root in [
+            "/",
+            "//",
+            "/Library",
+            "//Library",
+            "/Library/.",
+            "/library",
+            "/LIBRARY/Application Support/",
+            "/Library/./LaunchDaemons",
+            "/private/tmp",
+            "/PRIVATE/VAR/RUN/.",
+        ] {
+            let bad_uninstall = HelperUninstallSpec {
+                root_dir: PathBuf::from(bad_root),
+                ..HelperUninstallSpec::default()
+            };
+            assert!(
+                build_uninstall_script(&bad_uninstall).is_err(),
+                "dangerous root '{bad_root}' must be rejected"
+            );
+        }
 
         // AppleScript wrapper safely quotes multiline scripts and prompts.
         let osa = build_osascript_admin_source(&install_script, "安装 \"Meowoo\" 特权助手")
@@ -970,9 +1281,181 @@ mod tests {
     }
 
     #[test]
-    fn current_uid_lookup_succeeds_and_user_cancel_is_detected() {
-        let uid = current_effective_uid().expect("uid lookup");
-        assert!(uid < u32::MAX);
+    fn locate_helper_binary_disables_env_in_release_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app_contents = dir.path().join("Meowoo.app/Contents");
+        let exe_dir = app_contents.join("MacOS");
+        let helper_dir = app_contents.join("Resources/helper");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(&helper_dir).unwrap();
+        let fake_exe = exe_dir.join("meowoo");
+        let bundled_helper = helper_dir.join("meowoo-helper");
+        let env_helper = dir.path().join("env-helper");
+        fs::write(&fake_exe, b"exe").unwrap();
+        fs::write(&bundled_helper, b"bundled").unwrap();
+        fs::write(&env_helper, b"env").unwrap();
+
+        assert_eq!(
+            locate_helper_binary_with_policy(Some(env_helper.as_os_str()), Some(&fake_exe), false,),
+            Some(bundled_helper.clone())
+        );
+
+        assert_eq!(
+            locate_helper_binary_with_policy(Some(env_helper.as_os_str()), Some(&fake_exe), true),
+            Some(env_helper.clone())
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_env = dir.path().join("sym-env-helper");
+            std::os::unix::fs::symlink(&env_helper, &sym_env).unwrap();
+            assert_eq!(
+                locate_helper_binary_with_policy(Some(sym_env.as_os_str()), Some(&fake_exe), true),
+                None,
+                "symlink env override must be rejected"
+            );
+
+            fs::remove_file(&bundled_helper).unwrap();
+            std::os::unix::fs::symlink(&env_helper, &bundled_helper).unwrap();
+            assert_eq!(
+                locate_helper_binary_with_policy(None, Some(&fake_exe), false),
+                None,
+                "symlink bundled helper must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_install_spec_computes_sha256_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let helper = dir.path().join("meowoo-helper");
+        let core = dir.path().join("meow");
+        let mmdb = dir.path().join("Country.mmdb");
+        fs::write(&helper, b"helper-bytes").unwrap();
+        fs::write(&core, b"core-bytes").unwrap();
+        fs::write(&mmdb, b"mmdb-bytes").unwrap();
+
+        let req = HelperInstallRequest {
+            source_helper_binary: helper.clone(),
+            source_core_binary: Some(core.clone()),
+            source_geodata_files: vec![mmdb.clone()],
+            allow_uid: 501,
+            log_file: None,
+        };
+        let spec = prepare_install_spec(&req).expect("prepare spec");
+        assert_eq!(
+            spec.source_helper_binary.expected_sha256,
+            hex::encode(Sha256::digest(b"helper-bytes"))
+        );
+        assert_eq!(
+            spec.source_core_binary
+                .as_ref()
+                .expect("core")
+                .expected_sha256,
+            hex::encode(Sha256::digest(b"core-bytes"))
+        );
+        assert_eq!(
+            spec.source_geodata_files[0].expected_sha256,
+            hex::encode(Sha256::digest(b"mmdb-bytes"))
+        );
+
+        #[cfg(unix)]
+        {
+            let sym_helper = dir.path().join("sym-helper");
+            std::os::unix::fs::symlink(&helper, &sym_helper).unwrap();
+            assert!(
+                prepare_install_spec(&HelperInstallRequest {
+                    source_helper_binary: sym_helper,
+                    ..req.clone()
+                })
+                .is_err(),
+                "symlink helper binary must be rejected"
+            );
+
+            let sym_core = dir.path().join("sym-core");
+            std::os::unix::fs::symlink(&core, &sym_core).unwrap();
+            assert!(
+                prepare_install_spec(&HelperInstallRequest {
+                    source_core_binary: Some(sym_core),
+                    ..req.clone()
+                })
+                .is_err(),
+                "symlink core binary must be rejected"
+            );
+
+            let geo_dir = dir.path().join("geo");
+            fs::create_dir_all(&geo_dir).unwrap();
+            let sym_mmdb = geo_dir.join("Country.mmdb");
+            std::os::unix::fs::symlink(&mmdb, &sym_mmdb).unwrap();
+            assert!(
+                prepare_install_spec(&HelperInstallRequest {
+                    source_geodata_files: vec![sym_mmdb],
+                    ..req
+                })
+                .is_err(),
+                "symlink geodata file must be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_copy_shell_snippet_rejects_tampered_file_and_symlink_swap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("payload.bin");
+        let dst = dir.path().join("installed.bin");
+        fs::write(&src, b"original-helper").unwrap();
+        let expected_sha = hex::encode(Sha256::digest(b"original-helper"));
+
+        let run_snippet = |source: &Path, sha: &str, dest: &Path| {
+            let stage_tmpl = dir.path().join(".stage.XXXXXX");
+            let q_tmpl = shell_single_quote(&stage_tmpl.to_string_lossy()).unwrap();
+            let mut lines = vec![
+                "set -eu".to_string(),
+                format!("STAGE_DIR=$(/usr/bin/mktemp -d {q_tmpl})"),
+                "trap '/bin/rm -rf \"$STAGE_DIR\"' EXIT".to_string(),
+                "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
+            ];
+            let mut copy_lines = Vec::new();
+            push_verified_stage_copy_lines(
+                &mut copy_lines,
+                &source.to_string_lossy(),
+                sha,
+                "item",
+                &dest.to_string_lossy(),
+                "0755",
+            )
+            .unwrap();
+            for line in copy_lines {
+                if !line.starts_with("/usr/sbin/chown ") {
+                    lines.push(line);
+                }
+            }
+            Command::new("/bin/sh")
+                .arg("-c")
+                .arg(lines.join("\n"))
+                .status()
+                .expect("run staged copy snippet")
+        };
+
+        assert!(run_snippet(&src, &expected_sha, &dst).success());
+        assert_eq!(fs::read(&dst).unwrap(), b"original-helper");
+
+        fs::write(&src, b"trojan-helper").unwrap();
+        assert!(!run_snippet(&src, &expected_sha, &dst).success());
+        assert_eq!(fs::read(&dst).unwrap(), b"original-helper");
+
+        let sym = dir.path().join("sym.bin");
+        std::os::unix::fs::symlink(&src, &sym).unwrap();
+        assert!(!run_snippet(&sym, &expected_sha, &dst).success());
+    }
+
+    #[test]
+    fn current_uid_lookup_succeeds_is_cached_and_user_cancel_is_detected() {
+        let uid1 = current_effective_uid().expect("uid lookup 1");
+        let uid2 = current_effective_uid().expect("uid lookup 2 (cached)");
+        assert_eq!(uid1, uid2);
+        assert!(uid1 < u32::MAX);
         assert!(is_osascript_user_cancel(
             "execution error: User canceled. (-128)"
         ));

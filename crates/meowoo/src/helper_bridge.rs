@@ -80,9 +80,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
 
     #[must_use]
     pub fn client(&self) -> Option<HelperClient> {
-        self.policy
-            .socket_path()
-            .map(|p| HelperClient::new(p.to_path_buf()))
+        HelperClient::for_policy(&self.policy)
     }
 
     #[must_use]
@@ -262,7 +260,14 @@ pub(crate) async fn wait_for_helper_ready(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<HelperStatus, HelperOpError> {
-    let client = HelperClient::new(socket_path.to_path_buf()).with_timeout(HELPER_PROBE_TIMEOUT);
+    let mut client =
+        HelperClient::new(socket_path.to_path_buf()).with_timeout(HELPER_PROBE_TIMEOUT);
+    if cfg!(debug_assertions)
+        && socket_path != Path::new(meowoo_platform::helper::DEFAULT_HELPER_SOCKET_PATH)
+        && let Ok(uid) = current_effective_uid()
+    {
+        client = client.with_expected_peer_uid(uid);
+    }
     let deadline = Instant::now() + timeout;
     let mut last_err = "等待特权助手就绪超时".to_string();
     while Instant::now() < deadline {

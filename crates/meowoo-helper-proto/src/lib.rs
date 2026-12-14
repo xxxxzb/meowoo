@@ -11,11 +11,22 @@
 //! - Unverified caller-submitted core archives are rejected fail-closed so an unprivileged caller
 //!   can never achieve arbitrary code execution as `root`.
 
+pub mod config_policy;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use thiserror::Error;
+
+pub use config_policy::{
+    ALLOWED_PRIVILEGED_DNS_KEYS, ALLOWED_PRIVILEGED_TUN_KEYS, ALLOWED_TOP_LEVEL_KEYS,
+    BUILTIN_SS_PLUGINS, MAX_DELAY_TIMEOUT_MS, UrlPolicyError, VerifiedPrivilegedConfig,
+    parse_yaml_no_duplicate_keys, sanitize_providers_section, sanitize_proxies_array,
+    validate_delay_probe_url, validate_dns_section, validate_provider_name, validate_provider_path,
+    validate_provider_url, validate_providers_section, validate_proxy_entry, validate_tun_section,
+    verify_and_canonicalize_privileged_config,
+};
 
 /// Bump whenever request/response framing or privileged boundary rules change.
 pub const PROTOCOL_VERSION: u32 = 2;
@@ -143,14 +154,20 @@ pub fn encode_request_with_version(
     Ok(bytes)
 }
 
+#[derive(Deserialize)]
+struct VersionProbe {
+    protocol_version: u32,
+}
+
 pub fn decode_request(line: &[u8]) -> Result<HelperRequest, ProtoError> {
-    let env: HelperRequestEnvelope = serde_json::from_slice(line)?;
-    if env.protocol_version != PROTOCOL_VERSION {
+    let probe: VersionProbe = serde_json::from_slice(line)?;
+    if probe.protocol_version != PROTOCOL_VERSION {
         return Err(ProtoError::VersionMismatch {
             installed: PROTOCOL_VERSION,
-            expected: env.protocol_version,
+            expected: probe.protocol_version,
         });
     }
+    let env: HelperRequestEnvelope = serde_json::from_slice(line)?;
     Ok(env.request)
 }
 
@@ -502,5 +519,321 @@ mod tests {
         let capped = sanitize_hosts_map(&too_many_val).expect("capped map");
         assert_eq!(capped.len(), MAX_HOSTS_ENTRIES);
         assert!(validate_hosts_section(&Value::Object(capped)).is_ok());
+    }
+
+    #[test]
+    fn decode_request_checks_protocol_version_before_request_schema() {
+        let future_op =
+            br#"{"protocol_version":99,"request":{"op":"future_unknown_op","extra":1}}"#;
+        let err = decode_request(future_op).unwrap_err();
+        assert!(matches!(
+            err,
+            ProtoError::VersionMismatch {
+                installed: PROTOCOL_VERSION,
+                expected: 99,
+            }
+        ));
+
+        let future_envelope = br#"{"protocol_version":3,"payload":{"moved":true}}"#;
+        let err2 = decode_request(future_envelope).unwrap_err();
+        assert!(matches!(
+            err2,
+            ProtoError::VersionMismatch {
+                installed: PROTOCOL_VERSION,
+                expected: 3,
+            }
+        ));
+
+        let same_ver_bad_op = format!(
+            r#"{{"protocol_version":{PROTOCOL_VERSION},"request":{{"op":"nonexistent"}}}}"#
+        );
+        assert!(matches!(
+            decode_request(same_ver_bad_op.as_bytes()),
+            Err(ProtoError::Codec(_))
+        ));
+    }
+
+    #[test]
+    fn ssrf_url_validators_enforce_schemes_and_block_internal_targets() {
+        assert!(validate_provider_url("https://example.com/rules.yaml").is_ok());
+        assert!(validate_provider_url("https://1.1.1.1/list.yaml").is_ok());
+        assert!(validate_provider_url("https://[2606:4700:4700::1111]/list.yaml").is_ok());
+        assert!(validate_provider_url("http://example.com/rules.yaml").is_err());
+
+        assert!(validate_delay_probe_url("https://www.gstatic.com/generate_204").is_ok());
+        assert!(validate_delay_probe_url("http://www.gstatic.com/generate_204").is_ok());
+        assert!(validate_delay_probe_url("http://delay.example.test:8080/generate_204").is_ok());
+
+        for blocked in [
+            "",
+            "file:///etc/passwd",
+            "ftp://example.com/a",
+            "gopher://127.0.0.1:70/",
+            "https://localhost/a",
+            "https://sub.localhost/a",
+            "https://LOCALHOST./a",
+            "https://metadata/latest",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://metadata.goog/x",
+            "https://router.local/x",
+            "https://127.0.0.1/a",
+            "https://127.0.0.2:8080/a",
+            "https://0x7f000001/a",
+            "https://2130706433/a",
+            "https://0177.0.0.1/a",
+            "https://10.0.0.1/a",
+            "https://172.16.0.1/a",
+            "https://192.168.1.1/a",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.100.100.200/latest/meta-data/",
+            "https://198.18.0.1/a",
+            "https://0.0.0.0/a",
+            "https://224.0.0.1/a",
+            "https://255.255.255.255/a",
+            "https://[::1]/a",
+            "https://[::]/a",
+            "https://[fc00::1]/a",
+            "https://[fd12:3456::1]/a",
+            "https://[fe80::1]/a",
+            "https://[::ffff:127.0.0.1]/a",
+            "https://[::ffff:169.254.169.254]/a",
+            "https://[::ffff:10.0.0.1]/a",
+            "https://[64:ff9b::127.0.0.1]/a",
+            "https://[2002:7f00:0001::1]/a",
+            "https://example.com@127.0.0.1/a",
+            "https://example.com:0/a",
+            "https://example.com/a\nb",
+        ] {
+            assert!(
+                validate_provider_url(blocked).is_err(),
+                "provider URL '{blocked}' must be rejected"
+            );
+            assert!(
+                validate_delay_probe_url(blocked).is_err(),
+                "delay URL '{blocked}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_path_is_strictly_restricted_under_providers_subdir() {
+        assert_eq!(
+            validate_provider_path("./providers/rules/direct.yaml", "rule-providers", "ok")
+                .unwrap(),
+            "providers/rules/direct.yaml"
+        );
+        assert_eq!(
+            validate_provider_path("providers/sub.yaml", "proxy-providers", "ok").unwrap(),
+            "providers/sub.yaml"
+        );
+
+        for rejected in [
+            "",
+            "Country.mmdb",
+            "geoip.dat",
+            "geosite.dat",
+            "config.yaml",
+            "meow.pid",
+            "./Country.mmdb",
+            "./rules/direct.yaml",
+            "rules/direct.yaml",
+            "providers",
+            "providers/",
+            "Providers/sub.yaml",
+            "providers/../Country.mmdb",
+            "providers/sub/../../etc/passwd",
+            "providers/.hidden",
+            "/etc/passwd",
+            "~/providers/sub.yaml",
+            "providers\\sub.yaml",
+        ] {
+            assert!(
+                validate_provider_path(rejected, "rule-providers", "p").is_err(),
+                "provider path '{rejected}' must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_validation_blocks_top_level_and_nested_file_reads_and_external_plugins() {
+        let valid_proxies = [
+            json!({
+                "name": "ws-vless",
+                "type": "vless",
+                "server": "example.com",
+                "port": 443,
+                "client-fingerprint": "chrome",
+                "ws-opts": { "path": "/ws", "headers": { "Host": "example.com" } }
+            }),
+            json!({
+                "name": "wg",
+                "type": "wireguard",
+                "server": "example.com",
+                "port": 51820,
+                "private-key": "/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            }),
+            json!({
+                "name": "ss-inline-pem",
+                "type": "ss",
+                "plugin": "gost-plugin",
+                "plugin-opts": {
+                    "certificate": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+                }
+            }),
+        ];
+        for (i, p) in valid_proxies.iter().enumerate() {
+            assert!(
+                validate_proxy_entry(p, i).is_ok(),
+                "valid proxy {i} rejected: {p}"
+            );
+        }
+
+        let bad_proxies = [
+            json!({"name": "p1", "type": "trojan", "ca": "/etc/ssl/cert.pem"}),
+            json!({"name": "p2", "type": "hysteria2", "ca-file": "/etc/passwd"}),
+            json!({"name": "p3", "type": "ssh", "private-key": "/var/root/.ssh/id_rsa"}),
+            json!({"name": "p4", "type": "ssh", "private_key": "/var/root/.ssh/id_rsa"}),
+            json!({"name": "p5", "type": "tls", "certificate": "./cert.pem"}),
+            json!({"name": "p6", "type": "ss", "plugin": "/tmp/evil.sh"}),
+            json!({"name": "p7", "type": "ss", "allow-external-plugin": true}),
+            json!({"name": "p8", "type": "vless", "fingerprint": "/etc/passwd"}),
+            json!({"name": "p9", "type": "vless", "tls": { "cert": "/etc/ssl/cert.pem" }}),
+            json!({"name": "p10", "type": "vless", "nested": { "key_file": "/etc/secret" }}),
+            json!({"name": "p11", "type": "ss", "plugin": "v2ray-plugin", "plugin-opts": "tls;ca=/etc/passwd"}),
+            json!({"name": "p12", "type": "ss", "plugin": "v2ray-plugin", "plugin-opts": "allow-external-plugin=true"}),
+            json!({"name": "p13", "type": "wireguard", "private-key": "/etc/passwd"}),
+            json!({"name": "p14", "type": "wireguard", "peers": [{"ca-file": "/etc/passwd"}]}),
+        ];
+        for (i, p) in bad_proxies.iter().enumerate() {
+            assert!(
+                validate_proxy_entry(p, i).is_err(),
+                "malicious proxy {i} must be rejected: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_privileged_config_rejects_duplicate_yaml_keys_and_enforces_tun_dns_allowlists() {
+        assert!(
+            verify_and_canonicalize_privileged_config("mixed-port: 7890\nmixed-port: 80\n")
+                .is_err(),
+            "duplicate top-level YAML key must be rejected"
+        );
+        assert!(
+            verify_and_canonicalize_privileged_config("tun:\n  enable: false\n  enable: true\n")
+                .is_err(),
+            "duplicate nested YAML key must be rejected"
+        );
+        assert!(
+            verify_and_canonicalize_privileged_config(
+                "tun:\n  enable: true\n  post-up: /tmp/pwn.sh\n"
+            )
+            .is_err(),
+            "unlisted tun subkey must be rejected"
+        );
+        assert!(
+            verify_and_canonicalize_privileged_config(
+                "dns:\n  enable: true\n  hosts-file: /etc/passwd\n"
+            )
+            .is_err(),
+            "unlisted dns subkey must be rejected"
+        );
+        assert!(
+            verify_and_canonicalize_privileged_config(
+                "proxy-groups:\n  - name: Auto\n    type: url-test\n    url: http://169.254.169.254/latest/meta-data/\n"
+            )
+            .is_err(),
+            "proxy-group SSRF URL must be rejected"
+        );
+        assert!(
+            verify_and_canonicalize_privileged_config(
+                "proxy-providers:\n  p:\n    type: http\n    url: https://example.com/p.yaml\n    health-check:\n      url: http://127.0.0.1:8080/\n"
+            )
+            .is_err(),
+            "provider health-check SSRF URL must be rejected"
+        );
+
+        let verified = verify_and_canonicalize_privileged_config(
+            r#"
+mixed-port: 7890
+mode: Rule
+log-level: Warning
+tun:
+  enable: true
+  stack: system
+  auto-route: true
+  dns-hijack:
+    - any:53
+rule-providers:
+  direct:
+    type: http
+    url: https://example.com/direct.yaml
+    path: ./providers/rules/direct.yaml
+"#,
+        )
+        .expect("valid privileged config should pass and canonicalize");
+
+        assert_eq!(verified.mixed_port, Some(7890));
+        assert!(verified.tun_enabled);
+        assert_eq!(verified.provider_paths, vec!["providers/rules/direct.yaml"]);
+        let reparsed = parse_yaml_no_duplicate_keys(&verified.canonical_yaml).unwrap();
+        assert_eq!(reparsed["mode"], "rule");
+        assert_eq!(reparsed["log-level"], "warning");
+        assert_eq!(
+            reparsed["rule-providers"]["direct"]["path"],
+            "providers/rules/direct.yaml"
+        );
+        assert!(
+            !verified.canonical_yaml.contains('&') && !verified.canonical_yaml.contains('*'),
+            "canonical YAML should be flat without anchors/aliases"
+        );
+
+        let anchored = verify_and_canonicalize_privileged_config(
+            r#"
+mixed-port: &p 7890
+dns:
+  enable: true
+  nameserver: &ns
+    - https://223.5.5.5/dns-query
+  fallback: *ns
+"#,
+        )
+        .expect("anchored valid YAML should canonicalize cleanly");
+        assert!(!anchored.canonical_yaml.contains("&ns"));
+        assert!(!anchored.canonical_yaml.contains("*ns"));
+        let anchored_reparsed = parse_yaml_no_duplicate_keys(&anchored.canonical_yaml).unwrap();
+        assert_eq!(
+            anchored_reparsed["dns"]["fallback"],
+            json!(["https://223.5.5.5/dns-query"])
+        );
+
+        for bad_provider in [
+            "rule-providers:\n  Country.mmdb:\n    type: http\n    url: https://example.com/a\n",
+            "proxy-providers:\n  ok:\n    type: http\n    url: https://example.com/p\n    override:\n      ca-file: /etc/passwd\n",
+            "proxy-providers:\n  ok:\n    type: file\n    path: providers/local.yaml\n    ca: /etc/passwd\n",
+        ] {
+            assert!(
+                verify_and_canonicalize_privileged_config(bad_provider).is_err(),
+                "bad provider config must be rejected: {bad_provider}"
+            );
+        }
+
+        let mixed_providers = json!({
+            "good": { "type": "http", "url": "https://example.com/a.yaml", "path": "./providers/a.yaml" },
+            "ssrf": { "type": "http", "url": "http://127.0.0.1:8080/a.yaml", "path": "providers/b.yaml" },
+            "escape": { "type": "http", "url": "https://example.com/c.yaml", "path": "Country.mmdb" }
+        });
+        let sanitized_providers =
+            sanitize_providers_section(&mixed_providers, "rule-providers").unwrap();
+        assert_eq!(sanitized_providers.len(), 1);
+        assert_eq!(sanitized_providers["good"]["path"], "providers/a.yaml");
+
+        let mixed_proxies = json!([
+            { "name": "ok", "type": "ss", "plugin": "obfs" },
+            { "name": "bad", "type": "ss", "plugin": "/tmp/evil.sh" }
+        ]);
+        let sanitized_proxies = sanitize_proxies_array(&mixed_proxies);
+        assert_eq!(sanitized_proxies.len(), 1);
+        assert_eq!(sanitized_proxies[0]["name"], "ok");
     }
 }

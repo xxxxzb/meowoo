@@ -19,20 +19,29 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use meowoo_helper_proto::{MAX_DELAY_TIMEOUT_MS, UrlPolicyError, validate_delay_probe_url};
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::{grant_socket_access, is_peer_uid_authorized, own_uid_from_socket};
+use crate::{PeerAuthPolicy, grant_socket_access};
 
 const MAX_HTTP_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+const MAX_CONCURRENT_API_CONNS: usize = 64;
+const MAX_WS_ERROR_BODY_BYTES: usize = 64 * 1024;
 const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const ERROR_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const HTTP_FORWARD_TIMEOUT: Duration = Duration::from_secs(70);
+const WS_NON_101_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(75);
 
 #[derive(Clone, Debug)]
 pub struct InternalApiTarget {
@@ -107,9 +116,9 @@ impl PolicyRejection {
 #[cfg(unix)]
 pub fn spawn_api_proxy(
     api_socket_path: PathBuf,
-    allow_uid: Option<u32>,
+    peer_auth: Arc<PeerAuthPolicy>,
     target: Arc<RwLock<Option<InternalApiTarget>>>,
-    mut shutdown: watch::Receiver<bool>,
+    cancel: CancellationToken,
 ) -> io::Result<tokio::task::JoinHandle<()>> {
     if let Some(parent) = api_socket_path.parent() {
         fs::create_dir_all(parent)?;
@@ -124,50 +133,42 @@ pub fn spawn_api_proxy(
     }
 
     let listener = tokio::net::UnixListener::bind(&api_socket_path)?;
-    let own_uid = own_uid_from_socket(&api_socket_path);
-    grant_socket_access(&api_socket_path, allow_uid).map_err(io::Error::other)?;
+    grant_socket_access(&api_socket_path, peer_auth.allow_uid()).map_err(io::Error::other)?;
+
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
 
     let handle = tokio::spawn(async move {
         loop {
-            tokio::select! {
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
-                    }
-                }
-                accepted = listener.accept() => {
-                    let (mut client, _) = match accepted {
-                        Ok(pair) => pair,
-                        Err(e) => {
-                            warn!(error = %e, "helper API proxy accept failed");
-                            continue;
+            let permit = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = Arc::clone(&conn_sem).acquire_owned() => match res {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+            let (client, _) = tokio::select! {
+                _ = cancel.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        drop(permit);
+                        warn!(error = %e, "helper API proxy accept failed; backing off");
+                        tokio::select! {
+                            _ = cancel.cancelled() => break,
+                            _ = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
                         }
-                    };
-                    let peer_uid = client.peer_cred().ok().map(|c| c.uid());
-                    let authorized = peer_uid
-                        .is_some_and(|uid| is_peer_uid_authorized(uid, allow_uid, own_uid));
-                    if !authorized {
-                        warn!(
-                            peer_uid = ?peer_uid,
-                            allow_uid = ?allow_uid,
-                            "rejected unauthorized helper API proxy peer"
-                        );
-                        let _ = write_json_error(
-                            &mut client,
-                            403,
-                            "Forbidden",
-                            "unauthorized unix socket peer",
-                        )
-                        .await;
                         continue;
                     }
+                },
+            };
 
-                    let target = Arc::clone(&target);
-                    tokio::spawn(async move {
-                        handle_client_connection(client, target).await;
-                    });
-                }
-            }
+            let peer_auth = Arc::clone(&peer_auth);
+            let target = Arc::clone(&target);
+            let conn_cancel = cancel.clone();
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_client_connection(client, peer_auth, target, conn_cancel).await;
+            });
         }
         use std::os::unix::fs::FileTypeExt as _;
         if let Ok(meta) = fs::symlink_metadata(&api_socket_path)
@@ -183,14 +184,27 @@ pub fn spawn_api_proxy(
 #[cfg(unix)]
 async fn handle_client_connection(
     mut client: tokio::net::UnixStream,
+    peer_auth: Arc<PeerAuthPolicy>,
     target: Arc<RwLock<Option<InternalApiTarget>>>,
+    cancel: CancellationToken,
 ) {
-    let parsed = match tokio::time::timeout(
-        HEAD_READ_TIMEOUT,
-        read_single_http_request(&mut client),
-    )
-    .await
-    {
+    if let Err(reason) = peer_auth.authorize_unix_stream(&client).await {
+        warn!(reason = %reason, "rejected unauthorized helper API proxy peer");
+        let _ = write_json_error(
+            &mut client,
+            403,
+            "Forbidden",
+            "unauthorized unix socket peer",
+        )
+        .await;
+        return;
+    }
+
+    let read_res = tokio::select! {
+        _ = cancel.cancelled() => return,
+        res = tokio::time::timeout(HEAD_READ_TIMEOUT, read_single_http_request(&mut client)) => res,
+    };
+    let parsed = match read_res {
         Ok(Ok(req)) => req,
         Ok(Err(rej)) => {
             let _ = write_json_error(&mut client, rej.status, rej.reason, rej.message).await;
@@ -234,12 +248,14 @@ async fn handle_client_connection(
         return;
     };
 
-    let Ok(Ok(mut upstream)) = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        tokio::net::UnixStream::connect(&upstream_cfg.socket_path),
-    )
-    .await
-    else {
+    let connect_res = tokio::select! {
+        _ = cancel.cancelled() => return,
+        res = tokio::time::timeout(
+            UPSTREAM_CONNECT_TIMEOUT,
+            tokio::net::UnixStream::connect(&upstream_cfg.socket_path),
+        ) => res,
+    };
+    let Ok(Ok(mut upstream)) = connect_res else {
         let _ = write_json_error(
             &mut client,
             503,
@@ -263,6 +279,7 @@ async fn handle_client_connection(
                 &method,
                 &target,
                 body.as_deref(),
+                &cancel,
             )
             .await
             {
@@ -276,6 +293,7 @@ async fn handle_client_connection(
                 &upstream_cfg.secret,
                 &target,
                 &ws,
+                &cancel,
             )
             .await
             {
@@ -292,6 +310,7 @@ async fn forward_http_request<C, U>(
     method: &str,
     target: &str,
     body: Option<&[u8]>,
+    cancel: &CancellationToken,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -315,14 +334,33 @@ where
     }
     raw.push_str("\r\n");
 
-    upstream.write_all(raw.as_bytes()).await?;
-    if let Some(bytes) = body {
-        upstream.write_all(bytes).await?;
-    }
-    upstream.flush().await?;
+    let write_req = async {
+        upstream.write_all(raw.as_bytes()).await?;
+        if let Some(bytes) = body {
+            upstream.write_all(bytes).await?;
+        }
+        upstream.flush().await
+    };
+    tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, write_req)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "upstream HTTP write timed out"))??;
 
-    let _ = tokio::io::copy(upstream, client).await?;
-    let _ = client.shutdown().await;
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        res = tokio::time::timeout(HTTP_FORWARD_TIMEOUT, tokio::io::copy(upstream, client)) => {
+            match res {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "upstream HTTP response copy timed out",
+                    ));
+                }
+            }
+        }
+    }
+    let _ = tokio::time::timeout(ERROR_WRITE_TIMEOUT, client.shutdown()).await;
     Ok(())
 }
 
@@ -332,6 +370,7 @@ async fn forward_websocket<C, U>(
     secret: &str,
     target: &str,
     ws: &WsUpgradeHeaders,
+    cancel: &CancellationToken,
 ) -> io::Result<()>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -357,10 +396,20 @@ where
     }
     raw.push_str("\r\n");
 
-    upstream.write_all(raw.as_bytes()).await?;
-    upstream.flush().await?;
+    let write_req = async {
+        upstream.write_all(raw.as_bytes()).await?;
+        upstream.flush().await
+    };
+    tokio::time::timeout(UPSTREAM_WRITE_TIMEOUT, write_req)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upstream WebSocket upgrade write timed out",
+            )
+        })??;
 
-    // Read upstream handshake response head and ONLY enter bidirectional tunneling on HTTP 101.
+    let deadline = Instant::now() + HEAD_READ_TIMEOUT;
     let mut resp_buf = Vec::with_capacity(512);
     let mut chunk = [0u8; 2048];
     let head_end = loop {
@@ -377,7 +426,21 @@ where
             .await;
             return Ok(());
         }
-        let n = match tokio::time::timeout(HEAD_READ_TIMEOUT, upstream.read(&mut chunk)).await {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let _ = write_json_error(
+                client,
+                504,
+                "Gateway Timeout",
+                "upstream WebSocket handshake timed out",
+            )
+            .await;
+            return Ok(());
+        };
+        let read_res = tokio::select! {
+            _ = cancel.cancelled() => return Ok(()),
+            res = tokio::time::timeout(remaining, upstream.read(&mut chunk)) => res,
+        };
+        let n = match read_res {
             Ok(Ok(0)) => {
                 let _ = write_json_error(
                     client,
@@ -411,16 +474,55 @@ where
         .unwrap_or("");
     let upgraded = status_line.starts_with("HTTP/1.1 101 ");
 
-    client.write_all(&resp_buf).await?;
-    client.flush().await?;
-
     if !upgraded {
-        let _ = tokio::io::copy(upstream, client).await;
-        let _ = client.shutdown().await;
+        let max_total = head_end.saturating_add(MAX_WS_ERROR_BODY_BYTES);
+        let initial = &resp_buf[..resp_buf.len().min(max_total)];
+        let write_initial = async {
+            client.write_all(initial).await?;
+            client.flush().await
+        };
+        tokio::time::timeout(ERROR_WRITE_TIMEOUT, write_initial)
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "client WebSocket error response write timed out",
+                )
+            })??;
+
+        let already_body = initial.len().saturating_sub(head_end);
+        let remaining_cap = MAX_WS_ERROR_BODY_BYTES.saturating_sub(already_body);
+        if remaining_cap > 0 {
+            let mut limited = upstream.take(remaining_cap as u64);
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = tokio::time::timeout(
+                    WS_NON_101_BODY_TIMEOUT,
+                    tokio::io::copy(&mut limited, client),
+                ) => {}
+            }
+        }
+        let _ = tokio::time::timeout(ERROR_WRITE_TIMEOUT, client.shutdown()).await;
         return Ok(());
     }
 
-    let _ = tokio::io::copy_bidirectional(client, upstream).await;
+    let write_upgrade = async {
+        client.write_all(&resp_buf).await?;
+        client.flush().await
+    };
+    tokio::time::timeout(ERROR_WRITE_TIMEOUT, write_upgrade)
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client WebSocket 101 write timed out",
+            )
+        })??;
+
+    tokio::select! {
+        _ = cancel.cancelled() => {}
+        _ = tokio::io::copy_bidirectional(client, upstream) => {}
+    }
     Ok(())
 }
 
@@ -440,10 +542,15 @@ async fn write_json_error<W: AsyncWrite + Unpin>(
          {body}",
         body.len()
     );
-    writer.write_all(resp.as_bytes()).await?;
-    writer.flush().await?;
-    let _ = writer.shutdown().await;
-    Ok(())
+    let write_fut = async {
+        writer.write_all(resp.as_bytes()).await?;
+        writer.flush().await?;
+        let _ = writer.shutdown().await;
+        Ok(())
+    };
+    tokio::time::timeout(ERROR_WRITE_TIMEOUT, write_fut)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "error response write timed out"))?
 }
 
 async fn read_single_http_request<R: AsyncRead + Unpin>(
@@ -865,9 +972,10 @@ fn authorize_request(req: &ParsedHttpRequest) -> Result<ForwardPlan, PolicyRejec
         ("GET", ["group" | "proxies", seg, "delay"]) if !seg.is_empty() => {
             validate_proxy_name_segment(seg)?;
             require_empty_body(&req.body)?;
+            let canonical_query = validate_delay_query(req.query.as_deref())?;
             Ok(ForwardPlan::Http {
                 method: req.method.clone(),
-                target: req.target.clone(),
+                target: format!("{}?{canonical_query}", req.path),
                 body: None,
             })
         }
@@ -935,6 +1043,129 @@ fn authorize_request(req: &ParsedHttpRequest) -> Result<ForwardPlan, PolicyRejec
             "endpoint is forbidden by meowoo-helper policy",
         )),
     }
+}
+
+fn percent_decode_query_component(raw: &str) -> Result<String, PolicyRejection> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    return Err(PolicyRejection::bad_request(
+                        "malformed percent escape in query parameter",
+                    ));
+                }
+                let hi = from_hex_digit(bytes[i + 1]).ok_or_else(|| {
+                    PolicyRejection::bad_request("malformed percent escape in query parameter")
+                })?;
+                let lo = from_hex_digit(bytes[i + 2]).ok_or_else(|| {
+                    PolicyRejection::bad_request("malformed percent escape in query parameter")
+                })?;
+                let decoded = (hi << 4) | lo;
+                if decoded == 0 {
+                    return Err(PolicyRejection::bad_request(
+                        "NUL byte forbidden in query parameter",
+                    ));
+                }
+                out.push(decoded);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|_| PolicyRejection::bad_request("query parameter is not valid UTF-8"))
+}
+
+fn validate_delay_query(query: Option<&str>) -> Result<String, PolicyRejection> {
+    let Some(raw_q) = query.filter(|q| !q.is_empty()) else {
+        return Err(PolicyRejection::bad_request(
+            "delay endpoint requires url and timeout query parameters",
+        ));
+    };
+
+    let mut url_val: Option<String> = None;
+    let mut timeout_val: Option<u32> = None;
+
+    for pair in raw_q.split('&') {
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            return Err(PolicyRejection::bad_request(
+                "malformed query parameter on delay endpoint",
+            ));
+        };
+        match raw_k {
+            "url" => {
+                if url_val.is_some() {
+                    return Err(PolicyRejection::bad_request(
+                        "duplicate url query parameter on delay endpoint",
+                    ));
+                }
+                let decoded = percent_decode_query_component(raw_v)?;
+                if let Err(err) = validate_delay_probe_url(&decoded) {
+                    return Err(match err {
+                        UrlPolicyError::Forbidden(_) => PolicyRejection::forbidden(
+                            "delay probe URL is forbidden by helper policy",
+                        ),
+                        UrlPolicyError::InvalidSyntax(_) => {
+                            PolicyRejection::bad_request("invalid delay probe URL")
+                        }
+                    });
+                }
+                url_val = Some(decoded);
+            }
+            "timeout" => {
+                if timeout_val.is_some() {
+                    return Err(PolicyRejection::bad_request(
+                        "duplicate timeout query parameter on delay endpoint",
+                    ));
+                }
+                if raw_v.is_empty() || !raw_v.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(PolicyRejection::bad_request(
+                        "delay timeout must be a positive integer",
+                    ));
+                }
+                let ms = raw_v
+                    .parse::<u32>()
+                    .map_err(|_| PolicyRejection::bad_request("delay timeout out of range"))?;
+                if ms == 0 || ms > MAX_DELAY_TIMEOUT_MS {
+                    return Err(PolicyRejection::bad_request(
+                        "delay timeout must be within 1..=60000 ms",
+                    ));
+                }
+                timeout_val = Some(ms);
+            }
+            _ => {
+                return Err(PolicyRejection::bad_request(
+                    "unknown query parameter on delay endpoint",
+                ));
+            }
+        }
+    }
+
+    let Some(url) = url_val else {
+        return Err(PolicyRejection::bad_request(
+            "delay endpoint requires url query parameter",
+        ));
+    };
+    let Some(timeout) = timeout_val else {
+        return Err(PolicyRejection::bad_request(
+            "delay endpoint requires timeout query parameter",
+        ));
+    };
+
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    ser.append_pair("url", &url);
+    ser.append_pair("timeout", &timeout.to_string());
+    Ok(ser.finish())
 }
 
 /// Parses a JSON object while rejecting duplicate keys so parser differentials between helper and
@@ -1207,5 +1438,112 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn delay_endpoints_enforce_query_allowlist_ssrf_guard_and_timeout_bounds() {
+        let forbidden_delay: &[&[u8]] = &[
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F127.0.0.1%3A8080%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /group/Auto/delay?url=http%3A%2F%2Flocalhost%2Fadmin&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F10.0.0.1%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F192.168.1.1%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F%5B%3A%3A1%5D%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F%5Bfc00%3A%3A1%5D%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F%5Bfe80%3A%3A1%5D%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=http%3A%2F%2F0.0.0.0%2F&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=file%3A%2F%2F%2Fetc%2Fpasswd&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        for raw in forbidden_delay {
+            let err = parse_raw(raw)
+                .await
+                .and_then(|req| authorize_request(&req))
+                .expect_err("SSRF delay URL must be rejected");
+            assert_eq!(
+                err.status,
+                403,
+                "expected 403 for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+
+        let bad_delay: &[&[u8]] = &[
+            b"GET /proxies/JP-01/delay HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=0 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=60001 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=abc HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000&extra=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&url=https%3A%2F%2Fexample.com&timeout=5000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /proxies/JP-01/delay?url=https%3A%2F%2Fwww.gstatic.com&timeout=5000&timeout=1000 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        ];
+        for raw in bad_delay {
+            let err = parse_raw(raw)
+                .await
+                .and_then(|req| authorize_request(&req))
+                .expect_err("malformed delay query must be rejected");
+            assert_eq!(
+                err.status,
+                400,
+                "expected 400 for {}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn forward_websocket_bounds_non_101_error_body_and_closes() {
+        let (mut client_peer, mut client_proxy) = tokio::io::duplex(256 * 1024);
+        let (mut upstream_proxy, mut upstream_peer) = tokio::io::duplex(256 * 1024);
+        let ws = WsUpgradeHeaders {
+            key: "dGhlIHNhbXBsZSBub25jZQ==".into(),
+            version: "13".into(),
+            protocol: None,
+            extensions: None,
+        };
+        let cancel = CancellationToken::new();
+
+        let upstream_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 1024];
+            let _ = upstream_peer.read(&mut req_buf).await;
+            let header = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\n";
+            let _ = upstream_peer.write_all(header).await;
+            let oversized = vec![b'X'; 192 * 1024];
+            let _ = upstream_peer.write_all(&oversized).await;
+            let _ = upstream_peer.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let client_reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let _ = client_peer.read_to_end(&mut got).await;
+            got
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            forward_websocket(
+                &mut client_proxy,
+                &mut upstream_proxy,
+                "sec",
+                "/logs",
+                &ws,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("non-101 forward must not hang")
+        .expect("non-101 forward ok");
+        drop(client_proxy);
+
+        let received = client_reader.await.expect("client read");
+        let head_end = find_crlf_crlf(&received).expect("response head") + 4;
+        let body_len = received.len() - head_end;
+        assert_eq!(
+            body_len, MAX_WS_ERROR_BODY_BYTES,
+            "non-101 body must be capped at {MAX_WS_ERROR_BODY_BYTES} bytes, got {body_len}"
+        );
+        upstream_task.abort();
     }
 }

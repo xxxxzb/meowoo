@@ -2110,6 +2110,7 @@ version = "0.7.2"
 dependencies = [
  "base64 0.22.1",
  "flate2",
+ "libproc",
  "meowoo-core-client",
  "meowoo-core-manager",
  "meowoo-helper-proto",
@@ -2121,8 +2122,10 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -2130,8 +2133,10 @@ name = "meowoo-helper-proto"
 version = "0.7.2"
 dependencies = [
  "serde",
+ "serde-saphyr",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
