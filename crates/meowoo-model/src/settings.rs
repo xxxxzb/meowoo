@@ -74,8 +74,11 @@ impl SubscriptionMeta {
         let Some(action) = label.strip_prefix("刚刚") else {
             return Some(label.to_string());
         };
-        let at = self.updated_at_unix.or(self.userinfo_synced_at_unix)?;
-        let rel = crate::format::format_relative_unix(at, now_unix);
+        let at = self
+            .updated_at_unix
+            .filter(|&ts| ts > 0)
+            .or_else(|| self.userinfo_synced_at_unix.filter(|&ts| ts > 0))?;
+        let rel = crate::format::format_relative_unix_opt(at, now_unix)?;
         let sep = if rel.contains('-') { " " } else { "" };
         Some(format!("{rel}{sep}{action}"))
     }
@@ -171,7 +174,39 @@ fn deserialize_present_dns_strategy<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    DnsConfigStrategy::deserialize(deserializer).map(Some)
+    struct OptDnsStrategyVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptDnsStrategyVisitor {
+        type Value = Option<DnsConfigStrategy>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null or a dns_strategy variant")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            DnsConfigStrategy::deserialize(deserializer).map(Some)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            DnsConfigStrategy::deserialize(serde::de::value::StrDeserializer::new(value)).map(Some)
+        }
+    }
+
+    deserializer.deserialize_option(OptDnsStrategyVisitor)
 }
 
 #[derive(Deserialize)]
@@ -604,6 +639,24 @@ mod tests {
             ..SubscriptionMeta::default()
         };
         assert_eq!(local.updated_display(at).as_deref(), Some("本地导入"));
+
+        let epoch_zero = SubscriptionMeta {
+            updated_label: Some("刚刚更新".into()),
+            updated_at_unix: Some(0),
+            ..SubscriptionMeta::default()
+        };
+        assert_eq!(epoch_zero.updated_display(at), None);
+
+        let zero_with_valid_sync = SubscriptionMeta {
+            updated_label: Some("刚刚更新".into()),
+            updated_at_unix: Some(0),
+            userinfo_synced_at_unix: Some(at),
+            ..SubscriptionMeta::default()
+        };
+        assert_eq!(
+            zero_with_valid_sync.updated_display(at + 120).as_deref(),
+            Some("2 分钟前更新")
+        );
     }
 
     #[test]
@@ -783,6 +836,13 @@ mod tests {
             assert_eq!(parsed.dns_strategy, expected_strategy);
             assert_eq!(parsed.dns_upstream, "https://1.1.1.1/dns-query");
         }
+
+        let only_null = vec![("dns_strategy", ())];
+        let parsed_null =
+            AppSettings::deserialize(MapDeserializer::<_, DeError>::new(only_null.into_iter()))
+                .expect("null dns_strategy must deserialize cleanly");
+        assert_eq!(parsed_null.dns_strategy, DnsConfigStrategy::Subscription);
+        assert_eq!(parsed_null.dns_upstream, DEFAULT_DNS_UPSTREAM);
     }
 
     #[test]

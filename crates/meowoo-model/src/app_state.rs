@@ -477,12 +477,15 @@ impl AppState {
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::CoreStatus(status) => {
-                if status.is_running()
+                let restarted = status.is_running()
                     && (!self.core_status.is_running()
-                        || status.running_pid() != self.core_status.running_pid())
-                {
+                        || status.running_pid() != self.core_status.running_pid());
+                if restarted {
                     self.session_down_bytes = 0;
                     self.session_up_bytes = 0;
+                    self.connections = ConnectionsSnapshot::default();
+                    self.prev_conn_bytes.clear();
+                    self.selected_conn_id = None;
                 }
                 if let Some(v) = status
                     .running_version()
@@ -497,6 +500,13 @@ impl AppState {
                     self.current_up_bps = 0;
                     self.current_proxy_bps = 0;
                     self.current_direct_bps = 0;
+                    if !matches!(status, CoreStatus::Upgrading { .. }) {
+                        self.session_down_bytes = 0;
+                        self.session_up_bytes = 0;
+                        self.connections = ConnectionsSnapshot::default();
+                        self.prev_conn_bytes.clear();
+                        self.selected_conn_id = None;
+                    }
                 }
                 if !matches!(status, CoreStatus::Upgrading { .. }) {
                     self.core_upgrade_progress = None;
@@ -586,6 +596,7 @@ impl AppState {
             }
             BackendEvent::Connections(mut snap) => {
                 if self.conn_paused {
+                    self.prev_conn_bytes.clear();
                     return;
                 }
                 let mut next_prev = BTreeMap::new();
@@ -593,6 +604,9 @@ impl AppState {
                     if let Some(&(prev_up, prev_down)) = self.prev_conn_bytes.get(&conn.id) {
                         conn.up_speed = conn.upload.saturating_sub(prev_up);
                         conn.down_speed = conn.download.saturating_sub(prev_down);
+                    } else {
+                        conn.up_speed = 0;
+                        conn.down_speed = 0;
                     }
                     next_prev.insert(conn.id.clone(), (conn.upload, conn.download));
                 }
@@ -868,12 +882,12 @@ impl AppState {
             } else {
                 None
             };
+        let scope_key = AppSettings::rule_scope_key(sub_id);
         if let Some(nodes) = &mut conn_nodes
-            && sub_id.is_some_and(|id| {
-                self.traffic_accounting
-                    .subscription_daily_history
-                    .contains_key(id)
-            })
+            && self
+                .traffic_accounting
+                .subscription_daily_history
+                .contains_key(scope_key)
             && !self.proxies.proxies.is_empty()
         {
             nodes.retain(|(name, _)| self.proxies.proxies.contains_key(name));
@@ -975,14 +989,79 @@ impl AppState {
     #[must_use]
     pub fn empty_popover() -> Self {
         Self {
+            page: Page::Overview,
+            mode: OutboundMode::Rule,
+            settings: AppSettings::default(),
+            app_version: String::new(),
+            app_update: AppUpdateStatus::Idle,
+            core_status: CoreStatus::Stopped,
+            core_compatibility: CompatibilityStatus::Supported,
+            core_upgrade_progress: None,
+            core_update_checking: false,
+            capabilities: CoreCapabilities::default(),
+            dns_stats: None,
+            active_port: None,
+            system_proxy: SystemProxyState::Off,
+            sysproxy_takeover: None,
+            tun_status: TunStatus::Off,
+            helper_service: HelperServiceState::NotInstalled,
+            config_path_display: String::new(),
+            current_down_bps: 0,
+            current_up_bps: 0,
+            current_proxy_bps: 0,
+            current_direct_bps: 0,
+            session_down_bytes: 0,
+            session_up_bytes: 0,
             down_history: VecDeque::new(),
             up_history: VecDeque::new(),
             proxy_history: VecDeque::new(),
             direct_history: VecDeque::new(),
-            config_path_display: String::new(),
+            traffic_window: TrafficWindow::Wave,
+            traffic_accounting: TrafficAccountingSummary::default(),
+            client_memory_bytes: None,
+            core_memory_bytes: None,
+            memory_peak_bytes: 0,
+            uptime_secs: 0,
+            proxies: ProxiesSnapshot::default(),
+            statistics: StatisticsSnapshot::default(),
+            connections: ConnectionsSnapshot::default(),
+            rules: RulesSnapshot::default(),
+            rule_providers: RuleProvidersSnapshot::default(),
+            dns_results: Vec::new(),
+            dns_answer: None,
+            logs: VecDeque::new(),
+            exit_ip: None,
+            exit_location: None,
+            core_update: None,
+            selected_group: None,
+            proxy_region: RegionFilter::All,
+            proxy_sort: ProxySort::ConfigOrder,
+            proxy_search: String::new(),
+            testing_group: None,
+            conn_filter: ConnectionFilter::All,
+            conn_search: String::new(),
+            conn_paused: false,
+            selected_conn_id: None,
+            rule_policy_filter: None,
+            rule_search: String::new(),
+            add_rule_open: false,
+            add_rule_draft: String::new(),
             dns_query_draft: String::new(),
+            dns_search: String::new(),
+            log_level_filter: Some(LogLevel::Info),
+            log_search: String::new(),
+            log_paused: false,
+            add_sub_open: false,
+            add_sub_name: String::new(),
+            add_sub_source: String::new(),
+            sub_importing: false,
+            empty_sub_error: None,
             port_draft: String::new(),
-            ..Self::default()
+            toast: None,
+            toast_details_open: false,
+            stats: StatsState::default(),
+            prev_conn_bytes: BTreeMap::new(),
+            popover_node_raw_bytes: Vec::new(),
         }
     }
 
@@ -1158,7 +1237,11 @@ impl AppState {
     /// Top 5 rule hit percentages for the Overview card.
     #[must_use]
     pub fn top_rule_hits(&self) -> Vec<RuleHitSummary> {
-        let total: u64 = self.rules.rules.iter().map(|r| r.extra.hit_count).sum();
+        let total = self
+            .rules
+            .rules
+            .iter()
+            .fold(0u64, |acc, r| acc.saturating_add(r.extra.hit_count));
         if total == 0 {
             return Vec::new();
         }
@@ -1263,7 +1346,7 @@ impl AppState {
                     )
                 })
                 .collect();
-            let sum: u64 = rows.iter().map(|r| r.2).sum();
+            let sum = rows.iter().fold(0u64, |acc, r| acc.saturating_add(r.2));
             (rows, fixture.new_connections.max(sum))
         } else {
             // Live mode: aggregate directly across all connections so high-connection,
@@ -1397,11 +1480,23 @@ impl AppState {
         let Some(all) = &group.all else {
             return Vec::new();
         };
-        let mut counts = vec![(RegionFilter::All, all.len())];
-        for region in crate::types::RegionCode::ORDER {
-            let c = all.iter().filter(|n| classify_region(n) == region).count();
-            if c > 0 {
-                counts.push((RegionFilter::Region(region), c));
+        let mut by_region = [0usize; crate::types::RegionCode::ORDER.len()];
+        for name in all {
+            match classify_region(name) {
+                crate::types::RegionCode::Hk => by_region[0] += 1,
+                crate::types::RegionCode::Jp => by_region[1] += 1,
+                crate::types::RegionCode::Sg => by_region[2] += 1,
+                crate::types::RegionCode::Us => by_region[3] += 1,
+                crate::types::RegionCode::Tw => by_region[4] += 1,
+                crate::types::RegionCode::Eu => by_region[5] += 1,
+                crate::types::RegionCode::Other => {}
+            }
+        }
+        let mut counts = Vec::with_capacity(crate::types::RegionCode::ORDER.len() + 1);
+        counts.push((RegionFilter::All, all.len()));
+        for (region, count) in crate::types::RegionCode::ORDER.into_iter().zip(by_region) {
+            if count > 0 {
+                counts.push((RegionFilter::Region(region), count));
             }
         }
         counts
@@ -2845,5 +2940,157 @@ mod tests {
             assert!(!toast.summary.as_deref().unwrap_or("").contains(leaked));
             assert!(!toast.detail.as_deref().unwrap_or("").contains(leaked));
         }
+    }
+
+    #[test]
+    fn rule_hit_totals_saturate_on_extreme_u64_counts_without_overflow() {
+        let mut state = AppState::default();
+        state.rules.rules = vec![
+            RuleEntry {
+                index: 0,
+                rule_type: "DOMAIN".into(),
+                payload: "a.example".into(),
+                proxy: "PROXY".into(),
+                size: -1,
+                extra: RuleExtra {
+                    hit_count: u64::MAX - 10,
+                    ..RuleExtra::default()
+                },
+            },
+            RuleEntry {
+                index: 1,
+                rule_type: "DOMAIN".into(),
+                payload: "b.example".into(),
+                proxy: "DIRECT".into(),
+                size: -1,
+                extra: RuleExtra {
+                    hit_count: u64::MAX - 10,
+                    ..RuleExtra::default()
+                },
+            },
+        ];
+        let hits = state.top_rule_hits();
+        assert_eq!(hits.len(), 2);
+
+        state.stats.split_by_range.insert(
+            StatsRange::Today,
+            crate::stats::SplitPeriodData {
+                new_connections: 0,
+                top_rules: vec![
+                    crate::stats::SplitRankItem {
+                        name: "MATCH".into(),
+                        subtitle: "PROXY".into(),
+                        connections: u64::MAX - 5,
+                        ..Default::default()
+                    },
+                    crate::stats::SplitRankItem {
+                        name: "GEOIP,CN".into(),
+                        subtitle: "DIRECT".into(),
+                        connections: u64::MAX - 5,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        let today = state.today_top_rule_hits();
+        assert_eq!(today.len(), 2);
+    }
+
+    #[test]
+    fn core_stop_and_restart_clear_stale_connections_selection_and_session_totals() {
+        let mut state = AppState::default();
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(10),
+            started_at_unix: 1_000,
+            under_helper: false,
+        }));
+        state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            upload_total: 1_000,
+            download_total: 5_000,
+            memory: 0,
+            connections: vec![ConnectionEntry {
+                id: "c1".into(),
+                upload: 1_000,
+                download: 5_000,
+                chains: vec!["HK-01".into()],
+                ..Default::default()
+            }],
+        }));
+        state.selected_conn_id = Some("c1".into());
+        assert_eq!(state.connections.connections.len(), 1);
+        assert_eq!(state.session_down_bytes, 5_000);
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
+        assert!(state.connections.connections.is_empty());
+        assert!(state.prev_conn_bytes.is_empty());
+        assert!(state.selected_conn_id.is_none());
+        assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(20),
+            started_at_unix: 2_000,
+            under_helper: false,
+        }));
+        state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            upload_total: 200,
+            download_total: 800,
+            memory: 0,
+            connections: vec![ConnectionEntry {
+                id: "c2".into(),
+                upload: 200,
+                download: 800,
+                chains: vec!["HK-01".into()],
+                ..Default::default()
+            }],
+        }));
+        state.selected_conn_id = Some("c2".into());
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.0".into(),
+            pid: Some(21),
+            started_at_unix: 2_010,
+            under_helper: false,
+        }));
+        assert!(state.connections.connections.is_empty());
+        assert!(state.prev_conn_bytes.is_empty());
+        assert!(state.selected_conn_id.is_none());
+        assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
+    }
+
+    #[test]
+    fn connection_pause_resume_rebaselines_without_multi_second_speed_spike() {
+        let mut state = AppState::default();
+        let snap = |up, down| ConnectionsSnapshot {
+            upload_total: up,
+            download_total: down,
+            memory: 0,
+            connections: vec![ConnectionEntry {
+                id: "c1".into(),
+                upload: up,
+                download: down,
+                chains: vec!["HK-01".into()],
+                ..Default::default()
+            }],
+        };
+
+        state.apply_event(BackendEvent::Connections(snap(100, 1_000)));
+        state.apply_event(BackendEvent::Connections(snap(150, 1_500)));
+        assert_eq!(state.connections.connections[0].up_speed, 50);
+        assert_eq!(state.connections.connections[0].down_speed, 500);
+
+        state.conn_paused = true;
+        state.apply_event(BackendEvent::Connections(snap(10_000, 100_000)));
+        assert_eq!(state.connections.connections[0].download, 1_500);
+
+        state.conn_paused = false;
+        state.apply_event(BackendEvent::Connections(snap(10_500, 105_000)));
+        assert_eq!(state.connections.connections[0].up_speed, 0);
+        assert_eq!(state.connections.connections[0].down_speed, 0);
+
+        state.apply_event(BackendEvent::Connections(snap(10_600, 105_800)));
+        assert_eq!(state.connections.connections[0].up_speed, 100);
+        assert_eq!(state.connections.connections[0].down_speed, 800);
     }
 }

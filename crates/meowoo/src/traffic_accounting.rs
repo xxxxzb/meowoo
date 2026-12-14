@@ -124,7 +124,7 @@ impl TrafficAccountingRuntime {
         let active_subscription_id = if std::mem::take(&mut self.unassigned_interval) {
             None
         } else {
-            settings.active_subscription_id.as_deref()
+            Some(settings.active_rule_scope_key())
         };
         let usage_cfg = settings.usage_estimate_for(active_subscription_id);
         let sampled = match self
@@ -138,12 +138,15 @@ impl TrafficAccountingRuntime {
                     .resolve_with_statistics_weighted(pending, stats.as_ref())
             }
         };
+        let reset_day = active_subscription_id
+            .map(|id| self.ledger.effective_reset_day(id, settings))
+            .unwrap_or(1);
         let changed = self.ledger.record_delta_weighted(
             now_unix,
             sampled.split,
             sampled.proxy_weighted_bytes,
             active_subscription_id,
-            usage_cfg.reset_day,
+            reset_day,
         );
         if changed {
             self.dirty = true;
@@ -241,7 +244,7 @@ impl TrafficAccountingRuntime {
         let mut seeded = false;
         for sub in &settings.subscriptions {
             if let Some(used_bytes) = sub.used_bytes {
-                let reset_day = settings.usage_estimate_for(Some(&sub.id)).reset_day;
+                let reset_day = self.ledger.effective_reset_day(&sub.id, settings);
                 let synced_at = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
                 if self.ledger.ensure_provider_anchor_seeded(
                     &sub.id, used_bytes, reset_day, synced_at, now_unix,
@@ -269,13 +272,7 @@ impl TrafficAccountingRuntime {
             return false;
         }
         let current_cycle = billing_cycle_key_utc(now_unix, reset_day);
-        rec.calibration.cycle_key.as_deref().map_or_else(
-            || {
-                billing_cycle_key_utc(rec.calibration.calibrated_at_unix, reset_day)
-                    == current_cycle
-            },
-            |k| k == current_cycle,
-        )
+        billing_cycle_key_utc(rec.calibration.calibrated_at_unix, reset_day) == current_cycle
     }
 
     pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {

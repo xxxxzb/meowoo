@@ -474,6 +474,217 @@ async fn slow_core_download_allows_channel_change_and_rejects_stale_upgrade() {
 }
 
 #[tokio::test]
+async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_core_exits() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let mut settings = AppSettings {
+        mixed_port: Port::try_new(listener.local_addr().unwrap().port()).unwrap(),
+        ..Default::default()
+    };
+    let mut port = settings.mixed_port;
+    let mut mode = OutboundMode::Rule;
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(42), false);
+    let (emit, events) = test_emitter();
+    let (tx, _rx) = async_mpsc::channel(8);
+    let service = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let mut coord = SysproxyCoordinator::new(service, SystemProxyState::Off);
+    let credentials = meowoo_platform::InMemoryCredentialStore::default();
+    let store = CoreStore::new(dirs.clone(), None);
+    let mut managed_core = None;
+    let mut pending_under_helper = false;
+    let mut helper = isolated_helper();
+    let mut client = None;
+    let mut streams = StreamSupervisor::new();
+    let mut accounting =
+        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    let mut delay_cancel = None;
+    let mut backoff_deadline = None;
+    let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
+    let mut jobs = CoreUpdateJobs::default();
+    let mut subscriptions = SubscriptionJobs::default();
+
+    handle_command(
+        UiCommand::StartCoreUpgrade {
+            version: "0.31.0".into(),
+            channel: UpdateChannel::Stable,
+        },
+        &dirs,
+        &store,
+        &mut coord,
+        &credentials,
+        &mut settings,
+        &mut port,
+        &mut mode,
+        &mut machine,
+        &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &mut delay_cancel,
+        &mut backoff_deadline,
+        &tx,
+        &mut app_updater,
+        &mut jobs,
+        &mut subscriptions,
+        &emit,
+    )
+    .await;
+    let (_held, _) = listener.accept().await.unwrap();
+    assert!(
+        matches!(
+            machine.status,
+            CoreStatus::Upgrading {
+                stage: UpgradeStage::Downloading,
+                ..
+            }
+        ),
+        "StartCoreUpgrade must transition CoreMachine into Upgrading(Downloading), got {:?}",
+        machine.status
+    );
+    drain_events(&events);
+
+    handle_command(
+        UiCommand::ToggleTun,
+        &dirs,
+        &store,
+        &mut coord,
+        &credentials,
+        &mut settings,
+        &mut port,
+        &mut mode,
+        &mut machine,
+        &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &mut delay_cancel,
+        &mut backoff_deadline,
+        &tx,
+        &mut app_updater,
+        &mut jobs,
+        &mut subscriptions,
+        &emit,
+    )
+    .await;
+    let tun_events = drain_events(&events);
+    assert!(
+        tun_events.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::Toast(t) if t.title.contains("升级或回滚进行中")
+        )),
+        "ToggleTun must be blocked during download: {tun_events:?}"
+    );
+
+    let next_port = pick_free_port();
+    handle_command(
+        UiCommand::SetMixedPort(next_port),
+        &dirs,
+        &store,
+        &mut coord,
+        &credentials,
+        &mut settings,
+        &mut port,
+        &mut mode,
+        &mut machine,
+        &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &mut delay_cancel,
+        &mut backoff_deadline,
+        &tx,
+        &mut app_updater,
+        &mut jobs,
+        &mut subscriptions,
+        &emit,
+    )
+    .await;
+    let port_events = drain_events(&events);
+    assert!(
+        port_events.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::Toast(t) if t.title.contains("等待内核运行")
+        )),
+        "SetMixedPort must be blocked during download: {port_events:?}"
+    );
+
+    let exit_fx = machine.step(CoreEvent::ProcessExited {
+        code: Some(137),
+        reason: "killed during download".into(),
+    });
+    assert_eq!(exit_fx, vec![CoreEffect::DisconnectStreams]);
+
+    handle_command(
+        UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
+        &dirs,
+        &store,
+        &mut coord,
+        &credentials,
+        &mut settings,
+        &mut port,
+        &mut mode,
+        &mut machine,
+        &mut managed_core,
+        &mut pending_under_helper,
+        &mut helper,
+        &mut client,
+        &mut streams,
+        &mut accounting,
+        &mut delay_cancel,
+        &mut backoff_deadline,
+        &tx,
+        &mut app_updater,
+        &mut jobs,
+        &mut subscriptions,
+        &emit,
+    )
+    .await;
+    assert!(
+        matches!(machine.status, CoreStatus::Backoff { attempt: 1, .. }),
+        "aborting download after pre-swap ProcessExited must enter Backoff, got {:?}",
+        machine.status
+    );
+    assert!(
+        backoff_deadline.is_some(),
+        "Backoff transition must schedule retry timer"
+    );
+}
+
+#[test]
+fn settings_json_accepts_explicit_null_dns_strategy() {
+    let raw = r#"{"dns_strategy": null, "dns_upstream": "https://1.1.1.1/dns-query"}"#;
+    let parsed: AppSettings =
+        serde_json::from_str(raw).expect("null dns_strategy must deserialize cleanly from JSON");
+    assert_eq!(
+        parsed.dns_strategy,
+        meowoo_model::DnsConfigStrategy::Subscription
+    );
+    assert_eq!(parsed.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
+
+    let explicit = r#"{"dns_strategy": "override", "dns_upstream": "https://1.1.1.1/dns-query"}"#;
+    let parsed_ov: AppSettings =
+        serde_json::from_str(explicit).expect("explicit override must deserialize cleanly");
+    assert_eq!(
+        parsed_ov.dns_strategy,
+        meowoo_model::DnsConfigStrategy::Override
+    );
+    assert_eq!(parsed_ov.dns_upstream, "https://1.1.1.1/dns-query");
+}
+
+#[tokio::test]
 async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(temp.path().into());

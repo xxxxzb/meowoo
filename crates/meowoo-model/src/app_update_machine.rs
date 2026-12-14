@@ -8,6 +8,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::types::{compare_semver, fmt_semver, parse_semver};
+
 /// Parsed semantic version of a Meowoo application release.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AppVersion {
@@ -35,35 +37,12 @@ impl AppVersion {
     }
 }
 
-fn compare_prerelease(a: &str, b: &str) -> Ordering {
-    for (lhs, rhs) in a.split('.').zip(b.split('.')) {
-        let ord = match (lhs.parse::<u64>(), rhs.parse::<u64>()) {
-            (Ok(ln), Ok(rn)) => ln.cmp(&rn),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => lhs.cmp(rhs),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    a.split('.')
-        .count()
-        .cmp(&b.split('.').count())
-        // Break any remaining syntactic tie (e.g. "01" vs "1") so `Ord` stays consistent with `Eq`.
-        .then_with(|| a.cmp(b))
-}
-
 impl Ord for AppVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => Ordering::Equal,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => compare_prerelease(a, b),
-            })
+        compare_semver(
+            (self.major, self.minor, self.patch, self.pre.as_deref()),
+            (other.major, other.minor, other.patch, other.pre.as_deref()),
+        )
     }
 }
 
@@ -75,50 +54,15 @@ impl PartialOrd for AppVersion {
 
 impl fmt::Display for AppVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)?;
-        if let Some(pre) = &self.pre {
-            write!(f, "-{pre}")?;
-        }
-        Ok(())
+        fmt_semver(f, self.major, self.minor, self.patch, self.pre.as_deref())
     }
-}
-
-fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> {
-    if part.is_empty()
-        || !part.bytes().all(|b| b.is_ascii_digit())
-        || (part.len() > 1 && part.starts_with('0'))
-    {
-        return Err(err);
-    }
-    part.parse::<u64>().map_err(|_| err)
 }
 
 impl FromStr for AppVersion {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let s = s.trim();
-        let s = s.strip_prefix('v').unwrap_or(s);
-        let (core, pre) = match s.split_once('-') {
-            Some((c, p))
-                if !p.is_empty()
-                    && p.split('.').all(|part| {
-                        !part.is_empty()
-                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    }) =>
-            {
-                (c, Some(p.to_string()))
-            }
-            Some(_) => return Err("invalid prerelease tag"),
-            None => (s, None),
-        };
-        let mut parts = core.split('.');
-        let major = parse_semver_num(parts.next().ok_or("missing major")?, "invalid major")?;
-        let minor = parse_semver_num(parts.next().ok_or("missing minor")?, "invalid minor")?;
-        let patch = parse_semver_num(parts.next().ok_or("missing patch")?, "invalid patch")?;
-        if parts.next().is_some() {
-            return Err("unexpected extra version component");
-        }
+        let (major, minor, patch, pre) = parse_semver(s)?;
         Ok(Self {
             major,
             minor,
@@ -770,6 +714,23 @@ mod tests {
         assert!("0.3.0-rc..1".parse::<AppVersion>().is_err());
         assert!("01.2.3".parse::<AppVersion>().is_err());
         assert!("+1.2.3".parse::<AppVersion>().is_err());
+    }
+
+    #[test]
+    fn app_version_and_core_version_share_semver_ordering() {
+        let pairs = [
+            ("0.30.0-alpha.2", "0.30.0-alpha.10"),
+            ("0.30.0-alpha.10", "0.30.0-beta.1"),
+            ("0.30.0-rc.1", "0.30.0"),
+        ];
+        for (older, newer) in pairs {
+            let a_old: AppVersion = older.parse().unwrap();
+            let a_new: AppVersion = newer.parse().unwrap();
+            let c_old: crate::types::CoreVersion = older.parse().unwrap();
+            let c_new: crate::types::CoreVersion = newer.parse().unwrap();
+            assert!(a_new > a_old, "{newer} > {older}");
+            assert!(c_new > c_old, "{newer} > {older}");
+        }
     }
 
     #[test]

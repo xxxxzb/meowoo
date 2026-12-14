@@ -627,28 +627,53 @@ async fn run_backend_with_deps_and_hook<
             Some(result) = core_updates.downloads.join_next() => {
                 let prepared = result.map_err(|err| err.to_string()).and_then(|result| result);
                 match prepared {
-                    Ok(prepared) if prepared.channel == settings.update_channel && machine.status.is_running() => {
-                        let effects = machine.step(CoreEvent::UpgradeRequested {
-                            target_version: prepared.version.clone(),
-                        });
-                        if let [CoreEffect::RunUpgrade { .. }] = effects.as_slice() {
-                            let eff = effective_settings(&settings, active_port);
-                            run_upgrade_flow(
-                                &dirs, &store, &eff, mode, prepared, &emit,
-                                &mut managed_core, &mut helper, &mut client, &mut streams,
-                                &mut accounting, &internal_tx,
-                            ).await;
-                        }
+                    Ok(prepared)
+                        if prepared.channel == settings.update_channel
+                            && matches!(machine.status, CoreStatus::Upgrading { .. }) =>
+                    {
+                        let eff = effective_settings(&settings, active_port);
+                        run_upgrade_flow(
+                            &dirs, &store, &eff, mode, prepared, &emit,
+                            &mut managed_core, &mut helper, &mut client, &mut streams,
+                            &mut accounting, &internal_tx,
+                        ).await;
                     }
                     result => {
-                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
                         let reason = result
                             .err()
                             .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                        emit.toast_formatted_error(
-                            "内核升级未执行",
-                            format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
-                        );
+                        let fx = machine.step(CoreEvent::UpgradeAborted {
+                            reason: reason.clone(),
+                        });
+                        emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                        if fx.is_empty() {
+                            emit.toast_formatted_error(
+                                "内核升级未执行",
+                                format_text_error(
+                                    "内核升级准备失败，请展开详情查看原因。",
+                                    &reason,
+                                ),
+                            );
+                        } else {
+                            let eff = effective_settings(&settings, active_port);
+                            execute_effects(
+                                fx,
+                                &dirs,
+                                &store,
+                                &eff,
+                                mode,
+                                &emit,
+                                &mut managed_core,
+                                &mut pending_under_helper,
+                                &mut helper,
+                                &mut client,
+                                &mut streams,
+                                &mut accounting,
+                                &mut backoff_deadline,
+                                &internal_tx,
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -772,7 +797,7 @@ async fn run_backend_with_deps_and_hook<
                     );
                 }
             }
-            _ = helper_supervise_ticker.tick(), if machine.status.is_under_helper() && !helper.op_in_flight => {
+            _ = helper_supervise_ticker.tick(), if (machine.status.is_under_helper() || machine.is_pre_swap_under_helper()) && !helper.op_in_flight => {
                 if let Some(exit_reason) = supervise_helper_core(&mut helper, &emit).await {
                     let _ = accounting.flush_if_dirty(unix_now());
                     accounting.reset_core_cursor();
@@ -1715,7 +1740,28 @@ async fn handle_command<
                 emit.send(BackendEvent::CoreUpdateChecking(false));
                 if !core_updates.downloads.is_empty() {
                     core_updates.downloads.shutdown().await;
+                    let fx = machine.step(CoreEvent::UpgradeCanceled);
                     emit.send(BackendEvent::CoreStatus(machine.status.clone()));
+                    if !fx.is_empty() {
+                        let eff = effective_settings(settings, *active_port);
+                        execute_effects(
+                            fx,
+                            dirs,
+                            store,
+                            &eff,
+                            *mode,
+                            emit,
+                            managed_core,
+                            pending_under_helper,
+                            helper,
+                            client,
+                            streams,
+                            accounting,
+                            backoff_deadline,
+                            internal_tx,
+                        )
+                        .await;
+                    }
                     emit.toast(ToastLevel::Info, "更新通道已切换，已取消原通道升级", None);
                 }
             }
@@ -1744,18 +1790,14 @@ async fn handle_command<
             if !core_updates.downloads.is_empty() || !core_updates.checks.is_empty() {
                 return;
             }
-            let CoreStatus::Running {
-                version: current, ..
-            } = &machine.status
-            else {
+            let effects = machine.step(CoreEvent::UpgradeRequested {
+                target_version: version.clone(),
+            });
+            if !matches!(effects.as_slice(), [CoreEffect::RunUpgrade { .. }]) {
                 emit.toast(ToastLevel::Warning, "请等待内核运行后再升级", None);
                 return;
-            };
-            emit.send(BackendEvent::CoreStatus(CoreStatus::Upgrading {
-                from_version: current.clone(),
-                to_version: version.clone(),
-                stage: UpgradeStage::Downloading,
-            }));
+            }
+            emit.send(BackendEvent::CoreStatus(machine.status.clone()));
             emit.toast(
                 ToastLevel::Info,
                 format!("开始升级内核到 {version}"),
@@ -1767,6 +1809,7 @@ async fn handle_command<
                 channel,
                 version,
                 Arc::clone(emit),
+                internal_tx.clone(),
             ));
         }
         UiCommand::ReloadConfig => {

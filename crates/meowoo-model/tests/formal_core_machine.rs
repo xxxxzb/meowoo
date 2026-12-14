@@ -13,12 +13,11 @@ use meowoo_model::core_machine::{
     UpgradeStage, backoff_secs,
 };
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct StateKey(String);
-
-fn state_key(m: &CoreMachine) -> StateKey {
-    // Debug representation captures both `status` and internal `pre_upgrade_running`.
-    StateKey(format!("{m:?}"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedPreUpgrade {
+    None,
+    Alive { under_helper: bool },
+    Exited,
 }
 
 fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
@@ -83,6 +82,10 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
             },
         ),
         (
+            "UpgradeStage(Downloading)",
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Downloading),
+        ),
+        (
             "UpgradeStage(Verifying)",
             CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying),
         ),
@@ -126,6 +129,7 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
                 reason: "sha-mismatch".into(),
             },
         ),
+        ("UpgradeCanceled", CoreEvent::UpgradeCanceled),
         (
             "UpgradeFailed",
             CoreEvent::UpgradeFailed {
@@ -196,7 +200,7 @@ fn check_state_invariants(m: &CoreMachine, trace: &[&'static str]) {
 
 fn check_transition_invariants(
     before: &CoreStatus,
-    pre_upgrade_under_helper: Option<bool>,
+    pre_upgrade: ExpectedPreUpgrade,
     ev_name: &'static str,
     event: &CoreEvent,
     after: &CoreStatus,
@@ -255,34 +259,119 @@ fn check_transition_invariants(
         }
     }
 
-    // I5: Pre-swap UpgradeAborted restores Running with the exact pre-upgrade version and
-    // `under_helper` ownership, and never disconnects/stops/spawns.
-    if let (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeAborted { .. }) =
-        (before, event)
-    {
-        assert!(
-            matches!(
-                after,
-                CoreStatus::Running {
-                    version,
-                    under_helper,
-                    ..
-                } if version == from_version && Some(*under_helper) == pre_upgrade_under_helper
-            ),
-            "I5 violated: UpgradeAborted did not restore Running({from_version}, under_helper={pre_upgrade_under_helper:?}), got {after:?}\nTrace: {}",
+    if let (CoreStatus::Upgrading { .. }, CoreEvent::ProcessExited { .. }) = (before, event) {
+        assert_eq!(
+            after,
+            before,
+            "I5 violated: ProcessExited during Upgrading changed status to {after:?}\nTrace: {}",
             format_trace(trace)
         );
-        for forbidden in [
-            CoreEffect::DisconnectStreams,
-            CoreEffect::StopCore,
-            CoreEffect::SpawnCore,
-            CoreEffect::SpawnPreviousCore,
-        ] {
-            assert!(
-                !effects.contains(&forbidden),
-                "I5 violated: UpgradeAborted emitted forbidden effect {forbidden:?}\nTrace: {}",
-                format_trace(trace)
-            );
+        match pre_upgrade {
+            ExpectedPreUpgrade::Alive { .. } => {
+                assert_eq!(
+                    effects,
+                    &[CoreEffect::DisconnectStreams],
+                    "I5 violated: first ProcessExited during Upgrading must emit DisconnectStreams, got {effects:?}\nTrace: {}",
+                    format_trace(trace)
+                );
+            }
+            ExpectedPreUpgrade::Exited => {
+                assert!(
+                    effects.is_empty(),
+                    "I5 violated: duplicate ProcessExited during Upgrading must be idempotent, got {effects:?}\nTrace: {}",
+                    format_trace(trace)
+                );
+            }
+            ExpectedPreUpgrade::None => {
+                panic!(
+                    "I5 violated: reached Upgrading with no pre-upgrade tracking\nTrace: {}",
+                    format_trace(trace)
+                );
+            }
+        }
+    }
+
+    if let (
+        CoreStatus::Upgrading { from_version, .. },
+        CoreEvent::UpgradeAborted { .. } | CoreEvent::UpgradeCanceled,
+    ) = (before, event)
+    {
+        let is_canceled = matches!(event, CoreEvent::UpgradeCanceled);
+        match pre_upgrade {
+            ExpectedPreUpgrade::Alive {
+                under_helper: expected_uh,
+            } => {
+                assert!(
+                    matches!(
+                        after,
+                        CoreStatus::Running {
+                            version,
+                            under_helper,
+                            ..
+                        } if version == from_version && *under_helper == expected_uh
+                    ),
+                    "I5 violated: {ev_name} with live pre-upgrade core did not restore Running({from_version}, under_helper={expected_uh}), got {after:?}\nTrace: {}",
+                    format_trace(trace)
+                );
+                if is_canceled {
+                    assert!(
+                        effects.is_empty(),
+                        "I5 violated: UpgradeCanceled with live pre-upgrade core must emit no effects, got {effects:?}\nTrace: {}",
+                        format_trace(trace)
+                    );
+                } else {
+                    assert!(
+                        matches!(effects, [CoreEffect::NotifyError { .. }]),
+                        "I5 violated: UpgradeAborted with live pre-upgrade core must emit only NotifyError, got {effects:?}\nTrace: {}",
+                        format_trace(trace)
+                    );
+                }
+            }
+            ExpectedPreUpgrade::Exited => {
+                assert!(
+                    matches!(
+                        after,
+                        CoreStatus::Backoff {
+                            attempt: 1,
+                            wait_secs,
+                            ..
+                        } if *wait_secs == backoff_secs(1)
+                    ),
+                    "I5 violated: {ev_name} after pre-swap ProcessExited must enter Backoff(1), got {after:?}\nTrace: {}",
+                    format_trace(trace)
+                );
+                let expected_backoff = CoreEffect::ScheduleBackoff {
+                    attempt: 1,
+                    wait_secs: backoff_secs(1),
+                };
+                if is_canceled {
+                    assert_eq!(
+                        effects,
+                        &[CoreEffect::DisconnectStreams, expected_backoff],
+                        "I5 violated: UpgradeCanceled after pre-swap ProcessExited must emit DisconnectStreams + ScheduleBackoff without NotifyError, got {effects:?}\nTrace: {}",
+                        format_trace(trace)
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            effects,
+                            [
+                                CoreEffect::DisconnectStreams,
+                                CoreEffect::ScheduleBackoff { attempt: 1, wait_secs },
+                                CoreEffect::NotifyError { .. },
+                            ] if *wait_secs == backoff_secs(1)
+                        ),
+                        "I5 violated: UpgradeAborted after pre-swap ProcessExited must emit DisconnectStreams + ScheduleBackoff + NotifyError, got {effects:?}\nTrace: {}",
+                        format_trace(trace)
+                    );
+                }
+            }
+            ExpectedPreUpgrade::None => {
+                panic!(
+                    "I5 violated: {ev_name} reached with no pre-upgrade state\nTrace: {}",
+                    format_trace(trace)
+                );
+            }
         }
     }
 
@@ -372,6 +461,7 @@ fn core_event_kind(event: &CoreEvent) -> &'static str {
         CoreEvent::UpgradeStageChanged(_) => "UpgradeStageChanged",
         CoreEvent::UpgradeSucceeded { .. } => "UpgradeSucceeded",
         CoreEvent::UpgradeAborted { .. } => "UpgradeAborted",
+        CoreEvent::UpgradeCanceled => "UpgradeCanceled",
         CoreEvent::UpgradeFailed { .. } => "UpgradeFailed",
         CoreEvent::RollbackSucceeded { .. } => "RollbackSucceeded",
         CoreEvent::RollbackFailed { .. } => "RollbackFailed",
@@ -391,6 +481,7 @@ const ALL_CORE_EVENT_KINDS: &[&str] = &[
     "UpgradeStageChanged",
     "UpgradeSucceeded",
     "UpgradeAborted",
+    "UpgradeCanceled",
     "UpgradeFailed",
     "RollbackSucceeded",
     "RollbackFailed",
@@ -450,26 +541,25 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         "canonical_events() must cover every CoreEvent variant"
     );
     let init = CoreMachine::new();
-    let init_key = state_key(&init);
 
-    let mut visited: BTreeMap<StateKey, (CoreMachine, Vec<&'static str>, Option<bool>)> =
+    let mut visited: BTreeMap<CoreMachine, (Vec<&'static str>, ExpectedPreUpgrade)> =
         BTreeMap::new();
-    let mut adj: BTreeMap<StateKey, Vec<StateKey>> = BTreeMap::new();
+    let mut adj: BTreeMap<CoreMachine, Vec<CoreMachine>> = BTreeMap::new();
     let mut queue = VecDeque::new();
 
     check_state_invariants(&init, &[]);
-    visited.insert(init_key.clone(), (init, Vec::new(), None));
-    queue.push_back(init_key);
+    visited.insert(init.clone(), (Vec::new(), ExpectedPreUpgrade::None));
+    queue.push_back(init);
 
     let mut transitions_checked: usize = 0;
 
-    while let Some(cur_key) = queue.pop_front() {
-        let (cur_machine, cur_trace, cur_pre_uh) = visited
-            .get(&cur_key)
+    while let Some(cur_machine) = queue.pop_front() {
+        let (cur_trace, cur_pre) = visited
+            .get(&cur_machine)
             .cloned()
-            .expect("queued key exists in visited");
+            .expect("queued state exists in visited");
 
-        let mut next_keys = Vec::with_capacity(events.len());
+        let mut next_states = Vec::with_capacity(events.len());
         for (ev_name, ev) in &events {
             let mut next = cur_machine.clone();
             let effects = next.step(ev.clone());
@@ -480,7 +570,7 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
 
             check_transition_invariants(
                 &cur_machine.status,
-                cur_pre_uh,
+                cur_pre,
                 ev_name,
                 ev,
                 &next.status,
@@ -489,22 +579,28 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
             );
             check_state_invariants(&next, &next_trace);
 
-            let next_pre_uh = match (&cur_machine.status, &next.status) {
-                (CoreStatus::Running { under_helper, .. }, CoreStatus::Upgrading { .. }) => {
-                    Some(*under_helper)
+            let next_pre = match (&cur_machine.status, ev, &next.status) {
+                (CoreStatus::Running { under_helper, .. }, _, CoreStatus::Upgrading { .. }) => {
+                    ExpectedPreUpgrade::Alive {
+                        under_helper: *under_helper,
+                    }
                 }
-                (_, CoreStatus::Upgrading { .. }) => cur_pre_uh,
-                _ => None,
+                (
+                    CoreStatus::Upgrading { .. },
+                    CoreEvent::ProcessExited { .. },
+                    CoreStatus::Upgrading { .. },
+                ) => ExpectedPreUpgrade::Exited,
+                (_, _, CoreStatus::Upgrading { .. }) => cur_pre,
+                _ => ExpectedPreUpgrade::None,
             };
 
-            let nk = state_key(&next);
-            next_keys.push(nk.clone());
-            if !visited.contains_key(&nk) {
-                visited.insert(nk.clone(), (next, next_trace, next_pre_uh));
-                queue.push_back(nk);
+            next_states.push(next.clone());
+            if !visited.contains_key(&next) {
+                visited.insert(next.clone(), (next_trace, next_pre));
+                queue.push_back(next);
             }
         }
-        adj.insert(cur_key, next_keys);
+        adj.insert(cur_machine, next_states);
     }
 
     // Confirm state space is finite and reaches every CoreStatus variant (both user & helper)
@@ -515,8 +611,8 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         visited.len()
     );
     let reached_statuses: BTreeSet<&'static str> = visited
-        .values()
-        .map(|(m, _, _)| core_status_kind(&m.status))
+        .keys()
+        .map(|m| core_status_kind(&m.status))
         .collect();
     let expected_statuses: BTreeSet<&'static str> = ALL_CORE_STATUS_KINDS.iter().copied().collect();
     assert_eq!(
@@ -524,8 +620,8 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         "BFS must reach every CoreStatus variant"
     );
     let reached_stages: BTreeSet<&'static str> = visited
-        .values()
-        .filter_map(|(m, _, _)| match m.status {
+        .keys()
+        .filter_map(|m| match m.status {
             CoreStatus::Upgrading { stage, .. } => Some(upgrade_stage_kind(stage)),
             _ => None,
         })
@@ -536,13 +632,19 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         "BFS must reach every UpgradeStage variant"
     );
     assert!(
-        visited.values().any(|(m, _, _)| m.status.is_under_helper()),
+        visited.keys().any(|m| m.status.is_under_helper()),
         "expected reachable Running state with under_helper == true"
+    );
+    assert!(
+        visited
+            .values()
+            .any(|(_, pre)| *pre == ExpectedPreUpgrade::Exited),
+        "expected reachable Upgrading state where pre-upgrade core exited"
     );
 
     // I4: Bounded crash loop — from every Starting/Backoff state, repeated failure + BackoffElapsed
     // reaches GaveUp within at most 2 * MAX_CONSECUTIVE_FAILURES steps.
-    for (m, trace, _) in visited.values() {
+    for (m, (trace, _)) in &visited {
         if matches!(
             m.status,
             CoreStatus::Starting { .. } | CoreStatus::Backoff { .. }
@@ -570,22 +672,22 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
     }
 
     // I8: No wedged state — Running is reachable from EVERY reachable state.
-    let mut rev_adj: BTreeMap<StateKey, Vec<StateKey>> = BTreeMap::new();
+    let mut rev_adj: BTreeMap<CoreMachine, Vec<CoreMachine>> = BTreeMap::new();
     for (src, dsts) in &adj {
         for dst in dsts {
             rev_adj.entry(dst.clone()).or_default().push(src.clone());
         }
     }
-    let mut can_reach_running: BTreeSet<StateKey> = BTreeSet::new();
+    let mut can_reach_running: BTreeSet<CoreMachine> = BTreeSet::new();
     let mut rev_q = VecDeque::new();
-    for (k, (m, _, _)) in &visited {
+    for m in visited.keys() {
         if m.status.is_running() {
-            can_reach_running.insert(k.clone());
-            rev_q.push_back(k.clone());
+            can_reach_running.insert(m.clone());
+            rev_q.push_back(m.clone());
         }
     }
-    while let Some(k) = rev_q.pop_front() {
-        if let Some(preds) = rev_adj.get(&k) {
+    while let Some(m) = rev_q.pop_front() {
+        if let Some(preds) = rev_adj.get(&m) {
             for p in preds {
                 if can_reach_running.insert(p.clone()) {
                     rev_q.push_back(p.clone());
@@ -593,9 +695,9 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
             }
         }
     }
-    for (k, (m, trace, _)) in &visited {
+    for (m, (trace, _)) in &visited {
         assert!(
-            can_reach_running.contains(k),
+            can_reach_running.contains(m),
             "I8 violated: wedged state {:?} cannot reach Running\nTrace: {}",
             m.status,
             format_trace(trace)

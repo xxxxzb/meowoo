@@ -1,27 +1,15 @@
-//! Pure traffic split-attribution, local hourly bucketing, 90-day retention, and node multiplier engine.
+//! Pure civil calendar helpers, leaf-first chain classification, and node billing multiplier parser.
 //!
 //! This module performs zero I/O and depends on no external time crates: callers supply explicit
 //! `unix_secs` and `tz_offset_secs` (seconds east of UTC), keeping all calculations deterministic.
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::api::ConnectionsSnapshot;
-
-/// Default retention horizon for local hourly traffic buckets (90 days).
-pub const TRAFFIC_RETENTION_DAYS: i64 = 90;
-
-/// Retention horizon in local hours (`90 * 24 = 2160`).
-pub const TRAFFIC_RETENTION_HOURS: i64 = TRAFFIC_RETENTION_DAYS * 24;
-
-/// Seconds per hour.
-pub const SECS_PER_HOUR: i64 = 3_600;
-
-/// Seconds per civil day (without leap seconds).
-pub const SECS_PER_DAY: i64 = 86_400;
+const SECS_PER_HOUR: i64 = 3_600;
+const SECS_PER_DAY: i64 = 86_400;
 
 /// Scaling factor for [`NodeMultiplier`] (`1000` represents `1.0x`).
 pub const MULTIPLIER_SCALE: u32 = 1_000;
@@ -197,6 +185,19 @@ pub const fn local_date_from_hour(local_hour: i64) -> CivilDate {
     CivilDate::from_unix_days(local_hour.div_euclid(24))
 }
 
+const MAX_UTC_DATE: CivilDate = CivilDate {
+    year: 9999,
+    month: 12,
+    day: 31,
+};
+
+#[must_use]
+pub(crate) fn utc_date_from_unix_u64(unix_secs: u64) -> CivilDate {
+    let max_secs = MAX_UTC_DATE.start_local_secs() + SECS_PER_DAY - 1;
+    let clamped = i64::try_from(unix_secs).unwrap_or(i64::MAX).min(max_secs);
+    CivilDate::from_unix_secs(clamped, 0)
+}
+
 /// Four mutually exclusive split-traffic attribution categories.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -207,118 +208,29 @@ pub enum TrafficCategory {
     Unattributed,
 }
 
-/// Upload and download byte pair.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrafficBytes {
-    pub upload: u64,
-    pub download: u64,
-}
-
-impl TrafficBytes {
-    pub const ZERO: Self = Self {
-        upload: 0,
-        download: 0,
-    };
-
-    #[must_use]
-    pub const fn new(upload: u64, download: u64) -> Self {
-        Self { upload, download }
+#[must_use]
+pub(crate) fn classify_chain_leaf(raw: &str) -> TrafficCategory {
+    let leaf = raw.trim();
+    if leaf.is_empty() {
+        return TrafficCategory::Unattributed;
     }
-
-    #[must_use]
-    pub const fn total(self) -> u64 {
-        self.upload.saturating_add(self.download)
+    if leaf.eq_ignore_ascii_case("DIRECT")
+        || leaf.eq_ignore_ascii_case("PASS")
+        || leaf.eq_ignore_ascii_case("PASS-RULE")
+        || leaf.eq_ignore_ascii_case("COMPATIBLE")
+    {
+        return TrafficCategory::Direct;
     }
-
-    #[must_use]
-    pub const fn is_zero(self) -> bool {
-        self.upload == 0 && self.download == 0
+    if leaf.eq_ignore_ascii_case("REJECT")
+        || leaf.eq_ignore_ascii_case("REJECT-DROP")
+        || leaf.eq_ignore_ascii_case("BLOCK")
+    {
+        return TrafficCategory::Reject;
     }
-
-    #[must_use]
-    pub const fn saturating_add(self, rhs: Self) -> Self {
-        Self {
-            upload: self.upload.saturating_add(rhs.upload),
-            download: self.download.saturating_add(rhs.download),
-        }
+    if leaf.eq_ignore_ascii_case("DNS") || leaf.eq_ignore_ascii_case("GLOBAL") {
+        return TrafficCategory::Unattributed;
     }
-
-    pub fn add_assign(&mut self, rhs: Self) {
-        self.upload = self.upload.saturating_add(rhs.upload);
-        self.download = self.download.saturating_add(rhs.download);
-    }
-}
-
-/// Traffic partitioned across proxy, direct, reject, and unattributed buckets.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrafficBreakdown {
-    pub proxy: TrafficBytes,
-    pub direct: TrafficBytes,
-    pub reject: TrafficBytes,
-    pub unattributed: TrafficBytes,
-}
-
-impl TrafficBreakdown {
-    pub const ZERO: Self = Self {
-        proxy: TrafficBytes::ZERO,
-        direct: TrafficBytes::ZERO,
-        reject: TrafficBytes::ZERO,
-        unattributed: TrafficBytes::ZERO,
-    };
-
-    #[must_use]
-    pub const fn total(self) -> TrafficBytes {
-        TrafficBytes {
-            upload: self
-                .proxy
-                .upload
-                .saturating_add(self.direct.upload)
-                .saturating_add(self.reject.upload)
-                .saturating_add(self.unattributed.upload),
-            download: self
-                .proxy
-                .download
-                .saturating_add(self.direct.download)
-                .saturating_add(self.reject.download)
-                .saturating_add(self.unattributed.download),
-        }
-    }
-
-    #[must_use]
-    pub const fn is_zero(self) -> bool {
-        self.proxy.is_zero()
-            && self.direct.is_zero()
-            && self.reject.is_zero()
-            && self.unattributed.is_zero()
-    }
-
-    pub fn add_category(&mut self, category: TrafficCategory, bytes: TrafficBytes) {
-        match category {
-            TrafficCategory::Proxy => self.proxy.add_assign(bytes),
-            TrafficCategory::Direct => self.direct.add_assign(bytes),
-            TrafficCategory::Reject => self.reject.add_assign(bytes),
-            TrafficCategory::Unattributed => self.unattributed.add_assign(bytes),
-        }
-    }
-
-    pub fn add_assign(&mut self, rhs: Self) {
-        self.proxy.add_assign(rhs.proxy);
-        self.direct.add_assign(rhs.direct);
-        self.reject.add_assign(rhs.reject);
-        self.unattributed.add_assign(rhs.unattributed);
-    }
-
-    #[must_use]
-    pub const fn saturating_add(self, rhs: Self) -> Self {
-        Self {
-            proxy: self.proxy.saturating_add(rhs.proxy),
-            direct: self.direct.saturating_add(rhs.direct),
-            reject: self.reject.saturating_add(rhs.reject),
-            unattributed: self.unattributed.saturating_add(rhs.unattributed),
-        }
-    }
+    TrafficCategory::Proxy
 }
 
 /// Classifies a connection's `chains` list following `meow-rs` leaf-first ordering (`chains[0]` is
@@ -336,26 +248,10 @@ pub fn classify_chains(chains: &[String]) -> (TrafficCategory, Option<&str>) {
         return (TrafficCategory::Unattributed, None);
     };
 
-    if leaf.eq_ignore_ascii_case("DIRECT")
-        || leaf.eq_ignore_ascii_case("PASS")
-        || leaf.eq_ignore_ascii_case("PASS-RULE")
-        || leaf.eq_ignore_ascii_case("COMPATIBLE")
-    {
-        return (TrafficCategory::Direct, None);
+    match classify_chain_leaf(leaf) {
+        TrafficCategory::Proxy => (TrafficCategory::Proxy, Some(leaf)),
+        other => (other, None),
     }
-
-    if leaf.eq_ignore_ascii_case("REJECT")
-        || leaf.eq_ignore_ascii_case("REJECT-DROP")
-        || leaf.eq_ignore_ascii_case("BLOCK")
-    {
-        return (TrafficCategory::Reject, None);
-    }
-
-    if leaf.eq_ignore_ascii_case("DNS") || leaf.eq_ignore_ascii_case("GLOBAL") {
-        return (TrafficCategory::Unattributed, None);
-    }
-
-    (TrafficCategory::Proxy, Some(leaf))
 }
 
 /// Fixed-point billing multiplier stored in milli-units (`1000` = `1.0x`, `1500` = `1.5x`).
@@ -412,15 +308,6 @@ impl NodeMultiplier {
             rounded as u64
         }
     }
-
-    /// Applies this multiplier to both upload and download byte counts.
-    #[must_use]
-    pub const fn apply_traffic(self, traffic: TrafficBytes) -> TrafficBytes {
-        TrafficBytes {
-            upload: self.apply_bytes(traffic.upload),
-            download: self.apply_bytes(traffic.download),
-        }
-    }
 }
 
 impl Default for NodeMultiplier {
@@ -443,19 +330,6 @@ impl fmt::Display for NodeMultiplier {
             write!(f, "{whole}.{frac:03}x")
         }
     }
-}
-
-/// Resolves the effective billing multiplier for a proxy node name, checking explicit per-node
-/// overrides before falling back to [`parse_node_multiplier`] and finally [`NodeMultiplier::ONE`].
-#[must_use]
-pub fn effective_node_multiplier(
-    node_name: &str,
-    overrides: Option<&BTreeMap<String, NodeMultiplier>>,
-) -> NodeMultiplier {
-    if let Some(override_mult) = overrides.and_then(|map| map.get(node_name)) {
-        return *override_mult;
-    }
-    parse_node_multiplier(node_name).unwrap_or(NodeMultiplier::ONE)
 }
 
 /// Parses a traffic billing multiplier embedded in a proxy node name.
@@ -563,7 +437,6 @@ fn scan_number_forward(s: &str, start: usize) -> Option<(&str, usize)> {
     if end == start {
         return None;
     }
-    // Do not swallow a trailing dot with no fractional digits.
     if bytes[end - 1] == b'.' {
         end -= 1;
     }
@@ -588,10 +461,7 @@ fn scan_number_backward(s: &str, end: usize) -> Option<(&str, usize)> {
             break;
         }
     }
-    if start == end {
-        return None;
-    }
-    if bytes[start] == b'.' {
+    if start == end || bytes[start] == b'.' {
         return None;
     }
     Some((&s[start..end], start))
@@ -599,10 +469,6 @@ fn scan_number_backward(s: &str, end: usize) -> Option<(&str, usize)> {
 
 /// Parses Chinese notations: `<num>倍`, `<num>倍率`, `倍率[:：= ]<num>`.
 fn parse_chinese_multiplier(name: &str) -> Option<NodeMultiplier> {
-    // 1) Prefix keyword form: `倍率:1.5`, `倍率：2`, `倍率=0.5`, `倍率 1.5`.
-    // When preceded by a descriptive modifier such as `低倍率` / `高倍率` / `无倍率` / `免倍率`,
-    // require an explicit key-value separator (`:`, `：`, `=`) so node indices like
-    // `"香港 低倍率 2 [0.2x]"` or `"高倍率_3"` are never mistaken for multipliers.
     for (idx, _) in name.match_indices("倍率") {
         let has_modifier_prefix = prev_char(name, idx).is_some_and(|c| {
             matches!(
@@ -634,7 +500,6 @@ fn parse_chinese_multiplier(name: &str) -> Option<NodeMultiplier> {
         }
     }
 
-    // 2) Suffix form: `<num>倍` / `<num>倍率` (skip `倍速`, and only allow whitespace before bare `倍`).
     for (idx, _) in name.match_indices('倍') {
         let rest = &name[idx..];
         if rest.starts_with("倍速") {
@@ -670,7 +535,6 @@ fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
         let direct_digit_before = prev_char(name, idx).is_some_and(|c| c.is_ascii_digit());
         let direct_digit_after = next_char(name, after_sign).is_some_and(|c| c.is_ascii_digit());
 
-        // Reject tightly attached ratios like `4×4`.
         if direct_digit_before && direct_digit_after {
             continue;
         }
@@ -695,13 +559,11 @@ fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
         let spaced_digit_before = prev_char(name, left_end).is_some_and(|c| c.is_ascii_digit());
         let spaced_digit_after = next_char(name, right_start).is_some_and(|c| c.is_ascii_digit());
 
-        // Reject symmetric spaced ratios/expressions like `4 × 4` or `2 × 0.5`.
         if !direct_digit_before && !direct_digit_after && spaced_digit_before && spaced_digit_after
         {
             continue;
         }
 
-        // Direct suffix `<num>×` (e.g. `2×`, `2× 节点`) or spaced suffix `<num> ×` when no number follows.
         let allow_suffix = direct_digit_before
             || (!direct_digit_after && !spaced_digit_after && spaced_digit_before);
         if allow_suffix && let Some((num_str, start)) = scan_number_backward(name, left_end) {
@@ -715,7 +577,6 @@ fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
             }
         }
 
-        // Direct prefix `×<num>` (e.g. `×0.5`, `香港 2 ×0.5`) or spaced prefix `× <num>` when no number precedes.
         let allow_prefix = direct_digit_after
             || (!direct_digit_before && !spaced_digit_before && spaced_digit_after);
         if allow_prefix && let Some((num_str, end)) = scan_number_forward(name, right_start) {
@@ -741,7 +602,6 @@ fn parse_ascii_x_multiplier(name: &str) -> Option<NodeMultiplier> {
         }
         let after_x = idx + 1;
 
-        // Suffix form: `<num>x` — directly adjacent digit before `x`, no ASCII word/dot after `x`.
         if idx > 0 && bytes[idx - 1].is_ascii_digit() {
             let after_ok = next_char(name, after_x).is_none_or(|c| !is_ascii_word_or_dot(c));
             if after_ok && let Some((num_str, start)) = scan_number_backward(name, idx) {
@@ -753,7 +613,6 @@ fn parse_ascii_x_multiplier(name: &str) -> Option<NodeMultiplier> {
             continue;
         }
 
-        // Prefix form: `x<num>` — no ASCII word/dot before `x`, directly adjacent digit after `x`.
         let before_ok = prev_char(name, idx).is_none_or(|c| !is_ascii_word_or_dot(c));
         if before_ok
             && after_x < bytes.len()
@@ -769,495 +628,11 @@ fn parse_ascii_x_multiplier(name: &str) -> Option<NodeMultiplier> {
     None
 }
 
-/// Output of ingesting a single [`ConnectionsSnapshot`] into [`TrafficAttributionTracker`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrafficTickDelta {
-    /// Positive global byte increment derived from `snapshot.upload_total` / `snapshot.download_total`.
-    pub global_delta: TrafficBytes,
-    /// Conservative four-way attribution whose sum always equals [`Self::global_delta`].
-    pub breakdown: TrafficBreakdown,
-    /// Multiplier-weighted proxy traffic used for local subscription quota estimation.
-    pub proxy_weighted: TrafficBytes,
-    /// `true` if a global counter drop was detected (core restart / counter reset).
-    pub core_restarted: bool,
-}
-
-impl TrafficTickDelta {
-    /// Verifies the strict traffic conservation invariant:
-    /// `proxy + direct + reject + unattributed == global_delta` for both upload and download.
-    #[must_use]
-    pub const fn conserves_traffic(&self) -> bool {
-        let sum = self.breakdown.total();
-        sum.upload == self.global_delta.upload && sum.download == self.global_delta.download
-    }
-
-    #[must_use]
-    pub const fn is_zero(&self) -> bool {
-        self.global_delta.is_zero() && self.breakdown.is_zero() && self.proxy_weighted.is_zero()
-    }
-}
-
-/// Stateful per-connection-ID differ that attributes global traffic increments into
-/// proxy / direct / reject / unattributed categories while strictly conserving total traffic.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TrafficAttributionTracker {
-    prev_upload_total: u64,
-    prev_download_total: u64,
-    prev_connections: BTreeMap<String, TrafficBytes>,
-}
-
-impl TrafficAttributionTracker {
-    /// Creates a fresh tracker starting from zero counters (suitable when supervising a fresh core).
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Adopts an existing snapshot as the baseline without emitting a traffic delta.
-    ///
-    /// Useful when attaching to an already-running external core whose pre-existing counters
-    /// should not be counted as new traffic.
-    pub fn adopt_baseline(&mut self, snapshot: &ConnectionsSnapshot) {
-        self.prev_upload_total = snapshot.upload_total;
-        self.prev_download_total = snapshot.download_total;
-        self.prev_connections = collect_snapshot_connections(snapshot);
-    }
-
-    /// Explicitly resets session counters after a known core restart.
-    pub fn reset_for_core_restart(&mut self) {
-        self.prev_upload_total = 0;
-        self.prev_download_total = 0;
-        self.prev_connections.clear();
-    }
-
-    /// Returns the number of currently tracked active connections.
-    #[must_use]
-    pub fn tracked_connection_count(&self) -> usize {
-        self.prev_connections.len()
-    }
-
-    /// Ingests a `/connections` snapshot and returns the exact attributed delta.
-    ///
-    /// Guarantees `delta.breakdown.total() == delta.global_delta` (for both upload and download)
-    /// across normal ticks, short-lived connections closed between polls, core counter resets,
-    /// reused connection IDs, and snapshot counter skew.
-    #[must_use]
-    pub fn ingest(
-        &mut self,
-        snapshot: &ConnectionsSnapshot,
-        multiplier_overrides: Option<&BTreeMap<String, NodeMultiplier>>,
-    ) -> TrafficTickDelta {
-        let core_restarted = snapshot.upload_total < self.prev_upload_total
-            || snapshot.download_total < self.prev_download_total;
-
-        if core_restarted {
-            self.prev_connections.clear();
-        }
-
-        let global_delta = TrafficBytes {
-            upload: if core_restarted {
-                snapshot.upload_total
-            } else {
-                snapshot.upload_total - self.prev_upload_total
-            },
-            download: if core_restarted {
-                snapshot.download_total
-            } else {
-                snapshot.download_total - self.prev_download_total
-            },
-        };
-
-        // Deduplicate by connection ID within a single snapshot, retaining the highest counters.
-        let mut deduped: BTreeMap<&str, (&[String], TrafficBytes)> = BTreeMap::new();
-        for conn in &snapshot.connections {
-            let id = conn.id.trim();
-            if id.is_empty() {
-                continue;
-            }
-            let curr = TrafficBytes::new(conn.upload, conn.download);
-            deduped
-                .entry(id)
-                .and_modify(|(chains, prev_seen)| {
-                    if curr.upload >= prev_seen.upload {
-                        prev_seen.upload = curr.upload;
-                    }
-                    if curr.download >= prev_seen.download {
-                        prev_seen.download = curr.download;
-                    }
-                    if chains.is_empty() && !conn.chains.is_empty() {
-                        *chains = conn.chains.as_slice();
-                    }
-                })
-                .or_insert((conn.chains.as_slice(), curr));
-        }
-
-        let mut raw_breakdown = TrafficBreakdown::ZERO;
-        let mut raw_proxy_weighted = TrafficBytes::ZERO;
-        let mut next_connections = BTreeMap::new();
-
-        for (id, (chains, curr)) in deduped {
-            let prev = self
-                .prev_connections
-                .get(id)
-                .copied()
-                .unwrap_or(TrafficBytes::ZERO);
-            // If an individual connection counter dropped in either direction without a global
-            // reset, treat it as a newly started connection that reused the ID (resetting both
-            // upload and download baselines consistently with `core_restarted`).
-            let conn_reused = curr.upload < prev.upload || curr.download < prev.download;
-            let conn_delta = if conn_reused {
-                curr
-            } else {
-                TrafficBytes {
-                    upload: curr.upload - prev.upload,
-                    download: curr.download - prev.download,
-                }
-            };
-
-            next_connections.insert(id.to_string(), curr);
-
-            if conn_delta.is_zero() {
-                continue;
-            }
-
-            let (category, leaf_node) = classify_chains(chains);
-            raw_breakdown.add_category(category, conn_delta);
-            if let Some(leaf) = leaf_node {
-                let mult = effective_node_multiplier(leaf, multiplier_overrides);
-                raw_proxy_weighted.add_assign(mult.apply_traffic(conn_delta));
-            }
-        }
-
-        self.prev_upload_total = snapshot.upload_total;
-        self.prev_download_total = snapshot.download_total;
-        self.prev_connections = next_connections;
-
-        let (up_attr, up_proxy_weighted) = reconcile_direction(
-            [
-                raw_breakdown.proxy.upload,
-                raw_breakdown.direct.upload,
-                raw_breakdown.reject.upload,
-                raw_breakdown.unattributed.upload,
-            ],
-            raw_proxy_weighted.upload,
-            global_delta.upload,
-        );
-        let (down_attr, down_proxy_weighted) = reconcile_direction(
-            [
-                raw_breakdown.proxy.download,
-                raw_breakdown.direct.download,
-                raw_breakdown.reject.download,
-                raw_breakdown.unattributed.download,
-            ],
-            raw_proxy_weighted.download,
-            global_delta.download,
-        );
-
-        let breakdown = TrafficBreakdown {
-            proxy: TrafficBytes::new(up_attr[0], down_attr[0]),
-            direct: TrafficBytes::new(up_attr[1], down_attr[1]),
-            reject: TrafficBytes::new(up_attr[2], down_attr[2]),
-            unattributed: TrafficBytes::new(up_attr[3], down_attr[3]),
-        };
-
-        TrafficTickDelta {
-            global_delta,
-            breakdown,
-            proxy_weighted: TrafficBytes::new(up_proxy_weighted, down_proxy_weighted),
-            core_restarted,
-        }
-    }
-}
-
-fn collect_snapshot_connections(snapshot: &ConnectionsSnapshot) -> BTreeMap<String, TrafficBytes> {
-    let mut map = BTreeMap::new();
-    for conn in &snapshot.connections {
-        let id = conn.id.trim();
-        if id.is_empty() {
-            continue;
-        }
-        let curr = TrafficBytes::new(conn.upload, conn.download);
-        map.entry(id.to_string())
-            .and_modify(|prev: &mut TrafficBytes| {
-                prev.upload = prev.upload.max(curr.upload);
-                prev.download = prev.download.max(curr.download);
-            })
-            .or_insert(curr);
-    }
-    map
-}
-
-/// Reconciles `[proxy, direct, reject, unattributed]` raw connection deltas against `global_delta`
-/// so their sum equals `global_delta` down to the single byte.
-///
-/// - When `raw_sum <= global_delta`: assigns the unexplained residual (typically short-lived
-///   connections that closed between polls) to `unattributed` (index `3`).
-/// - When `raw_sum > global_delta` (concurrent snapshot skew): scales down proportionally via
-///   exact `u128` Hamilton largest-remainder apportionment, and scales `raw_proxy_weighted` by the
-///   matching proxy ratio.
-fn reconcile_direction(
-    raw: [u64; 4],
-    raw_proxy_weighted: u64,
-    global_delta: u64,
-) -> ([u64; 4], u64) {
-    if global_delta == 0 {
-        return ([0; 4], 0);
-    }
-
-    let raw_sum = u128::from(raw[0]) + u128::from(raw[1]) + u128::from(raw[2]) + u128::from(raw[3]);
-    let target = u128::from(global_delta);
-
-    if raw_sum <= target {
-        let gap = (target - raw_sum) as u64;
-        return (
-            [raw[0], raw[1], raw[2], raw[3].saturating_add(gap)],
-            raw_proxy_weighted,
-        );
-    }
-
-    // Proportional downscale with Hamilton largest-remainder apportionment.
-    let mut scaled = [0u64; 4];
-    let mut remainders = [0u128; 4];
-    let mut sum_scaled = 0u64;
-
-    for i in 0..4 {
-        let numer = u128::from(raw[i]) * target;
-        let q = (numer / raw_sum) as u64;
-        scaled[i] = q;
-        remainders[i] = numer % raw_sum;
-        sum_scaled += q;
-    }
-
-    let leftover = global_delta - sum_scaled;
-    let mut order = [0usize, 1, 2, 3];
-    order.sort_by(|&a, &b| remainders[b].cmp(&remainders[a]).then_with(|| a.cmp(&b)));
-
-    for &idx in order.iter().take(leftover as usize) {
-        scaled[idx] += 1;
-    }
-
-    let scaled_proxy_weighted = if raw[0] == 0 {
-        0
-    } else {
-        let scaled_w = (u128::from(raw_proxy_weighted) * u128::from(scaled[0])
-            + u128::from(raw[0]) / 2)
-            / u128::from(raw[0]);
-        if scaled_w > u128::from(u64::MAX) {
-            u64::MAX
-        } else {
-            scaled_w as u64
-        }
-    };
-
-    (scaled, scaled_proxy_weighted)
-}
-
-/// Aggregated traffic stored for a single local calendar hour.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HourlyTrafficBucket {
-    pub breakdown: TrafficBreakdown,
-    pub proxy_weighted: TrafficBytes,
-}
-
-impl HourlyTrafficBucket {
-    pub const ZERO: Self = Self {
-        breakdown: TrafficBreakdown::ZERO,
-        proxy_weighted: TrafficBytes::ZERO,
-    };
-
-    #[must_use]
-    pub const fn total(self) -> TrafficBytes {
-        self.breakdown.total()
-    }
-
-    #[must_use]
-    pub const fn is_zero(self) -> bool {
-        self.breakdown.is_zero() && self.proxy_weighted.is_zero()
-    }
-
-    pub fn record_delta(&mut self, delta: &TrafficTickDelta) {
-        self.breakdown.add_assign(delta.breakdown);
-        self.proxy_weighted.add_assign(delta.proxy_weighted);
-    }
-
-    pub fn add_assign(&mut self, rhs: Self) {
-        self.breakdown.add_assign(rhs.breakdown);
-        self.proxy_weighted.add_assign(rhs.proxy_weighted);
-    }
-}
-
-/// Aggregated traffic for a single local calendar day (`YYYY-MM-DD`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DailyTrafficSummary {
-    pub date: CivilDate,
-    pub breakdown: TrafficBreakdown,
-    pub proxy_weighted: TrafficBytes,
-}
-
-impl DailyTrafficSummary {
-    #[must_use]
-    pub const fn total(self) -> TrafficBytes {
-        self.breakdown.total()
-    }
-}
-
-/// Local-hour bucketed traffic ledger with automatic 90-day retention pruning.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HourlyTrafficLedger {
-    /// Map from `local_hour` (`(unix_secs + tz_offset_secs).div_euclid(3600)`) to bucket totals.
-    pub buckets: BTreeMap<i64, HourlyTrafficBucket>,
-}
-
-impl HourlyTrafficLedger {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.buckets.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
-    }
-
-    #[must_use]
-    pub fn earliest_local_hour(&self) -> Option<i64> {
-        self.buckets.keys().next().copied()
-    }
-
-    #[must_use]
-    pub fn latest_local_hour(&self) -> Option<i64> {
-        self.buckets.keys().next_back().copied()
-    }
-
-    /// Records a tick delta into the local hour bucket for `(unix_secs, tz_offset_secs)` and
-    /// prunes buckets strictly older than [`TRAFFIC_RETENTION_DAYS`] (90 days).
-    pub fn record(&mut self, unix_secs: i64, tz_offset_secs: i32, delta: &TrafficTickDelta) {
-        let local_hour = local_hour_from_unix(unix_secs, tz_offset_secs);
-        self.record_at_local_hour(local_hour, delta);
-    }
-
-    /// Records a tick delta directly at `local_hour` and prunes buckets strictly older than 90 days.
-    pub fn record_at_local_hour(&mut self, local_hour: i64, delta: &TrafficTickDelta) {
-        if !delta.is_zero() {
-            self.buckets
-                .entry(local_hour)
-                .or_default()
-                .record_delta(delta);
-        }
-        let anchor_hour = self
-            .latest_local_hour()
-            .map_or(local_hour, |latest| latest.max(local_hour));
-        let cutoff = anchor_hour.saturating_sub(TRAFFIC_RETENTION_HOURS);
-        let _ = self.prune_before(cutoff);
-    }
-
-    /// Removes all hourly buckets with `local_hour < cutoff_local_hour` and returns the count removed.
-    pub fn prune_before(&mut self, cutoff_local_hour: i64) -> usize {
-        let kept = self.buckets.split_off(&cutoff_local_hour);
-        let removed = self.buckets.len();
-        self.buckets = kept;
-        removed
-    }
-
-    /// Prunes buckets strictly older than 90 days relative to `(now_unix_secs, tz_offset_secs)`.
-    pub fn prune_for_timestamp(&mut self, now_unix_secs: i64, tz_offset_secs: i32) -> usize {
-        let now_hour = local_hour_from_unix(now_unix_secs, tz_offset_secs);
-        self.prune_before(now_hour.saturating_sub(TRAFFIC_RETENTION_HOURS))
-    }
-
-    /// Sums all buckets in the half-open local-hour interval `[start_inclusive, end_exclusive)`.
-    #[must_use]
-    pub fn sum_hour_range(&self, start_inclusive: i64, end_exclusive: i64) -> HourlyTrafficBucket {
-        if end_exclusive <= start_inclusive {
-            return HourlyTrafficBucket::ZERO;
-        }
-        let mut total = HourlyTrafficBucket::ZERO;
-        for (_, bucket) in self.buckets.range(start_inclusive..end_exclusive) {
-            total.add_assign(*bucket);
-        }
-        total
-    }
-
-    /// Sums all buckets in the half-open local date interval `[start_inclusive, end_exclusive)`.
-    #[must_use]
-    pub fn sum_date_range(
-        &self,
-        start_inclusive: CivilDate,
-        end_exclusive: CivilDate,
-    ) -> HourlyTrafficBucket {
-        self.sum_hour_range(
-            start_inclusive.start_local_hour(),
-            end_exclusive.start_local_hour(),
-        )
-    }
-
-    /// Aggregates stored hourly buckets into chronological daily summaries over `[start_inclusive, end_exclusive)`.
-    ///
-    /// Only dates with recorded traffic are returned unless callers want dense padding.
-    #[must_use]
-    pub fn daily_summaries(
-        &self,
-        start_inclusive: CivilDate,
-        end_exclusive: CivilDate,
-    ) -> Vec<DailyTrafficSummary> {
-        let start_h = start_inclusive.start_local_hour();
-        let end_h = end_exclusive.start_local_hour();
-        if end_h <= start_h {
-            return Vec::new();
-        }
-        let mut by_day: BTreeMap<CivilDate, HourlyTrafficBucket> = BTreeMap::new();
-        for (&hour, bucket) in self.buckets.range(start_h..end_h) {
-            let date = local_date_from_hour(hour);
-            by_day.entry(date).or_default().add_assign(*bucket);
-        }
-        by_day
-            .into_iter()
-            .map(|(date, bucket)| DailyTrafficSummary {
-                date,
-                breakdown: bucket.breakdown,
-                proxy_weighted: bucket.proxy_weighted,
-            })
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
-    use crate::api::ConnectionEntry;
-
-    fn conn(id: &str, up: u64, down: u64, chains: &[&str]) -> ConnectionEntry {
-        ConnectionEntry {
-            id: id.into(),
-            upload: up,
-            download: down,
-            chains: chains.iter().map(|s| (*s).to_string()).collect(),
-            ..ConnectionEntry::default()
-        }
-    }
-
-    fn snap(
-        up_total: u64,
-        down_total: u64,
-        connections: Vec<ConnectionEntry>,
-    ) -> ConnectionsSnapshot {
-        ConnectionsSnapshot {
-            upload_total: up_total,
-            download_total: down_total,
-            memory: 0,
-            connections,
-        }
-    }
 
     #[test]
     fn civil_date_round_trips_across_leap_and_century_boundaries() {
@@ -1282,7 +657,6 @@ mod tests {
             assert_eq!(date.to_string().parse::<CivilDate>().unwrap(), date);
         }
 
-        // Invalid leap days rejected.
         assert!(CivilDate::try_new(1900, 2, 29).is_none());
         assert!(CivilDate::try_new(2026, 2, 29).is_none());
         assert!(CivilDate::try_new(2100, 2, 29).is_none());
@@ -1291,7 +665,6 @@ mod tests {
         assert!(CivilDate::try_new(2026, 0, 1).is_none());
         assert!("2026-02-29".parse::<CivilDate>().is_err());
 
-        // Consecutive day continuity across 1999..=2005 (covers century leap year 2000 + 2004).
         let mut cursor = CivilDate::try_new(1999, 1, 1).unwrap();
         let start_day = cursor.to_unix_days();
         for offset in 1..=2500 {
@@ -1301,13 +674,19 @@ mod tests {
     }
 
     #[test]
+    fn utc_date_from_unix_u64_clamps_extreme_timestamps_without_wrapping_negative() {
+        let extreme = utc_date_from_unix_u64(u64::MAX);
+        assert_eq!(extreme, CivilDate::try_new(9999, 12, 31).unwrap());
+        let above_i64 = utc_date_from_unix_u64((i64::MAX as u64).saturating_add(42));
+        assert_eq!(above_i64, CivilDate::try_new(9999, 12, 31).unwrap());
+    }
+
+    #[test]
     fn chains_classification_honors_meow_rs_leaf_first_order() {
-        // Leaf-first: ["香港 01", "节点选择"] -> Proxy("香港 01")
         assert_eq!(
             classify_chains(&["香港 01".into(), "节点选择".into()]),
             (TrafficCategory::Proxy, Some("香港 01"))
         );
-        // Leaf-first: ["DIRECT", "节点选择"] -> Direct (NOT Proxy!)
         assert_eq!(
             classify_chains(&["DIRECT".into(), "节点选择".into()]),
             (TrafficCategory::Direct, None)
@@ -1324,7 +703,6 @@ mod tests {
             classify_chains(&["COMPATIBLE".into(), "Auto".into()]),
             (TrafficCategory::Direct, None)
         );
-        // Reject variants
         assert_eq!(
             classify_chains(&["REJECT".into(), "广告拦截".into()]),
             (TrafficCategory::Reject, None)
@@ -1337,12 +715,10 @@ mod tests {
             classify_chains(&["block".into(), "Ads".into()]),
             (TrafficCategory::Reject, None)
         );
-        // Proxy leaf under a group named with DIRECT/REJECT keywords still classifies by leaf.
         assert_eq!(
             classify_chains(&["日本 02 1.5x".into(), "DIRECT-Backup".into()]),
             (TrafficCategory::Proxy, Some("日本 02 1.5x"))
         );
-        // Empty / whitespace / internal unresolved builtins -> Unattributed
         assert_eq!(classify_chains(&[]), (TrafficCategory::Unattributed, None));
         assert_eq!(
             classify_chains(&["   ".into(), "".into()]),
@@ -1356,7 +732,6 @@ mod tests {
             classify_chains(&["GLOBAL".into()]),
             (TrafficCategory::Unattributed, None)
         );
-        // Proxy leaf under GLOBAL group -> Proxy!
         assert_eq!(
             classify_chains(&["新加坡 01".into(), "GLOBAL".into()]),
             (TrafficCategory::Proxy, Some("新加坡 01"))
@@ -1446,169 +821,6 @@ mod tests {
                 None,
                 "false positive on node '{name}'"
             );
-            assert_eq!(effective_node_multiplier(name, None), NodeMultiplier::ONE);
         }
-
-        // Override wins over parsed name.
-        let mut overrides = BTreeMap::new();
-        overrides.insert("香港 01 2x".to_string(), NodeMultiplier::from_milli(500));
-        assert_eq!(
-            effective_node_multiplier("香港 01 2x", Some(&overrides)),
-            NodeMultiplier::from_milli(500)
-        );
-    }
-
-    #[test]
-    fn tracker_conserves_traffic_across_normal_closed_restarted_and_skewed_snapshots() {
-        let mut tracker = TrafficAttributionTracker::new();
-
-        // Tick 1: Proxy (2x node) + Direct + Reject + short-lived unattributed gap.
-        let s1 = snap(
-            1_000,
-            5_000,
-            vec![
-                conn("c1", 400, 2_000, &["香港 01 2x", "节点选择"]),
-                conn("c2", 300, 1_500, &["DIRECT", "国内直连"]),
-                conn("c3", 100, 500, &["REJECT-DROP", "广告拦截"]),
-            ],
-        );
-        let d1 = tracker.ingest(&s1, None);
-        assert!(!d1.core_restarted);
-        assert!(d1.conserves_traffic());
-        assert_eq!(d1.global_delta, TrafficBytes::new(1_000, 5_000));
-        assert_eq!(d1.breakdown.proxy, TrafficBytes::new(400, 2_000));
-        assert_eq!(d1.breakdown.direct, TrafficBytes::new(300, 1_500));
-        assert_eq!(d1.breakdown.reject, TrafficBytes::new(100, 500));
-        assert_eq!(d1.breakdown.unattributed, TrafficBytes::new(200, 1_000));
-        assert_eq!(d1.proxy_weighted, TrafficBytes::new(800, 4_000));
-
-        // Tick 2: c1 continues, c2 closes (leaving unattributed residual), c4 starts with empty chains.
-        let s2 = snap(
-            1_600,
-            7_000,
-            vec![
-                conn("c1", 600, 3_000, &["香港 01 2x", "节点选择"]),
-                conn("c4", 100, 400, &[]),
-            ],
-        );
-        let d2 = tracker.ingest(&s2, None);
-        assert!(!d2.core_restarted);
-        assert!(d2.conserves_traffic());
-        assert_eq!(d2.global_delta, TrafficBytes::new(600, 2_000));
-        assert_eq!(d2.breakdown.proxy, TrafficBytes::new(200, 1_000));
-        assert_eq!(d2.breakdown.direct, TrafficBytes::ZERO);
-        assert_eq!(d2.breakdown.reject, TrafficBytes::ZERO);
-        assert_eq!(d2.breakdown.unattributed, TrafficBytes::new(400, 1_000));
-        assert_eq!(d2.proxy_weighted, TrafficBytes::new(400, 2_000));
-        assert_eq!(tracker.tracked_connection_count(), 2);
-
-        // Tick 3: Snapshot skew where connection deltas exceed global delta -> proportional downscale
-        // still preserves exact conservation.
-        let s3 = snap(
-            1_700, // +100 global upload
-            7_100, // +100 global download
-            vec![
-                conn("c1", 900, 3_300, &["香港 01 2x", "节点选择"]), // +300 up, +300 down
-                conn("c5", 100, 100, &["DIRECT"]),                   // +100 up, +100 down
-            ],
-        );
-        let d3 = tracker.ingest(&s3, None);
-        assert!(d3.conserves_traffic());
-        assert_eq!(d3.global_delta, TrafficBytes::new(100, 100));
-        assert_eq!(d3.breakdown.proxy, TrafficBytes::new(75, 75));
-        assert_eq!(d3.breakdown.direct, TrafficBytes::new(25, 25));
-        assert_eq!(d3.breakdown.reject, TrafficBytes::ZERO);
-        assert_eq!(d3.breakdown.unattributed, TrafficBytes::ZERO);
-        assert_eq!(d3.proxy_weighted, TrafficBytes::new(150, 150));
-
-        // Tick 4: Core restart (global counters drop below previous values, even reusing id "c1").
-        let s4 = snap(
-            250,
-            900,
-            vec![conn("c1", 150, 600, &["日本 01 0.5x", "自动选择"])],
-        );
-        let d4 = tracker.ingest(&s4, None);
-        assert!(d4.core_restarted);
-        assert!(d4.conserves_traffic());
-        assert_eq!(d4.global_delta, TrafficBytes::new(250, 900));
-        assert_eq!(d4.breakdown.proxy, TrafficBytes::new(150, 600));
-        assert_eq!(d4.breakdown.unattributed, TrafficBytes::new(100, 300));
-        assert_eq!(d4.proxy_weighted, TrafficBytes::new(75, 300));
-
-        // Tick 5: Zero global increment with noisy connection growth -> all categories 0.
-        let s5 = snap(
-            250,
-            900,
-            vec![conn("c1", 200, 700, &["日本 01 0.5x", "自动选择"])],
-        );
-        let d5 = tracker.ingest(&s5, None);
-        assert!(!d5.core_restarted);
-        assert!(d5.conserves_traffic());
-        assert!(d5.is_zero());
-    }
-
-    #[test]
-    fn tracker_handles_partial_counter_drop_and_adopt_baseline() {
-        let mut tracker = TrafficAttributionTracker::new();
-        let initial = snap(
-            0,
-            5_000,
-            vec![conn("old", 0, 5_000, &["香港 01", "节点选择"])],
-        );
-        tracker.adopt_baseline(&initial);
-        assert_eq!(tracker.tracked_connection_count(), 1);
-
-        // Only download_total dropped (core restarted and sent upload before first poll).
-        let after_restart = snap(120, 300, vec![conn("new", 100, 250, &["DIRECT"])]);
-        let d = tracker.ingest(&after_restart, None);
-        assert!(d.core_restarted);
-        assert!(d.conserves_traffic());
-        assert_eq!(d.global_delta, TrafficBytes::new(120, 300));
-        assert_eq!(d.breakdown.direct, TrafficBytes::new(100, 250));
-        assert_eq!(d.breakdown.unattributed, TrafficBytes::new(20, 50));
-    }
-
-    #[test]
-    fn ledger_buckets_by_local_hour_and_prunes_beyond_90_days() {
-        let tz_utc8 = 8 * 3_600;
-        // 2026-09-01T16:30:00Z == 2026-09-02T00:30:00+08:00 (next local day!)
-        let day_sep2_utc8 = CivilDate::try_new(2026, 9, 2).unwrap();
-        let unix_sep2_0030 = day_sep2_utc8.start_local_secs() + 1_800 - i64::from(tz_utc8);
-        assert_eq!(
-            CivilDate::from_unix_secs(unix_sep2_0030, tz_utc8),
-            day_sep2_utc8
-        );
-        assert_eq!(
-            local_date_and_hour(local_hour_from_unix(unix_sep2_0030, tz_utc8)),
-            (day_sep2_utc8, 0)
-        );
-
-        let mut ledger = HourlyTrafficLedger::new();
-        let tick = TrafficTickDelta {
-            global_delta: TrafficBytes::new(10, 90),
-            breakdown: TrafficBreakdown {
-                proxy: TrafficBytes::new(10, 90),
-                ..TrafficBreakdown::ZERO
-            },
-            proxy_weighted: TrafficBytes::new(15, 135),
-            core_restarted: false,
-        };
-
-        let base_hour = day_sep2_utc8.start_local_hour();
-        ledger.record_at_local_hour(base_hour, &tick);
-        ledger.record_at_local_hour(base_hour + 1, &tick);
-        assert_eq!(ledger.len(), 2);
-
-        // Exactly 90 days (2160h) after base_hour: base_hour is right at the boundary (kept).
-        ledger.record_at_local_hour(base_hour + TRAFFIC_RETENTION_HOURS, &tick);
-        assert_eq!(ledger.len(), 3);
-        assert!(ledger.buckets.contains_key(&base_hour));
-
-        // 90 days + 1 hour after base_hour: base_hour is strictly older than 90 days -> pruned;
-        // base_hour + 1 is exactly 90 days old -> kept.
-        ledger.record_at_local_hour(base_hour + TRAFFIC_RETENTION_HOURS + 1, &tick);
-        assert!(!ledger.buckets.contains_key(&base_hour));
-        assert!(ledger.buckets.contains_key(&(base_hour + 1)));
-        assert_eq!(ledger.len(), 3);
     }
 }

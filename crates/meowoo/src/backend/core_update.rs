@@ -21,6 +21,7 @@ pub(super) async fn prepare_core_update(
     channel: UpdateChannel,
     version: String,
     emit: Arc<Emitter>,
+    internal_tx: async_mpsc::Sender<CoreEvent>,
 ) -> Result<PreparedCore, String> {
     let describe = |err| format_release_error(&err).summary;
     let client = ReleaseClient::new(Some(port)).map_err(describe)?;
@@ -37,7 +38,13 @@ pub(super) async fn prepare_core_update(
         })
         .await
         .map_err(describe)?;
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
     let prepared = tokio::task::spawn_blocking(move || {
         let binary = store
@@ -52,6 +59,9 @@ pub(super) async fn prepare_core_update(
     })
     .await
     .map_err(|err| err.to_string())??;
+    let _ = internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
+        .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
     let actual = validate_version(&prepared.binary)
         .await
