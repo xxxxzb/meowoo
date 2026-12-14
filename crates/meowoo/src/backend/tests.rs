@@ -3421,30 +3421,17 @@ exit 1
         std::fs::read_to_string(log_path).unwrap_or_default()
     };
 
-    // 1. Positive control (macOS): proves our sentinel intercepts `scutil`, `plutil`, and
-    // `networksetup` when the production backend runs `disable_if_ours` against a matching port.
+    // 1. Production PATH-hijack resistance (macOS): proves `SystemProxyPolicy::Production`
+    // uses the real host backend via absolute `/usr/sbin/scutil` and never runs poisoned `$PATH` shims.
     #[cfg(target_os = "macos")]
     {
         let (ctrl_port, _) = pick_two_free_ports();
         let ctrl_log = tmp.path().join("control.log");
         let calls = run_child("production_control", &ctrl_log, ctrl_port.get(), &[]);
         assert!(
-            calls.contains("scutil --proxy"),
-            "positive control did not intercept scutil: {calls:?}"
+            calls.is_empty(),
+            "production backend must invoke absolute macOS paths, never poisoned PATH shims: {calls:?}"
         );
-        assert!(
-            calls.contains("plutil "),
-            "positive control did not intercept plutil: {calls:?}"
-        );
-        assert!(
-            calls.contains("networksetup -listallnetworkservices")
-                && calls.contains("networksetup -setwebproxystate Wi-Fi off"),
-            "positive control did not intercept destructive networksetup clear: {calls:?}"
-        );
-        assert!(calls.contains("networksetup -getwebproxy Ethernet"));
-        assert!(calls.contains("networksetup -setsocksfirewallproxystate Wi-Fi off"));
-        assert!(!calls.contains("Ethernet off"));
-        assert!(!calls.contains("networksetup -setsecurewebproxystate Wi-Fi off"));
     }
 
     // 2. Live-headless isolation: startup inspect, toggle, mixed-port rebind, 4s periodic
@@ -3518,13 +3505,15 @@ async fn sysproxy_isolation_sentinel_child() {
             .expect("host port")
             .parse()
             .expect("parse host port");
-        let svc = SystemProxyService::new(PolicySystemProxy::from_policy(
-            &SystemProxyPolicy::Production,
-        ));
-        let state = svc
-            .disable_if_ours(port)
-            .expect("production disable_if_ours");
-        assert_eq!(state, SystemProxyState::Off);
+        let proxy = PolicySystemProxy::from_policy(&SystemProxyPolicy::Production);
+        assert!(
+            proxy.uses_host_os(),
+            "SystemProxyPolicy::Production must select the host macOS proxy backend"
+        );
+        let svc = SystemProxyService::new(proxy);
+        let _ = svc
+            .inspect(port)
+            .expect("read-only production inspect via /usr/sbin/scutil");
         return;
     }
 
@@ -3558,6 +3547,10 @@ async fn sysproxy_isolation_sentinel_child() {
     assert!(
         !sysproxy_policy.uses_host_os(),
         "expected isolated SystemProxyPolicy for mode '{mode}', got {sysproxy_policy:?}"
+    );
+    assert!(
+        !PolicySystemProxy::from_policy(&sysproxy_policy).uses_host_os(),
+        "expected isolated PolicySystemProxy for mode '{mode}'"
     );
 
     let dirs = AppDirs::from_root(data_dir);

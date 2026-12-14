@@ -18,8 +18,8 @@ pub use helper::{
     ENV_UPDATE_ROLLED_BACK, HELPER_PID_FILENAME, HelperError, LaunchModeArg, PreparedHandoff,
     ROLLBACK_NOTICE_FILENAME, RollbackNotice, acknowledge_update_ready_from_env,
     build_launch_services_args, cleanup_stale_update_artifacts, consume_rollback_notice,
-    execute_apply_update, prepare_same_volume_handoff, run_apply_helper_if_requested,
-    terminate_bundle_processes,
+    execute_apply_update, execute_apply_update_with_codesign_policy, prepare_same_volume_handoff,
+    run_apply_helper_if_requested, terminate_bundle_processes,
 };
 pub use install_env::{
     InstallEnvEvaluation, detect_current_install_env, evaluate_install_capability,
@@ -28,13 +28,15 @@ pub use install_env::{
 pub use manifest::{
     AppUpdateClient, DownloadedArchive, MANIFEST_SCHEMA_VERSION, ManifestError, PlatformAsset,
     ProxyRoute, UpdateManifest, UrlPolicy, ValidatedRelease, expected_asset_name,
-    validate_manifest_for_arch, validate_update_url,
+    validate_manifest_for_arch, validate_manifest_for_arch_verified, validate_update_url,
+    verify_manifest_signature,
 };
 pub use verify::{
     ArchiveExpectation, BundleCodeSignPolicy, VerifiedArchiveDigest, VerifyError,
-    build_codesign_verify_args, canonical_signing_payload, parse_verifying_key_base64,
-    sign_canonical_payload, unpack_and_verify_app_bundle, verify_archive_bytes,
-    verify_archive_file, verify_bundle_codesign,
+    build_codesign_verify_args, canonical_signing_payload, inspect_zip_archive_safety,
+    parse_verifying_key_base64, sign_canonical_payload, unpack_and_verify_app_bundle,
+    verify_and_unpack_app_bundle, verify_archive_bytes, verify_archive_file,
+    verify_bundle_codesign,
 };
 
 /// Returns the macOS release archive arch suffix (`"arm64"` or `"x86_64"`).

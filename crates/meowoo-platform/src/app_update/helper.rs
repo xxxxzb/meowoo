@@ -3,9 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::fs::{self, File};
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,7 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::verify::read_plist_as_json;
+use super::verify::{BundleCodeSignPolicy, read_plist_as_json, validate_unpacked_bundle};
+#[cfg(unix)]
+use crate::util::current_effective_uid;
+use crate::util::{atomic_write_no_symlink, run_command_with_timeout, sync_dir};
 
 pub const APPLY_UPDATE_FLAG: &str = "--apply-app-update";
 pub const ENV_UPDATE_READY_FILE: &str = "MEOWOO_UPDATE_READY_FILE";
@@ -22,9 +25,15 @@ pub const ENV_UPDATE_ROLLED_BACK: &str = "MEOWOO_UPDATE_ROLLED_BACK";
 pub const ROLLBACK_NOTICE_FILENAME: &str = "update-rollback.json";
 pub const HELPER_PID_FILENAME: &str = "helper.pid";
 
+const READY_TOKEN_FILENAME: &str = "ready.token";
 const DEFAULT_WAIT_TIMEOUT_MS: u64 = 15_000;
 const DEFAULT_READY_TIMEOUT_MS: u64 = 20_000;
 const POLL_STEP: Duration = Duration::from_millis(50);
+const DITTO_COPY_TIMEOUT: Duration = Duration::from_secs(120);
+const KILL_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const PS_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+const LSAPPINFO_TIMEOUT: Duration = Duration::from_secs(3);
+const OPEN_BUNDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -205,6 +214,13 @@ pub fn prepare_same_volume_handoff(
             "待安装 .app 必须为普通目录".into(),
         ));
     }
+    validate_unpacked_bundle(
+        verified_app,
+        expected_version,
+        &preswap_codesign_policy(launch_mode),
+    )
+    .map_err(|err| HelperError::SecurityViolation(format!("暂存前校验待安装应用失败: {err}")))?;
+
     let parent = target_app
         .parent()
         .ok_or_else(|| HelperError::SecurityViolation("目标 .app 缺少父目录".into()))?;
@@ -231,10 +247,13 @@ pub fn prepare_same_volume_handoff(
     }
 
     let staged_app = stage_dir.join(app_name);
-    let ditto_res = Command::new("/usr/bin/ditto")
-        .arg(verified_app)
-        .arg(&staged_app)
-        .output();
+    let ditto_res = run_command_with_timeout(
+        Command::new("/usr/bin/ditto")
+            .arg(verified_app)
+            .arg(&staged_app),
+        None,
+        DITTO_COPY_TIMEOUT,
+    );
     match ditto_res {
         Ok(out) if out.status.success() => {}
         Ok(out) => {
@@ -417,13 +436,26 @@ fn parse_apply_args(args: &[OsString]) -> Result<ApplyUpdateArgs, HelperError> {
 /// # Errors
 /// Returns [`HelperError`] if validation fails, parent wait times out, swap fails, or new app rolls back.
 pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
-    let parent = validate_apply_paths(args)?;
+    let policy = preswap_codesign_policy(args.launch_mode);
+    execute_apply_update_with_codesign_policy(args, &policy)
+}
+
+/// Executes [`execute_apply_update`] while enforcing an explicit pre-swap [`BundleCodeSignPolicy`].
+///
+/// # Errors
+/// Returns [`HelperError`] if validation, pre-swap re-verification, parent wait, swap, or launch fails.
+pub fn execute_apply_update_with_codesign_policy(
+    args: &ApplyUpdateArgs,
+    codesign_policy: &BundleCodeSignPolicy,
+) -> Result<(), HelperError> {
+    validate_apply_paths(args)?;
 
     // Record the live helper PID inside `stage_dir` before waiting, swapping, or launching
     // so the newly launched app's startup cleanup never sweeps the active handoff directory.
     atomic_write_no_symlink(
         &args.stage_dir.join(HELPER_PID_FILENAME),
         std::process::id().to_string().as_bytes(),
+        0o600,
     )?;
 
     // 1. Wait for parent app process to exit cleanly before modifying the `.app` bundle.
@@ -431,6 +463,11 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
         args.wait_pid,
         Duration::from_millis(args.wait_timeout_ms),
         args.launch_mode,
+    )?;
+
+    let parent = validate_apply_paths(args)?;
+    validate_unpacked_bundle(&args.staged_app, &args.expected_version, codesign_policy).map_err(
+        |err| HelperError::SecurityViolation(format!("替换前二次校验暂存包失败: {err}")),
     )?;
 
     // Remove any pre-existing non-symlink ready file before launching the updated app.
@@ -464,12 +501,12 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
     fs::rename(&args.target_app, &backup_app)
         .map_err(|e| HelperError::SwapFailed(format!("备份旧版失败: {e}")))?;
     if let Err(err) = fs::rename(&args.staged_app, &args.target_app) {
-        let _ = fs::rename(&backup_app, &args.target_app);
-        let _ = sync_dir(&parent);
-        let reason = format!("原子替换新版失败: {err}");
-        write_rollback_notice_if_configured(args, &reason);
-        let _ = fs::remove_dir_all(&args.stage_dir);
-        return Err(HelperError::SwapFailed(reason));
+        return Err(recover_after_swap_step2_failure(
+            args,
+            &parent,
+            &backup_app,
+            &err,
+        ));
     }
     let _ = sync_dir(&parent);
 
@@ -514,13 +551,12 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
             let _ = terminate_bundle_processes(&args.target_app, &[args.wait_pid]);
         }
 
-        // 5b. Rollback: quarantine failed new app, atomically restore backup, record notice, relaunch old app.
-        let failed_slot = args.stage_dir.join("failed-new.app");
-        if fs::rename(&args.target_app, &failed_slot).is_err() {
-            let _ = fs::remove_dir_all(&args.target_app);
-        }
-        fs::rename(&backup_app, &args.target_app)
-            .map_err(|e| HelperError::RollbackFailed(format!("恢复旧版目录失败: {e}")))?;
+        let quarantine_path = quarantine_failed_and_restore_backup(
+            &args.target_app,
+            &backup_app,
+            &args.stage_dir,
+            &parent,
+        )?;
         let _ = sync_dir(&parent);
 
         write_rollback_notice_if_configured(args, &reason);
@@ -531,6 +567,9 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
             &[(ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str())],
         );
 
+        if !quarantine_path.starts_with(&args.stage_dir) {
+            let _ = fs::remove_dir_all(&quarantine_path);
+        }
         let _ = fs::remove_dir_all(&args.stage_dir);
         let _ = sync_dir(&parent);
         return Err(HelperError::RolledBack(reason));
@@ -544,6 +583,138 @@ pub fn execute_apply_update(args: &ApplyUpdateArgs) -> Result<(), HelperError> {
     Ok(())
 }
 
+fn preswap_codesign_policy(launch_mode: LaunchModeArg) -> BundleCodeSignPolicy {
+    match launch_mode {
+        LaunchModeArg::LaunchServices => super::default_codesign_policy(),
+        LaunchModeArg::DirectExec => {
+            if cfg!(debug_assertions) && super::EMBEDDED_CODESIGN_REQUIREMENT.is_none() {
+                BundleCodeSignPolicy::Skip
+            } else {
+                super::default_codesign_policy()
+            }
+        }
+    }
+}
+
+fn recover_after_swap_step2_failure(
+    args: &ApplyUpdateArgs,
+    parent: &Path,
+    backup_app: &Path,
+    swap_err: &io::Error,
+) -> HelperError {
+    let reason = format!("原子替换新版失败: {swap_err}");
+    if let Err(restore_err) = fs::rename(backup_app, &args.target_app) {
+        let _ = sync_dir(parent);
+        let combined = format!("{reason}；恢复旧版目录失败: {restore_err}");
+        write_rollback_notice_if_configured(args, &combined);
+        return HelperError::RollbackFailed(combined);
+    }
+    let _ = sync_dir(parent);
+    write_rollback_notice_if_configured(args, &reason);
+    let _ = launch_bundle_detached(
+        &args.target_app,
+        args.launch_mode,
+        &[(ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str())],
+    );
+    let _ = fs::remove_dir_all(&args.stage_dir);
+    let _ = sync_dir(parent);
+    HelperError::SwapFailed(reason)
+}
+
+fn quarantine_failed_and_restore_backup(
+    target_app: &Path,
+    backup_app: &Path,
+    stage_dir: &Path,
+    parent: &Path,
+) -> Result<PathBuf, HelperError> {
+    let pid = std::process::id();
+    let app_name = target_app
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("Meowoo.app");
+
+    let stage_slot = stage_dir.join(format!("failed-new-{pid}-{}.app", next_nonce()));
+    let quarantined = match fs::rename(target_app, &stage_slot) {
+        Ok(()) => stage_slot,
+        Err(first_err) => {
+            let mut last_err = first_err;
+            let mut moved = None;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    std::thread::sleep(POLL_STEP);
+                }
+                let sibling_slot =
+                    parent.join(format!(".{app_name}.failed-{pid}-{}", next_nonce()));
+                if fs::symlink_metadata(&sibling_slot).is_ok() {
+                    continue;
+                }
+                match fs::rename(target_app, &sibling_slot) {
+                    Ok(()) => {
+                        moved = Some(sibling_slot);
+                        break;
+                    }
+                    Err(err) => last_err = err,
+                }
+            }
+            let Some(path) = moved else {
+                return Err(HelperError::RollbackFailed(format!(
+                    "无法隔离失败的新版目录，已保留原目录与旧版备份: {last_err}"
+                )));
+            };
+            path
+        }
+    };
+
+    if let Err(restore_err) = fs::rename(backup_app, target_app) {
+        let _ = fs::rename(&quarantined, target_app);
+        let _ = sync_dir(parent);
+        return Err(HelperError::RollbackFailed(format!(
+            "恢复旧版目录失败: {restore_err}"
+        )));
+    }
+    let _ = sync_dir(parent);
+    Ok(quarantined)
+}
+
+fn verify_private_stage_dir(stage_dir: &Path) -> Result<(), HelperError> {
+    let stage_meta = fs::symlink_metadata(stage_dir)?;
+    if stage_meta.file_type().is_symlink() || !stage_meta.is_dir() {
+        return Err(HelperError::SecurityViolation(
+            "stage_dir 必须为非符号链接目录".into(),
+        ));
+    }
+    let stage_name = stage_dir
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    if !stage_name.starts_with('.')
+        || !(stage_name.starts_with(".stage-") || stage_name.contains(".stage-"))
+    {
+        return Err(HelperError::SecurityViolation(
+            "stage_dir 命名不符合私有暂存约定".into(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = stage_meta.permissions().mode() & 0o777;
+        if mode != 0o700 {
+            return Err(HelperError::SecurityViolation(format!(
+                "stage_dir 权限必须为 0700，实际为 {mode:04o}"
+            )));
+        }
+        let expected_uid = current_effective_uid().map_err(|err| {
+            HelperError::SecurityViolation(format!("无法获取当前用户 UID: {err}"))
+        })?;
+        if stage_meta.uid() != expected_uid {
+            return Err(HelperError::SecurityViolation(
+                "stage_dir 必须归属当前用户".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn validate_apply_paths(args: &ApplyUpdateArgs) -> Result<PathBuf, HelperError> {
     let target_meta = fs::symlink_metadata(&args.target_app)?;
     if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
@@ -551,12 +722,7 @@ fn validate_apply_paths(args: &ApplyUpdateArgs) -> Result<PathBuf, HelperError> 
             "target_app 必须为非符号链接目录".into(),
         ));
     }
-    let stage_dir_meta = fs::symlink_metadata(&args.stage_dir)?;
-    if stage_dir_meta.file_type().is_symlink() || !stage_dir_meta.is_dir() {
-        return Err(HelperError::SecurityViolation(
-            "stage_dir 必须为非符号链接目录".into(),
-        ));
-    }
+    verify_private_stage_dir(&args.stage_dir)?;
     let staged_meta = fs::symlink_metadata(&args.staged_app)?;
     if staged_meta.file_type().is_symlink() || !staged_meta.is_dir() {
         return Err(HelperError::SecurityViolation(
@@ -574,16 +740,6 @@ fn validate_apply_paths(args: &ApplyUpdateArgs) -> Result<PathBuf, HelperError> 
             "stage_dir 必须是 target_app 的同级兄弟目录".into(),
         ));
     }
-    let stage_name = args
-        .stage_dir
-        .file_name()
-        .and_then(OsStr::to_str)
-        .unwrap_or_default();
-    if !stage_name.starts_with('.') || !stage_name.contains(".stage-") {
-        return Err(HelperError::SecurityViolation(
-            "stage_dir 命名不符合私有暂存约定".into(),
-        ));
-    }
     if args.staged_app.parent() != Some(args.stage_dir.as_path()) {
         return Err(HelperError::SecurityViolation(
             "staged_app 必须位于 stage_dir 内".into(),
@@ -592,6 +748,11 @@ fn validate_apply_paths(args: &ApplyUpdateArgs) -> Result<PathBuf, HelperError> 
     if args.ready_file.parent() != Some(args.stage_dir.as_path()) {
         return Err(HelperError::SecurityViolation(
             "ready_file 必须位于 stage_dir 内".into(),
+        ));
+    }
+    if args.ready_file.file_name() != Some(OsStr::new(READY_TOKEN_FILENAME)) {
+        return Err(HelperError::SecurityViolation(
+            "ready_file 文件名必须为 ready.token".into(),
         ));
     }
 
@@ -646,11 +807,11 @@ fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
-    let Ok(out) = Command::new("/bin/kill")
-        .args(["-0", &pid.to_string()])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Ok(out) = run_command_with_timeout(
+        Command::new("/bin/kill").args(["-0", &pid.to_string()]),
+        None,
+        KILL_COMMAND_TIMEOUT,
+    ) else {
         return false;
     };
     if out.status.success() {
@@ -664,11 +825,11 @@ fn is_pgid_alive(pgid: u32) -> bool {
     if pgid <= 1 {
         return false;
     }
-    let Ok(out) = Command::new("/bin/kill")
-        .args(["-0", "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Ok(out) = run_command_with_timeout(
+        Command::new("/bin/kill").args(["-0", "--", &format!("-{pgid}")]),
+        None,
+        KILL_COMMAND_TIMEOUT,
+    ) else {
         return false;
     };
     if out.status.success() {
@@ -682,24 +843,22 @@ fn send_signal_to_pid(sig: &str, pid: u32) {
     if pid <= 1 {
         return;
     }
-    let _ = Command::new("/bin/kill")
-        .args([&format!("-{sig}"), &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = run_command_with_timeout(
+        Command::new("/bin/kill").args([&format!("-{sig}"), &pid.to_string()]),
+        None,
+        KILL_COMMAND_TIMEOUT,
+    );
 }
 
 fn send_signal_to_pgid(sig: &str, pgid: u32) {
     if pgid <= 1 {
         return;
     }
-    let _ = Command::new("/bin/kill")
-        .args([&format!("-{sig}"), "--", &format!("-{pgid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = run_command_with_timeout(
+        Command::new("/bin/kill").args([&format!("-{sig}"), "--", &format!("-{pgid}")]),
+        None,
+        KILL_COMMAND_TIMEOUT,
+    );
 }
 
 fn terminate_direct_child_group(child: &mut Child) {
@@ -854,11 +1013,11 @@ fn discover_bundle_pids(
 }
 
 fn read_ps_table() -> Vec<(u32, u32, u32)> {
-    let Ok(out) = Command::new("/bin/ps")
-        .args(["-axo", "pid=,ppid=,pgid="])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Ok(out) = run_command_with_timeout(
+        Command::new("/bin/ps").args(["-axo", "pid=,ppid=,pgid="]),
+        None,
+        PS_COMMAND_TIMEOUT,
+    ) else {
         return Vec::new();
     };
     if !out.status.success() {
@@ -931,11 +1090,11 @@ fn collect_descendants_bottom_up(
 }
 
 fn is_lsappinfo_registered(pid: u32) -> bool {
-    let Ok(out) = Command::new("/usr/bin/lsappinfo")
-        .args(["find", &format!("pid={pid}")])
-        .stdin(Stdio::null())
-        .output()
-    else {
+    let Ok(out) = run_command_with_timeout(
+        Command::new("/usr/bin/lsappinfo").args(["find", &format!("pid={pid}")]),
+        None,
+        LSAPPINFO_TIMEOUT,
+    ) else {
         return false;
     };
     out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
@@ -949,11 +1108,12 @@ fn launch_bundle(
     match launch_mode {
         LaunchModeArg::LaunchServices => {
             let args = build_launch_services_args(target_app, env_pairs);
-            let out = Command::new("/usr/bin/open")
-                .args(&args)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("执行 /usr/bin/open 失败: {e}"))?;
+            let out = run_command_with_timeout(
+                Command::new("/usr/bin/open").args(&args),
+                None,
+                OPEN_BUNDLE_TIMEOUT,
+            )
+            .map_err(|e| format!("执行 /usr/bin/open 失败: {e}"))?;
             if out.status.success() {
                 Ok(None)
             } else {
@@ -1082,68 +1242,23 @@ fn write_rollback_notice_if_configured(args: &ApplyUpdateArgs, reason: &str) {
         reason: reason.to_string(),
         recorded_at_unix: unix_now(),
     };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     if let Ok(bytes) = serde_json::to_vec_pretty(&notice) {
-        let _ = atomic_write_no_symlink(path, &bytes);
+        let _ = atomic_write_no_symlink(path, &bytes, 0o600);
     }
-}
-
-fn atomic_write_no_symlink(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
-    })?;
-    fs::create_dir_all(parent)?;
-
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to write through symlink",
-        ));
-    }
-
-    let file_name = path.file_name().and_then(OsStr::to_str).unwrap_or("notice");
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        next_nonce()
-    ));
-
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.mode(0o600);
-    }
-    let mut file = open.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        let _ = fs::remove_file(&tmp);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to replace symlink target",
-        ));
-    }
-
-    fs::rename(&tmp, path)?;
-    let _ = sync_dir(parent);
-    Ok(())
-}
-
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
 }
 
 /// Signals startup readiness back to the detached updater helper once the new app UI is alive.
 ///
+/// Strictly requires `MEOWOO_UPDATE_READY_FILE` to point to `ready.token` inside an existing
+/// `0700` `.stage-*` directory owned by the current user, refusing arbitrary paths, symlinks,
+/// and parent directory creation.
+///
 /// # Errors
-/// Returns [`HelperError`] if `MEOWOO_UPDATE_READY_FILE` is set and cannot be written safely.
+/// Returns [`HelperError`] if `MEOWOO_UPDATE_READY_FILE` is set and violates path/permission checks
+/// or cannot be written safely.
 pub fn acknowledge_update_ready_from_env() -> Result<bool, HelperError> {
     let Some(ready_path_os) = std::env::var_os(ENV_UPDATE_READY_FILE) else {
         return Ok(false);
@@ -1157,8 +1272,40 @@ pub fn acknowledge_update_ready_from_env() -> Result<bool, HelperError> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ready".into());
 
-    atomic_write_no_symlink(&ready_path, token.as_bytes())?;
+    acknowledge_update_ready_at(&ready_path, &token)?;
     Ok(true)
+}
+
+fn acknowledge_update_ready_at(ready_path: &Path, token: &str) -> Result<(), HelperError> {
+    if !ready_path.is_absolute()
+        || ready_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(HelperError::SecurityViolation(
+            "ready_file 必须是无上级遍历的绝对路径".into(),
+        ));
+    }
+    if ready_path.file_name() != Some(OsStr::new(READY_TOKEN_FILENAME)) {
+        return Err(HelperError::SecurityViolation(
+            "ready_file 文件名必须为 ready.token".into(),
+        ));
+    }
+    let stage_dir = ready_path
+        .parent()
+        .ok_or_else(|| HelperError::SecurityViolation("ready_file 缺少父暂存目录".into()))?;
+    verify_private_stage_dir(stage_dir)?;
+
+    if let Ok(meta) = fs::symlink_metadata(ready_path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(HelperError::SecurityViolation(
+            "ready_file 不能为符号链接或目录".into(),
+        ));
+    }
+
+    atomic_write_no_symlink(ready_path, token.as_bytes(), 0o600)?;
+    Ok(())
 }
 
 /// Reads and deletes a persisted rollback notice file if one exists (never follows symlinks).
@@ -1202,6 +1349,7 @@ fn cleanup_stale_update_artifacts_with_ready_file(
     if let (Some(parent), Some(name)) = (bundle_parent, app_name) {
         let stage_prefix = format!(".{name}.stage-");
         let old_prefix = format!(".{name}.old-");
+        let failed_prefix = format!(".{name}.failed-");
         if let Ok(entries) = fs::read_dir(parent) {
             for entry in entries.flatten() {
                 let file_name = entry.file_name();
@@ -1216,7 +1364,9 @@ fn cleanup_stale_update_artifacts_with_ready_file(
                     if parse_leading_pid(rest).is_some() {
                         let _ = remove_entry_no_follow(&entry_path);
                     }
-                } else if let Some(rest) = s.strip_prefix(&old_prefix)
+                } else if let Some(rest) = s
+                    .strip_prefix(&old_prefix)
+                    .or_else(|| s.strip_prefix(&failed_prefix))
                     && let Some(pid) = parse_leading_pid(rest)
                     && !is_pid_alive(pid)
                 {
@@ -1414,7 +1564,7 @@ mod tests {
             recorded_at_unix: 1_764_640_000,
         };
         let bytes = serde_json::to_vec_pretty(&notice).unwrap();
-        atomic_write_no_symlink(&path, &bytes).unwrap();
+        atomic_write_no_symlink(&path, &bytes, 0o600).unwrap();
         let consumed = consume_rollback_notice(&path).expect("notice consumed");
         assert_eq!(consumed, notice);
         assert!(!path.exists(), "notice file must be removed after consume");
@@ -1509,5 +1659,273 @@ mod tests {
         let excluded = BTreeSet::from([0, 1, 50, 100]);
         let descendants = collect_descendants_bottom_up(&roots, &table, &excluded);
         assert_eq!(descendants, vec![202, 201]);
+    }
+
+    fn build_test_app_bundle(parent: &Path, version: &str, marker_file: Option<&Path>) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let app = parent.join("Meowoo.app");
+        let macos = app.join("Contents/MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>meowoo</string>
+  <key>CFBundleIdentifier</key>
+  <string>app.meowoo</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+</dict>
+</plist>
+"#
+        );
+        fs::write(app.join("Contents/Info.plist"), plist).unwrap();
+        let exe = macos.join("meowoo");
+        let script = match marker_file {
+            Some(marker) => format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"{version}\" \"${{MEOWOO_UPDATE_ROLLED_BACK:-}}\" >> \"{}\"\n",
+                marker.display()
+            ),
+            None => "#!/bin/sh\nexit 0\n".to_string(),
+        };
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        app
+    }
+
+    #[test]
+    fn acknowledge_update_ready_enforces_stage_dir_mode_filename_and_no_parent_creation() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        let valid_stage = tmp.path().join(".Meowoo.app.stage-123-1");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&valid_stage)
+            .unwrap();
+        let valid_ready = valid_stage.join("ready.token");
+        acknowledge_update_ready_at(&valid_ready, "tok-abc").expect("valid ready write");
+        assert_eq!(fs::read_to_string(&valid_ready).unwrap(), "tok-abc");
+
+        let wrong_name = valid_stage.join("evil.sh");
+        assert!(acknowledge_update_ready_at(&wrong_name, "tok").is_err());
+        assert!(!wrong_name.exists());
+
+        let non_stage = tmp.path().join("normal-dir");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&non_stage)
+            .unwrap();
+        assert!(acknowledge_update_ready_at(&non_stage.join("ready.token"), "tok").is_err());
+
+        let loose_stage = tmp.path().join(".Meowoo.app.stage-123-2");
+        fs::DirBuilder::new()
+            .mode(0o755)
+            .create(&loose_stage)
+            .unwrap();
+        fs::set_permissions(&loose_stage, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(acknowledge_update_ready_at(&loose_stage.join("ready.token"), "tok").is_err());
+
+        let missing_stage = tmp.path().join(".Meowoo.app.stage-123-missing");
+        assert!(acknowledge_update_ready_at(&missing_stage.join("ready.token"), "tok").is_err());
+        assert!(!missing_stage.exists());
+
+        let link_stage = tmp.path().join(".Meowoo.app.stage-123-link");
+        symlink(&valid_stage, &link_stage).unwrap();
+        assert!(acknowledge_update_ready_at(&link_stage.join("ready.token"), "tok").is_err());
+
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"safe").unwrap();
+        fs::remove_file(&valid_ready).unwrap();
+        symlink(&victim, &valid_ready).unwrap();
+        assert!(acknowledge_update_ready_at(&valid_ready, "overwrite").is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"safe");
+
+        assert!(
+            acknowledge_update_ready_at(Path::new(".Meowoo.app.stage-1-1/ready.token"), "t")
+                .is_err()
+        );
+        assert!(
+            acknowledge_update_ready_at(
+                &valid_stage.join("../.Meowoo.app.stage-123-1/ready.token"),
+                "t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn quarantine_failed_and_restore_backup_uses_sibling_quarantine_and_never_deletes_target_on_error()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("apps");
+        fs::create_dir_all(&apps).unwrap();
+
+        let target = apps.join("Meowoo.app");
+        let backup = apps.join(".Meowoo.app.old-1-1");
+        fs::create_dir_all(&target).unwrap();
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(target.join("version.txt"), b"new-failed").unwrap();
+        fs::write(backup.join("version.txt"), b"old-good").unwrap();
+
+        let missing_stage = apps.join(".Meowoo.app.stage-missing");
+        let quarantined =
+            quarantine_failed_and_restore_backup(&target, &backup, &missing_stage, &apps)
+                .expect("sibling quarantine fallback must succeed");
+        assert_eq!(quarantined.parent(), Some(apps.as_path()));
+        assert_eq!(fs::read(target.join("version.txt")).unwrap(), b"old-good");
+        assert_eq!(
+            fs::read(quarantined.join("version.txt")).unwrap(),
+            b"new-failed"
+        );
+        assert!(!backup.exists());
+
+        let ro_apps = tmp.path().join("ro-apps");
+        fs::create_dir_all(&ro_apps).unwrap();
+        let ro_target = ro_apps.join("Meowoo.app");
+        let ro_backup = ro_apps.join(".Meowoo.app.old-1-2");
+        let ro_stage = ro_apps.join(".Meowoo.app.stage-missing");
+        fs::create_dir_all(&ro_target).unwrap();
+        fs::create_dir_all(&ro_backup).unwrap();
+        fs::write(ro_target.join("marker.txt"), b"still-here").unwrap();
+        fs::write(ro_backup.join("marker.txt"), b"backup-still-here").unwrap();
+        fs::set_permissions(&ro_apps, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = quarantine_failed_and_restore_backup(&ro_target, &ro_backup, &ro_stage, &ro_apps)
+            .expect_err("must propagate RollbackFailed when quarantine rename fails");
+        fs::set_permissions(&ro_apps, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(err, HelperError::RollbackFailed(_)));
+        assert_eq!(
+            fs::read(ro_target.join("marker.txt")).unwrap(),
+            b"still-here",
+            "target_app must never be removed in-place when quarantine rename fails"
+        );
+        assert_eq!(
+            fs::read(ro_backup.join("marker.txt")).unwrap(),
+            b"backup-still-here"
+        );
+    }
+
+    #[test]
+    fn swap_step2_failure_restores_backup_writes_notice_and_relaunches_old_app() {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let marker = tmp.path().join("relaunch.txt");
+        let notice_path = tmp.path().join(ROLLBACK_NOTICE_FILENAME);
+
+        let old_app = build_test_app_bundle(&apps, "0.2.0", Some(&marker));
+        let backup_app = apps.join(".Meowoo.app.old-99-1");
+        fs::rename(&old_app, &backup_app).unwrap();
+
+        let stage_dir = apps.join(".Meowoo.app.stage-99-1");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&stage_dir)
+            .unwrap();
+
+        let args = ApplyUpdateArgs {
+            wait_pid: 0,
+            target_app: old_app.clone(),
+            staged_app: stage_dir.join("Meowoo.app"),
+            stage_dir: stage_dir.clone(),
+            ready_file: stage_dir.join(READY_TOKEN_FILENAME),
+            ready_token: "tok".into(),
+            expected_version: "0.3.0".into(),
+            rollback_notice_file: Some(notice_path.clone()),
+            wait_timeout_ms: 1_000,
+            ready_timeout_ms: 1_000,
+            launch_mode: LaunchModeArg::DirectExec,
+        };
+
+        let err = recover_after_swap_step2_failure(
+            &args,
+            &apps,
+            &backup_app,
+            &io::Error::new(io::ErrorKind::PermissionDenied, "simulated rename failure"),
+        );
+        assert!(matches!(err, HelperError::SwapFailed(_)));
+        assert!(
+            old_app.is_dir(),
+            "backup_app must be restored to target_app"
+        );
+        assert!(!backup_app.exists());
+        assert!(!stage_dir.exists());
+
+        let notice = consume_rollback_notice(&notice_path).expect("rollback notice written");
+        assert_eq!(notice.failed_version, "0.3.0");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if fs::read_to_string(&marker)
+                .map(|s| s.contains("0.2.0|0.3.0"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            fs::read_to_string(&marker)
+                .unwrap_or_default()
+                .contains("0.2.0|0.3.0"),
+            "restored old app must be relaunched after swap step 2 failure"
+        );
+    }
+
+    #[test]
+    fn execute_apply_update_rejects_toctou_tampered_staged_bundle_before_touching_target() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let apps = tmp.path().join("apps");
+        let build = tmp.path().join("build");
+        fs::create_dir_all(&apps).unwrap();
+        fs::create_dir_all(&build).unwrap();
+
+        let target_app = build_test_app_bundle(&apps, "0.2.0", None);
+        let verified_app = build_test_app_bundle(&build, "0.3.0", None);
+        let fake_helper = tmp.path().join("helper-bin");
+        fs::write(&fake_helper, b"#!/bin/sh\n").unwrap();
+
+        let mut handoff = prepare_same_volume_handoff(
+            &target_app,
+            &verified_app,
+            &fake_helper,
+            "0.3.0",
+            None,
+            LaunchModeArg::DirectExec,
+        )
+        .expect("prepare handoff");
+        handoff.args.wait_pid = 0;
+
+        let res_dir = handoff.args.staged_app.join("Contents/Resources");
+        fs::create_dir_all(&res_dir).unwrap();
+        symlink("../../../../etc/hosts", res_dir.join("escape")).unwrap();
+
+        let err = execute_apply_update(&handoff.args)
+            .expect_err("tampered staged_app must be rejected pre-swap");
+        assert!(matches!(err, HelperError::SecurityViolation(_)));
+        let plist = read_plist_as_json(&target_app.join("Contents/Info.plist")).unwrap();
+        assert_eq!(plist["CFBundleShortVersionString"].as_str(), Some("0.2.0"));
+
+        fs::remove_file(res_dir.join("escape")).unwrap();
+        let cs_err = execute_apply_update_with_codesign_policy(
+            &handoff.args,
+            &BundleCodeSignPolicy::StrictBundle,
+        )
+        .expect_err("unsigned staged_app must fail strict pre-swap codesign");
+        assert!(matches!(cs_err, HelperError::SecurityViolation(_)));
+        let plist = read_plist_as_json(&target_app.join("Contents/Info.plist")).unwrap();
+        assert_eq!(plist["CFBundleShortVersionString"].as_str(), Some("0.2.0"));
+        handoff.cleanup();
     }
 }

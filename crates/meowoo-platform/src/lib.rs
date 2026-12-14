@@ -10,6 +10,7 @@ pub mod keychain;
 pub mod login_item;
 pub mod memory;
 pub mod sysproxy;
+pub(crate) mod util;
 
 pub use exit_ip::{ExitIpLookup, lookup_exit_ip};
 pub use finder::{open_directory, open_external_url, reveal_in_file_manager};

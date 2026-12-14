@@ -1,8 +1,6 @@
 //! Signed update manifest schema v1, strict GitHub release URL validation, and streaming downloader.
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,11 +9,18 @@ use meowoo_model::{AppUpdateOffer, AppVersion};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use thiserror::Error;
+use tokio::io::AsyncWriteExt as _;
 use url::Url;
+
+use super::EMBEDDED_UPDATE_PUBLIC_KEY;
+use super::verify::{
+    VerifyError, parse_signature_base64, parse_verifying_key_base64, verify_canonical_signature,
+};
 
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 const GITHUB_HOST: &str = "github.com";
 const GITHUB_RELEASES_PREFIX: &str = "/xxxxzb/meowoo/releases/";
+const GITHUB_RELEASE_TAG_PREFIX: &str = "/xxxxzb/meowoo/releases/tag/v";
 const ALLOWED_REDIRECT_HOSTS: &[&str] = &[
     "github.com",
     "objects.githubusercontent.com",
@@ -50,6 +55,10 @@ pub enum ManifestError {
     InvalidSha256,
     #[error("安装包缺少 Ed25519 签名")]
     MissingSignature,
+    #[error("内置签名公钥格式无效")]
+    InvalidPublicKey,
+    #[error("清单 Ed25519 签名校验失败")]
+    InvalidSignature,
     #[error("下载体积超过声明大小（预期 {expected} 字节，实际已超过）")]
     ArchiveTooLarge { expected: u64 },
     #[error("更新清单体积过大")]
@@ -134,7 +143,21 @@ fn is_loopback_http(url: &Url) -> bool {
         && url.password().is_none()
 }
 
-fn has_path_traversal(url: &Url) -> bool {
+fn has_path_traversal(url: &Url, raw: &str) -> bool {
+    let lower_path = url.path().to_ascii_lowercase();
+    let lower_raw = raw.to_ascii_lowercase();
+    if lower_raw.contains("%2e")
+        || lower_raw.contains("%2f")
+        || lower_raw.contains("%5c")
+        || lower_raw.contains('\\')
+        || lower_raw.contains("/../")
+        || lower_raw.ends_with("/..")
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
+        return true;
+    }
     url.path_segments()
         .is_some_and(|mut segs| segs.any(|s| s == ".." || s == "."))
 }
@@ -142,13 +165,14 @@ fn has_path_traversal(url: &Url) -> bool {
 /// Validates that a manifest, release page, or initial archive URL adheres to `policy`.
 ///
 /// # Errors
-/// Returns [`ManifestError::InvalidUrl`] when scheme, host, credentials, or repo path fail validation.
+/// Returns [`ManifestError::InvalidUrl`] when scheme, host, credentials, port, or repo path fail validation.
 pub fn validate_update_url(raw: &str, policy: UrlPolicy) -> Result<Url, ManifestError> {
-    let url = Url::parse(raw.trim()).map_err(|e| ManifestError::InvalidUrl(e.to_string()))?;
+    let trimmed = raw.trim();
+    let url = Url::parse(trimmed).map_err(|e| ManifestError::InvalidUrl(e.to_string()))?;
     if !url.username().is_empty() || url.password().is_some() {
         return Err(ManifestError::InvalidUrl("URL 不允许包含凭据".into()));
     }
-    if has_path_traversal(&url) {
+    if has_path_traversal(&url, trimmed) {
         return Err(ManifestError::InvalidUrl("URL 不允许包含路径遍历".into()));
     }
     if policy == UrlPolicy::AllowLoopbackHttpForTesting && is_loopback_http(&url) {
@@ -159,6 +183,9 @@ pub fn validate_update_url(raw: &str, policy: UrlPolicy) -> Result<Url, Manifest
             "仅允许 HTTPS 协议，收到 {}",
             url.scheme()
         )));
+    }
+    if url.port().is_some() {
+        return Err(ManifestError::InvalidUrl("不允许自定义端口".into()));
     }
     if url.host_str() != Some(GITHUB_HOST) {
         return Err(ManifestError::InvalidUrl(format!(
@@ -175,14 +202,48 @@ pub fn validate_update_url(raw: &str, policy: UrlPolicy) -> Result<Url, Manifest
     Ok(url)
 }
 
+fn validate_release_url(
+    raw: &str,
+    canonical_version: &str,
+    policy: UrlPolicy,
+) -> Result<Url, ManifestError> {
+    let url = validate_update_url(raw, policy)?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(ManifestError::InvalidUrl(
+            "release_url 不允许包含查询参数或锚点".into(),
+        ));
+    }
+    let expected_github_path = format!("{GITHUB_RELEASE_TAG_PREFIX}{canonical_version}");
+    if policy == UrlPolicy::AllowLoopbackHttpForTesting && is_loopback_http(&url) {
+        let expected_local_path = format!("/releases/tag/v{canonical_version}");
+        if url.path() != expected_local_path && url.path() != expected_github_path {
+            return Err(ManifestError::InvalidUrl(format!(
+                "release_url 必须指向当前版本发布页，收到 {}",
+                url.path()
+            )));
+        }
+        return Ok(url);
+    }
+    if url.path() != expected_github_path {
+        return Err(ManifestError::InvalidUrl(format!(
+            "release_url 必须严格匹配 {expected_github_path}，收到 {}",
+            url.path()
+        )));
+    }
+    Ok(url)
+}
+
 fn is_allowed_redirect(url: &Url, policy: UrlPolicy) -> bool {
-    if !url.username().is_empty() || url.password().is_some() || has_path_traversal(url) {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || has_path_traversal(url, url.as_str())
+    {
         return false;
     }
     if policy == UrlPolicy::AllowLoopbackHttpForTesting && is_loopback_http(url) {
         return true;
     }
-    if url.scheme() != "https" {
+    if url.scheme() != "https" || url.port().is_some() {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -194,7 +255,8 @@ fn is_allowed_redirect(url: &Url, policy: UrlPolicy) -> bool {
     ALLOWED_REDIRECT_HOSTS.contains(&host)
 }
 
-/// Validates manifest schema, semver, target architecture asset name, URLs, and hash/signature syntax.
+/// Validates manifest schema, semver, target architecture asset name, strict `release_url`,
+/// archive URL, and hash/signature encoding.
 ///
 /// # Errors
 /// Returns [`ManifestError`] when any manifest field violates schema or security constraints.
@@ -216,7 +278,7 @@ pub fn validate_manifest_for_arch(
     if manifest.version != canonical_version {
         return Err(ManifestError::InvalidVersion(manifest.version.clone()));
     }
-    validate_update_url(&manifest.release_url, policy)?;
+    validate_release_url(&manifest.release_url, &canonical_version, policy)?;
 
     let platform_key = format!("macos-{arch}");
     let asset = manifest
@@ -240,6 +302,7 @@ pub fn validate_manifest_for_arch(
     if asset.signature.trim().is_empty() {
         return Err(ManifestError::MissingSignature);
     }
+    parse_signature_base64(&asset.signature).map_err(|_| ManifestError::InvalidSignature)?;
     validate_update_url(&asset.url, policy)?;
 
     let mut normalized_asset = asset.clone();
@@ -256,15 +319,57 @@ pub fn validate_manifest_for_arch(
     })
 }
 
+/// Verifies the Ed25519 signature over a validated manifest release's canonical asset metadata.
+///
+/// # Errors
+/// Returns [`ManifestError::InvalidPublicKey`] or [`ManifestError::InvalidSignature`] on failure.
+pub fn verify_manifest_signature(
+    release: &ValidatedRelease,
+    public_key_b64: &str,
+) -> Result<(), ManifestError> {
+    verify_canonical_signature(
+        &release.version_str,
+        &release.arch,
+        &release.asset.asset_name,
+        release.asset.size,
+        &release.asset.sha256,
+        &release.asset.signature,
+        public_key_b64,
+    )
+    .map_err(|err| match err {
+        VerifyError::InvalidPublicKey => ManifestError::InvalidPublicKey,
+        _ => ManifestError::InvalidSignature,
+    })
+}
+
+/// Validates manifest structure and verifies its Ed25519 signature against `public_key_b64`.
+///
+/// # Errors
+/// Returns [`ManifestError`] when schema, URLs, or Ed25519 signature fail validation.
+pub fn validate_manifest_for_arch_verified(
+    manifest: &UpdateManifest,
+    arch: &str,
+    policy: UrlPolicy,
+    public_key_b64: &str,
+) -> Result<ValidatedRelease, ManifestError> {
+    let release = validate_manifest_for_arch(manifest, arch, policy)?;
+    verify_manifest_signature(&release, public_key_b64)?;
+    Ok(release)
+}
+
 /// HTTP client for fetching signed update manifests and streaming macOS ZIP archives.
 #[derive(Clone, Debug)]
 pub struct AppUpdateClient {
     client: reqwest::Client,
     policy: UrlPolicy,
+    verifying_key: Option<String>,
 }
 
 impl AppUpdateClient {
     /// Builds an update client routed explicitly via `route` (never ambient system proxy).
+    ///
+    /// Under [`UrlPolicy::ProductionGithubOnly`], automatically enables Ed25519 verification using
+    /// [`EMBEDDED_UPDATE_PUBLIC_KEY`] whenever a key is embedded at compile time.
     ///
     /// # Errors
     /// Returns [`ManifestError::Http`] if reqwest client or proxy construction fails.
@@ -293,17 +398,71 @@ impl AppUpdateClient {
             ProxyRoute::Direct => builder.no_proxy(),
         };
 
+        let verifying_key = match policy {
+            UrlPolicy::ProductionGithubOnly => EMBEDDED_UPDATE_PUBLIC_KEY
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_string),
+            UrlPolicy::AllowLoopbackHttpForTesting => None,
+        };
+
         Ok(Self {
             client: builder.build()?,
             policy,
+            verifying_key,
         })
+    }
+
+    /// Configures an explicit Ed25519 verifying key checked during [`Self::fetch_manifest`].
+    ///
+    /// # Errors
+    /// Returns [`ManifestError::InvalidPublicKey`] if `public_key_b64` is not a valid Ed25519 key.
+    pub fn with_verifying_key(
+        mut self,
+        public_key_b64: impl Into<String>,
+    ) -> Result<Self, ManifestError> {
+        let key = public_key_b64.into();
+        parse_verifying_key_base64(&key).map_err(|_| ManifestError::InvalidPublicKey)?;
+        self.verifying_key = Some(key);
+        Ok(self)
     }
 
     /// Fetches and validates the release manifest for `arch` (`"arm64"` or `"x86_64"`).
     ///
+    /// Verifies the Ed25519 signature immediately when a verifying key is configured (including
+    /// the compile-time embedded key in production builds).
+    ///
     /// # Errors
-    /// Returns [`ManifestError`] on URL rejection, HTTP error, oversized body, or invalid manifest.
+    /// Returns [`ManifestError`] on URL rejection, HTTP error, oversized body, invalid manifest,
+    /// or signature verification failure.
     pub async fn fetch_manifest(
+        &self,
+        manifest_url: &str,
+        arch: &str,
+    ) -> Result<ValidatedRelease, ManifestError> {
+        let release = self.fetch_manifest_unverified(manifest_url, arch).await?;
+        if let Some(pk) = self.verifying_key.as_deref() {
+            verify_manifest_signature(&release, pk)?;
+        }
+        Ok(release)
+    }
+
+    /// Fetches, validates, and cryptographically verifies the manifest using `public_key_b64`.
+    ///
+    /// # Errors
+    /// Returns [`ManifestError`] on fetch, schema, URL, key, or Ed25519 signature failure.
+    pub async fn fetch_verified_manifest(
+        &self,
+        manifest_url: &str,
+        arch: &str,
+        public_key_b64: &str,
+    ) -> Result<ValidatedRelease, ManifestError> {
+        let release = self.fetch_manifest_unverified(manifest_url, arch).await?;
+        verify_manifest_signature(&release, public_key_b64)?;
+        Ok(release)
+    }
+
+    async fn fetch_manifest_unverified(
         &self,
         manifest_url: &str,
         arch: &str,
@@ -317,6 +476,13 @@ impl AppUpdateClient {
             .send()
             .await?
             .error_for_status()?;
+
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_MANIFEST_BYTES as u64)
+        {
+            return Err(ManifestError::ManifestTooLarge);
+        }
 
         let mut body = Vec::new();
         let mut stream = resp.bytes_stream();
@@ -332,7 +498,8 @@ impl AppUpdateClient {
         validate_manifest_for_arch(&manifest, arch, self.policy)
     }
 
-    /// Streams the release archive to `dest` (`0600` non-symlink file), computing SHA-256 incrementally.
+    /// Streams the release archive to `dest` (`0600` non-symlink file) using non-blocking
+    /// `tokio::fs` I/O, computing SHA-256 incrementally.
     ///
     /// # Errors
     /// Returns [`ManifestError`] on URL rejection, HTTP failure, disk error, or oversized stream.
@@ -352,28 +519,36 @@ impl AppUpdateClient {
         }
 
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        if let Ok(meta) = fs::symlink_metadata(dest) {
+        if let Ok(meta) = tokio::fs::symlink_metadata(dest).await {
             if meta.file_type().is_symlink() {
                 return Err(ManifestError::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "refusing to overwrite symlink archive path",
                 )));
             }
-            fs::remove_file(dest)?;
+            tokio::fs::remove_file(dest).await?;
         }
 
         let resp = self.client.get(url).send().await?.error_for_status()?;
+        if resp.content_length().is_some_and(|len| len > expected_size) {
+            return Err(ManifestError::ArchiveTooLarge {
+                expected: expected_size,
+            });
+        }
 
-        let mut open = OpenOptions::new();
+        let mut open = tokio::fs::OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt as _;
             open.mode(0o600);
         }
-        let mut file = open.open(dest)?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            open.custom_flags(crate::util::O_NOFOLLOW);
+        }
+        let mut file = open.open(dest).await?;
 
         let mut hasher = Sha256::new();
         let mut received: u64 = 0;
@@ -385,21 +560,21 @@ impl AppUpdateClient {
                 Ok(c) => c,
                 Err(err) => {
                     drop(file);
-                    let _ = fs::remove_file(dest);
+                    let _ = tokio::fs::remove_file(dest).await;
                     return Err(ManifestError::Http(err));
                 }
             };
             let next_received = received.saturating_add(chunk.len() as u64);
             if next_received > expected_size {
                 drop(file);
-                let _ = fs::remove_file(dest);
+                let _ = tokio::fs::remove_file(dest).await;
                 return Err(ManifestError::ArchiveTooLarge {
                     expected: expected_size,
                 });
             }
-            if let Err(err) = file.write_all(&chunk) {
+            if let Err(err) = file.write_all(&chunk).await {
                 drop(file);
-                let _ = fs::remove_file(dest);
+                let _ = tokio::fs::remove_file(dest).await;
                 return Err(ManifestError::Io(err));
             }
             hasher.update(&chunk);
@@ -412,7 +587,8 @@ impl AppUpdateClient {
             }
         }
 
-        file.sync_all()?;
+        file.flush().await?;
+        file.sync_all().await?;
         if received != last_reported {
             on_progress(received, expected_size);
         }
@@ -429,9 +605,27 @@ impl AppUpdateClient {
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ed25519_dalek::SigningKey;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
 
-    fn sample_manifest() -> UpdateManifest {
+    use super::*;
+    use crate::app_update::verify::sign_canonical_payload;
+
+    fn sample_signed_manifest() -> (UpdateManifest, String) {
+        let seed = [17u8; 32];
+        let pk_b64 = BASE64.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+        let sha = "a".repeat(64);
+        let sig = sign_canonical_payload(
+            &seed,
+            "0.3.0",
+            "arm64",
+            "Meowoo-0.3.0-macos-arm64.zip",
+            1024,
+            &sha,
+        );
         let mut platforms = BTreeMap::new();
         platforms.insert(
             "macos-arm64".into(),
@@ -439,18 +633,19 @@ mod tests {
                 asset_name: "Meowoo-0.3.0-macos-arm64.zip".into(),
                 url: "https://github.com/xxxxzb/meowoo/releases/download/v0.3.0/Meowoo-0.3.0-macos-arm64.zip".into(),
                 size: 1024,
-                sha256: "a".repeat(64),
-                signature: "AAAA".into(),
+                sha256: sha,
+                signature: sig,
             },
         );
-        UpdateManifest {
+        let manifest = UpdateManifest {
             schema_version: 1,
             version: "0.3.0".into(),
             published_at: "2026-12-01T00:00:00Z".into(),
             release_url: "https://github.com/xxxxzb/meowoo/releases/tag/v0.3.0".into(),
             notes: Some("notes".into()),
             platforms,
-        }
+        };
+        (manifest, pk_b64)
     }
 
     #[test]
@@ -461,6 +656,20 @@ mod tests {
                 UrlPolicy::ProductionGithubOnly
             )
             .is_ok()
+        );
+        assert!(
+            validate_update_url(
+                "https://github.com:8443/xxxxzb/meowoo/releases/tag/v0.3.0",
+                UrlPolicy::ProductionGithubOnly
+            )
+            .is_err()
+        );
+        assert!(
+            validate_update_url(
+                "https://github.com/xxxxzb/meowoo/releases/tag/v0.3.0/%2e%2e/evil",
+                UrlPolicy::ProductionGithubOnly
+            )
+            .is_err()
         );
         assert!(
             validate_update_url(
@@ -493,11 +702,49 @@ mod tests {
     }
 
     #[test]
-    fn manifest_validation_rejects_wrong_asset_name_and_bad_schema() {
-        let m = sample_manifest();
-        let ok = validate_manifest_for_arch(&m, "arm64", UrlPolicy::ProductionGithubOnly)
-            .expect("valid manifest");
+    fn manifest_validation_enforces_exact_release_url_and_ed25519_signature() {
+        let (m, pk_b64) = sample_signed_manifest();
+        let ok = validate_manifest_for_arch_verified(
+            &m,
+            "arm64",
+            UrlPolicy::ProductionGithubOnly,
+            &pk_b64,
+        )
+        .expect("valid signed manifest");
         assert_eq!(ok.version_str, "0.3.0");
+
+        for bad_release_url in [
+            "https://evil.example.com/xxxxzb/meowoo/releases/tag/v0.3.0",
+            "https://github.com/other/repo/releases/tag/v0.3.0",
+            "https://github.com/xxxxzb/meowoo/releases/tag/v0.2.0",
+            "https://github.com/xxxxzb/meowoo/releases/tag/v0.3.0?redirect=https://evil.test",
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.3.0/evil.dmg",
+        ] {
+            let mut spoofed = m.clone();
+            spoofed.release_url = bad_release_url.into();
+            assert!(
+                matches!(
+                    validate_manifest_for_arch(&spoofed, "arm64", UrlPolicy::ProductionGithubOnly),
+                    Err(ManifestError::InvalidUrl(_))
+                ),
+                "expected release_url {bad_release_url} to be rejected"
+            );
+        }
+
+        let wrong_pk = BASE64.encode(
+            SigningKey::from_bytes(&[99u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        assert!(matches!(
+            validate_manifest_for_arch_verified(
+                &m,
+                "arm64",
+                UrlPolicy::ProductionGithubOnly,
+                &wrong_pk,
+            ),
+            Err(ManifestError::InvalidSignature)
+        ));
 
         let mut bad_name = m.clone();
         bad_name
@@ -516,5 +763,166 @@ mod tests {
             validate_manifest_for_arch(&bad_schema, "arm64", UrlPolicy::ProductionGithubOnly),
             Err(ManifestError::UnsupportedSchemaVersion(2))
         ));
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_with_verifying_key_rejects_forged_signature_at_fetch_time() {
+        let (mut manifest, good_pk) = sample_signed_manifest();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        manifest.release_url = format!("http://127.0.0.1:{port}/releases/tag/v0.3.0");
+        manifest.platforms.get_mut("macos-arm64").unwrap().url =
+            format!("http://127.0.0.1:{port}/Meowoo-0.3.0-macos-arm64.zip");
+        let good_json = serde_json::to_vec(&manifest).unwrap();
+
+        let mut forged = manifest;
+        forged.platforms.get_mut("macos-arm64").unwrap().sha256 = "b".repeat(64);
+        let forged_json = serde_json::to_vec(&forged).unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let good_json = good_json.clone();
+                let forged_json = forged_json.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path == "/good.json" {
+                        good_json
+                    } else {
+                        forged_json
+                    };
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client =
+            AppUpdateClient::new(ProxyRoute::Direct, UrlPolicy::AllowLoopbackHttpForTesting)
+                .unwrap()
+                .with_verifying_key(&good_pk)
+                .unwrap();
+
+        let verified = client
+            .fetch_manifest(&format!("http://127.0.0.1:{port}/good.json"), "arm64")
+            .await
+            .expect("valid signed manifest accepted");
+        assert_eq!(verified.version_str, "0.3.0");
+
+        assert!(matches!(
+            client
+                .fetch_manifest(&format!("http://127.0.0.1:{port}/forged.json"), "arm64")
+                .await,
+            Err(ManifestError::InvalidSignature)
+        ));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn download_archive_to_file_streams_via_tokio_fs_and_rejects_symlinks_and_oversized() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let payload = b"0123456789abcdef".repeat(256);
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_for_server = payload.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body_for_server.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = stream.read(&mut req).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let client =
+            AppUpdateClient::new(ProxyRoute::Direct, UrlPolicy::AllowLoopbackHttpForTesting)
+                .unwrap();
+
+        let dest = tmp.path().join("archive.zip");
+        let mut last_progress = 0u64;
+        let dl = client
+            .download_archive_to_file(
+                &format!("http://127.0.0.1:{port}/archive.zip"),
+                payload.len() as u64,
+                &dest,
+                |r, _| last_progress = r,
+            )
+            .await
+            .expect("download archive");
+        assert_eq!(dl.size_bytes, payload.len() as u64);
+        assert_eq!(dl.sha256_hex, expected_sha);
+        assert_eq!(last_progress, payload.len() as u64);
+        assert_eq!(
+            std::fs::symlink_metadata(&dest)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let oversized_dest = tmp.path().join("too-big.zip");
+        assert!(matches!(
+            client
+                .download_archive_to_file(
+                    &format!("http://127.0.0.1:{port}/archive.zip"),
+                    16,
+                    &oversized_dest,
+                    |_, _| {},
+                )
+                .await,
+            Err(ManifestError::ArchiveTooLarge { expected: 16 })
+        ));
+        assert!(!oversized_dest.exists());
+
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        let link = tmp.path().join("link.zip");
+        symlink(&victim, &link).unwrap();
+        assert!(
+            client
+                .download_archive_to_file(
+                    &format!("http://127.0.0.1:{port}/archive.zip"),
+                    payload.len() as u64,
+                    &link,
+                    |_, _| {},
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+        server.abort();
     }
 }
