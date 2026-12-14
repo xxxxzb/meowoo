@@ -847,8 +847,9 @@ impl MacSystemProxy {
             pac_url: pac
                 .lines()
                 .find_map(|line| line.strip_prefix("URL: "))
+                .map(str::trim)
+                .filter(|url| *url != "(null)")
                 .unwrap_or_default()
-                .trim()
                 .to_owned(),
             bypass_domains: bypass
                 .lines()
@@ -887,7 +888,7 @@ impl MacSystemProxy {
         let result =
             self.apply_services(services, host, port, bypass, force, &Self::run_networksetup);
         if let Err(error) = &result
-            && let Err(rollback) = self.clear(port)
+            && let Err(rollback) = self.change_services(port, None, None, true)
         {
             return Err(SystemProxyError::Command(format!(
                 "{error}，恢复原代理设置失败：{rollback}"
@@ -967,6 +968,7 @@ impl MacSystemProxy {
         old_port: u16,
         new_port: Option<u16>,
         rollback: Option<(u16, &HashMap<String, ServiceProxySnapshot>)>,
+        restore_partial_write: bool,
     ) -> Result<(), SystemProxyError> {
         if !cfg!(target_os = "macos") {
             return Ok(());
@@ -975,7 +977,7 @@ impl MacSystemProxy {
             .originals
             .lock()
             .map_err(|_| SystemProxyError::Command("无法读取原代理设置".into()))?;
-        if originals.is_empty() && rollback.is_none() {
+        if originals.is_empty() && rollback.is_none() && !restore_partial_write {
             let active = self.current()?;
             if ![active.http, active.https, active.socks]
                 .iter()
@@ -985,6 +987,7 @@ impl MacSystemProxy {
             }
         }
         let (services, mut snapshots) = Self::load_services_and_snapshots()?;
+        let enabled_services: HashSet<String> = services.iter().cloned().collect();
         let mut plans = Vec::new();
         let mut processed = Vec::new();
         let mut before_move = HashMap::new();
@@ -1011,6 +1014,7 @@ impl MacSystemProxy {
                 originals.get(&name),
                 old_port,
                 new_port,
+                restore_partial_write,
             ));
             if new_port.is_some() {
                 before_move.insert(name.clone(), current);
@@ -1022,7 +1026,7 @@ impl MacSystemProxy {
             && (result.is_err() || incomplete)
         {
             drop(originals);
-            self.change_services(old_port, None, Some((port, &before_move)))
+            self.change_services(old_port, None, Some((port, &before_move)), false)
                 .map_err(|error| {
                     SystemProxyError::Command(format!("端口跟随及恢复原代理设置均失败：{error}"))
                 })?;
@@ -1035,6 +1039,7 @@ impl MacSystemProxy {
             for name in processed {
                 originals.remove(&name);
             }
+            originals.retain(|name, _| enabled_services.contains(name));
         }
         if incomplete {
             return Err(SystemProxyError::Command(
@@ -1067,11 +1072,14 @@ impl MacSystemProxy {
         original: Option<&ServiceProxySnapshot>,
         old_port: u16,
         new_port: Option<u16>,
+        restore_partial_write: bool,
     ) -> Vec<Vec<String>> {
         if original.is_none() && new_port.is_none() {
             return Self::plan_clear_commands(svc, current, old_port);
         }
         let mut commands = Vec::new();
+        let mut owned_any = false;
+        let mut has_foreign_enabled = false;
         for (flag, endpoint, prior) in [
             (
                 "-setwebproxy",
@@ -1090,8 +1098,12 @@ impl MacSystemProxy {
             ),
         ] {
             if !is_our_endpoint(endpoint, old_port) {
+                if endpoint.enabled {
+                    has_foreign_enabled = true;
+                }
                 continue;
             }
+            owned_any = true;
             if let Some(port) = new_port {
                 commands.push(vec![
                     flag.into(),
@@ -1115,8 +1127,12 @@ impl MacSystemProxy {
             }
             commands.push(vec![format!("{flag}state"), svc.into(), "off".into()]);
         }
+        // Only restore saved PAC/bypass when rolling back our own partial take_over write
+        // or when this service is still owned exclusively by us; never clobber a foreign
+        // proxy's settings or re-enable PAC after the user manually disabled all proxies.
         if let Some(original) = original
             && new_port.is_none()
+            && (restore_partial_write || (owned_any && !has_foreign_enabled))
         {
             if original.auto_config && !current.auto_config && current.pac_url == original.pac_url {
                 commands.push(vec!["-setautoproxystate".into(), svc.into(), "on".into()]);
@@ -1194,7 +1210,7 @@ impl SystemProxyBackend for MacSystemProxy {
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        self.change_services(our_port, None, None)
+        self.change_services(our_port, None, None, false)
     }
 
     fn update_owned(
@@ -1202,7 +1218,7 @@ impl SystemProxyBackend for MacSystemProxy {
         old_port: u16,
         new_port: Option<u16>,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        self.change_services(old_port, new_port, None)?;
+        self.change_services(old_port, new_port, None, false)?;
         Ok(self.current()?.classify(new_port.unwrap_or(old_port)))
     }
 }
@@ -1571,25 +1587,86 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        let follow = MacSystemProxy::plan_owned("Ethernet", &now, original, 17890, Some(18890));
+        let follow =
+            MacSystemProxy::plan_owned("Ethernet", &now, original, 17890, Some(18890), false);
         assert_eq!(
             follow,
             vec![vec!["-setwebproxy", "Ethernet", "127.0.0.1", "18890"]]
         );
         now.http.port = 18890;
-        let commands = MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None);
+        // Mixed ownership (active foreign HTTPS alongside our HTTP): only restore our HTTP
+        // endpoint; do NOT re-enable saved PAC or overwrite bypass domains over the foreign proxy.
+        let mixed_clear =
+            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false);
         assert_eq!(
-            commands,
+            mixed_clear,
+            vec![vec!["-setwebproxy", "Ethernet", "corp.example", "8080"]]
+        );
+        // Full foreign takeover (zero endpoints owned by us) with untouched pac_url / bypass:
+        // normal clear must emit zero OS mutations.
+        let foreign_only = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+            },
+            https: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+            },
+            socks: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 7897,
+            },
+            pac_url: now.pac_url.clone(),
+            bypass_domains: now.bypass_domains.clone(),
+            ..Default::default()
+        };
+        assert!(
+            MacSystemProxy::plan_owned("Ethernet", &foreign_only, original, 18890, None, false)
+                .is_empty()
+        );
+        // User manually turned off all manual proxies while pac_url / bypass remain unchanged:
+        // normal clear must NOT silently re-enable the old PAC.
+        let all_disabled = ServiceProxySnapshot {
+            pac_url: now.pac_url.clone(),
+            bypass_domains: now.bypass_domains.clone(),
+            ..Default::default()
+        };
+        assert!(
+            MacSystemProxy::plan_owned("Ethernet", &all_disabled, original, 18890, None, false)
+                .is_empty()
+        );
+        // Partial take_over write rollback (restore_partial_write = true) still restores PAC &
+        // bypass even if no protocol endpoint had been written to our port yet.
+        assert_eq!(
+            MacSystemProxy::plan_owned("Ethernet", &all_disabled, original, 18890, None, true),
+            vec![
+                vec!["-setautoproxystate", "Ethernet", "on"],
+                vec!["-setproxybypassdomains", "Ethernet", "corp.example"],
+            ]
+        );
+        // Exclusively owned by us (no active foreign proxy): restores our endpoint, PAC, and bypass.
+        now.https.enabled = false;
+        let exclusive_clear =
+            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false);
+        assert_eq!(
+            exclusive_clear,
             vec![
                 vec!["-setwebproxy", "Ethernet", "corp.example", "8080"],
                 vec!["-setautoproxystate", "Ethernet", "on"],
-                vec!["-setproxybypassdomains", "Ethernet", "corp.example"]
+                vec!["-setproxybypassdomains", "Ethernet", "corp.example"],
             ]
         );
+        // If PAC/bypass were changed externally, exclusively owned clear still leaves them alone.
         now.pac_url = "changed".into();
         now.bypass_domains.clear();
-        now.http.enabled = false;
-        assert!(MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None).is_empty());
+        assert_eq!(
+            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false),
+            vec![vec!["-setwebproxy", "Ethernet", "corp.example", "8080"]]
+        );
     }
 
     #[test]
@@ -1608,7 +1685,7 @@ mod tests {
         let mut current = before.clone();
         current.http.port = 18890;
         MacSystemProxy::match_moved_endpoints(&mut current, &before, 17890, 18890);
-        let commands = MacSystemProxy::plan_owned("Wi-Fi", &current, None, 17890, None);
+        let commands = MacSystemProxy::plan_owned("Wi-Fi", &current, None, 17890, None, false);
         assert_eq!(
             commands,
             vec![

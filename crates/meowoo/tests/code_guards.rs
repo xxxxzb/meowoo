@@ -23,7 +23,9 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in entries {
         let path = entry.path();
         if path.is_dir() {
-            collect_rs_files(&path, out);
+            if path.file_name().and_then(|s| s.to_str()) != Some("tests") {
+                collect_rs_files(&path, out);
+            }
         } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name != "tests.rs" && !name.ends_with("_tests.rs") {

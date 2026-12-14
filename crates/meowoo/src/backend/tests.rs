@@ -1449,6 +1449,26 @@ impl HelperServiceInstaller for SessionMockInstaller {
 }
 
 fn pick_free_port() -> Port {
+    // Allocate from a dedicated non-ephemeral range (below macOS's 49152..=65535 ephemeral pool)
+    // using a process-wide atomic cursor seeded by PID so concurrent tests never collide with each
+    // other or with OS ephemeral client sockets.
+    use std::sync::atomic::AtomicU16;
+    const BASE: u16 = 24000;
+    const SPAN: u16 = 20000;
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+
+    let seed = std::process::id().wrapping_mul(131) % u32::from(SPAN);
+    for _ in 0..SPAN {
+        let step = u32::from(NEXT.fetch_add(1, Ordering::Relaxed));
+        if let Ok(offset) = u16::try_from((seed + step) % u32::from(SPAN)) {
+            let candidate = BASE + offset;
+            if let Ok(sock) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
+                drop(sock);
+                return Port::try_new(candidate).expect("test port >= 1024");
+            }
+        }
+    }
+
     let sock = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
     let port = sock.local_addr().expect("local addr").port();
     drop(sock);
