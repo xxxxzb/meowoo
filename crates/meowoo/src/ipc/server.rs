@@ -23,10 +23,14 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
 
 const CLIENT_OUTBOUND_CAPACITY: usize = 512;
+const CLIENT_CONTROL_CAPACITY: usize = 32;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Upper bound on pre-handshake frames so an unauthenticated peer cannot trigger large allocations.
 const MAX_HANDSHAKE_FRAME_BYTES: usize = 64 * 1024;
+/// Progressive read chunk cap so a peer advertising a 16 MiB header cannot trigger upfront allocation.
+const FRAME_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -37,6 +41,10 @@ const DEFAULT_OPEN_DEDUP_WINDOW: Duration = Duration::from_millis(350);
 ///
 /// Must be fast and non-blocking because it may be called from a Tokio worker task.
 pub type OpenMainWindowHandler = Arc<dyn Fn(Option<Page>) + Send + Sync>;
+
+/// Generational variant of [`OpenMainWindowHandler`] that receives the monotonic spawn generation
+/// token so exiting child processes only cancel their own in-flight spawn gate.
+pub type GenerationalOpenMainWindowHandler = Arc<dyn Fn(Option<Page>, u64) + Send + Sync>;
 
 /// Outcome of processing an `OpenMainWindow` request through the server's deduplicator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +69,8 @@ pub struct IpcServerConfig {
     pub max_frame_bytes: usize,
     /// Timeout applied to initial handshake and ephemeral launcher requests.
     pub handshake_timeout: Duration,
+    /// Timeout applied to finishing an in-progress frame once its first header byte arrives.
+    pub frame_read_timeout: Duration,
     /// Maximum duration an unfulfilled `OpenMainWindow` spawn stays in-flight before expiring.
     pub open_spawn_inflight_ttl: Duration,
     /// Burst deduplication window when forwarding `OpenMainWindow` to an already-connected window.
@@ -82,6 +92,7 @@ impl IpcServerConfig {
             expected_uid: None,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            frame_read_timeout: DEFAULT_FRAME_READ_TIMEOUT,
             open_spawn_inflight_ttl: DEFAULT_OPEN_INFLIGHT_TTL,
             open_dedup_window: DEFAULT_OPEN_DEDUP_WINDOW,
         }
@@ -91,6 +102,13 @@ impl IpcServerConfig {
     #[must_use]
     pub const fn with_expected_uid(mut self, uid: u32) -> Self {
         self.expected_uid = Some(uid);
+        self
+    }
+
+    /// Overrides the per-frame read timeout applied once the first byte of a frame arrives.
+    #[must_use]
+    pub const fn with_frame_read_timeout(mut self, timeout: Duration) -> Self {
+        self.frame_read_timeout = timeout;
         self
     }
 
@@ -121,7 +139,8 @@ pub enum IpcServerError {
 }
 
 struct OpenWindowTracker {
-    spawn_in_flight_since: Option<Instant>,
+    next_generation: u64,
+    in_flight: Option<(u64, Instant)>,
     pending_page: Option<Page>,
     last_forwarded: Option<(Instant, Option<Page>)>,
 }
@@ -129,18 +148,25 @@ struct OpenWindowTracker {
 impl OpenWindowTracker {
     const fn new() -> Self {
         Self {
-            spawn_in_flight_since: None,
+            next_generation: 1,
+            in_flight: None,
             pending_page: None,
             last_forwarded: None,
         }
     }
 }
 
+struct UiClientChannels {
+    ctrl_tx: tokio_mpsc::Sender<IpcMessage>,
+    event_tx: tokio_mpsc::Sender<IpcMessage>,
+}
+
 struct HubState {
     state: AppState,
-    ui_clients: HashMap<u64, tokio_mpsc::Sender<IpcMessage>>,
+    ui_clients: HashMap<u64, UiClientChannels>,
     main_visible: bool,
     popover_visible: bool,
+    visibility_gen: u64,
     open_window: OpenWindowTracker,
     /// When `state.toast` was raised without reaching any window; the next window shows it
     /// once (an info/success toast only within [`QUEUED_TOAST_TTL`]).
@@ -153,16 +179,45 @@ const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 
 struct SharedServer {
     hub: Mutex<HubState>,
+    visibility_delivery_lock: tokio::sync::Mutex<()>,
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
-    on_open_main_window: Option<OpenMainWindowHandler>,
+    on_open_main_window: Option<GenerationalOpenMainWindowHandler>,
     on_last_ui_disconnected: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     expected_uid: u32,
     max_frame_bytes: usize,
     handshake_timeout: Duration,
+    frame_read_timeout: Duration,
     open_spawn_inflight_ttl: Duration,
     open_dedup_window: Duration,
     next_client_id: AtomicU64,
     rejected_peer_count: AtomicUsize,
+}
+
+struct RegisteredUiClient {
+    client_id: u64,
+    welcome_msg: IpcMessage,
+    ctrl_rx: tokio_mpsc::Receiver<IpcMessage>,
+    event_rx: tokio_mpsc::Receiver<IpcMessage>,
+}
+
+struct AbortOnDrop<T>(Option<JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    const fn new(handle: JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn take(&mut self) -> Option<JoinHandle<T>> {
+        self.0.take()
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl SharedServer {
@@ -188,8 +243,8 @@ impl SharedServer {
             let msg = IpcMessage::event(event);
             // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
             // disconnect visibility downgrade cannot be raced or swallowed.
-            for (&client_id, tx) in &hub.ui_clients {
-                match tx.try_send(msg.clone()) {
+            for (&client_id, ch) in &hub.ui_clients {
+                match ch.event_tx.try_send(msg.clone()) {
                     Ok(()) => delivered = true,
                     Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
                         client_id,
@@ -232,9 +287,10 @@ impl SharedServer {
         self.hub.lock().map_or(0, |hub| hub.ui_clients.len())
     }
 
-    fn register_ui_client(&self) -> Option<(u64, tokio_mpsc::Receiver<IpcMessage>)> {
+    fn register_ui_client(&self) -> Option<RegisteredUiClient> {
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        let (out_tx, out_rx) = tokio_mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
+        let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(CLIENT_CONTROL_CAPACITY);
+        let (event_tx, event_rx) = tokio_mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
         let Ok(mut hub) = self.hub.lock() else {
             return None;
         };
@@ -242,7 +298,7 @@ impl SharedServer {
         // Only apply `pending_page` to this connecting window's initial snapshot (never mutate
         // `hub.state.page`) and only while the in-flight spawn TTL has not expired.
         let pending_page = hub.open_window.pending_page.take();
-        if let Some(started) = hub.open_window.spawn_in_flight_since.take()
+        if let Some((_, started)) = hub.open_window.in_flight.take()
             && Instant::now().saturating_duration_since(started) < self.open_spawn_inflight_ttl
             && let Some(page) = pending_page
         {
@@ -261,20 +317,28 @@ impl SharedServer {
             snapshot.toast = None;
         }
         hub.state.toast = None;
-        // Enqueue `Welcome` inside the same critical section as client registration so the
-        // client is guaranteed to receive `Welcome(snapshot)` strictly before any later `Event`.
-        let _ = out_tx.try_send(IpcMessage::welcome(snapshot));
-        hub.ui_clients.insert(client_id, out_tx);
-        Some((client_id, out_rx))
+        let welcome_msg = IpcMessage::welcome(snapshot);
+        // `writer_task` writes `welcome_msg` before polling `ctrl_rx`/`event_rx`, so registering
+        // the channels inside this critical section guarantees `Welcome` strictly precedes any
+        // subsequent broadcast `Event` or control frame.
+        hub.ui_clients
+            .insert(client_id, UiClientChannels { ctrl_tx, event_tx });
+        Some(RegisteredUiClient {
+            client_id,
+            welcome_msg,
+            ctrl_rx,
+            event_rx,
+        })
     }
 
     /// Removes a disconnected UI window client and, if no UI window clients remain (and the server
     /// is not shutting down), immediately attempts to emit `SetUiVisibility { main_visible: false }`
     /// while holding `hub` so it is strictly serialized against any rapid reconnecting window.
-    ///
-    /// Returns `Some(cmd)` only when `backend_cmd_tx` was transiently full and needs an async
-    /// fallback delivery.
-    fn unregister_ui_client(&self, client_id: u64, shutting_down: bool) -> Option<UiCommand> {
+    fn unregister_ui_client(
+        &self,
+        client_id: u64,
+        shutting_down: bool,
+    ) -> Option<(u64, UiCommand)> {
         let (deferred, notify_last_disconnected) = {
             let Ok(mut hub) = self.hub.lock() else {
                 return None;
@@ -284,6 +348,8 @@ impl SharedServer {
                 return None;
             }
             hub.main_visible = false;
+            hub.visibility_gen = hub.visibility_gen.wrapping_add(1);
+            let vis_gen = hub.visibility_gen;
             hub.open_window.last_forwarded = None;
             // Preserve live speed fields when traffic takeover (system proxy or TUN) or popover
             // keeps `/traffic` running in the background; zero them only when fully hibernating.
@@ -302,7 +368,7 @@ impl SharedServer {
                 };
                 let deferred = match self.backend_cmd_tx.try_send(downgrade) {
                     Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
+                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some((vis_gen, cmd)),
                 };
                 (deferred, true)
             }
@@ -334,29 +400,51 @@ impl SharedServer {
                 };
                 hub.main_visible = main_visible;
                 hub.popover_visible = popover_visible;
+                hub.visibility_gen = hub.visibility_gen.wrapping_add(1);
+                let vis_gen = hub.visibility_gen;
                 match self.backend_cmd_tx.try_send(cmd) {
                     Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some(cmd),
+                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some((vis_gen, cmd)),
                 }
             };
-            if let Some(cmd) = deferred {
-                self.send_backend_blocking(cmd).await;
+            if let Some((vis_gen, cmd)) = deferred {
+                self.deliver_deferred_visibility(vis_gen, cmd).await;
             }
             return;
         }
         self.forward_backend_command(cmd).await;
     }
 
+    async fn deliver_deferred_visibility(&self, expected_gen: u64, mut cmd: UiCommand) {
+        let _delivery_guard = self.visibility_delivery_lock.lock().await;
+        loop {
+            let retry = {
+                let Ok(hub) = self.hub.lock() else {
+                    return;
+                };
+                if hub.visibility_gen != expected_gen {
+                    return;
+                }
+                match self.backend_cmd_tx.try_send(cmd) {
+                    Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                    Err(std::sync::mpsc::TrySendError::Full(returned)) => returned,
+                }
+            };
+            cmd = retry;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     fn handle_open_main_window(&self, page: Option<Page>) -> OpenMainWindowDecision {
         let now = Instant::now();
-        let decision = {
+        let (decision, spawn_generation) = {
             let Ok(mut hub) = self.hub.lock() else {
                 return OpenMainWindowDecision::Deduplicated;
             };
 
-            let has_live_ui_client = hub.ui_clients.values().any(|tx| !tx.is_closed());
+            let has_live_ui_client = hub.ui_clients.values().any(|ch| !ch.ctrl_tx.is_closed());
             if has_live_ui_client {
-                hub.open_window.spawn_in_flight_since = None;
+                hub.open_window.in_flight = None;
                 let within_window =
                     hub.open_window
                         .last_forwarded
@@ -365,21 +453,23 @@ impl SharedServer {
                                 && (page.is_none() || page == last_page)
                         });
                 if within_window {
-                    OpenMainWindowDecision::Deduplicated
+                    (OpenMainWindowDecision::Deduplicated, None)
                 } else {
                     let msg = IpcMessage::OpenMainWindow { page };
                     let mut delivered = 0usize;
-                    for tx in hub.ui_clients.values() {
-                        match tx.try_send(msg.clone()) {
-                            Ok(()) | Err(tokio_mpsc::error::TrySendError::Full(_)) => {
-                                delivered += 1;
-                            }
+                    for (&client_id, ch) in &hub.ui_clients {
+                        match ch.ctrl_tx.try_send(msg.clone()) {
+                            Ok(()) => delivered += 1,
+                            Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
+                                client_id,
+                                "dropping OpenMainWindow: UI window control channel is full"
+                            ),
                             Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
                         }
                     }
                     if delivered > 0 {
                         hub.open_window.last_forwarded = Some((now, page));
-                        OpenMainWindowDecision::ForwardedToExisting
+                        (OpenMainWindowDecision::ForwardedToExisting, None)
                     } else {
                         Self::decide_spawn_locked(&mut hub, now, page, self.open_spawn_inflight_ttl)
                     }
@@ -390,9 +480,10 @@ impl SharedServer {
         };
 
         if decision == OpenMainWindowDecision::Spawned
+            && let Some(generation) = spawn_generation
             && let Some(handler) = &self.on_open_main_window
         {
-            handler(page);
+            handler(page, generation);
         }
         decision
     }
@@ -402,25 +493,44 @@ impl SharedServer {
         now: Instant,
         page: Option<Page>,
         inflight_ttl: Duration,
-    ) -> OpenMainWindowDecision {
-        if let Some(started) = hub.open_window.spawn_in_flight_since
+    ) -> (OpenMainWindowDecision, Option<u64>) {
+        if let Some((_, started)) = hub.open_window.in_flight
             && now.saturating_duration_since(started) < inflight_ttl
         {
             if page.is_some() {
                 hub.open_window.pending_page = page;
             }
-            OpenMainWindowDecision::Deduplicated
+            (OpenMainWindowDecision::Deduplicated, None)
         } else {
-            hub.open_window.spawn_in_flight_since = Some(now);
+            let generation = hub.open_window.next_generation;
+            hub.open_window.next_generation = generation.wrapping_add(1).max(1);
+            hub.open_window.in_flight = Some((generation, now));
             hub.open_window.pending_page = page;
-            OpenMainWindowDecision::Spawned
+            (OpenMainWindowDecision::Spawned, Some(generation))
         }
     }
 
     fn cancel_pending_open(&self) {
         if let Ok(mut hub) = self.hub.lock() {
-            hub.open_window.spawn_in_flight_since = None;
+            hub.open_window.in_flight = None;
             hub.open_window.pending_page = None;
+        }
+    }
+
+    fn cancel_pending_open_generation(&self, generation: u64) -> bool {
+        let Ok(mut hub) = self.hub.lock() else {
+            return false;
+        };
+        if hub
+            .open_window
+            .in_flight
+            .is_some_and(|(active_gen, _)| active_gen == generation)
+        {
+            hub.open_window.in_flight = None;
+            hub.open_window.pending_page = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -535,9 +645,14 @@ impl IpcServerHandle {
         self.shared.handle_open_main_window(page)
     }
 
-    /// Releases an in-flight `OpenMainWindow` spawn gate (e.g. if spawning the window failed).
+    /// Releases an in-flight `OpenMainWindow` spawn gate unconditionally (e.g. on handoff resume).
     pub fn cancel_pending_open(&self) {
         self.shared.cancel_pending_open();
+    }
+
+    /// Releases an in-flight `OpenMainWindow` spawn gate only if it still matches `generation`.
+    pub fn cancel_pending_open_generation(&self, generation: u64) -> bool {
+        self.shared.cancel_pending_open_generation(generation)
     }
 
     /// Registers a callback invoked whenever the last connected `UiWindow` disconnects and
@@ -558,7 +673,12 @@ impl IpcServerHandle {
             .shared
             .hub
             .lock()
-            .map(|hub| hub.ui_clients.values().cloned().collect())
+            .map(|hub| {
+                hub.ui_clients
+                    .values()
+                    .map(|ch| ch.ctrl_tx.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let notified = targets.len();
         if notified == 0 {
@@ -623,6 +743,21 @@ pub fn spawn_ipc_server(
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
     on_open_main_window: Option<OpenMainWindowHandler>,
 ) -> Result<IpcServerHandle, IpcServerError> {
+    let wrapped: Option<GenerationalOpenMainWindowHandler> = on_open_main_window.map(|handler| {
+        let cb: GenerationalOpenMainWindowHandler = Arc::new(move |page, _gen| handler(page));
+        cb
+    });
+    spawn_ipc_server_with_open_generation(config, initial_state, backend_cmd_tx, wrapped)
+}
+
+/// Variant of [`spawn_ipc_server`] whose spawn callback receives the monotonic generation token
+/// for [`IpcServerHandle::cancel_pending_open_generation`].
+pub fn spawn_ipc_server_with_open_generation(
+    config: IpcServerConfig,
+    initial_state: AppState,
+    backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
+    on_open_main_window: Option<GenerationalOpenMainWindowHandler>,
+) -> Result<IpcServerHandle, IpcServerError> {
     let listener = bind_private_socket(&config.socket_path)?;
     let socket_uid = fs::symlink_metadata(&config.socket_path)?.uid();
     let expected_uid = config
@@ -635,15 +770,18 @@ pub fn spawn_ipc_server(
             ui_clients: HashMap::new(),
             main_visible: false,
             popover_visible: false,
+            visibility_gen: 0,
             open_window: OpenWindowTracker::new(),
             toast_queued_at: None,
         }),
+        visibility_delivery_lock: tokio::sync::Mutex::new(()),
         backend_cmd_tx,
         on_open_main_window,
         on_last_ui_disconnected: Mutex::new(None),
         expected_uid,
         max_frame_bytes: config.max_frame_bytes,
         handshake_timeout: config.handshake_timeout,
+        frame_read_timeout: config.frame_read_timeout,
         open_spawn_inflight_ttl: config.open_spawn_inflight_ttl,
         open_dedup_window: config.open_dedup_window,
         next_client_id: AtomicU64::new(1),
@@ -832,7 +970,7 @@ async fn handle_connection(
         }
         res = tokio::time::timeout(
             shared.handshake_timeout,
-            read_async_frame(&mut stream, handshake_limit),
+            read_async_frame(&mut stream, handshake_limit, shared.handshake_timeout),
         ) => {
             match res {
                 Ok(Ok(Some(msg))) => msg,
@@ -879,17 +1017,37 @@ async fn handle_ui_window(
     if *shutdown_rx.borrow() {
         return;
     }
-    let Some((client_id, mut out_rx)) = shared.register_ui_client() else {
+    let Some(RegisteredUiClient {
+        client_id,
+        welcome_msg,
+        mut ctrl_rx,
+        mut event_rx,
+    }) = shared.register_ui_client()
+    else {
         return;
     };
     debug!(client_id, "ui window connected to ui.sock");
 
     let (mut read_half, mut write_half) = stream.into_split();
     let max_frame_bytes = shared.max_frame_bytes;
+    let frame_read_timeout = shared.frame_read_timeout;
     let mut writer_shutdown = shutdown_rx.clone();
 
-    let mut writer_task = tokio::spawn(async move {
+    let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
         let mut sent_shutdown = false;
+        if !write_client_frame(
+            &mut write_half,
+            &welcome_msg,
+            max_frame_bytes,
+            client_id,
+            "welcome",
+        )
+        .await
+        {
+            let _ = write_half.shutdown().await;
+            return;
+        }
+
         loop {
             if *writer_shutdown.borrow() {
                 let bye = IpcMessage::Shutdown {
@@ -919,25 +1077,24 @@ async fn handle_ui_window(
                         break;
                     }
                 }
-                maybe_msg = out_rx.recv() => {
+                maybe_ctrl = ctrl_rx.recv() => {
+                    let Some(msg) = maybe_ctrl else {
+                        break;
+                    };
+                    let is_shutdown_msg = matches!(msg, IpcMessage::Shutdown { .. });
+                    if !write_client_frame(&mut write_half, &msg, max_frame_bytes, client_id, "control").await {
+                        break;
+                    }
+                    if is_shutdown_msg {
+                        sent_shutdown = true;
+                    }
+                }
+                maybe_msg = event_rx.recv() => {
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    match tokio::time::timeout(
-                        DEFAULT_WRITE_TIMEOUT,
-                        write_async_frame(&mut write_half, &msg, max_frame_bytes),
-                    )
-                    .await
-                    {
-                        Ok(Ok(())) => {}
-                        Ok(Err(err)) => {
-                            debug!(client_id, error = %err, "ui window write failed");
-                            break;
-                        }
-                        Err(_) => {
-                            warn!(client_id, "ui window write timed out");
-                            break;
-                        }
+                    if !write_client_frame(&mut write_half, &msg, max_frame_bytes, client_id, "event").await {
+                        break;
                     }
                 }
             }
@@ -953,13 +1110,17 @@ async fn handle_ui_window(
             .await;
         }
         let _ = write_half.shutdown().await;
-    });
+    }));
 
     let mut writer_finished = false;
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
+        let Some(writer_handle) = writer_guard.0.as_mut() else {
+            writer_finished = true;
+            break;
+        };
         tokio::select! {
             biased;
             changed = shutdown_rx.changed() => {
@@ -967,11 +1128,12 @@ async fn handle_ui_window(
                     break;
                 }
             }
-            _ = &mut writer_task => {
+            _ = writer_handle => {
+                let _ = writer_guard.take();
                 writer_finished = true;
                 break;
             }
-            frame = read_async_frame(&mut read_half, max_frame_bytes) => {
+            frame = read_async_frame(&mut read_half, max_frame_bytes, frame_read_timeout) => {
                 match frame {
                     Ok(Some(IpcMessage::Command { command })) => {
                         shared.dispatch_ui_command(*command).await;
@@ -1004,9 +1166,9 @@ async fn handle_ui_window(
     }
 
     let shutting_down = *shutdown_rx.borrow();
-    if !writer_finished {
+    if !writer_finished && let Some(mut writer_task) = writer_guard.take() {
         if shutting_down {
-            // Let `writer_task` flush the `Shutdown` frame before we unregister/drop `out_tx`.
+            // Let `writer_task` flush the `Shutdown` frame before we unregister/drop channels.
             if tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, &mut writer_task)
                 .await
                 .is_err()
@@ -1022,10 +1184,12 @@ async fn handle_ui_window(
 
     // Unregister after `writer_task` stops and atomically emit `SetUiVisibility(false)` inside
     // the hub lock so a rapid reconnect's `SetUiVisibility(true)` can never be overwritten out of order.
-    if let Some(deferred_downgrade) = shared.unregister_ui_client(client_id, shutting_down)
-        && shared.connected_ui_count() == 0
+    if let Some((vis_gen, deferred_downgrade)) =
+        shared.unregister_ui_client(client_id, shutting_down)
     {
-        shared.send_backend_blocking(deferred_downgrade).await;
+        shared
+            .deliver_deferred_visibility(vis_gen, deferred_downgrade)
+            .await;
     }
 }
 
@@ -1063,7 +1227,7 @@ async fn handle_launcher(
             }
             res = tokio::time::timeout(
                 shared.handshake_timeout,
-                read_async_frame(&mut stream, launcher_limit),
+                read_async_frame(&mut stream, launcher_limit, shared.handshake_timeout),
             ) => {
                 match res {
                     Ok(Ok(Some(IpcMessage::OpenMainWindow { page }))) => {
@@ -1109,25 +1273,80 @@ async fn write_async_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+async fn write_client_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &IpcMessage,
+    max_frame_bytes: usize,
+    client_id: u64,
+    kind: &'static str,
+) -> bool {
+    match tokio::time::timeout(
+        DEFAULT_WRITE_TIMEOUT,
+        write_async_frame(writer, msg, max_frame_bytes),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            debug!(client_id, kind, error = %err, "ui window write failed");
+            false
+        }
+        Err(_) => {
+            warn!(client_id, kind, "ui window write timed out");
+            false
+        }
+    }
+}
+
+async fn read_exact_before<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut [u8],
+    deadline: tokio::time::Instant,
+    timeout_msg: &'static str,
+) -> Result<(), IpcError> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        match tokio::time::timeout_at(deadline, reader.read(&mut buf[read..])).await {
+            Ok(Ok(0)) => return Err(IpcError::UnexpectedEof),
+            Ok(Ok(n)) => read += n,
+            Ok(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(err)) => return Err(IpcError::Io(err)),
+            Err(_) => {
+                return Err(IpcError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    timeout_msg,
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn read_async_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_frame_bytes: usize,
+    frame_read_timeout: Duration,
 ) -> Result<Option<IpcMessage>, IpcError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    let mut read_so_far = 0usize;
-    while read_so_far < FRAME_HEADER_LEN {
-        match reader.read(&mut header[read_so_far..]).await {
-            Ok(0) => {
-                return if read_so_far == 0 {
-                    Ok(None)
-                } else {
-                    Err(IpcError::UnexpectedEof)
-                };
-            }
-            Ok(n) => read_so_far += n,
+    // Wait untimed for the first byte so idle connections stay open indefinitely.
+    let first_read = loop {
+        match reader.read(&mut header).await {
+            Ok(0) => return Ok(None),
+            Ok(n) => break n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(IpcError::Io(err)),
         }
+    };
+
+    let deadline = tokio::time::Instant::now() + frame_read_timeout;
+    if first_read < FRAME_HEADER_LEN {
+        read_exact_before(
+            reader,
+            &mut header[first_read..],
+            deadline,
+            "ipc frame header read timed out",
+        )
+        .await?;
     }
 
     let len = u32::from_be_bytes(header) as usize;
@@ -1141,13 +1360,18 @@ async fn read_async_frame<R: AsyncRead + Unpin>(
         });
     }
 
-    let mut payload = vec![0u8; len];
-    if let Err(err) = reader.read_exact(&mut payload).await {
-        return if err.kind() == io::ErrorKind::UnexpectedEof {
-            Err(IpcError::UnexpectedEof)
-        } else {
-            Err(IpcError::Io(err))
-        };
+    let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK_BYTES));
+    while payload.len() < len {
+        let start = payload.len();
+        let step = (len - start).min(FRAME_READ_CHUNK_BYTES);
+        payload.resize(start + step, 0);
+        read_exact_before(
+            reader,
+            &mut payload[start..],
+            deadline,
+            "ipc frame payload read timed out",
+        )
+        .await?;
     }
 
     Ok(Some(serde_json::from_slice(&payload)?))

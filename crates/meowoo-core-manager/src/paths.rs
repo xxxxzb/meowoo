@@ -4,6 +4,9 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
 pub struct AppDirs {
@@ -95,38 +98,53 @@ fn sanitize_profile_id(id: &str) -> String {
         .collect()
 }
 
-/// Atomically writes sensitive data (config, secret, profiles) with `0600` permissions on Unix.
+/// Atomically writes sensitive data (config, secret, profiles, `settings.json`) with `0600` permissions on Unix.
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write(path, bytes, true)
+    atomic_write_with_mode(path, bytes, 0o600)
 }
 
-/// Atomically writes non-secret metadata (e.g. `current.json`, `settings.json`).
+/// Atomically writes non-secret metadata (e.g. `current.json`).
 pub fn atomic_write_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write(path, bytes, false)
+    atomic_write_with_mode(path, bytes, 0o644)
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
+fn reject_symlink_destination(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refused to overwrite symlink {}", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn atomic_write_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(parent)?;
     }
+    reject_symlink_destination(path)?;
+
+    let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
+    tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
+
     #[cfg(unix)]
     {
         use std::io::Write as _;
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mode = if private { 0o600 } else { 0o644 };
-        let write_res = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)
-            .and_then(|mut file| {
-                file.write_all(bytes)?;
-                file.set_permissions(fs::Permissions::from_mode(mode))
-            });
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(unix_mode);
+
+        let write_res = opts.open(&tmp).and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+            file.sync_all()
+        });
         if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(err);
@@ -134,11 +152,25 @@ fn atomic_write(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        let _ = private;
-        if let Err(err) = fs::write(&tmp, bytes) {
+        use std::io::Write as _;
+        let _ = unix_mode;
+        let write_res = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            });
+        if let Err(err) = write_res {
             let _ = fs::remove_file(&tmp);
             return Err(err);
         }
+    }
+
+    if let Err(err) = reject_symlink_destination(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
@@ -246,5 +278,61 @@ mod tests {
             assert_eq!(mode, 0o600, "private source sidecar must be 0600");
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn atomic_write_refuses_symlinks_and_supports_concurrent_unique_temp_files() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+            let victim = tmp.path().join("victim.txt");
+            fs::write(&victim, "original").expect("write victim");
+            let link_dst = tmp.path().join("link.json");
+            symlink(&victim, &link_dst).expect("symlink");
+
+            let err = atomic_write_private(&link_dst, b"overwrite")
+                .expect_err("atomic_write must refuse symlink destination");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "original");
+
+            let pub_path = tmp.path().join("public.json");
+            atomic_write_public(&pub_path, b"{}").expect("write public");
+            assert_eq!(
+                fs::metadata(&pub_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
+
+        // Concurrent atomic writes to the same destination must never collide on `.tmp`.
+        let shared = tmp.path().join("concurrent.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let p = shared.clone();
+                std::thread::spawn(move || {
+                    for iter in 0..15 {
+                        let payload = format!("writer-{i}-iter-{iter}");
+                        atomic_write_private(&p, payload.as_bytes())
+                            .expect("concurrent atomic write must succeed");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join writer");
+        }
+        let final_content = fs::read_to_string(&shared).expect("read final");
+        assert!(final_content.starts_with("writer-"));
+        let leftover_tmps: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "leftover temps: {leftover_tmps:?}"
+        );
     }
 }

@@ -147,7 +147,7 @@ fn finalize_primary_lock(
                 ) => {
                     return Err(SingleInstanceError::NotifyFailed(err));
                 }
-                Err(err) => {
+                Err(err) if is_definitively_stale_socket_error(&err) => {
                     debug!(
                         socket = %socket_path.display(),
                         error = %err,
@@ -158,6 +158,17 @@ fn finalize_primary_lock(
                     {
                         return Err(SingleInstanceError::Io(remove_err));
                     }
+                }
+                Err(err) => {
+                    warn!(
+                        socket = %socket_path.display(),
+                        error = %err,
+                        "existing ui.sock did not reject connection cleanly; refusing to unlink"
+                    );
+                    return Err(SingleInstanceError::AlreadyRunningUnreachable {
+                        socket_path: socket_path.to_path_buf(),
+                        reason: err.to_string(),
+                    });
                 }
             }
         }
@@ -170,6 +181,16 @@ fn finalize_primary_lock(
         _lock_file: lock_file,
         lock_path,
     }))
+}
+
+fn is_definitively_stale_socket_error(err: &IpcClientError) -> bool {
+    let (IpcClientError::Io(io_err) | IpcClientError::Protocol(IpcError::Io(io_err))) = err else {
+        return false;
+    };
+    matches!(
+        io_err.kind(),
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+    )
 }
 
 fn notify_existing_or_takeover(

@@ -20,10 +20,24 @@ const SUPPORTED_SCHEMES: &[&str] = &[
     "anytls://",
 ];
 
+const RESERVED_PROXY_NAMES: &[&str] = &[
+    "节点选择",
+    "自动选择",
+    "DIRECT",
+    "REJECT",
+    "REJECT-DROP",
+    "PASS",
+    "COMPATIBLE",
+    "GLOBAL",
+];
+
 /// Returns true if `input` starts with a recognized proxy share link scheme.
 #[must_use]
 pub fn looks_like_proxy_uri(input: &str) -> bool {
-    let lower = input.trim().to_ascii_lowercase();
+    let lower = input
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_ascii_lowercase();
     SUPPORTED_SCHEMES.iter().any(|s| lower.starts_with(s))
 }
 
@@ -31,22 +45,26 @@ pub fn looks_like_proxy_uri(input: &str) -> bool {
 /// Returns `(yaml, node_count)` when at least one valid node is extracted.
 #[must_use]
 pub fn convert_uri_subscription_to_yaml(raw: &str) -> Option<(String, usize)> {
-    let text = raw.trim();
+    let text = raw.trim_start_matches('\u{feff}').trim();
     if text.is_empty() {
         return None;
     }
 
-    let decoded = if text.lines().any(looks_like_proxy_uri) {
+    let decoded_raw = if text.lines().any(looks_like_proxy_uri) {
         text.to_string()
     } else {
         decode_base64_utf8(text)?
     };
+    let decoded = decoded_raw.trim_start_matches('\u{feff}');
 
     let mut proxies: Vec<Value> = Vec::new();
-    let mut used_names: HashSet<String> = HashSet::new();
+    let mut used_names: HashSet<String> = RESERVED_PROXY_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
 
     for line in decoded.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -104,8 +122,14 @@ pub fn convert_uri_subscription_to_yaml(raw: &str) -> Option<(String, usize)> {
     Some((yaml, count))
 }
 
+fn is_reserved_proxy_name(name: &str) -> bool {
+    RESERVED_PROXY_NAMES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(name))
+}
+
 fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_string()) {
+    if !is_reserved_proxy_name(base) && used.insert(base.to_string()) {
         return base.to_string();
     }
     for n in 2..=9999 {
@@ -150,11 +174,65 @@ fn parse_single_uri(uri: &str) -> Option<Value> {
     }
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(format!("k={s}").as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_else(|| s.to_string())
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+fn strip_scheme_ci<'a>(uri: &'a str, scheme: &str) -> Option<&'a str> {
+    let prefix = uri.get(..scheme.len())?;
+    prefix
+        .eq_ignore_ascii_case(scheme)
+        .then(|| &uri[scheme.len()..])
+}
+
+fn clean_host(host: &str) -> Option<String> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    (!unbracketed.is_empty()).then(|| unbracketed.to_string())
+}
+
+fn extract_userinfo_password(url: &Url) -> String {
+    let user = percent_decode(url.username());
+    match url.password() {
+        Some(pass) => format!("{user}:{}", percent_decode(pass)),
+        None => user,
+    }
+}
+
+fn parse_ss_host_port(hostport: &str) -> Option<(String, u16)> {
+    let authority = hostport.trim().trim_end_matches('/');
+    // Use non-special `ss://` scheme so `url::Url` never drops default HTTP/HTTPS ports like 80/443.
+    let parsed = Url::parse(&format!("ss://{authority}")).ok()?;
+    let server = parsed.host_str().and_then(clean_host)?;
+    let port = parsed.port()?;
+    Some((server, port))
 }
 
 fn query_map(url: &Url) -> BTreeMap<String, String> {
@@ -171,9 +249,7 @@ fn is_truthy(val: Option<&String>) -> bool {
 }
 
 fn parse_ss(uri: &str) -> Option<Value> {
-    let rest = uri
-        .strip_prefix("ss://")
-        .or_else(|| uri.strip_prefix("SS://"))?;
+    let rest = strip_scheme_ci(uri, "ss://")?;
     let (main, frag) = match rest.split_once('#') {
         Some((m, f)) => (m, Some(percent_decode(f))),
         None => (rest, None),
@@ -185,17 +261,13 @@ fn parse_ss(uri: &str) -> Option<Value> {
     {
         let decoded_ui = decode_base64_utf8(userinfo).unwrap_or_else(|| percent_decode(userinfo));
         let (m, p) = decoded_ui.split_once(':')?;
-        let parsed = Url::parse(&format!("http://{hostport}")).ok()?;
-        let server = parsed.host_str()?.to_string();
-        let port = parsed.port()?;
+        let (server, port) = parse_ss_host_port(hostport)?;
         (m.to_string(), p.to_string(), server, port)
     } else {
         let decoded = decode_base64_utf8(main_no_q)?;
         let (ui, hostport) = decoded.rsplit_once('@')?;
         let (m, p) = ui.split_once(':')?;
-        let parsed = Url::parse(&format!("http://{hostport}")).ok()?;
-        let server = parsed.host_str()?.to_string();
-        let port = parsed.port()?;
+        let (server, port) = parse_ss_host_port(hostport)?;
         (m.to_string(), p.to_string(), server, port)
     };
 
@@ -213,9 +285,9 @@ fn parse_ss(uri: &str) -> Option<Value> {
 
 fn parse_trojan(uri: &str) -> Option<Value> {
     let url = Url::parse(uri).ok()?;
-    let server = url.host_str()?.to_string();
+    let server = url.host_str().and_then(clean_host)?;
     let port = url.port().unwrap_or(443);
-    let password = percent_decode(url.username());
+    let password = extract_userinfo_password(&url);
     if password.is_empty() {
         return None;
     }
@@ -252,7 +324,7 @@ fn parse_trojan(uri: &str) -> Option<Value> {
 
 fn parse_vless(uri: &str) -> Option<Value> {
     let url = Url::parse(uri).ok()?;
-    let server = url.host_str()?.to_string();
+    let server = url.host_str().and_then(clean_host)?;
     let port = url.port().unwrap_or(443);
     let uuid = percent_decode(url.username());
     if uuid.is_empty() {
@@ -310,12 +382,10 @@ fn parse_vless(uri: &str) -> Option<Value> {
 }
 
 fn parse_vmess(uri: &str) -> Option<Value> {
-    let payload = uri
-        .strip_prefix("vmess://")
-        .or_else(|| uri.strip_prefix("VMESS://"))?;
+    let payload = strip_scheme_ci(uri, "vmess://")?;
     let decoded = decode_base64_utf8(payload)?;
     let v: Value = serde_json::from_str(&decoded).ok()?;
-    let server = v.get("add").and_then(Value::as_str)?.to_string();
+    let server = v.get("add").and_then(Value::as_str).and_then(clean_host)?;
     let port: u16 = match v.get("port")? {
         Value::Number(n) => n.as_u64()?.try_into().ok()?,
         Value::String(s) => s.trim().parse().ok()?,
@@ -382,15 +452,15 @@ fn parse_vmess(uri: &str) -> Option<Value> {
 }
 
 fn parse_hysteria2(uri: &str) -> Option<Value> {
-    let normalized = if let Some(rest) = uri.strip_prefix("hy2://") {
+    let normalized = if let Some(rest) = strip_scheme_ci(uri, "hy2://") {
         format!("hysteria2://{rest}")
     } else {
         uri.to_string()
     };
     let url = Url::parse(&normalized).ok()?;
-    let server = url.host_str()?.to_string();
+    let server = url.host_str().and_then(clean_host)?;
     let port = url.port().unwrap_or(443);
-    let password = percent_decode(url.username());
+    let password = extract_userinfo_password(&url);
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -425,9 +495,9 @@ fn parse_hysteria2(uri: &str) -> Option<Value> {
 
 fn parse_anytls(uri: &str) -> Option<Value> {
     let url = Url::parse(uri).ok()?;
-    let server = url.host_str()?.to_string();
+    let server = url.host_str().and_then(clean_host)?;
     let port = url.port().unwrap_or(443);
-    let password = percent_decode(url.username());
+    let password = extract_userinfo_password(&url);
     let q = query_map(&url);
     let name = url
         .fragment()
@@ -524,5 +594,75 @@ mod tests {
         let b64 = STANDARD.encode(&links);
         let (_, b64_count) = convert_uri_subscription_to_yaml(&b64).expect("base64 URIs");
         assert_eq!(b64_count, 5);
+    }
+
+    #[test]
+    fn handles_percent_decode_amp_plus_bom_ss_port_80_ipv6_colon_passwords_and_reserved_names() {
+        let ss_ui = STANDARD_NO_PAD.encode("aes-256-gcm:p+w&1");
+        let vmess_v6 = json!({
+            "v": "2",
+            "ps": "VMess+IPv6&Test",
+            "add": "[2001:db8::9]",
+            "port": 443,
+            "id": "11111111-1111-1111-1111-111111111111",
+            "aid": 0
+        })
+        .to_string();
+        let links = [
+            format!("\u{feff}ss://{ss_ui}@ss80.example.com:80#US+01&Fast%20Node"),
+            format!("ss://{ss_ui}@[2001:db8::1]:80#自动选择"),
+            "trojan://user%2B1:pass%262@[2001:db8::2]:443#节点选择".to_string(),
+            "hy2://huser:h%3Apass@[2001:db8::3]:8443#DIRECT".to_string(),
+            "anytls://auser:apass+1@[2001:db8::4]:443#direct".to_string(),
+            "vless://22222222-2222-2222-2222-222222222222@[2001:db8::5]:443#GLOBAL".to_string(),
+            format!("vmess://{}", STANDARD.encode(vmess_v6)),
+        ]
+        .join("\n");
+
+        let (yaml, count) = convert_uri_subscription_to_yaml(&links).expect("parse edge-case URIs");
+        assert_eq!(count, 7);
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        let proxies = parsed["proxies"].as_array().unwrap();
+
+        assert_eq!(proxies[0]["name"], "US+01&Fast Node");
+        assert_eq!(proxies[0]["server"], "ss80.example.com");
+        assert_eq!(proxies[0]["port"], 80);
+
+        assert_eq!(proxies[1]["name"], "自动选择 (2)");
+        assert_eq!(proxies[1]["server"], "2001:db8::1");
+        assert_eq!(proxies[1]["port"], 80);
+
+        assert_eq!(proxies[2]["name"], "节点选择 (2)");
+        assert_eq!(proxies[2]["server"], "2001:db8::2");
+        assert_eq!(proxies[2]["password"], "user+1:pass&2");
+
+        assert_eq!(proxies[3]["name"], "DIRECT (2)");
+        assert_eq!(proxies[3]["server"], "2001:db8::3");
+        assert_eq!(proxies[3]["password"], "huser:h:pass");
+
+        assert_eq!(proxies[4]["name"], "direct (2)");
+        assert_eq!(proxies[4]["server"], "2001:db8::4");
+        assert_eq!(proxies[4]["password"], "auser:apass+1");
+
+        assert_eq!(proxies[5]["name"], "GLOBAL (2)");
+        assert_eq!(proxies[5]["server"], "2001:db8::5");
+
+        assert_eq!(proxies[6]["name"], "VMess+IPv6&Test");
+        assert_eq!(proxies[6]["server"], "2001:db8::9");
+
+        // Ensure proxy-groups have no self-reference or duplicate built-in group collision.
+        let auto_members = parsed["proxy-groups"][1]["proxies"].as_array().unwrap();
+        assert!(
+            !auto_members
+                .iter()
+                .any(|v| v == "自动选择" || v == "节点选择"),
+            "auto group must never contain circular references: {auto_members:?}"
+        );
+
+        // Leading BOM inside Base64 payload is also stripped cleanly.
+        let b64_with_bom = STANDARD.encode(format!("\u{feff}{links}"));
+        let (_, b64_count) = convert_uri_subscription_to_yaml(&format!("\u{feff}{b64_with_bom}"))
+            .expect("base64 with BOM");
+        assert_eq!(b64_count, 7);
     }
 }

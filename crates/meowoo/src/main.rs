@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 use meowoo::ipc::{
-    IpcServerConfig, IpcServerHandle, SingleInstanceOutcome, acquire_single_instance,
-    spawn_ipc_server,
+    GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerHandle, SingleInstanceOutcome,
+    acquire_single_instance, spawn_ipc_server_with_open_generation,
 };
 use meowoo_core_manager::paths::AppDirs;
 use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, Port, UiCommand};
@@ -33,6 +33,7 @@ use meowoo_tray::{
     NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, dispatch_to_main,
     run_accessory_app_loop, stop_accessory_app_loop,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -251,15 +252,16 @@ impl WindowProcessManager {
         rt_handle: &tokio::runtime::Handle,
         socket_path: &Path,
         page: Option<Page>,
+        generation: u64,
         ipc_server: &Arc<IpcServerHandle>,
     ) {
         if self.spawning_disabled.load(Ordering::Acquire) {
-            ipc_server.cancel_pending_open();
+            let _ = ipc_server.cancel_pending_open_generation(generation);
             return;
         }
         let Some(window_bin) = resolve_window_binary() else {
             warn!("meowoo-window sibling binary not found; cannot open main window");
-            ipc_server.cancel_pending_open();
+            let _ = ipc_server.cancel_pending_open_generation(generation);
             return;
         };
 
@@ -281,7 +283,7 @@ impl WindowProcessManager {
                         error = %err,
                         "failed to spawn meowoo-window"
                     );
-                    server.cancel_pending_open();
+                    let _ = server.cancel_pending_open_generation(generation);
                     return;
                 }
             };
@@ -300,7 +302,7 @@ impl WindowProcessManager {
                 guard.remove(&pid);
             }
             mgr.notify.notify_waiters();
-            server.cancel_pending_open();
+            let _ = server.cancel_pending_open_generation(generation);
             info!(pid = ?pid, status = ?status, "meowoo-window exited");
         });
     }
@@ -506,25 +508,26 @@ fn main() {
                 }
             };
 
-            rt.block_on(async move {
+            let shutdown_token = CancellationToken::new();
+            let pump_handle = rt.block_on(async move {
                 let window_mgr = Arc::new(WindowProcessManager::new());
                 let rt_handle = tokio::runtime::Handle::current();
                 let ipc_slot: Arc<Mutex<Weak<IpcServerHandle>>> = Arc::new(Mutex::new(Weak::new()));
 
-                let open_handler: meowoo::ipc::OpenMainWindowHandler = {
+                let open_handler: GenerationalOpenMainWindowHandler = {
                     let window_mgr = Arc::clone(&window_mgr);
                     let rt_handle = rt_handle.clone();
                     let ipc_slot = Arc::clone(&ipc_slot);
-                    Arc::new(move |page| {
+                    Arc::new(move |page, generation| {
                         let server = ipc_slot.lock().ok().and_then(|g| g.upgrade());
                         if let Some(server) = server {
                             let sock = server.socket_path().to_path_buf();
-                            window_mgr.spawn_window(&rt_handle, &sock, page, &server);
+                            window_mgr.spawn_window(&rt_handle, &sock, page, generation, &server);
                         }
                     })
                 };
 
-                let ipc_server = match spawn_ipc_server(
+                let ipc_server = match spawn_ipc_server_with_open_generation(
                     IpcServerConfig::for_data_dir(&dirs.root),
                     initial_for_server,
                     cmd_tx_backend.clone(),
@@ -533,7 +536,7 @@ fn main() {
                     Ok(handle) => Arc::new(handle),
                     Err(err) => {
                         let _ = ready_tx.send(Err(format!("failed to bind ui.sock: {err}")));
-                        return;
+                        return None;
                     }
                 };
                 if let Ok(mut guard) = ipc_slot.lock() {
@@ -677,35 +680,37 @@ fn main() {
                 };
 
                 let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
-                backend::run_backend_with_update_hook(
-                    dirs,
-                    settings,
-                    allow_auto_app_update,
-                    helper_policy,
-                    sysproxy_policy,
+                backend::run_backend_with_launch(
+                    backend::BackendLaunch {
+                        dirs,
+                        settings,
+                        allow_auto_app_update,
+                        helper_policy,
+                        sysproxy_policy,
+                        on_before_app_update_handoff: Some(before_update_hook),
+                        shutdown: shutdown_token.clone(),
+                    },
                     cmd_rx,
                     ev_tx,
                     waker_slot,
-                    Some(before_update_hook),
                 )
                 .await;
 
+                shutdown_token.cancel();
                 window_mgr.disable_spawning();
                 signal_task.abort();
-                if let Some(handle) = pump_handle {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = handle.join();
-                    })
-                    .await;
-                }
                 let _ = ipc_server
                     .shutdown_ui_clients("meowoo shutting down", Duration::from_secs(1))
                     .await;
                 ipc_server.shutdown().await;
                 window_mgr.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
+                pump_handle
             });
 
             rt.shutdown_timeout(Duration::from_secs(2));
+            if let Some(handle) = pump_handle {
+                let _ = handle.join();
+            }
             if !no_tray {
                 stop_accessory_app_loop();
             }
@@ -829,7 +834,7 @@ mod tests {
         let observer = Arc::clone(&manager);
         let (opened, received) = mpsc::channel();
         let server = Arc::new(
-            spawn_ipc_server(
+            meowoo::ipc::spawn_ipc_server(
                 IpcServerConfig::for_data_dir(temp.path()),
                 AppState::default(),
                 commands,

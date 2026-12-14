@@ -72,6 +72,10 @@ impl TrafficAccountingRuntime {
         self.dirty
     }
 
+    pub(crate) fn effective_reset_day(&self, subscription_id: &str, settings: &AppSettings) -> u8 {
+        self.ledger.effective_reset_day(subscription_id, settings)
+    }
+
     pub(crate) fn reset_core_cursor(&mut self) {
         self.sampler.reset_for_core_restart();
         self.unassigned_interval = false;

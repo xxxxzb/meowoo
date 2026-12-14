@@ -47,6 +47,7 @@ pub(crate) fn format_client_error(err: &ClientError) -> FormattedError {
     let summary = match err {
         ClientError::Connect(_) => "无法连接到本地代理内核，请确认内核正在运行后重试。".into(),
         ClientError::Timeout(_) => "本地代理内核响应超时，请稍后重试。".into(),
+        ClientError::InvalidInput(_) => "请求参数无效，请检查输入内容后重试。".into(),
         ClientError::Api { status: 404, .. } => {
             "目标对象不存在或当前内核版本暂不支持该操作。".into()
         }

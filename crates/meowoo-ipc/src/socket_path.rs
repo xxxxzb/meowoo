@@ -35,15 +35,25 @@ pub fn resolve_ui_socket_path(data_dir: &Path) -> PathBuf {
 ///
 /// Guarantees that on Unix the returned path is at most [`MAX_UNIX_SOCKET_PATH_BYTES`] (103 bytes)
 /// so `UnixListener::bind` never fails with `ENAMETOOLONG` under deep `MEOWOO_DATA_DIR` paths.
+/// Includes the current effective UID in the fallback filename so another local user cannot
+/// pre-occupy the same `/tmp` socket path.
 #[must_use]
 pub fn resolve_ui_socket_path_with_fallback_dir(data_dir: &Path, fallback_dir: &Path) -> PathBuf {
+    resolve_ui_socket_path_for_uid(data_dir, fallback_dir, current_uid_prefix())
+}
+
+fn resolve_ui_socket_path_for_uid(
+    data_dir: &Path,
+    fallback_dir: &Path,
+    uid: Option<u32>,
+) -> PathBuf {
     let normalized_dir = normalize_path_components(data_dir);
     let candidate = normalized_dir.join(UI_SOCKET_FILENAME);
     if encoded_path_len(&candidate) <= MAX_UNIX_SOCKET_PATH_BYTES {
         return candidate;
     }
 
-    let short_name = hashed_socket_filename(&normalized_dir);
+    let short_name = hashed_socket_filename(&normalized_dir, uid);
     let normalized_fallback = normalize_path_components(fallback_dir);
     let in_fallback = normalized_fallback.join(&short_name);
     if encoded_path_len(&in_fallback) <= MAX_UNIX_SOCKET_PATH_BYTES {
@@ -53,15 +63,53 @@ pub fn resolve_ui_socket_path_with_fallback_dir(data_dir: &Path, fallback_dir: &
     Path::new("/tmp").join(short_name)
 }
 
+#[cfg(unix)]
+fn current_uid_prefix() -> Option<u32> {
+    crate::client::cached_effective_uid().ok()
+}
+
+#[cfg(not(unix))]
+fn current_uid_prefix() -> Option<u32> {
+    None
+}
+
 fn normalize_path_components(path: &Path) -> PathBuf {
     // Rebuilding from `components()` strips redundant trailing/duplicate separators so
     // `/a/b/c/` and `/a/b/c` hash identically without touching the filesystem.
     path.components().collect()
 }
 
-fn hashed_socket_filename(normalized_data_dir: &Path) -> String {
+fn hashed_socket_filename(normalized_data_dir: &Path, uid: Option<u32>) -> String {
     let digest = Sha256::digest(normalized_data_dir.as_os_str().as_encoded_bytes());
     let full_hex = hex::encode(digest);
     let short_hex = &full_hex[..FALLBACK_HASH_HEX_LEN];
-    format!("mw-{short_hex}.sock")
+    match uid {
+        Some(uid) => format!("mw-{uid}-{short_hex}.sock"),
+        None => format!("mw-{short_hex}.sock"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_socket_path_includes_uid_and_stays_under_sun_path_limit() {
+        let long_dir = PathBuf::from(format!("/tmp/{}", "a".repeat(120)));
+        let uid_a = resolve_ui_socket_path_for_uid(&long_dir, Path::new("/tmp"), Some(501));
+        let uid_b = resolve_ui_socket_path_for_uid(&long_dir, Path::new("/tmp"), Some(502));
+        let uid_max = resolve_ui_socket_path_for_uid(&long_dir, Path::new("/tmp"), Some(u32::MAX));
+
+        assert_ne!(uid_a, uid_b, "different UIDs must not collide in /tmp");
+        assert!(
+            uid_a
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.starts_with("mw-501-")),
+            "expected uid prefix in fallback name, got {}",
+            uid_a.display()
+        );
+        assert!(encoded_path_len(&uid_a) <= MAX_UNIX_SOCKET_PATH_BYTES);
+        assert!(encoded_path_len(&uid_max) <= MAX_UNIX_SOCKET_PATH_BYTES);
+    }
 }

@@ -58,12 +58,18 @@ pub(super) struct StreamSupervisor {
     pub(super) active: Option<ActiveStreams>,
     pub(super) full_bootstrap_done: Arc<AtomicBool>,
     bootstrap_cancel: Option<CancellationToken>,
+    shutdown: CancellationToken,
     cached_ws_memory_bytes: Option<u64>,
     pub(super) ws_memory_ready: Arc<Notify>,
 }
 
 impl StreamSupervisor {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_shutdown(CancellationToken::new())
+    }
+
+    pub(super) fn with_shutdown(shutdown: CancellationToken) -> Self {
         Self {
             visibility: UiVisibility::FOREGROUND_DEFAULT,
             snapshots: tokio::task::JoinSet::new(),
@@ -71,6 +77,7 @@ impl StreamSupervisor {
             active: None,
             full_bootstrap_done: Arc::new(AtomicBool::new(false)),
             bootstrap_cancel: None,
+            shutdown,
             cached_ws_memory_bytes: None,
             ws_memory_ready: Arc::new(Notify::new()),
         }
@@ -146,7 +153,7 @@ impl StreamSupervisor {
 
     pub(super) fn begin_bootstrap(&mut self) -> CancellationToken {
         self.cancel_bootstrap();
-        let token = CancellationToken::new();
+        let token = self.shutdown.child_token();
         self.bootstrap_cancel = Some(token.clone());
         token
     }
@@ -193,6 +200,7 @@ impl StreamSupervisor {
                         c,
                         StreamProfile::TrafficOnly,
                         log_level,
+                        &self.shutdown,
                         Arc::clone(&self.ws_memory_ready),
                         Arc::clone(emit),
                     ));
@@ -212,6 +220,7 @@ impl StreamSupervisor {
                         c,
                         StreamProfile::Full,
                         log_level,
+                        &self.shutdown,
                         Arc::clone(&self.ws_memory_ready),
                         Arc::clone(emit),
                     ));
@@ -309,10 +318,18 @@ impl Drop for ActiveStreams {
     }
 }
 
+pub(super) struct StreamReceivers {
+    pub(super) traffic: Option<async_mpsc::Receiver<meowoo_model::TrafficSample>>,
+    pub(super) memory: Option<async_mpsc::Receiver<meowoo_model::MemorySample>>,
+    pub(super) connections: Option<async_mpsc::Receiver<meowoo_model::ConnectionsSnapshot>>,
+    pub(super) logs: Option<async_mpsc::Receiver<LogEntry>>,
+}
+
 fn connect_streams(
     client: &CoreClient,
     profile: StreamProfile,
     log_level: meowoo_model::LogLevel,
+    shutdown: &CancellationToken,
     ws_memory_ready: Arc<Notify>,
     emit: Arc<Emitter>,
 ) -> ActiveStreams {
@@ -345,14 +362,17 @@ fn connect_streams(
     let ws_memory_bytes = Arc::new(AtomicU64::new(0));
     let ws_memory_sink = Arc::clone(&ws_memory_bytes);
 
-    let cancel = CancellationToken::new();
+    let cancel = shutdown.child_token();
     let pump_cancel = cancel.clone();
+    let receivers = StreamReceivers {
+        traffic: traffic_rx,
+        memory: memory_rx,
+        connections: conn_rx,
+        logs: log_rx,
+    };
     tokio::spawn(run_stream_pump(
         pump_cancel,
-        traffic_rx,
-        memory_rx,
-        conn_rx,
-        log_rx,
+        receivers,
         ws_memory_sink,
         ws_memory_ready,
         emit,
@@ -370,13 +390,9 @@ fn connect_streams(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_stream_pump(
     pump_cancel: CancellationToken,
-    mut traffic_rx: Option<async_mpsc::Receiver<meowoo_model::TrafficSample>>,
-    mut memory_rx: Option<async_mpsc::Receiver<meowoo_model::MemorySample>>,
-    mut conn_rx: Option<async_mpsc::Receiver<meowoo_model::ConnectionsSnapshot>>,
-    mut log_rx: Option<async_mpsc::Receiver<LogEntry>>,
+    mut rx: StreamReceivers,
     ws_memory_sink: Arc<AtomicU64>,
     ws_memory_ready: Arc<Notify>,
     emit: Arc<Emitter>,
@@ -384,17 +400,21 @@ pub(super) async fn run_stream_pump(
     let mut log_batch = Vec::with_capacity(32);
     let mut flush = delayed_interval(Duration::from_millis(500));
     loop {
-        if traffic_rx.is_none() && memory_rx.is_none() && conn_rx.is_none() && log_rx.is_none() {
+        if rx.traffic.is_none()
+            && rx.memory.is_none()
+            && rx.connections.is_none()
+            && rx.logs.is_none()
+        {
             break;
         }
         tokio::select! {
             biased;
             _ = pump_cancel.cancelled() => break,
-            res = recv_opt(&mut traffic_rx), if traffic_rx.is_some() => match res {
+            res = recv_opt(&mut rx.traffic), if rx.traffic.is_some() => match res {
                 Some(sample) => emit.send(BackendEvent::Traffic(sample)),
-                None => traffic_rx = None,
+                None => rx.traffic = None,
             },
-            res = recv_opt(&mut memory_rx), if memory_rx.is_some() => match res {
+            res = recv_opt(&mut rx.memory), if rx.memory.is_some() => match res {
                 Some(mem) => {
                     // Cache `/memory` WS only as a fallback when OS `phys_footprint` cannot inspect the core PID.
                     if mem.inuse > 0 {
@@ -404,13 +424,13 @@ pub(super) async fn run_stream_pump(
                         }
                     }
                 }
-                None => memory_rx = None,
+                None => rx.memory = None,
             },
-            res = recv_opt(&mut conn_rx), if conn_rx.is_some() => match res {
+            res = recv_opt(&mut rx.connections), if rx.connections.is_some() => match res {
                 Some(conns) => emit.send(BackendEvent::Connections(conns)),
-                None => conn_rx = None,
+                None => rx.connections = None,
             },
-            res = recv_opt(&mut log_rx), if log_rx.is_some() => match res {
+            res = recv_opt(&mut rx.logs), if rx.logs.is_some() => match res {
                 Some(entry) => {
                     log_batch.push(entry);
                     if log_batch.len() >= 32 {
@@ -421,10 +441,10 @@ pub(super) async fn run_stream_pump(
                     if !log_batch.is_empty() {
                         emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
                     }
-                    log_rx = None;
+                    rx.logs = None;
                 }
             },
-            _ = flush.tick(), if log_rx.is_some() => {
+            _ = flush.tick(), if rx.logs.is_some() => {
                 if !log_batch.is_empty() {
                     emit.send(BackendEvent::LogsBatch(std::mem::take(&mut log_batch)));
                 }

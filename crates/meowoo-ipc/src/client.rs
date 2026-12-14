@@ -27,7 +27,6 @@ use crate::{
 
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
-const CONTROL_CHANNEL_CAPACITY: usize = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIT_FLUSH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -92,7 +91,7 @@ struct ClientControl {
 
 impl ClientControl {
     fn disconnect_now(&self) {
-        self.connected.store(false, Ordering::Release);
+        self.connected.store(false, Ordering::SeqCst);
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 
@@ -119,6 +118,9 @@ impl ClientControl {
 #[derive(Clone)]
 pub struct IpcClientHandle {
     control: Arc<ClientControl>,
+    /// Held outside [`ClientControl`] (never by `writer_thread`) so disconnecting wakes a blocked
+    /// `cmd_rx.recv()` even if external `command_tx` clones still exist, without creating a cycle.
+    wake_cmd_tx: Arc<Mutex<Option<mpsc::SyncSender<UiCommand>>>>,
 }
 
 impl std::fmt::Debug for IpcClientHandle {
@@ -136,10 +138,17 @@ impl IpcClientHandle {
         self.control.connected.load(Ordering::Acquire)
     }
 
-    /// Closes the underlying Unix socket immediately, waking the reader thread and signaling EOF
-    /// to the resident IPC server.
+    /// Closes the underlying Unix socket immediately, waking both reader and writer threads and
+    /// signaling EOF to the resident IPC server.
     pub fn disconnect(&self) {
         self.control.disconnect_now();
+        if let Ok(mut guard) = self.wake_cmd_tx.lock()
+            && let Some(tx) = guard.take()
+        {
+            // Wake `writer_thread` out of `cmd_rx.recv()`; `connected == false` guarantees it
+            // exits immediately without writing this sentinel command to the socket.
+            let _ = tx.try_send(UiCommand::Quit);
+        }
     }
 }
 
@@ -254,8 +263,9 @@ pub fn connect_ui_session_with_timeout(
     });
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_CHANNEL_CAPACITY);
+    let wake_cmd_tx = Arc::new(Mutex::new(Some(cmd_tx.clone())));
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(EVENT_CHANNEL_CAPACITY);
-    let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<WindowControlMessage>(CONTROL_CHANNEL_CAPACITY);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<WindowControlMessage>();
 
     let waker_state = Arc::new(Mutex::new(WakerState::new()));
 
@@ -277,15 +287,15 @@ pub fn connect_ui_session_with_timeout(
                         wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::OpenMainWindow { page })) => {
-                        let _ = ctrl_tx.try_send(WindowControlMessage::OpenMainWindow { page });
+                        let _ = ctrl_tx.send(WindowControlMessage::OpenMainWindow { page });
                         wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::ActivateWindow { target })) => {
-                        let _ = ctrl_tx.try_send(WindowControlMessage::ActivateWindow { target });
+                        let _ = ctrl_tx.send(WindowControlMessage::ActivateWindow { target });
                         wake_ui(&reader_waker);
                     }
                     Ok(Some(IpcMessage::Shutdown { reason })) => {
-                        let _ = ctrl_tx.try_send(WindowControlMessage::Shutdown { reason });
+                        let _ = ctrl_tx.send(WindowControlMessage::Shutdown { reason });
                         wake_ui(&reader_waker);
                         break;
                     }
@@ -304,8 +314,8 @@ pub fn connect_ui_session_with_timeout(
                     }
                 }
             }
-            reader_control.connected.store(false, Ordering::Release);
-            let _ = ctrl_tx.try_send(WindowControlMessage::Disconnected);
+            reader_control.connected.store(false, Ordering::SeqCst);
+            let _ = ctrl_tx.send(WindowControlMessage::Disconnected);
             wake_ui(&reader_waker);
         })?;
 
@@ -313,7 +323,12 @@ pub fn connect_ui_session_with_timeout(
     let writer_thread = match std::thread::Builder::new()
         .name("meowoo-ipc-writer".into())
         .spawn(move || {
-            while let Ok(cmd) = cmd_rx.recv() {
+            while writer_control.connected.load(Ordering::SeqCst)
+                && let Ok(cmd) = cmd_rx.recv()
+            {
+                if !writer_control.connected.load(Ordering::SeqCst) {
+                    break;
+                }
                 let is_quit = matches!(cmd, UiCommand::Quit);
                 let msg = IpcMessage::command(cmd);
                 if let Err(err) = write_frame(&mut write_stream, &msg)
@@ -362,7 +377,10 @@ pub fn connect_ui_session_with_timeout(
         on_quit_flush: Some(Box::new(move || {
             quit_control.disconnect_after_quit_flush();
         })),
-        handle: IpcClientHandle { control },
+        handle: IpcClientHandle {
+            control,
+            wake_cmd_tx,
+        },
         reader_thread: Some(reader_thread),
         writer_thread: Some(writer_thread),
     })
@@ -444,7 +462,7 @@ fn verify_owned_socket(socket_path: &Path) -> Result<(), IpcClientError> {
     Ok(())
 }
 
-fn cached_effective_uid() -> Result<u32, IpcClientError> {
+pub(crate) fn cached_effective_uid() -> io::Result<u32> {
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_UID.get() {
         return Ok(uid);
@@ -459,15 +477,15 @@ fn cached_effective_uid() -> Result<u32, IpcClientError> {
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
-        return Err(IpcClientError::Io(io::Error::other(
+        return Err(io::Error::other(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        )));
+        ));
     }
     let raw = String::from_utf8_lossy(&out.stdout);
     let uid = raw
         .trim()
         .parse::<u32>()
-        .map_err(|err| IpcClientError::Io(io::Error::other(format!("invalid uid: {err}"))))?;
+        .map_err(|err| io::Error::other(format!("invalid uid: {err}")))?;
     let _ = CACHED_UID.set(uid);
     Ok(uid)
 }
@@ -485,5 +503,105 @@ fn wake_ui(waker_state: &Mutex<WakerState>) {
     };
     if let Some(wake) = wake {
         wake();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn disconnect_and_join_does_not_deadlock_while_command_tx_clone_is_alive() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock = tmp.path().join("ui.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream);
+            write_frame(&mut stream, &IpcMessage::welcome(AppState::default())).expect("welcome");
+            stream.flush().expect("flush");
+            // Keep server open until client closes; confirm no spurious Quit command is written.
+            let frame = read_frame(&mut stream).ok().flatten();
+            assert!(
+                frame.is_none(),
+                "disconnect wakeup must not write sentinel command, got {frame:?}"
+            );
+        });
+
+        let mut session = connect_ui_session_with_timeout(&sock, Duration::from_secs(2))
+            .expect("connect ui session");
+        let leaked_cmd_tx = session.command_tx.clone();
+        let threads = session.take_threads();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let joiner = std::thread::spawn(move || {
+            threads.disconnect_and_join();
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("disconnect_and_join must not deadlock while command_tx clone is alive");
+        joiner.join().expect("joiner");
+        drop(leaked_cmd_tx);
+        drop(session);
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn shutdown_and_disconnected_are_never_dropped_after_control_burst() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sock = tmp.path().join("ui.sock");
+        let listener = UnixListener::bind(&sock).expect("bind");
+
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = read_frame(&mut stream);
+            write_frame(&mut stream, &IpcMessage::welcome(AppState::default())).expect("welcome");
+            for _ in 0..100 {
+                write_frame(&mut stream, &IpcMessage::OpenMainWindow { page: None })
+                    .expect("open main");
+            }
+            write_frame(
+                &mut stream,
+                &IpcMessage::Shutdown {
+                    reason: Some("upgrade".into()),
+                },
+            )
+            .expect("shutdown");
+            stream.flush().expect("flush");
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let session = connect_ui_session_with_timeout(&sock, Duration::from_secs(2))
+            .expect("connect ui session");
+
+        let mut open_count = 0usize;
+        let mut saw_shutdown = false;
+        let mut saw_disconnected = false;
+        while let Ok(msg) = session.control_rx.recv_timeout(Duration::from_secs(2)) {
+            match msg {
+                WindowControlMessage::OpenMainWindow { .. } => open_count += 1,
+                WindowControlMessage::Shutdown { reason } => {
+                    assert_eq!(reason.as_deref(), Some("upgrade"));
+                    saw_shutdown = true;
+                }
+                WindowControlMessage::Disconnected => {
+                    saw_disconnected = true;
+                    break;
+                }
+                WindowControlMessage::ActivateWindow { .. } => {}
+            }
+        }
+        assert_eq!(open_count, 100);
+        assert!(saw_shutdown, "Shutdown must never be dropped");
+        assert!(saw_disconnected, "Disconnected must never be dropped");
+        let _ = done_tx.send(());
+        session.disconnect_and_join();
+        server.join().expect("server");
     }
 }

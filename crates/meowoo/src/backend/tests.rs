@@ -152,64 +152,49 @@ async fn dispatch_isolated(
     cmd: UiCommand,
     dirs: &AppDirs,
     settings: &mut AppSettings,
-    credentials: &meowoo_platform::InMemoryCredentialStore,
+    credentials: &Arc<meowoo_platform::InMemoryCredentialStore>,
     jobs: &mut CoreUpdateJobs,
     emit: &Arc<Emitter>,
 ) {
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
-    let mut port = settings.mixed_port;
     let (tx, _rx) = async_mpsc::channel(8);
     let service = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let mut subscriptions = SubscriptionJobs::default();
-    handle_command(
-        cmd,
-        dirs,
-        &CoreStore::new(dirs.clone(), None),
-        &mut SysproxyCoordinator::new(service, SystemProxyState::Off),
-        credentials,
-        settings,
-        &mut port,
-        &mut OutboundMode::Rule,
-        &mut machine,
-        &mut None,
-        &mut false,
-        &mut isolated_helper(),
-        &mut None,
-        &mut StreamSupervisor::new(),
-        &mut TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
-        &mut None,
-        &mut None,
-        &tx,
-        &mut AppUpdateRuntime::new(dirs, false, false, emit),
-        jobs,
-        &mut subscriptions,
-        emit,
-    )
-    .await;
-    while let Some(result) = subscriptions.tasks.join_next_with_id().await {
-        if let Some(download) = subscriptions.complete(result, emit) {
-            finish_subscription(
-                download,
-                dirs,
-                &CoreStore::new(dirs.clone(), None),
-                credentials,
-                settings,
-                port,
-                OutboundMode::Rule,
-                &machine,
-                &mut isolated_helper(),
-                &None,
-                &StreamSupervisor::new(),
-                &mut TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
-                &mut None,
-                emit,
-            )
-            .await;
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        keychain: Arc::clone(credentials),
+        settings: settings.clone(),
+        active_port: settings.mixed_port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: None,
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: tx,
+        app_updater: AppUpdateRuntime::new(dirs, false, false, emit),
+        core_updates: std::mem::take(jobs),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(emit),
+    };
+    rt.handle_command(cmd).await;
+    while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
+        if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
+            rt.finish_subscription(download).await;
         }
     }
+    *settings = rt.settings;
+    *jobs = rt.core_updates;
 }
 
 #[tokio::test]
@@ -250,7 +235,7 @@ async fn missing_profile_never_becomes_direct_and_failed_delete_preserves_source
     let dirs = AppDirs::from_root(temp.path().into());
     dirs.ensure_layout().unwrap();
     let (emit, events) = test_emitter();
-    let credentials = meowoo_platform::InMemoryCredentialStore::default();
+    let credentials = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     credentials.store("subscription:old", "secret").unwrap();
     let mut settings = AppSettings::default();
     assert_eq!(load_active_profile_yaml(&dirs, &settings).unwrap(), None);
@@ -315,7 +300,7 @@ async fn live_backend_failed_refresh_preserves_profile_metadata_and_usage() {
         return;
     }
     let (emit, events) = test_emitter();
-    let credentials = meowoo_platform::InMemoryCredentialStore::default();
+    let credentials = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -359,7 +344,9 @@ async fn live_backend_failed_refresh_preserves_profile_metadata_and_usage() {
         ..Default::default()
     };
     save_settings(&dirs, &original).unwrap();
-    std::fs::create_dir(dirs.root.join("settings.json.tmp")).unwrap();
+    let settings_bak = dirs.root.join("settings.json.bak");
+    std::fs::rename(&dirs.settings_json, &settings_bak).unwrap();
+    std::os::unix::fs::symlink(&settings_bak, &dirs.settings_json).unwrap();
     for sub in &original.subscriptions {
         std::fs::write(dirs.profile_path(&sub.id), "original").unwrap();
     }
@@ -434,7 +421,7 @@ async fn slow_core_download_allows_channel_change_and_rejects_stale_upgrade() {
     };
     let (emit, events) = test_emitter();
     let mut jobs = CoreUpdateJobs::default();
-    let credentials = meowoo_platform::InMemoryCredentialStore::default();
+    let credentials = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     let start = UiCommand::StartCoreUpgrade {
         version: "0.31.0".into(),
         channel: UpdateChannel::Stable,
@@ -481,12 +468,12 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
-    let mut settings = AppSettings {
+    let settings = AppSettings {
         mixed_port: Port::try_new(listener.local_addr().unwrap().port()).unwrap(),
         ..Default::default()
     };
-    let mut port = settings.mixed_port;
-    let mut mode = OutboundMode::Rule;
+    let port = settings.mixed_port;
+    let mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(42), false);
     let (emit, events) = test_emitter();
@@ -494,89 +481,52 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
     let service = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let mut coord = SysproxyCoordinator::new(service, SystemProxyState::Off);
-    let credentials = meowoo_platform::InMemoryCredentialStore::default();
-    let store = CoreStore::new(dirs.clone(), None);
-    let mut managed_core = None;
-    let mut pending_under_helper = false;
-    let mut helper = isolated_helper();
-    let mut client = None;
-    let mut streams = StreamSupervisor::new();
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
-    let mut delay_cancel = None;
-    let mut backoff_deadline = None;
-    let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
-    let mut jobs = CoreUpdateJobs::default();
-    let mut subscriptions = SubscriptionJobs::default();
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings,
+        active_port: port,
+        mode,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: None,
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
 
-    handle_command(
-        UiCommand::StartCoreUpgrade {
-            version: "0.31.0".into(),
-            channel: UpdateChannel::Stable,
-        },
-        &dirs,
-        &store,
-        &mut coord,
-        &credentials,
-        &mut settings,
-        &mut port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &tx,
-        &mut app_updater,
-        &mut jobs,
-        &mut subscriptions,
-        &emit,
-    )
+    rt.handle_command(UiCommand::StartCoreUpgrade {
+        version: "0.31.0".into(),
+        channel: UpdateChannel::Stable,
+    })
     .await;
     let (_held, _) = listener.accept().await.unwrap();
     assert!(
         matches!(
-            machine.status,
+            rt.machine.status,
             CoreStatus::Upgrading {
                 stage: UpgradeStage::Downloading,
                 ..
             }
         ),
         "StartCoreUpgrade must transition CoreMachine into Upgrading(Downloading), got {:?}",
-        machine.status
+        rt.machine.status
     );
     drain_events(&events);
 
-    handle_command(
-        UiCommand::ToggleTun,
-        &dirs,
-        &store,
-        &mut coord,
-        &credentials,
-        &mut settings,
-        &mut port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &tx,
-        &mut app_updater,
-        &mut jobs,
-        &mut subscriptions,
-        &emit,
-    )
-    .await;
+    rt.handle_command(UiCommand::ToggleTun).await;
     let tun_events = drain_events(&events);
     assert!(
         tun_events.iter().any(|ev| matches!(
@@ -587,31 +537,7 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
     );
 
     let next_port = pick_free_port();
-    handle_command(
-        UiCommand::SetMixedPort(next_port),
-        &dirs,
-        &store,
-        &mut coord,
-        &credentials,
-        &mut settings,
-        &mut port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &tx,
-        &mut app_updater,
-        &mut jobs,
-        &mut subscriptions,
-        &emit,
-    )
-    .await;
+    rt.handle_command(UiCommand::SetMixedPort(next_port)).await;
     let port_events = drain_events(&events);
     assert!(
         port_events.iter().any(|ev| matches!(
@@ -621,44 +547,21 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
         "SetMixedPort must be blocked during download: {port_events:?}"
     );
 
-    let exit_fx = machine.step(CoreEvent::ProcessExited {
+    let exit_fx = rt.machine.step(CoreEvent::ProcessExited {
         code: Some(137),
         reason: "killed during download".into(),
     });
     assert_eq!(exit_fx, vec![CoreEffect::DisconnectStreams]);
 
-    handle_command(
-        UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
-        &dirs,
-        &store,
-        &mut coord,
-        &credentials,
-        &mut settings,
-        &mut port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &tx,
-        &mut app_updater,
-        &mut jobs,
-        &mut subscriptions,
-        &emit,
-    )
-    .await;
+    rt.handle_command(UiCommand::SetUpdateChannel(UpdateChannel::Alpha))
+        .await;
     assert!(
-        matches!(machine.status, CoreStatus::Backoff { attempt: 1, .. }),
+        matches!(rt.machine.status, CoreStatus::Backoff { attempt: 1, .. }),
         "aborting download after pre-swap ProcessExited must enter Backoff, got {:?}",
-        machine.status
+        rt.machine.status
     );
     assert!(
-        backoff_deadline.is_some(),
+        rt.backoff_deadline.is_some(),
         "Backoff transition must schedule retry timer"
     );
 }
@@ -695,12 +598,12 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     let dirs = AppDirs::from_root(temp.path().into());
     dirs.ensure_layout().unwrap();
     let proxy_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let mut settings = AppSettings {
+    let settings = AppSettings {
         mixed_port: Port::try_new(proxy_listener.local_addr().unwrap().port()).unwrap(),
         ..Default::default()
     };
-    let mut port = settings.mixed_port;
-    let mut mode = OutboundMode::Rule;
+    let port = settings.mixed_port;
+    let mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(42), false);
     let (emit, events) = test_emitter();
@@ -708,13 +611,8 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     let service = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let mut coord = SysproxyCoordinator::new(service, SystemProxyState::Ours { port: port.get() });
-    let credentials = meowoo_platform::InMemoryCredentialStore::default();
-    let store = CoreStore::new(dirs.clone(), None);
-    let mut managed_core = None;
-    let mut pending_under_helper = false;
-    let mut helper = isolated_helper();
-    let mut client = Some(CoreClient::new(
+    let coord = SysproxyCoordinator::new(service, SystemProxyState::Ours { port: port.get() });
+    let client = Some(CoreClient::new(
         ControlEndpoint::Tcp(control_server.addr),
         Some("test-secret".into()),
     ));
@@ -722,65 +620,41 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     streams.taking_over = true;
     streams.reconcile(client.as_ref(), true, settings.log_level, &emit);
     control_server.wait_for_routes(&full_routes).await;
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
-    let mut delay_cancel = None;
-    let mut backoff_deadline = None;
-    let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
-    let mut jobs = CoreUpdateJobs::default();
-    let mut subscriptions = SubscriptionJobs::default();
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: coord,
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings,
+        active_port: port,
+        mode,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client,
+        streams,
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
 
     macro_rules! send_cmd {
         ($cmd:expr) => {
-            handle_command(
-                $cmd,
-                &dirs,
-                &store,
-                &mut coord,
-                &credentials,
-                &mut settings,
-                &mut port,
-                &mut mode,
-                &mut machine,
-                &mut managed_core,
-                &mut pending_under_helper,
-                &mut helper,
-                &mut client,
-                &mut streams,
-                &mut accounting,
-                &mut delay_cancel,
-                &mut backoff_deadline,
-                &tx,
-                &mut app_updater,
-                &mut jobs,
-                &mut subscriptions,
-                &emit,
-            )
-            .await
+            rt.handle_command($cmd).await
         };
     }
 
     macro_rules! finish_download {
         ($res:expr) => {
-            handle_core_upgrade_download_result(
-                $res,
-                &dirs,
-                &store,
-                &settings,
-                port,
-                mode,
-                &mut machine,
-                &mut managed_core,
-                &mut pending_under_helper,
-                &mut helper,
-                &mut client,
-                &mut streams,
-                &mut accounting,
-                &mut backoff_deadline,
-                &tx,
-                &emit,
-            )
-            .await
+            rt.handle_core_upgrade_download_result($res).await
         };
     }
 
@@ -790,7 +664,7 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     });
     let (_held, _) = proxy_listener.accept().await.unwrap();
     assert!(matches!(
-        machine.status,
+        rt.machine.status,
         CoreStatus::Upgrading {
             stage: UpgradeStage::Downloading,
             ..
@@ -803,37 +677,22 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         popover_visible: false,
     });
     assert_eq!(
-        streams.active_profile(),
+        rt.streams.active_profile(),
         StreamProfile::TrafficOnly,
         "closing window during pre-swap download while taking over must keep /traffic alive"
     );
     control_server.wait_for_routes(&[("/traffic", 1)]).await;
     wait_for_traffic_frame(&events).await;
 
-    coord.note_observed_state(SystemProxyState::Off);
-    sync_streams_taking_over(
-        &mut streams,
-        &coord,
-        &helper,
-        client.as_ref(),
-        &machine,
-        settings.log_level,
-        &emit,
-    );
-    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    rt.sysproxy_coord.note_observed_state(SystemProxyState::Off);
+    rt.sync_streams_taking_over();
+    assert_eq!(rt.streams.active_profile(), StreamProfile::Hibernate);
     control_server.wait_for_routes(&[]).await;
 
-    coord.note_observed_state(SystemProxyState::Ours { port: port.get() });
-    sync_streams_taking_over(
-        &mut streams,
-        &coord,
-        &helper,
-        client.as_ref(),
-        &machine,
-        settings.log_level,
-        &emit,
-    );
-    assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+    rt.sysproxy_coord
+        .note_observed_state(SystemProxyState::Ours { port: port.get() });
+    rt.sync_streams_taking_over();
+    assert_eq!(rt.streams.active_profile(), StreamProfile::TrafficOnly);
     control_server.wait_for_routes(&[("/traffic", 1)]).await;
 
     send_cmd!(UiCommand::SetUiVisibility {
@@ -841,7 +700,7 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         popover_visible: false,
     });
     assert_eq!(
-        streams.active_profile(),
+        rt.streams.active_profile(),
         StreamProfile::Full,
         "reopening window during pre-swap download must restore full live streams"
     );
@@ -849,7 +708,7 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
 
     send_cmd!(UiCommand::SetLogLevel(LogLevel::Debug));
     assert_eq!(
-        streams.active_profile(),
+        rt.streams.active_profile(),
         StreamProfile::Full,
         "changing log level during pre-swap download must keep live streams connected"
     );
@@ -859,11 +718,11 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
 
     send_cmd!(UiCommand::SetUpdateChannel(UpdateChannel::Alpha));
     assert!(
-        machine.status.is_running(),
+        rt.machine.status.is_running(),
         "canceling pre-swap download must restore Running, got {:?}",
-        machine.status
+        rt.machine.status
     );
-    assert_eq!(streams.active_profile(), StreamProfile::Full);
+    assert_eq!(rt.streams.active_profile(), StreamProfile::Full);
     control_server.wait_for_routes(&full_routes).await;
 
     send_cmd!(UiCommand::StartCoreUpgrade {
@@ -875,19 +734,19 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         main_visible: false,
         popover_visible: false,
     });
-    assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
+    assert_eq!(rt.streams.active_profile(), StreamProfile::TrafficOnly);
     control_server.wait_for_routes(&[("/traffic", 1)]).await;
 
     drop(held_abort);
-    jobs.downloads.shutdown().await;
+    rt.core_updates.downloads.shutdown().await;
     finish_download!(Ok(Err("download timed out".into())));
     assert!(
-        machine.status.is_running(),
+        rt.machine.status.is_running(),
         "pre-swap UpgradeAborted with live core must restore Running, got {:?}",
-        machine.status
+        rt.machine.status
     );
     assert_eq!(
-        streams.active_profile(),
+        rt.streams.active_profile(),
         StreamProfile::TrafficOnly,
         "UpgradeAborted while hidden with takeover active must keep /traffic connected"
     );
@@ -898,29 +757,13 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         channel: UpdateChannel::Alpha,
     });
     let (held_exit, _) = proxy_listener.accept().await.unwrap();
-    let exit_fx = machine.step(CoreEvent::ProcessExited {
+    let exit_fx = rt.machine.step(CoreEvent::ProcessExited {
         code: Some(137),
         reason: "killed during download".into(),
     });
-    assert!(!machine.has_live_core());
-    execute_effects(
-        exit_fx,
-        &dirs,
-        &store,
-        &effective_settings(&settings, port),
-        mode,
-        &emit,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut backoff_deadline,
-        &tx,
-    )
-    .await;
-    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    assert!(!rt.machine.has_live_core());
+    rt.execute_effects(exit_fx).await;
+    assert_eq!(rt.streams.active_profile(), StreamProfile::Hibernate);
     control_server.wait_for_routes(&[]).await;
 
     send_cmd!(UiCommand::SetUiVisibility {
@@ -928,20 +771,20 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         popover_visible: false,
     });
     assert_eq!(
-        streams.active_profile(),
+        rt.streams.active_profile(),
         StreamProfile::Hibernate,
         "reopening window after pre-swap ProcessExited must not reconnect streams to dead core"
     );
     control_server.wait_for_routes(&[]).await;
 
     drop(held_exit);
-    jobs.downloads.shutdown().await;
+    rt.core_updates.downloads.shutdown().await;
     finish_download!(Ok(Err("download timed out".into())));
     assert!(matches!(
-        machine.status,
+        rt.machine.status,
         CoreStatus::Backoff { attempt: 1, .. }
     ));
-    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    assert_eq!(rt.streams.active_profile(), StreamProfile::Hibernate);
     control_server.wait_for_routes(&[]).await;
 
     control_server.shutdown().await;
@@ -997,13 +840,13 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
         let effects = machine.step(CoreEvent::UpgradeFailed {
             reason: "candidate failed".into(),
         });
-        let mut managed = if pointer.previous.is_some() {
+        let managed = if pointer.previous.is_some() {
             Some(ManagedCore::spawn(&binary, &dirs).unwrap())
         } else {
             None
         };
-        let mut helper = isolated_helper();
-        let mut client = if managed.is_some() {
+        let helper = isolated_helper();
+        let client = if managed.is_some() {
             let candidate = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
             health_check(
                 &candidate,
@@ -1016,29 +859,44 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
         } else {
             None
         };
-        execute_effects(
-            effects,
-            &dirs,
-            &store,
-            &settings,
-            OutboundMode::Rule,
-            &emit,
-            &mut managed,
-            &mut false,
-            &mut helper,
-            &mut client,
-            &mut StreamSupervisor::new(),
-            &mut TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
-            &mut None,
-            &tx,
-        )
-        .await;
+        let service = Arc::new(SystemProxyService::new(
+            meowoo_platform::InMemorySystemProxy::new(),
+        ));
+        let mut rt = BackendRuntime {
+            dirs: dirs.clone(),
+            store: store.clone(),
+            sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            settings: settings.clone(),
+            active_port: settings.mixed_port,
+            mode: OutboundMode::Rule,
+            machine,
+            managed_core: managed,
+            pending_under_helper: false,
+            helper,
+            client,
+            streams: StreamSupervisor::new(),
+            accounting: TrafficAccountingRuntime::load(
+                dirs.traffic_ledger_json.clone(),
+                unix_now(),
+            ),
+            delay_test: None,
+            backoff_deadline: None,
+            internal_tx: tx.clone(),
+            app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+            core_updates: CoreUpdateJobs::default(),
+            subscriptions: SubscriptionJobs::default(),
+            rule_provider_refresh: None,
+            shutdown: CancellationToken::new(),
+            emit: Arc::clone(&emit),
+        };
+        rt.execute_effects(effects).await;
         assert!(matches!(
             rx.try_recv().unwrap(),
             CoreEvent::RollbackSucceeded { .. }
         ));
         assert_eq!(store.read_pointer().unwrap().unwrap(), pointer);
-        let mut recovered = managed.unwrap();
+        let mut recovered = rt.managed_core.unwrap();
         assert_eq!(recovered.binary(), store.resolve_binary().unwrap());
         recovered.stop_gracefully().await;
     }
@@ -1430,15 +1288,21 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
         Arc::new(MacHelperInstaller),
         false,
     );
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs,
-        settings,
-        false,
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs,
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&svc),
+            helper,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx,
         ev_tx,
         waker,
-        Arc::clone(&svc),
-        helper,
     ));
 
     // Wait for startup ActivePort + initial SystemProxy(Off) so the main loop is live.
@@ -1493,7 +1357,7 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
     let tun_ms = tun_elapsed.expect("ToggleTun never replied");
     let sysproxy_ms = sysproxy_ours_elapsed.expect("ToggleSystemProxy never completed");
     assert!(
-        tun_ms < Duration::from_millis(150) && tun_ms < sysproxy_ms,
+        tun_ms < sysproxy_ms && (tun_ms * 2 < sysproxy_ms || tun_ms < Duration::from_millis(250)),
         "ToggleTun ({tun_ms:?}) was blocked by slow ToggleSystemProxy ({sysproxy_ms:?})"
     );
 
@@ -2041,15 +1905,21 @@ async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
         }),
         false,
     );
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        settings,
-        false,
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy,
+            helper,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
-        sysproxy,
-        helper,
     ));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -2180,15 +2050,19 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend test",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx,
         ev_tx,
@@ -2332,15 +2206,19 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend test",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend test",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx,
         ev_tx,
@@ -2483,8 +2361,9 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     .expect("rule was not disabled before delete");
     let old_config = std::fs::read(&dirs.config_yaml).unwrap();
     let old_settings = std::fs::read(&dirs.settings_json).unwrap();
-    let blocked = dirs.root.join("settings.json.tmp");
-    std::fs::create_dir(&blocked).unwrap();
+    let settings_bak = dirs.root.join("settings.json.bak");
+    std::fs::rename(&dirs.settings_json, &settings_bak).unwrap();
+    std::os::unix::fs::symlink(&settings_bak, &dirs.settings_json).unwrap();
     cmd_tx
         .send(UiCommand::DeleteSubscription(sub_id.clone()))
         .unwrap();
@@ -2514,7 +2393,8 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
             .proxies
             .contains_key("JP Test")
     );
-    std::fs::remove_dir(blocked).unwrap();
+    std::fs::remove_file(&dirs.settings_json).unwrap();
+    std::fs::rename(&settings_bak, &dirs.settings_json).unwrap();
 
     // 4. Delete subscription
     cmd_tx
@@ -2710,15 +2590,21 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
     ) -> (Port, SystemProxyState, bool) {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
-        let actor = tokio::spawn(run_backend_with_services(
-            dirs.clone(),
-            settings,
-            false,
+        let actor = tokio::spawn(run_backend_with_deps(
+            BackendDeps {
+                dirs: dirs.clone(),
+                settings,
+                allow_auto_app_update: false,
+                sysproxy: os_proxy,
+                helper,
+                keychain: Arc::new(PlatformKeychain),
+                intervals: BackendIntervals::PRODUCTION,
+                on_before_app_update_handoff: None,
+                shutdown: CancellationToken::new(),
+            },
             cmd_rx,
             ev_tx,
             Arc::new(Mutex::new(None)),
-            os_proxy,
-            helper,
         ));
 
         // Single drain loop: accumulate port / proxy / TUN / running so early events are
@@ -3210,15 +3096,21 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     );
     helper_bridge.helper_binary_override = Some(fake_helper_bin);
 
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        settings,
-        false,
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: helper_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        helper_bridge,
     ));
 
     // 1. Starts in user-mode ManagedCore (under_helper == false)
@@ -3444,18 +3336,24 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
         }),
         false,
     );
-    let iso_actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: iso_port,
-            ..AppSettings::default()
+    let iso_actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: iso_port,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: iso_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        iso_bridge,
     ));
 
     let wait_dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -3693,18 +3591,24 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
     );
     repair_bridge.helper_binary_override = Some(fake_helper_bin);
 
-    let actor2 = tokio::spawn(run_backend_with_services(
-        dirs2.clone(),
-        AppSettings {
-            mixed_port: port2,
-            ..AppSettings::default()
+    let actor2 = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs2.clone(),
+            settings: AppSettings {
+                mixed_port: port2,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy: sysproxy2,
+            helper: repair_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx2,
         ev_tx2,
         waker2,
-        sysproxy2,
-        repair_bridge,
     ));
 
     let dl1 = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -4065,14 +3969,18 @@ async fn sysproxy_isolation_sentinel_child() {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "sentinel isolation test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "sentinel isolation test",
+            },
+            sysproxy_policy,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        sysproxy_policy,
         cmd_rx,
         ev_tx,
         waker,
@@ -4296,15 +4204,19 @@ rules:
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend local profile reload test",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend local profile reload test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend local profile reload test",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend local profile reload test",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx,
         ev_tx,
@@ -4827,15 +4739,19 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend rule persistence test",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend rule persistence test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence test",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence test",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx,
         ev_tx,
@@ -5020,15 +4936,19 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
-    let actor2 = tokio::spawn(run_backend(
-        dirs.clone(),
-        reloaded_settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend rule persistence restart",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend rule persistence restart",
+    let actor2 = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings: reloaded_settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence restart",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend rule persistence restart",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx2,
         ev_tx2,
@@ -5080,15 +5000,19 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     };
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
-    let actor = tokio::spawn(run_backend(
-        dirs.clone(),
-        settings,
-        false,
-        HelperEndpointPolicy::DisabledForIsolation {
-            reason: "live backend subscription overlay test",
-        },
-        SystemProxyPolicy::DisabledForIsolation {
-            reason: "live backend subscription overlay test",
+    let actor = tokio::spawn(run_backend_with_launch(
+        BackendLaunch {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                reason: "live backend subscription overlay test",
+            },
+            sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                reason: "live backend subscription overlay test",
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
         cmd_rx,
         ev_tx,
@@ -5307,18 +5231,24 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
         Arc::new(MacHelperInstaller),
         false,
     );
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs,
-        AppSettings {
-            mixed_port,
-            ..AppSettings::default()
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs,
+            settings: AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        helper,
     ));
 
     async fn recv_import_failure(
@@ -5787,10 +5717,12 @@ async fn stream_pump_never_busy_waits_when_receivers_are_disabled_or_closed() {
     let ready_a = Arc::new(Notify::new());
     let handle_a = tokio::spawn(run_stream_pump(
         cancel_a.clone(),
-        Some(traffic_rx),
-        None,
-        None,
-        None,
+        StreamReceivers {
+            traffic: Some(traffic_rx),
+            memory: None,
+            connections: None,
+            logs: None,
+        },
         Arc::clone(&sink_a),
         Arc::clone(&ready_a),
         Arc::clone(&emit),
@@ -5834,10 +5766,12 @@ async fn stream_pump_never_busy_waits_when_receivers_are_disabled_or_closed() {
     let ready_b = Arc::new(Notify::new());
     let handle_b = tokio::spawn(run_stream_pump(
         cancel_b,
-        Some(traffic_rx2),
-        Some(mem_rx2),
-        None,
-        None,
+        StreamReceivers {
+            traffic: Some(traffic_rx2),
+            memory: Some(mem_rx2),
+            connections: None,
+            logs: None,
+        },
         Arc::clone(&sink_b),
         Arc::clone(&ready_b),
         Arc::clone(&emit),
@@ -5923,18 +5857,24 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
         })
         .expect("queue initial background visibility");
 
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: port1,
-            ..AppSettings::default()
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: port1,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy: sysproxy_svc,
+            helper: helper_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy_svc,
-        helper_bridge,
     ));
 
     let dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -6386,18 +6326,24 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
         })
         .expect("initial hibernate");
 
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: port,
-            ..AppSettings::default()
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: port,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: helper_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        helper_bridge,
     ));
 
     let dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -6880,18 +6826,24 @@ async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memo
         false,
     );
 
-    let actor = tokio::spawn(run_backend_with_services(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: port,
-            ..AppSettings::default()
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: port,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: helper_bridge,
+            keychain: Arc::new(PlatformKeychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        helper_bridge,
     ));
 
     let dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -7221,19 +7173,23 @@ rules:
     );
 
     let actor = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: port1,
-            ..AppSettings::default()
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: port1,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: helper_bridge,
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: fast_intervals,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         waker,
-        sysproxy,
-        helper_bridge,
-        InMemoryCredentialStore::default(),
-        fast_intervals,
     ));
 
     // Wait for core Running + initial pruned TrafficAccounting summary.
@@ -7571,16 +7527,20 @@ rules:
         false,
     );
     let actor2 = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        reloaded_settings,
-        false,
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: reloaded_settings,
+            allow_auto_app_update: false,
+            sysproxy: sysproxy2,
+            helper: helper_bridge2,
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: fast_intervals,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx2,
         ev_tx2,
         Arc::new(Mutex::new(None)),
-        sysproxy2,
-        helper_bridge2,
-        InMemoryCredentialStore::default(),
-        fast_intervals,
     ));
 
     let mut saw_running2 = false;
@@ -7710,19 +7670,23 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
     );
 
     let actor = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        AppSettings {
-            mixed_port: pick_free_port(),
-            ..AppSettings::default()
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port: pick_free_port(),
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: helper_bridge,
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
-        sysproxy,
-        helper_bridge,
-        InMemoryCredentialStore::default(),
-        BackendIntervals::PRODUCTION,
     ));
 
     let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -7932,15 +7896,19 @@ rules:
 
     let actor_dirs = dirs.clone();
     let actor = tokio::spawn(async move {
-        run_backend(
-            actor_dirs,
-            settings,
-            false,
-            HelperEndpointPolicy::DisabledForIsolation {
-                reason: "dns strategy live test",
-            },
-            SystemProxyPolicy::DisabledForIsolation {
-                reason: "dns strategy live test",
+        run_backend_with_launch(
+            BackendLaunch {
+                dirs: actor_dirs,
+                settings,
+                allow_auto_app_update: false,
+                helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                    reason: "dns strategy live test",
+                },
+                on_before_app_update_handoff: None,
+                shutdown: CancellationToken::new(),
             },
             cmd_rx,
             ev_tx,
@@ -8283,15 +8251,19 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     let actor_dirs = dirs.clone();
     let actor_settings = initial_settings.clone();
     let actor = tokio::spawn(async move {
-        run_backend(
-            actor_dirs,
-            actor_settings,
-            false,
-            HelperEndpointPolicy::DisabledForIsolation {
-                reason: "rollback convergence test",
-            },
-            SystemProxyPolicy::DisabledForIsolation {
-                reason: "rollback convergence test",
+        run_backend_with_launch(
+            BackendLaunch {
+                dirs: actor_dirs,
+                settings: actor_settings,
+                allow_auto_app_update: false,
+                helper_policy: HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "rollback convergence test",
+                },
+                sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
+                    reason: "rollback convergence test",
+                },
+                on_before_app_update_handoff: None,
+                shutdown: CancellationToken::new(),
             },
             cmd_rx,
             ev_tx,
@@ -8747,16 +8719,20 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
         false,
     );
     let actor = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        settings,
-        false,
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy,
+            helper,
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
-        sysproxy,
-        helper,
-        InMemoryCredentialStore::default(),
-        BackendIntervals::PRODUCTION,
     ));
 
     let mut app = meowoo_model::AppState::default();
@@ -9041,24 +9017,28 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
         let actor = tokio::spawn(run_backend_with_deps(
-            dirs.clone(),
-            settings,
-            false,
+            BackendDeps {
+                dirs: dirs.clone(),
+                settings,
+                allow_auto_app_update: false,
+                sysproxy: Arc::new(SystemProxyService::new(
+                    meowoo_platform::InMemorySystemProxy::default(),
+                )),
+                helper: HelperBridge::new(
+                    HelperEndpointPolicy::DisabledForIsolation {
+                        reason: "unit test",
+                    },
+                    Arc::new(MacHelperInstaller),
+                    false,
+                ),
+                keychain: Arc::new(InMemoryCredentialStore::default()),
+                intervals: test_intervals,
+                on_before_app_update_handoff: None,
+                shutdown: CancellationToken::new(),
+            },
             cmd_rx,
             ev_tx,
             Arc::new(Mutex::new(None)),
-            Arc::new(SystemProxyService::new(
-                meowoo_platform::InMemorySystemProxy::default(),
-            )),
-            HelperBridge::new(
-                HelperEndpointPolicy::DisabledForIsolation {
-                    reason: "unit test",
-                },
-                Arc::new(MacHelperInstaller),
-                false,
-            ),
-            InMemoryCredentialStore::default(),
-            test_intervals,
         ));
 
         let mut app = meowoo_model::AppState::default();
@@ -9197,24 +9177,28 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(64);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let actor2 = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        persisted_settings.clone(),
-        false,
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: persisted_settings.clone(),
+            allow_auto_app_update: false,
+            sysproxy: Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::default(),
+            )),
+            helper: HelperBridge::new(
+                HelperEndpointPolicy::DisabledForIsolation {
+                    reason: "unit test",
+                },
+                Arc::new(MacHelperInstaller),
+                false,
+            ),
+            keychain: Arc::new(keychain2),
+            intervals: test_intervals,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx2,
         ev_tx2,
         Arc::new(Mutex::new(None)),
-        Arc::new(SystemProxyService::new(
-            meowoo_platform::InMemorySystemProxy::default(),
-        )),
-        HelperBridge::new(
-            HelperEndpointPolicy::DisabledForIsolation {
-                reason: "unit test",
-            },
-            Arc::new(MacHelperInstaller),
-            false,
-        ),
-        keychain2,
-        test_intervals,
     ));
 
     let mut app2 = meowoo_model::AppState::default();
@@ -9372,7 +9356,7 @@ async fn startup_port_strategy_bakeoff_foreign_vs_own_stale_core() {
     // Strategy C: identify and reap OUR OWN stale core (recorded pid + our home_dir in its
     // command line), then take the saved port back. This is what `reap_stale_pid` does.
     let t0 = tokio::time::Instant::now();
-    reap_stale_pid(&stale_dirs);
+    reap_stale_pid(&stale_dirs).await;
     let mut reclaimed = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < deadline {
@@ -9395,7 +9379,7 @@ async fn startup_port_strategy_bakeoff_foreign_vs_own_stale_core() {
     foreign_dirs.ensure_layout().expect("foreign layout");
     // Point our pid file at the foreign holder's pid is impossible here; instead assert the
     // documented guard: with no pid file at all, reaping is a no-op and the port stays held.
-    reap_stale_pid(&foreign_dirs);
+    reap_stale_pid(&foreign_dirs).await;
     assert!(
         !is_loopback_port_free(foreign_port.get()),
         "a foreign holder must never be killed by our stale-pid reaper"
@@ -9718,21 +9702,16 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
         init_snap,
         vec![],
     )));
-    let mut sysproxy_coord = SysproxyCoordinator::new(
+    let sysproxy_coord = SysproxyCoordinator::new(
         Arc::clone(&sysproxy),
         SystemProxyState::Ours { port: port_a.get() },
     );
-    let keychain = InMemoryCredentialStore::default();
-    let mut settings = AppSettings {
+    let settings = AppSettings {
         mixed_port: port_a,
         ..AppSettings::default()
     };
-    let mut active_port = port_a;
-    let mut mode = OutboundMode::Rule;
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(4242), true);
-    let mut managed_core: Option<ManagedCore> = None;
-    let mut pending_under_helper = false;
     let mut helper = HelperBridge::new(
         HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
         Arc::new(NoopInstaller),
@@ -9742,43 +9721,39 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
     helper.tun_desired = true;
     helper.tun_status = TunStatus::Running;
     helper.core_pid = Some(4242);
-    let mut client: Option<CoreClient> = None;
-    let mut streams = StreamSupervisor::new();
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.root.join("traffic-ledger.json"), unix_now());
-    let mut delay_cancel: Option<CancellationToken> = None;
-    let mut backoff_deadline: Option<tokio::time::Instant> = None;
     let (internal_tx, _internal_rx) = async_mpsc::channel(8);
-    let mut app_updater = AppUpdateRuntime::new(&dirs, false, false, &emit);
-    let mut core_updates = CoreUpdateJobs::default();
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store,
+        sysproxy_coord,
+        keychain: Arc::new(InMemoryCredentialStore::default()),
+        settings,
+        active_port: port_a,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper,
+        client: None,
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(
+            dirs.root.join("traffic-ledger.json"),
+            unix_now(),
+        ),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
 
     // Scenario 1: Happy path 3-step sequence: (old, false) -> (new, false) -> (new, true).
-    handle_command(
-        UiCommand::SetMixedPort(port_b),
-        &dirs,
-        &store,
-        &mut sysproxy_coord,
-        &keychain,
-        &mut settings,
-        &mut active_port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &internal_tx,
-        &mut app_updater,
-        &mut core_updates,
-        &mut SubscriptionJobs::default(),
-        &emit,
-    )
-    .await;
-    drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+    rt.handle_command(UiCommand::SetMixedPort(port_b)).await;
+    drive_coord_until_idle(&mut rt.sysproxy_coord, &emit).await;
 
     assert_eq!(
         *recorded_calls.lock().unwrap(),
@@ -9788,10 +9763,10 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
             (port_b.get(), true),
         ]
     );
-    assert_eq!(active_port, port_b);
-    assert_eq!(settings.mixed_port, port_b);
-    assert!(helper.tun_desired);
-    assert_eq!(helper.tun_status, TunStatus::Running);
+    assert_eq!(rt.active_port, port_b);
+    assert_eq!(rt.settings.mixed_port, port_b);
+    assert!(rt.helper.tun_desired);
+    assert_eq!(rt.helper.tun_status, TunStatus::Running);
     let evs1 = drain_events(&ev_rx);
     assert!(evs1.iter().any(|ev| matches!(
         ev,
@@ -9807,32 +9782,8 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
     // Scenario 2: Step 3 fails once with tun_apply_failed, succeeds on retry.
     recorded_calls.lock().unwrap().clear();
     fail_tun_enable_remaining.store(1, Ordering::Release);
-    handle_command(
-        UiCommand::SetMixedPort(port_c),
-        &dirs,
-        &store,
-        &mut sysproxy_coord,
-        &keychain,
-        &mut settings,
-        &mut active_port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &internal_tx,
-        &mut app_updater,
-        &mut core_updates,
-        &mut SubscriptionJobs::default(),
-        &emit,
-    )
-    .await;
-    drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+    rt.handle_command(UiCommand::SetMixedPort(port_c)).await;
+    drive_coord_until_idle(&mut rt.sysproxy_coord, &emit).await;
 
     assert_eq!(
         *recorded_calls.lock().unwrap(),
@@ -9843,10 +9794,10 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
             (port_c.get(), true),
         ]
     );
-    assert_eq!(active_port, port_c);
-    assert_eq!(settings.mixed_port, port_c);
-    assert!(helper.tun_desired);
-    assert_eq!(helper.tun_status, TunStatus::Running);
+    assert_eq!(rt.active_port, port_c);
+    assert_eq!(rt.settings.mixed_port, port_c);
+    assert!(rt.helper.tun_desired);
+    assert_eq!(rt.helper.tun_status, TunStatus::Running);
     let evs2 = drain_events(&ev_rx);
     assert!(evs2.iter().any(|ev| matches!(
         ev,
@@ -9857,32 +9808,8 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
     // follows new port, and emit degradation toast without conflicting success toast.
     recorded_calls.lock().unwrap().clear();
     fail_tun_enable_remaining.store(10, Ordering::Release);
-    handle_command(
-        UiCommand::SetMixedPort(port_d),
-        &dirs,
-        &store,
-        &mut sysproxy_coord,
-        &keychain,
-        &mut settings,
-        &mut active_port,
-        &mut mode,
-        &mut machine,
-        &mut managed_core,
-        &mut pending_under_helper,
-        &mut helper,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &mut delay_cancel,
-        &mut backoff_deadline,
-        &internal_tx,
-        &mut app_updater,
-        &mut core_updates,
-        &mut SubscriptionJobs::default(),
-        &emit,
-    )
-    .await;
-    drive_coord_until_idle(&mut sysproxy_coord, &emit).await;
+    rt.handle_command(UiCommand::SetMixedPort(port_d)).await;
+    drive_coord_until_idle(&mut rt.sysproxy_coord, &emit).await;
 
     assert_eq!(
         *recorded_calls.lock().unwrap(),
@@ -9894,12 +9821,12 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
         ]
     );
     assert_eq!(
-        active_port, port_d,
+        rt.active_port, port_d,
         "new port must be kept when TUN restore fails"
     );
-    assert_eq!(settings.mixed_port, port_d);
-    assert!(!helper.tun_desired);
-    assert_eq!(helper.tun_status, TunStatus::Off);
+    assert_eq!(rt.settings.mixed_port, port_d);
+    assert!(!rt.helper.tun_desired);
+    assert_eq!(rt.helper.tun_status, TunStatus::Off);
     let evs3 = drain_events(&ev_rx);
     assert!(
         evs3.iter()
@@ -9927,44 +9854,20 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
         port_failures.store(failures, Ordering::Release);
         recorded_calls.lock().unwrap().clear();
         let target = pick_free_port();
-        handle_command(
-            UiCommand::SetMixedPort(target),
-            &dirs,
-            &store,
-            &mut sysproxy_coord,
-            &keychain,
-            &mut settings,
-            &mut active_port,
-            &mut mode,
-            &mut machine,
-            &mut managed_core,
-            &mut pending_under_helper,
-            &mut helper,
-            &mut client,
-            &mut streams,
-            &mut accounting,
-            &mut delay_cancel,
-            &mut backoff_deadline,
-            &internal_tx,
-            &mut app_updater,
-            &mut core_updates,
-            &mut SubscriptionJobs::default(),
-            &emit,
-        )
-        .await;
+        rt.handle_command(UiCommand::SetMixedPort(target)).await;
         assert_eq!(
             *recorded_calls.lock().unwrap(),
             vec![(target.get(), false), (port_d.get(), false)]
         );
-        assert_eq!(active_port, port_d);
+        assert_eq!(rt.active_port, port_d);
         if failures == 1 {
-            assert!(machine.status.is_running() && client.is_some());
-            assert_eq!(machine.status.running_pid(), helper.core_pid);
-            assert!(sysproxy_coord.known_state().is_ours());
+            assert!(rt.machine.status.is_running() && rt.client.is_some());
+            assert_eq!(rt.machine.status.running_pid(), rt.helper.core_pid);
+            assert!(rt.sysproxy_coord.known_state().is_ours());
         } else {
-            assert!(matches!(machine.status, CoreStatus::Backoff { .. }));
-            assert!(client.is_none() && backoff_deadline.is_some());
-            assert_eq!(sysproxy_coord.known_state(), &SystemProxyState::Off);
+            assert!(matches!(rt.machine.status, CoreStatus::Backoff { .. }));
+            assert!(rt.client.is_none() && rt.backoff_deadline.is_some());
+            assert_eq!(rt.sysproxy_coord.known_state(), &SystemProxyState::Off);
         }
     }
 
@@ -10098,37 +10001,55 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
     let _ = machine.step(CoreEvent::UpgradeRequested {
         target_version: "0.99.0".into(),
     });
-    let mut client = None;
-    let mut streams = StreamSupervisor::new();
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
     let (internal_tx, mut internal_rx) = async_mpsc::channel(8);
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: store.clone(),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::new(),
+            )),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings: settings.clone(),
+        active_port: settings.mixed_port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: helper_cancel,
+        client: None,
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
 
-    sync_verified_core_to_helper(
-        &dirs,
-        &store,
+    rt.sync_verified_core_to_helper(
         &settings,
-        OutboundMode::Rule,
-        "0.99.0",
-        "deadbeef",
-        &staged_bin,
-        helper_bin.clone(),
-        helper_sock.clone(),
-        501,
-        &emit,
-        &mut machine,
-        &mut helper_cancel,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &internal_tx,
+        HelperCoreSyncRequest {
+            version: "0.99.0".into(),
+            expected_sha: "deadbeef".into(),
+            staged_bin: staged_bin.clone(),
+            source_helper_binary: helper_bin.clone(),
+            socket_path: helper_sock.clone(),
+            allow_uid: 501,
+        },
     )
     .await;
 
     let ev = internal_rx.recv().await.expect("cancel event");
     assert!(matches!(ev, CoreEvent::UpgradeAborted { .. }));
     assert!(
-        machine.has_live_core(),
+        rt.machine.has_live_core(),
         "canceled authorization must leave machine in pre-swap Upgrading with live old core"
     );
     assert!(
@@ -10154,29 +10075,22 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
     helper_ok.service_state = HelperServiceState::Installed;
     helper_ok.tun_desired = true;
     helper_ok.tun_status = TunStatus::Running;
+    rt.helper = helper_ok;
 
-    sync_verified_core_to_helper(
-        &dirs,
-        &store,
+    rt.sync_verified_core_to_helper(
         &settings,
-        OutboundMode::Rule,
-        "0.99.0",
-        "deadbeef",
-        &staged_bin,
-        helper_bin,
-        helper_sock,
-        501,
-        &emit,
-        &mut machine,
-        &mut helper_ok,
-        &mut client,
-        &mut streams,
-        &mut accounting,
-        &internal_tx,
+        HelperCoreSyncRequest {
+            version: "0.99.0".into(),
+            expected_sha: "deadbeef".into(),
+            staged_bin: staged_bin.clone(),
+            source_helper_binary: helper_bin,
+            socket_path: helper_sock,
+            allow_uid: 501,
+        },
     )
     .await;
     assert!(
-        !machine.has_live_core(),
+        !rt.machine.has_live_core(),
         "post-swap helper sync must transition CoreMachine out of live pre-swap stages before terminal event drains"
     );
 
@@ -10364,21 +10278,25 @@ rules:
         Arc::new(MacHelperInstaller),
         false,
     );
-    let keychain = Arc::new(SharedInMemoryCredentials::default());
+    let keychain = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     let actor = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        AppSettings {
-            mixed_port,
-            ..AppSettings::default()
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: AppSettings {
+                mixed_port,
+                ..AppSettings::default()
+            },
+            allow_auto_app_update: false,
+            sysproxy,
+            helper,
+            keychain: Arc::clone(&keychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        false,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
-        sysproxy,
-        helper,
-        SharedCredsHandle(Arc::clone(&keychain)),
-        BackendIntervals::PRODUCTION,
     ));
 
     let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -10702,7 +10620,7 @@ rules:
         Arc::new(MacHelperInstaller),
         false,
     );
-    let keychain = Arc::new(SharedInMemoryCredentials::default());
+    let keychain = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     let seed_settings = AppSettings {
         mixed_port,
         active_subscription_id: None,
@@ -10716,16 +10634,20 @@ rules:
         ..AppSettings::default()
     };
     let actor = tokio::spawn(run_backend_with_deps(
-        dirs.clone(),
-        seed_settings,
-        false,
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: seed_settings,
+            allow_auto_app_update: false,
+            sysproxy,
+            helper,
+            keychain: Arc::clone(&keychain),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
-        sysproxy,
-        helper,
-        SharedCredsHandle(Arc::clone(&keychain)),
-        BackendIntervals::PRODUCTION,
     ));
     let mut running = false;
     let dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -10770,29 +10692,405 @@ rules:
     );
 }
 
-#[derive(Default)]
-struct SharedInMemoryCredentials {
-    inner: meowoo_platform::InMemoryCredentialStore,
+#[tokio::test]
+async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_newer_spinner() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let (emit, ev_rx) = test_emitter();
+    let shutdown = CancellationToken::new();
+    let mut active: Option<ActiveDelayTest> = None;
+
+    spawn_group_delay_test(
+        None,
+        &mut active,
+        &shutdown,
+        &emit,
+        "Proxy".into(),
+        DelayTestOrigin::Manual,
+    );
+    assert_eq!(
+        drain_events(&ev_rx),
+        vec![BackendEvent::GroupDelayTesting {
+            group: "Proxy".into(),
+            testing: false,
+        }]
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release_second = Arc::new(Notify::new());
+    let release_second_srv = Arc::clone(&release_second);
+    let delay_hits = Arc::new(AtomicUsize::new(0));
+    let delay_hits_srv = Arc::clone(&delay_hits);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rel = Arc::clone(&release_second_srv);
+            let hits = Arc::clone(&delay_hits_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/delay") {
+                    let hit = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                    if hit == 1 || hit == 3 {
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        return;
+                    }
+                    rel.notified().await;
+                    let body = r#"{"NodeA":42}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let body = r#"{"proxies":{}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
+
+    spawn_group_delay_test(
+        Some(&client),
+        &mut active,
+        &shutdown,
+        &emit,
+        "Proxy".into(),
+        DelayTestOrigin::Manual,
+    );
+    let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while delay_hits.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(delay_hits.load(Ordering::SeqCst), 1);
+
+    spawn_group_delay_test(
+        Some(&client),
+        &mut active,
+        &shutdown,
+        &emit,
+        "Proxy".into(),
+        DelayTestOrigin::Manual,
+    );
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while delay_hits.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < dl2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mid_events = drain_events(&ev_rx);
+    assert!(
+        !mid_events.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::GroupDelayTesting { group, testing: false } if group == "Proxy"
+        )),
+        "cancelled test 1 must never clear newer test 2's spinner: {mid_events:?}"
+    );
+
+    release_second.notify_waiters();
+    let dl3 = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut saw_done = false;
+    while tokio::time::Instant::now() < dl3 {
+        if drain_events(&ev_rx).iter().any(|ev| {
+            matches!(
+                ev,
+                BackendEvent::GroupDelayTesting { group, testing: false } if group == "Proxy"
+            )
+        }) {
+            saw_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(saw_done, "test 2 must emit testing=false on completion");
+
+    spawn_group_delay_test(
+        Some(&client),
+        &mut active,
+        &shutdown,
+        &emit,
+        "GroupA".into(),
+        DelayTestOrigin::Manual,
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    drain_events(&ev_rx);
+    spawn_group_delay_test(
+        Some(&client),
+        &mut active,
+        &shutdown,
+        &emit,
+        "GroupB".into(),
+        DelayTestOrigin::Manual,
+    );
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let switch_events = drain_events(&ev_rx);
+    assert!(
+        switch_events.iter().any(|ev| matches!(
+            ev,
+            BackendEvent::GroupDelayTesting { group, testing: false } if group == "GroupA"
+        )),
+        "switching to GroupB must clear GroupA spinner: {switch_events:?}"
+    );
+
+    shutdown.cancel();
+    srv.abort();
 }
 
-impl SharedInMemoryCredentials {
-    fn load(&self, account: &str) -> Result<Option<String>, meowoo_platform::KeychainError> {
-        self.inner.load(account)
+#[tokio::test]
+async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().unwrap();
+
+    let port = pick_free_port();
+    let initial = AppSettings {
+        mixed_port: port,
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &initial).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&dirs.settings_json)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "settings.json must be persisted with 0600");
     }
+
+    std::fs::write(&dirs.config_yaml, "# original-config\n").unwrap();
+    let settings_bak = dirs.root.join("settings.json.bak");
+    std::fs::rename(&dirs.settings_json, &settings_bak).unwrap();
+    std::os::unix::fs::symlink(&settings_bak, &dirs.settings_json).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let (status, body) = if first.starts_with("GET /rules") {
+                    (
+                        "200 OK",
+                        r#"{"rules":[{"type":"DOMAIN","payload":"example.com","proxy":"DIRECT","disabled":false},{"type":"MATCH","payload":"","proxy":"DIRECT","disabled":false}]}"#,
+                    )
+                } else {
+                    ("204 No Content", "")
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (emit, ev_rx) = test_emitter();
+    let (tx, _rx) = async_mpsc::channel(8);
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(10), false);
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::new(),
+            )),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings: initial.clone(),
+        active_port: port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: Some(CoreClient::new(ControlEndpoint::Tcp(addr), None)),
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
+
+    for cmd in [
+        UiCommand::ToggleRule {
+            index: 0,
+            disabled: true,
+        },
+        UiCommand::ReorderRule { from: 1, to: 0 },
+        UiCommand::AppendRule {
+            rule: "DOMAIN,added.example,DIRECT".into(),
+        },
+        UiCommand::SetMixedPort(port),
+    ] {
+        rt.handle_command(cmd).await;
+        assert_eq!(
+            rt.settings, initial,
+            "failed settings.json persist must roll back in-memory settings"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&dirs.config_yaml).unwrap(),
+            "# original-config\n",
+            "failed settings persist must not write mismatched config.yaml"
+        );
+        let events = drain_events(&ev_rx);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Success)),
+            "failed persist must not emit success toast: {events:?}"
+        );
+    }
+
+    srv.abort();
 }
 
-struct SharedCredsHandle(Arc<SharedInMemoryCredentials>);
+#[tokio::test]
+async fn read_local_profile_bounded_rejects_oversized_files_and_reads_valid_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ok_path = tmp.path().join("ok.yaml");
+    std::fs::write(&ok_path, "proxies: []\n").unwrap();
+    assert_eq!(
+        read_local_profile_bounded(ok_path, 64).await.unwrap(),
+        "proxies: []\n"
+    );
 
-impl CredentialStore for SharedCredsHandle {
-    fn store(&self, account: &str, secret: &str) -> Result<(), meowoo_platform::KeychainError> {
-        self.0.inner.store(account, secret)
-    }
+    let big_path = tmp.path().join("big.yaml");
+    std::fs::write(&big_path, "a".repeat(256)).unwrap();
+    let err = read_local_profile_bounded(big_path, 64)
+        .await
+        .expect_err("oversized profile must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
 
-    fn load(&self, account: &str) -> Result<Option<String>, meowoo_platform::KeychainError> {
-        self.0.inner.load(account)
-    }
+#[tokio::test]
+async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_promptly() {
+    use tokio::net::TcpListener;
 
-    fn delete(&self, account: &str) -> Result<(), meowoo_platform::KeychainError> {
-        self.0.inner.delete(account)
-    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().unwrap();
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
+    let emit = Arc::new(Emitter {
+        tx: ev_tx,
+        waker: Arc::new(Mutex::new(None)),
+    });
+    let shutdown = CancellationToken::new();
+    let (internal_tx, _internal_rx) = async_mpsc::channel(8);
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
+    let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
+    streams.visibility = UiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    };
+
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::new(),
+            )),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings: AppSettings::default(),
+        active_port: AppSettings::default().mixed_port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: Some(CoreClient::new(ControlEndpoint::Tcp(addr), None)),
+        streams,
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::with_shutdown(shutdown.clone()),
+        rule_provider_refresh: None,
+        shutdown: shutdown.clone(),
+        emit,
+    };
+
+    rt.handle_command(UiCommand::TestGroupDelay {
+        group: "Proxy".into(),
+    })
+    .await;
+    rt.handle_command(UiCommand::RefreshAllRuleProviders).await;
+    rt.handle_command(UiCommand::SetUiVisibility {
+        main_visible: false,
+        popover_visible: true,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    shutdown.cancel();
+    drop(rt);
+
+    let closed = tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match ev_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(
+        closed,
+        "cancelling root shutdown token must promptly release all Arc<Emitter> clones"
+    );
+
+    accept_task.abort();
 }

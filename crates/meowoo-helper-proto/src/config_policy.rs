@@ -103,7 +103,7 @@ pub const BUILTIN_SS_PLUGINS: &[&str] = &[
     "ech-tls-tunnel",
 ];
 
-const RESERVED_HOME_FILENAMES: &[&str] = &[
+pub const RESERVED_HOME_FILENAMES: &[&str] = &[
     "country.mmdb",
     "geoip.dat",
     "geosite.dat",
@@ -546,8 +546,52 @@ fn normalize_key(key: &str) -> String {
     key.trim().to_ascii_lowercase().replace('_', "-")
 }
 
+fn is_http_request_path_key(key_norm: &str) -> bool {
+    matches!(key_norm, "ws-path")
+}
+
 fn is_file_path_key(key_norm: &str) -> bool {
+    if is_http_request_path_key(key_norm) {
+        return false;
+    }
     key_norm == "file" || key_norm.ends_with("-file") || key_norm.ends_with("-path")
+}
+
+fn check_http_request_path(val: &str, context: &str) -> Result<(), String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{context} contains forbidden path or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn check_kcptun_psk(val: &str, context: &str) -> Result<(), String> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('~')
+        || trimmed.contains("..")
+        || trimmed.starts_with("-----BEGIN ")
+        || trimmed.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "{context} contains forbidden path, PEM, or control characters"
+        ));
+    }
+    Ok(())
 }
 
 fn is_pem_only_key(key_norm: &str) -> bool {
@@ -622,7 +666,7 @@ fn check_fingerprint_value(val: &str, context: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_plugin_opts_string(raw: &str, context: &str) -> Result<(), String> {
+fn validate_plugin_opts_string(raw: &str, context: &str, is_kcptun: bool) -> Result<(), String> {
     for part in raw.split(';') {
         let Some((raw_k, raw_v)) = part.split_once('=') else {
             continue;
@@ -640,13 +684,20 @@ fn validate_plugin_opts_string(raw: &str, context: &str) -> Result<(), String> {
                 "external proxy plugin '{val}' in {field_ctx} is forbidden under privileged helper"
             ));
         }
+        if is_http_request_path_key(&key_norm) {
+            check_http_request_path(val, &field_ctx)?;
+        }
         if is_file_path_key(&key_norm) && !val.is_empty() {
             return Err(format!(
                 "{field_ctx} file paths are forbidden under privileged helper"
             ));
         }
         if is_pem_only_key(&key_norm) {
-            check_inline_pem(val, &field_ctx)?;
+            if is_kcptun && key_norm == "key" {
+                check_kcptun_psk(val, &field_ctx)?;
+            } else {
+                check_inline_pem(val, &field_ctx)?;
+            }
         }
         if is_fingerprint_key(&key_norm) {
             check_fingerprint_value(val, &field_ctx)?;
@@ -659,11 +710,16 @@ fn validate_proxy_object_fields(
     map: &Map<String, Value>,
     context: &str,
     is_wireguard_top: bool,
+    is_kcptun_plugin_opts: bool,
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_PROXY_DEPTH {
         return Err(format!("{context} exceeds maximum nesting depth"));
     }
+    let is_kcptun_proxy = map
+        .get("plugin")
+        .and_then(Value::as_str)
+        .is_some_and(|p| p.trim() == "kcptun");
     for (k, v) in map {
         let key_norm = normalize_key(k);
         let field_ctx = format!("{context}.{k}");
@@ -695,14 +751,30 @@ fn validate_proxy_object_fields(
             match v {
                 Value::Null => {}
                 Value::Object(sub) => {
-                    validate_proxy_object_fields(sub, &field_ctx, false, depth + 1)?;
+                    validate_proxy_object_fields(
+                        sub,
+                        &field_ctx,
+                        false,
+                        is_kcptun_proxy,
+                        depth + 1,
+                    )?;
                 }
                 Value::String(raw) => {
-                    validate_plugin_opts_string(raw, &field_ctx)?;
+                    validate_plugin_opts_string(raw, &field_ctx, is_kcptun_proxy)?;
                 }
                 _ => {
                     return Err(format!("{field_ctx} must be a mapping or string"));
                 }
+            }
+            continue;
+        }
+
+        if is_http_request_path_key(&key_norm) {
+            if !is_empty_yaml_value(v) {
+                let Some(s) = v.as_str() else {
+                    return Err(format!("{field_ctx} must be a string"));
+                };
+                check_http_request_path(s, &field_ctx)?;
             }
             continue;
         }
@@ -727,6 +799,8 @@ fn validate_proxy_object_fields(
                             "{field_ctx} must be a valid base64 WireGuard key, not a file path"
                         ));
                     }
+                } else if is_kcptun_plugin_opts && key_norm == "key" {
+                    check_kcptun_psk(s, &field_ctx)?;
                 } else {
                     check_inline_pem(s, &field_ctx)?;
                 }
@@ -754,7 +828,7 @@ fn validate_proxy_nested_value(val: &Value, context: &str, depth: usize) -> Resu
         return Err(format!("{context} exceeds maximum nesting depth"));
     }
     match val {
-        Value::Object(sub) => validate_proxy_object_fields(sub, context, false, depth),
+        Value::Object(sub) => validate_proxy_object_fields(sub, context, false, false, depth),
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 validate_proxy_nested_value(item, &format!("{context}[{i}]"), depth + 1)?;
@@ -780,7 +854,7 @@ pub fn validate_proxy_entry(proxy: &Value, proxy_idx: usize) -> Result<(), Strin
         .get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| t.trim().eq_ignore_ascii_case("wireguard"));
-    validate_proxy_object_fields(obj, &context, is_wireguard, 0)
+    validate_proxy_object_fields(obj, &context, is_wireguard, false, 0)
 }
 
 /// Filters a `proxies` YAML array, keeping only entries that pass [`validate_proxy_entry`].
@@ -889,7 +963,13 @@ fn validate_provider_entry(
             let Some(ov_map) = ov_val.as_object() else {
                 return Err(format!("{entry_ctx}.override must be a mapping"));
             };
-            validate_proxy_object_fields(ov_map, &format!("{entry_ctx}.override"), false, 0)?;
+            validate_proxy_object_fields(
+                ov_map,
+                &format!("{entry_ctx}.override"),
+                false,
+                false,
+                0,
+            )?;
         }
     }
 
@@ -1233,6 +1313,16 @@ pub fn verify_and_canonicalize_privileged_config(
         && !dns.is_null()
     {
         validate_dns_section(dns)?;
+        if let Some(mp) = mixed_port
+            && let Some(listen) = dns
+                .as_object()
+                .and_then(|d| d.get("listen"))
+                .and_then(Value::as_str)
+            && let Ok(addr) = listen.trim().parse::<std::net::SocketAddr>()
+            && addr.port() == mp
+        {
+            return Err(format!("dns.listen port {mp} conflicts with mixed-port"));
+        }
     }
 
     if let Some(hosts) = map.get("hosts")
@@ -1375,4 +1465,113 @@ pub fn verify_and_canonicalize_privileged_config(
         tun_enabled,
         provider_paths,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn kcptun_psk_key_and_legacy_ws_path_are_permitted_while_paths_and_pem_misuse_are_rejected() {
+        let valid = [
+            json!({
+                "name": "ss-kcp-obj",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": { "key": "my-secret-psk-123", "mode": "fast" }
+            }),
+            json!({
+                "name": "ss-kcp-str",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": "key=it's a secrect;mode=fast"
+            }),
+            json!({
+                "name": "legacy-ws",
+                "type": "vmess",
+                "server": "example.com",
+                "port": 443,
+                "network": "ws",
+                "ws-path": "/ray?ed=2048"
+            }),
+            json!({
+                "name": "legacy-ws-underscore",
+                "type": "vless",
+                "server": "example.com",
+                "port": 443,
+                "ws_path": "/v2/ws"
+            }),
+        ];
+        for (idx, p) in valid.iter().enumerate() {
+            assert!(
+                validate_proxy_entry(p, idx).is_ok(),
+                "legitimate proxy {idx} rejected: {p}"
+            );
+        }
+
+        let rejected = [
+            json!({
+                "name": "ss-kcp-path",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": { "key": "/etc/passwd" }
+            }),
+            json!({
+                "name": "ss-kcp-traversal",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": { "key": "../secret.key" }
+            }),
+            json!({
+                "name": "ss-kcp-pem-misuse",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": { "key": "-----BEGIN PRIVATE KEY-----\nabc" }
+            }),
+            json!({
+                "name": "ss-kcp-str-path",
+                "type": "ss",
+                "plugin": "kcptun",
+                "plugin-opts": "key=/var/root/secret"
+            }),
+            json!({
+                "name": "ss-other-plugin-key",
+                "type": "ss",
+                "plugin": "v2ray-plugin",
+                "plugin-opts": { "key": "not-a-pem-psk" }
+            }),
+            json!({
+                "name": "ws-path-crlf",
+                "type": "vmess",
+                "ws-path": "/ws\r\nX-Injected: 1"
+            }),
+            json!({
+                "name": "ca-path-still-blocked",
+                "type": "trojan",
+                "ca-path": "/etc/ssl/cert.pem"
+            }),
+        ];
+        for (idx, p) in rejected.iter().enumerate() {
+            assert!(
+                validate_proxy_entry(p, idx).is_err(),
+                "unsafe proxy {idx} must be rejected: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_config_rejects_dns_listen_port_matching_mixed_port() {
+        let yaml = r#"
+mixed-port: 7890
+dns:
+  enable: true
+  listen: 127.0.0.1:7890
+  nameserver:
+    - https://223.5.5.5/dns-query
+"#;
+        let err = verify_and_canonicalize_privileged_config(yaml)
+            .expect_err("dns.listen port colliding with mixed-port must fail");
+        assert!(err.contains("conflicts with mixed-port"), "err={err}");
+    }
 }

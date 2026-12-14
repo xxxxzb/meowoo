@@ -17,6 +17,12 @@ use crate::paths::{AppDirs, atomic_write_private, atomic_write_public};
 
 /// Allows `meow-rs` enough time on `SIGTERM` to tear down TUN routes and restore macOS DNS.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(unix)]
+const STALE_REAP_GRACE: Duration = Duration::from_millis(300);
+#[cfg(unix)]
+const STALE_REAP_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Error)]
 pub enum ProcessError {
@@ -30,14 +36,26 @@ pub enum ProcessError {
     HealthCheck(String),
 }
 
-/// Runs `meow -v` and parses `Meow Meta <semver>`.
+/// Runs `meow -v` with an explicit timeout and parses `Meow Meta <semver>`.
 pub async fn validate_version(binary: &Path) -> Result<CoreVersion, ProcessError> {
-    let out = Command::new(binary)
+    validate_version_with_timeout(binary, VERSION_CHECK_TIMEOUT).await
+}
+
+async fn validate_version_with_timeout(
+    binary: &Path,
+    timeout: Duration,
+) -> Result<CoreVersion, ProcessError> {
+    let child = Command::new(binary)
         .arg("-v")
+        .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .spawn()?;
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            ProcessError::VersionCheck(format!("core version check timed out after {timeout:?}"))
+        })??;
     if !out.status.success() {
         return Err(ProcessError::VersionCheck(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -49,14 +67,25 @@ pub async fn validate_version(binary: &Path) -> Result<CoreVersion, ProcessError
     })
 }
 
-/// Runs `meow -t -d <home> -f <config>` to verify a configuration before applying or upgrading.
+/// Runs `meow -t --no-external-plugins -d <home> -f <config>` with an explicit timeout to verify
+/// a configuration before applying or upgrading.
 pub async fn validate_config(
     binary: &Path,
     home: &Path,
     config: &Path,
 ) -> Result<(), ProcessError> {
-    let out = Command::new(binary)
+    validate_config_with_timeout(binary, home, config, CONFIG_CHECK_TIMEOUT).await
+}
+
+async fn validate_config_with_timeout(
+    binary: &Path,
+    home: &Path,
+    config: &Path,
+    timeout: Duration,
+) -> Result<(), ProcessError> {
+    let child = Command::new(binary)
         .arg("-t")
+        .arg("--no-external-plugins")
         .arg("-d")
         .arg(home)
         .arg("-f")
@@ -64,8 +93,14 @@ pub async fn validate_config(
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await?;
+        .spawn()?;
+    let out = tokio::time::timeout(timeout, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            ProcessError::ConfigCheck(format!(
+                "core config check (-t) timed out after {timeout:?}"
+            ))
+        })??;
     if out.status.success() {
         Ok(())
     } else {
@@ -89,33 +124,79 @@ pub fn ensure_secret_file(dirs: &AppDirs) -> Result<String, ProcessError> {
             return Ok(trimmed);
         }
     }
-    let secret = generate_secret();
+    let secret = generate_secret()?;
     atomic_write_private(&dirs.secret_file, secret.as_bytes())?;
     Ok(secret)
 }
 
-fn generate_secret() -> String {
-    use sha2::{Digest as _, Sha256};
-    let mut hasher = Sha256::new();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    hasher.update(now.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        use std::io::Read as _;
-        let mut buf = [0u8; 32];
-        if f.read_exact(&mut buf).is_ok() {
-            hasher.update(buf);
-        }
+fn generate_secret() -> Result<String, ProcessError> {
+    #[cfg(unix)]
+    {
+        generate_secret_from_path(Path::new("/dev/urandom"))
     }
-    hex::encode(hasher.finalize())
+    #[cfg(not(unix))]
+    {
+        Err(ProcessError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "OS CSPRNG secret generation is unsupported on this platform",
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn generate_secret_from_path(urandom_path: &Path) -> Result<String, ProcessError> {
+    use std::io::Read as _;
+    let mut file = fs::File::open(urandom_path)?;
+    let mut buf = [0u8; 32];
+    file.read_exact(&mut buf)?;
+    Ok(hex::encode(buf))
+}
+
+#[cfg(unix)]
+fn cmdline_matches_managed_core(cmdline: &str, dirs: &AppDirs) -> bool {
+    let trimmed = cmdline.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let home_str = dirs.home_dir.to_string_lossy();
+    let config_str = dirs.config_yaml.to_string_lossy();
+    let needle = format!(" -d {home_str} -f {config_str}");
+    let Some(flag_pos) = trimmed.find(&needle) else {
+        return false;
+    };
+    let after_flag = &trimmed[flag_pos + needle.len()..];
+    if !after_flag.is_empty() && !after_flag.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let exe_part = trimmed[..flag_pos].trim();
+    Path::new(exe_part)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "meow")
+}
+
+#[cfg(unix)]
+async fn ps_matches_managed_core(ps_bin: &str, pid: u32, dirs: &AppDirs) -> bool {
+    let Ok(out) = Command::new(ps_bin)
+        .args(["-p", &pid.to_string(), "-o", "command="])
+        .kill_on_drop(true)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let cmdline = String::from_utf8_lossy(&out.stdout);
+    cmdline_matches_managed_core(&cmdline, dirs)
 }
 
 /// Reaps a leftover `meow` process ONLY if recorded in our `meow.pid` AND its OS command line
-/// contains our `home_dir`. Never kills by process name or listening port.
-pub fn reap_stale_pid(dirs: &AppDirs) {
+/// matches executable `meow` with exact `-d <home_dir> -f <config_yaml>` arguments.
+pub async fn reap_stale_pid(dirs: &AppDirs) {
     let Ok(raw) = fs::read_to_string(&dirs.pid_file) else {
         return;
     };
@@ -140,30 +221,35 @@ pub fn reap_stale_pid(dirs: &AppDirs) {
         } else {
             "kill"
         };
-        let cmdline = std::process::Command::new(ps_bin)
-            .args(["-p", &pid.to_string(), "-o", "command="])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string());
-
-        let home_str = dirs.home_dir.to_string_lossy();
-        if let Some(cmd) = cmdline
-            && cmd.contains(home_str.as_ref())
-        {
+        if ps_matches_managed_core(ps_bin, pid, dirs).await {
             info!(pid, "reaping stale meow core belonging to this app home");
-            let _ = std::process::Command::new(kill_bin)
+            let _ = Command::new(kill_bin)
                 .args(["-TERM", &pid.to_string()])
-                .status();
-            std::thread::sleep(Duration::from_millis(300));
-            let _ = std::process::Command::new(kill_bin)
-                .args(["-KILL", &pid.to_string()])
-                .status();
+                .kill_on_drop(true)
+                .status()
+                .await;
+            let deadline = tokio::time::Instant::now() + STALE_REAP_GRACE;
+            while tokio::time::Instant::now() < deadline {
+                if !ps_matches_managed_core(ps_bin, pid, dirs).await {
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                tokio::time::sleep(STALE_REAP_POLL.min(remaining)).await;
+            }
+            if ps_matches_managed_core(ps_bin, pid, dirs).await {
+                let _ = Command::new(kill_bin)
+                    .args(["-KILL", &pid.to_string()])
+                    .kill_on_drop(true)
+                    .status()
+                    .await;
+            }
         }
     }
 
-    let _ = fs::remove_file(&dirs.pid_file);
-    let _ = fs::remove_file(&dirs.control_sock);
+    if pid_file_matches(&dirs.pid_file, Some(pid)) {
+        let _ = fs::remove_file(&dirs.pid_file);
+        remove_stale_control_socket(&dirs.control_sock);
+    }
 }
 
 /// Polls `/version` and verifies the mixed proxy port answers TCP connect within `timeout`.
@@ -204,6 +290,7 @@ pub async fn health_check(
 pub struct ManagedCore {
     child: Child,
     pid: Option<u32>,
+    owned_pid: Option<u32>,
     binary: PathBuf,
     pid_file: PathBuf,
     control_sock: PathBuf,
@@ -211,7 +298,7 @@ pub struct ManagedCore {
 
 impl ManagedCore {
     pub fn spawn(binary: &Path, dirs: &AppDirs) -> Result<Self, ProcessError> {
-        Self::spawn_with_args(binary, dirs, &[])
+        Self::spawn_with_args(binary, dirs, &["--no-external-plugins"])
     }
 
     pub fn spawn_with_args(
@@ -242,6 +329,7 @@ impl ManagedCore {
         Ok(Self {
             child,
             pid,
+            owned_pid: pid,
             binary: binary.to_path_buf(),
             pid_file: dirs.pid_file.clone(),
             control_sock: dirs.control_sock.clone(),
@@ -250,7 +338,7 @@ impl ManagedCore {
 
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.pid
+        self.child.id().and(self.pid)
     }
 
     #[must_use]
@@ -259,11 +347,15 @@ impl ManagedCore {
     }
 
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, ProcessError> {
-        Ok(self.child.try_wait()?)
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.pid = None;
+        }
+        Ok(status)
     }
 
     pub async fn stop_gracefully(&mut self) {
-        if let Some(pid) = self.pid {
+        if let Some(live_pid) = self.child.id() {
             #[cfg(unix)]
             {
                 let kill_bin = if Path::new("/bin/kill").is_file() {
@@ -271,34 +363,56 @@ impl ManagedCore {
                 } else {
                     "kill"
                 };
-                let _ = std::process::Command::new(kill_bin)
-                    .args(["-TERM", &pid.to_string()])
-                    .status();
+                let _ = Command::new(kill_bin)
+                    .args(["-TERM", &live_pid.to_string()])
+                    .kill_on_drop(true)
+                    .status()
+                    .await;
             }
             #[cfg(not(unix))]
             {
                 let _ = self.child.start_kill();
             }
+            if tokio::time::timeout(SHUTDOWN_WAIT, self.child.wait())
+                .await
+                .is_err()
+            {
+                warn!(
+                    pid = live_pid,
+                    "core did not exit after SIGTERM; sending SIGKILL"
+                );
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+            }
         }
-        if tokio::time::timeout(SHUTDOWN_WAIT, self.child.wait())
-            .await
-            .is_err()
-        {
-            warn!(pid = ?self.pid, "core did not exit after SIGTERM; sending SIGKILL");
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+        self.pid = None;
+        self.cleanup_owned_control_files();
+    }
+
+    fn cleanup_owned_control_files(&self) {
+        if pid_file_matches(&self.pid_file, self.owned_pid) {
+            let _ = fs::remove_file(&self.pid_file);
+            remove_stale_control_socket(&self.control_sock);
         }
-        let _ = fs::remove_file(&self.pid_file);
-        remove_stale_control_socket(&self.control_sock);
     }
 }
 
 impl Drop for ManagedCore {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
-        let _ = fs::remove_file(&self.pid_file);
-        remove_stale_control_socket(&self.control_sock);
+        self.pid = None;
+        self.cleanup_owned_control_files();
     }
+}
+
+fn pid_file_matches(pid_file: &Path, expected_pid: Option<u32>) -> bool {
+    let Some(expected) = expected_pid else {
+        return false;
+    };
+    fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .is_some_and(|recorded| recorded == expected)
 }
 
 fn remove_stale_control_socket(path: &Path) {
@@ -333,5 +447,107 @@ mod tests {
             Ok(Err(ProcessError::HealthCheck(_)))
         ));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_secret_fails_closed_when_entropy_source_is_unavailable() {
+        let err = generate_secret_from_path(Path::new("/nonexistent/meowoo-urandom"))
+            .expect_err("missing entropy device must fail closed");
+        assert!(matches!(err, ProcessError::Io(_)));
+
+        let secret = generate_secret().expect("system /dev/urandom must succeed");
+        assert_eq!(secret.len(), 64);
+        assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cmdline_matcher_requires_meow_executable_and_exact_home_and_config_flags() {
+        let dirs = AppDirs::from_root(PathBuf::from("/tmp/Library/Application Support/Meowoo"));
+        let exact = "/opt/homebrew/bin/meow -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml --secret-file /tmp/s";
+        assert!(cmdline_matches_managed_core(exact, &dirs));
+
+        let wrong_exe = "/usr/bin/tail -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml";
+        assert!(!cmdline_matches_managed_core(wrong_exe, &dirs));
+
+        let prefix_config = "/opt/homebrew/bin/meow -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml.bak";
+        assert!(!cmdline_matches_managed_core(prefix_config, &dirs));
+
+        let substring_only = "/usr/bin/less /tmp/Library/Application Support/Meowoo/home/log.txt";
+        assert!(!cmdline_matches_managed_core(substring_only, &dirs));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_version_and_config_enforce_timeouts_and_kill_hanging_children() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let hang = tmp.path().join("hang-meow");
+        fs::write(&hang, "#!/bin/sh\nexec /bin/sleep 30\n").expect("write script");
+        fs::set_permissions(&hang, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let ver_err = validate_version_with_timeout(&hang, Duration::from_millis(120))
+            .await
+            .expect_err("hanging -v must time out");
+        assert!(
+            matches!(ver_err, ProcessError::VersionCheck(ref m) if m.contains("timed out")),
+            "got {ver_err:?}"
+        );
+
+        let cfg = tmp.path().join("config.yaml");
+        fs::write(&cfg, "proxies: []\n").expect("write cfg");
+        let cfg_err =
+            validate_config_with_timeout(&hang, tmp.path(), &cfg, Duration::from_millis(120))
+                .await
+                .expect_err("hanging -t must time out");
+        assert!(
+            matches!(cfg_err, ProcessError::ConfigCheck(ref m) if m.contains("timed out")),
+            "got {cfg_err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_core_clears_pid_after_reap_and_drop_does_not_clobber_newer_pid_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().expect("layout");
+
+        let fast_script = tmp.path().join("meow");
+        fs::write(&fast_script, "#!/bin/sh\nexit 0\n").expect("write script");
+        fs::set_permissions(&fast_script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let mut old_core = ManagedCore::spawn(&fast_script, &dirs).expect("spawn old core");
+        let old_pid = old_core.pid().expect("old pid");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if old_core.try_wait().expect("try_wait").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(old_core.pid(), None, "reaped core must clear live pid");
+
+        let newer_pid = old_pid.saturating_add(999);
+        atomic_write_public(&dirs.pid_file, newer_pid.to_string().as_bytes()).expect("write newer");
+        let _newer_sock = UnixListener::bind(&dirs.control_sock).expect("bind newer sock");
+
+        old_core.stop_gracefully().await;
+        drop(old_core);
+
+        assert_eq!(
+            fs::read_to_string(&dirs.pid_file).unwrap().trim(),
+            newer_pid.to_string(),
+            "old ManagedCore drop/stop must never delete newer instance's pid_file"
+        );
+        assert!(
+            dirs.control_sock.exists(),
+            "old ManagedCore drop/stop must never delete newer instance's control_sock"
+        );
     }
 }
