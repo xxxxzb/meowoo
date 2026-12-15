@@ -2807,6 +2807,19 @@ fn settings_json_session_expectations_roundtrip_migrate_and_stay_omitted_by_defa
     assert_eq!(legacy.last_session_outbound_mode, None);
     assert_eq!(legacy.effective_outbound_mode(), OutboundMode::Rule);
 
+    // Explicit null and unknown future values in real JSON must fall back to None without discarding settings.json.
+    for raw_json in [
+        r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":null}"#,
+        r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":"future-mode"}"#,
+    ] {
+        std::fs::write(&dirs.settings_json, raw_json).expect("write tolerant outbound settings");
+        let loaded = crate::load_settings_with_env(&dirs, false, None);
+        assert_eq!(loaded.theme, meowoo_model::ThemePreference::Light);
+        assert_eq!(loaded.mixed_port, Port::DEV_MIXED);
+        assert_eq!(loaded.last_session_outbound_mode, None);
+        assert_eq!(loaded.effective_outbound_mode(), OutboundMode::Rule);
+    }
+
     // Defaults keep the fields off disk so untouched installs stay byte-compatible.
     save_settings(&dirs, &AppSettings::default()).unwrap();
     let raw = std::fs::read_to_string(&dirs.settings_json).expect("read settings.json");

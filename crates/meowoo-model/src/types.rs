@@ -153,16 +153,18 @@ fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> 
     part.parse::<u64>().map_err(|_| err)
 }
 
-pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
-    let s = s.trim();
+fn is_valid_prerelease_part(part: &str) -> bool {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    let is_numeric = part.bytes().all(|b| b.is_ascii_digit());
+    !(is_numeric && part.len() > 1 && part.starts_with('0'))
+}
+
+fn parse_semver_trimmed(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
     let s = s.strip_prefix('v').unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
-        Some((c, p))
-            if !p.is_empty()
-                && p.split('.').all(|part| {
-                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                }) =>
-        {
+        Some((c, p)) if !p.is_empty() && p.split('.').all(is_valid_prerelease_part) => {
             (c, Some(p.to_string()))
         }
         Some(_) => return Err("invalid prerelease tag"),
@@ -176,6 +178,10 @@ pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &
         return Err("unexpected extra version component");
     }
     Ok((major, minor, patch, pre))
+}
+
+pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
+    parse_semver_trimmed(s.trim())
 }
 
 pub(crate) fn fmt_semver(
@@ -216,7 +222,7 @@ impl FromStr for CoreVersion {
             }
             None => (trimmed, None),
         };
-        let (major, minor, patch, pre) = parse_semver(without_build)?;
+        let (major, minor, patch, pre) = parse_semver_trimmed(without_build)?;
         Ok(Self {
             major,
             minor,
@@ -716,10 +722,34 @@ mod tests {
             "0.31.2+bad char",
             "0.31.2-+e82adf4",
             "+e82adf4",
+            "0.31.2 +e82adf4",
+            "0.31.2-alpha +e82adf4",
+            "0.31.2\t+e82adf4",
+            "0.31.2\n+e82adf4",
+            "v0.31.2 +e82adf4",
+            "0.31.2-01",
+            "0.31.2-00",
+            "0.31.2-01+e82adf4",
+            "0.31.2-alpha.01+e82adf4",
         ] {
             assert!(
                 invalid.parse::<CoreVersion>().is_err(),
-                "invalid SemVer build input {invalid:?} must be rejected"
+                "invalid SemVer input {invalid:?} must be rejected"
+            );
+        }
+
+        // SemVer 2.0.0 §9: single "0" and alphanumeric identifiers with leading zeros remain valid,
+        // and outer whitespace around a whole version string is still trimmed.
+        for valid in [
+            "0.31.2-0+e82adf4",
+            "0.31.2-01a+e82adf4",
+            "0.31.2-alpha.0+e82adf4",
+            "0.31.2-0-1+e82adf4",
+            " 0.31.2-alpha+e82adf4 ",
+        ] {
+            assert!(
+                valid.parse::<CoreVersion>().is_ok(),
+                "valid SemVer input {valid:?} must parse"
             );
         }
     }

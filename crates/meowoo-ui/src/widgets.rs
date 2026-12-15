@@ -850,7 +850,8 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                 .color(p.ink2)
                 .w_full()
                 .min_w(0.0)
-                .wrap(),
+                .wrap()
+                .transition(Transition::none()),
         );
     }
     if let Some(detail) = &toast.detail {
@@ -865,6 +866,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                         .continuous_corners()
                         .fill(p.field_bg)
                         .border(1.0, p.line)
+                        .transition(Transition::none())
                         .child(
                             text(detail)
                                 .key("toast-detail-text")
@@ -882,7 +884,12 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                         .justify_between()
                         .items_center()
                         .gap(8.0)
-                        .child(el().key("toast-actions-spacer").grow(1.0))
+                        .transition(Transition::none())
+                        .child(
+                            el().key("toast-actions-spacer")
+                                .grow(1.0)
+                                .transition(Transition::none()),
+                        )
                         .child(
                             el().key("toast-copy")
                                 .px(6.0)
@@ -924,6 +931,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                     .items_center()
                     .justify_between()
                     .gap(8.0)
+                    .transition(Transition::none())
                     .child(
                         text(hint)
                             .key("toast-hint")

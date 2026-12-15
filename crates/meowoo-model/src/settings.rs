@@ -247,6 +247,49 @@ where
     deserializer.deserialize_option(OptDnsStrategyVisitor)
 }
 
+fn deserialize_optional_outbound_mode<'de, D>(
+    deserializer: D,
+) -> Result<Option<OutboundMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptOutboundModeVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for OptOutboundModeVisitor {
+        type Value = Option<OutboundMode>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("null or an outbound mode string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_str(Self)
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(match value.trim().to_ascii_lowercase().as_str() {
+                "rule" => Some(OutboundMode::Rule),
+                "global" => Some(OutboundMode::Global),
+                "direct" => Some(OutboundMode::Direct),
+                _ => None,
+            })
+        }
+    }
+
+    deserializer.deserialize_option(OptOutboundModeVisitor)
+}
+
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawAppSettings {
@@ -269,7 +312,7 @@ struct RawAppSettings {
     last_session_tun_enabled: Option<bool>,
     #[serde(default)]
     last_session_sysproxy_enabled: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_outbound_mode")]
     last_session_outbound_mode: Option<OutboundMode>,
     active_subscription_id: Option<String>,
     subscriptions: Vec<SubscriptionMeta>,
@@ -783,6 +826,33 @@ mod tests {
         assert_eq!(parsed.last_session_sysproxy_enabled, None);
         assert_eq!(parsed.last_session_outbound_mode, None);
         assert_eq!(parsed.effective_outbound_mode(), OutboundMode::Rule);
+
+        // Explicit null deserializes to None without failing settings load.
+        let null_mode = vec![("last_session_outbound_mode", ())];
+        let parsed_null =
+            AppSettings::deserialize(MapDeserializer::<_, DeError>::new(null_mode.into_iter()))
+                .expect("null last_session_outbound_mode must deserialize");
+        assert_eq!(parsed_null.last_session_outbound_mode, None);
+        assert_eq!(parsed_null.effective_outbound_mode(), OutboundMode::Rule);
+
+        // Known outbound modes round-trip; unknown strings fall back to None without losing other fields.
+        for (raw, expected) in [
+            ("rule", Some(OutboundMode::Rule)),
+            ("global", Some(OutboundMode::Global)),
+            ("direct", Some(OutboundMode::Direct)),
+            ("future-mode", None),
+        ] {
+            let entries = vec![("theme", "light"), ("last_session_outbound_mode", raw)];
+            let parsed_mode =
+                AppSettings::deserialize(MapDeserializer::<_, DeError>::new(entries.into_iter()))
+                    .unwrap_or_else(|e| panic!("outbound mode {raw:?} must deserialize: {e}"));
+            assert_eq!(parsed_mode.theme, ThemePreference::Light);
+            assert_eq!(parsed_mode.last_session_outbound_mode, expected);
+            assert_eq!(
+                parsed_mode.effective_outbound_mode(),
+                expected.unwrap_or(OutboundMode::Rule)
+            );
+        }
     }
 
     #[test]
