@@ -22,7 +22,7 @@ use meowoo_core_manager::process::{
     validate_version,
 };
 use meowoo_core_manager::{
-    CoreStore, ReleaseClient, SYSTEM_HOSTS_PATH, SubscriptionFetcher, SystemHostsFingerprint,
+    CoreStore, ReleaseClient, SubscriptionFetcher, SystemHostsFingerprint,
     build_runtime_config_with_overlay_and_system_hosts, build_runtime_config_with_system_hosts,
     extract_base_rules, load_system_hosts_with_fingerprint, normalize_profile_content,
     read_system_hosts_from_path, resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
@@ -31,7 +31,7 @@ use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscripti
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
-    LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
+    LiveRuleSlot, LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
     SubscriptionKind, SubscriptionMeta, SubscriptionSourceInputKind, SystemHostsSnapshot,
     SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
     UpdateChannel, UpgradeStage, classify_subscription_source, merge_effective_system_proxy_bypass,
@@ -129,6 +129,7 @@ pub struct BackendLaunch {
     pub allow_auto_app_update: bool,
     pub helper_policy: HelperEndpointPolicy,
     pub sysproxy_policy: SystemProxyPolicy,
+    pub system_hosts_path: PathBuf,
     pub on_before_app_update_handoff: Option<BeforeAppUpdateHandoff>,
     pub shutdown: CancellationToken,
 }
@@ -249,7 +250,7 @@ pub async fn run_backend_with_launch(
             on_before_app_update_handoff: launch.on_before_app_update_handoff,
             shutdown: launch.shutdown,
         },
-        PathBuf::from(SYSTEM_HOSTS_PATH),
+        launch.system_hosts_path,
         cmd_rx,
         ev_tx,
         waker,
@@ -419,6 +420,9 @@ async fn run_backend_with_deps_and_hosts<
 
     let (system_hosts, system_hosts_fingerprint) =
         load_system_hosts_with_fingerprint(&system_hosts_path);
+    emit.send(BackendEvent::SystemHostsRuleCount(
+        system_hosts.routing_domains.len(),
+    ));
     let initial_effective_bypass = merge_effective_system_proxy_bypass(
         &settings.system_proxy_bypass,
         &system_hosts.routing_domains,
@@ -911,8 +915,8 @@ impl<
         } else {
             SystemHostsSnapshot::default()
         };
-        self.system_hosts_fingerprint = next_fp;
         if next_hosts == self.system_hosts {
+            self.system_hosts_fingerprint = next_fp;
             return;
         }
         let prev_hosts = std::mem::replace(&mut self.system_hosts, next_hosts);
@@ -921,6 +925,10 @@ impl<
             self.system_hosts = prev_hosts;
             return;
         }
+        self.system_hosts_fingerprint = next_fp;
+        self.emit.send(BackendEvent::SystemHostsRuleCount(
+            self.system_hosts.routing_domains.len(),
+        ));
         let effective = self.effective_sysproxy_bypass();
         let _ = self.sysproxy_coord.update_effective_bypass(
             effective,
@@ -1167,9 +1175,26 @@ impl<
                     )
                     .ok();
                     let live_before = c.rules().await.ok();
-                    let target_ref = resolved_before.as_ref().and_then(|res| {
-                        res.rule_ref_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
+                    let target_slot = resolved_before.as_ref().and_then(|res| {
+                        res.slot_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
                     });
+                    if matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix)) {
+                        self.emit.toast(
+                            ToastLevel::Info,
+                            "系统 /etc/hosts 规则默认置顶直连，不支持停用",
+                            None,
+                        );
+                        if let Some(r) = live_before {
+                            self.emit.send(BackendEvent::Rules(r));
+                        } else if let Ok(r) = c.rules().await {
+                            self.emit.send(BackendEvent::Rules(r));
+                        }
+                        return;
+                    }
+                    let target_ref = match target_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
                     if let Err(e) = c.set_rule_disabled(index, disabled).await {
                         self.emit
                             .toast_formatted_error("更新规则状态失败", format_client_error(&e));
@@ -1202,19 +1227,45 @@ impl<
                     .ok();
                     let live_before = c.rules().await.ok();
                     let live_slice = live_before.as_ref().map(|s| s.rules.as_slice());
-                    let moved_ref = resolved_before
+                    let moved_slot = resolved_before
                         .as_ref()
-                        .and_then(|res| res.rule_ref_at(live_slice, from));
-                    let target_ref = resolved_before
+                        .and_then(|res| res.slot_at(live_slice, from));
+                    let target_slot = resolved_before
                         .as_ref()
-                        .and_then(|res| res.rule_ref_at(live_slice, to));
+                        .and_then(|res| res.slot_at(live_slice, to));
+                    if matches!(moved_slot, Some(LiveRuleSlot::SystemHostsPrefix))
+                        || matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix))
+                    {
+                        self.emit.toast(
+                            ToastLevel::Info,
+                            "系统 /etc/hosts 规则默认置顶直连，无法调整到其上方",
+                            None,
+                        );
+                        if let Some(r) = live_before {
+                            self.emit.send(BackendEvent::Rules(r));
+                        } else if let Ok(r) = c.rules().await {
+                            self.emit.send(BackendEvent::Rules(r));
+                        }
+                        return;
+                    }
+                    let moved_ref = match moved_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
+                    let target_ref = match target_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
+                    let first_managed = resolved_before
+                        .as_ref()
+                        .and_then(|res| res.first_managed_live_index(live_slice));
                     if let Err(e) = c.reorder_rule(from, to).await {
                         self.emit
                             .toast_formatted_error("调整规则顺序失败", format_client_error(&e));
                     } else if from != to
                         && let (Some(base), Some(moved)) = (base_rules, moved_ref)
                     {
-                        let placement = if to == 0 || (from > to && target_ref.is_none()) {
+                        let placement = if from > to && first_managed == Some(to) {
                             Some(RulePlacement::Top)
                         } else if from > to {
                             target_ref.map(|anchor| RulePlacement::Before { anchor })
@@ -1679,6 +1730,8 @@ impl<
                 ));
             }
             UiCommand::ReloadConfig => {
+                let prev_hosts = self.system_hosts.clone();
+                let prev_fp = self.system_hosts_fingerprint;
                 self.reload_system_hosts_from_disk();
                 let active_local_sync_id =
                     self.settings
@@ -1695,9 +1748,9 @@ impl<
                         })
                         .map(|sub| sub.id.clone());
 
-                if let Some(sub_id) = active_local_sync_id {
+                let reloaded = if let Some(sub_id) = active_local_sync_id {
                     self.sync_local_profile_from_source(&sub_id, LocalSyncTrigger::ReloadConfig)
-                        .await;
+                        .await
                 } else {
                     let candidate = self.settings.clone();
                     if self
@@ -1705,14 +1758,25 @@ impl<
                         .await
                     {
                         self.emit.toast(ToastLevel::Success, "配置已重新载入", None);
+                        true
+                    } else {
+                        false
                     }
+                };
+                if reloaded {
+                    self.emit.send(BackendEvent::SystemHostsRuleCount(
+                        self.system_hosts.routing_domains.len(),
+                    ));
+                    let effective = self.effective_sysproxy_bypass();
+                    let _ = self.sysproxy_coord.update_effective_bypass(
+                        effective,
+                        self.active_port.get(),
+                        UpdateBypassOrigin::SystemHostsSync,
+                    );
+                } else {
+                    self.system_hosts = prev_hosts;
+                    self.system_hosts_fingerprint = prev_fp;
                 }
-                let effective = self.effective_sysproxy_bypass();
-                let _ = self.sysproxy_coord.update_effective_bypass(
-                    effective,
-                    self.active_port.get(),
-                    UpdateBypassOrigin::SystemHostsSync,
-                );
             }
             UiCommand::AddRemoteSubscription { name, url } => {
                 let fetcher = match SubscriptionFetcher::new() {

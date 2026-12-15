@@ -25,6 +25,7 @@ use meowoo::ipc::{
     GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerHandle, SingleInstanceOutcome,
     acquire_single_instance, spawn_ipc_server_with_open_generation,
 };
+use meowoo_core_manager::SYSTEM_HOSTS_PATH;
 use meowoo_core_manager::paths::AppDirs;
 use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, Port, UiCommand};
 use meowoo_platform::helper::resolve_helper_endpoint_from_env;
@@ -688,6 +689,7 @@ fn main() {
                         allow_auto_app_update,
                         helper_policy,
                         sysproxy_policy,
+                        system_hosts_path: PathBuf::from(SYSTEM_HOSTS_PATH),
                         on_before_app_update_handoff: Some(before_update_hook),
                         shutdown: shutdown_token.clone(),
                     },

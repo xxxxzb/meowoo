@@ -20,6 +20,7 @@ pub(super) async fn disable_sysproxy_if_ours<B: SystemProxyBackend + 'static>(
         .map_err(|e| SystemProxyError::Command(e.to_string()))?
 }
 
+#[cfg(test)]
 pub(super) async fn follow_sysproxy_port<B: SystemProxyBackend + 'static>(
     sysproxy: &Arc<SystemProxyService<B>>,
     old_port: u16,
@@ -88,6 +89,13 @@ impl SysproxyIntent {
             | Self::Disable { port } => *port,
         }
     }
+
+    fn bypass(&self) -> Option<&[String]> {
+        match self {
+            Self::Enable { bypass, .. } | Self::UpdateBypass { bypass, .. } => Some(bypass),
+            Self::Disable { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +131,9 @@ pub(super) struct SysproxyCoordinator<B: SystemProxyBackend + 'static> {
     cleaned_after_failure: bool,
     service: Arc<SystemProxyService<B>>,
     effective_bypass: Vec<String>,
+    /// Last effective bypass list confirmed applied to the OS while `known_state.is_ours()`.
+    /// Cleared on failure or non-`Ours` state so retries never short-circuit as "already applied".
+    applied_bypass: Option<Vec<String>>,
     known_state: SystemProxyState,
     latest_generation: u64,
     in_flight: Option<(u64, SysproxyIntent, tokio::task::JoinHandle<()>)>,
@@ -148,6 +159,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             cleaned_after_failure: false,
             service,
             effective_bypass: meowoo_model::default_system_proxy_bypass(),
+            applied_bypass: None,
             known_state: initial_state,
             latest_generation: 0,
             in_flight: None,
@@ -178,6 +190,9 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
     }
 
     pub(super) fn note_observed_state(&mut self, state: SystemProxyState) {
+        if !state.is_ours() {
+            self.applied_bypass = None;
+        }
         self.known_state = state;
     }
 
@@ -214,6 +229,9 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             if (changed || policy == InspectEmitPolicy::Always)
                 && emit.try_send(BackendEvent::SystemProxy(sp.clone()))
             {
+                if !sp.is_ours() {
+                    self.applied_bypass = None;
+                }
                 self.known_state = sp;
             }
         }
@@ -226,9 +244,17 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 | EnableSystemProxyOutcome::ReplacedStale { state: st, .. },
             ))
             | SysproxyExecOutcome::ForceTakeover(Ok(st))
-            | SysproxyExecOutcome::UpdateBypass(Ok(st))
-            | SysproxyExecOutcome::Disable(Ok(st)) => {
+            | SysproxyExecOutcome::UpdateBypass(Ok(st)) => {
                 self.known_state = st.clone();
+                self.applied_bypass = if st.is_ours() {
+                    done.intent.bypass().map(<[String]>::to_vec)
+                } else {
+                    None
+                };
+            }
+            SysproxyExecOutcome::Disable(Ok(st)) => {
+                self.known_state = st.clone();
+                self.applied_bypass = None;
             }
             SysproxyExecOutcome::Enable(Ok(EnableSystemProxyOutcome::Conflict {
                 endpoint,
@@ -237,11 +263,13 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 self.known_state = SystemProxyState::OtherApp {
                     endpoint: endpoint.clone(),
                 };
+                self.applied_bypass = None;
             }
             SysproxyExecOutcome::Enable(Err(_))
             | SysproxyExecOutcome::ForceTakeover(Err(_))
             | SysproxyExecOutcome::UpdateBypass(Err(_))
             | SysproxyExecOutcome::Disable(Err(_)) => {
+                self.applied_bypass = None;
                 if let Some(st) = &done.fallback_state {
                     self.known_state = st.clone();
                 }
@@ -358,10 +386,23 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         port: u16,
         origin: UpdateBypassOrigin,
     ) -> bool {
-        if self.effective_bypass == next_bypass {
-            return false;
-        }
         self.effective_bypass = next_bypass.clone();
+        let in_flight_user_bypass = matches!(
+            self.in_flight,
+            Some((
+                _,
+                SysproxyIntent::UpdateBypass {
+                    origin: UpdateBypassOrigin::User,
+                    ..
+                },
+                _
+            ))
+        );
+        let effective_origin = if origin == UpdateBypassOrigin::User || in_flight_user_bypass {
+            UpdateBypassOrigin::User
+        } else {
+            UpdateBypassOrigin::SystemHostsSync
+        };
         match &mut self.pending {
             Some((_, SysproxyIntent::Enable { bypass, .. })) => {
                 *bypass = next_bypass;
@@ -378,7 +419,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             )) => {
                 *pending_port = port;
                 *bypass = next_bypass;
-                if origin == UpdateBypassOrigin::User {
+                if effective_origin == UpdateBypassOrigin::User {
                     *pending_origin = UpdateBypassOrigin::User;
                 }
                 return true;
@@ -388,24 +429,37 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         if matches!(self.in_flight, Some((_, SysproxyIntent::Disable { .. }, _))) {
             return false;
         }
-        let should_apply = matches!(
-            self.in_flight,
-            Some((
-                _,
-                SysproxyIntent::Enable { .. } | SysproxyIntent::UpdateBypass { .. },
-                _
-            ))
-        ) || self.known_state.is_ours();
-        if should_apply {
-            self.enqueue(SysproxyIntent::UpdateBypass {
-                port,
-                bypass: next_bypass,
-                origin,
-            });
-            true
-        } else {
-            false
+        if let Some((_, intent, _)) = &self.in_flight {
+            if matches!(
+                intent,
+                SysproxyIntent::Enable { .. } | SysproxyIntent::UpdateBypass { .. }
+            ) {
+                if effective_origin == UpdateBypassOrigin::SystemHostsSync
+                    && intent.bypass() == Some(next_bypass.as_slice())
+                {
+                    return true;
+                }
+                self.enqueue(SysproxyIntent::UpdateBypass {
+                    port,
+                    bypass: next_bypass,
+                    origin: effective_origin,
+                });
+                return true;
+            }
+            return false;
         }
+        if !self.known_state.is_ours() {
+            return false;
+        }
+        if self.applied_bypass.as_deref() == Some(next_bypass.as_slice()) {
+            return false;
+        }
+        self.enqueue(SysproxyIntent::UpdateBypass {
+            port,
+            bypass: next_bypass,
+            origin: effective_origin,
+        });
+        true
     }
 
     /// Re-applies the current effective bypass list on startup when inheriting an already-enabled
@@ -518,7 +572,6 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         dirs: &AppDirs,
         emit: &Emitter,
     ) {
-        let current = self.latest_generation == done.generation;
         let is_auto_restore = matches!(
             done.intent,
             SysproxyIntent::Enable {
@@ -526,23 +579,23 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 ..
             }
         );
-        self.on_task_done(done, emit);
+        let settled = self.on_task_done(done, emit);
         if is_auto_restore {
             if self.known_state.is_ours() {
                 self.auto_restore_failed = false;
-            } else if current {
+            } else if settled {
                 // Transient startup/recovery restore failures must not clobber the persisted
                 // `last_session_sysproxy_enabled = Some(true)` expectation on disk.
                 self.auto_restore_failed = true;
                 return;
             }
         }
-        if current && !self.is_busy() && !self.restore_when_ready {
+        if settled && !self.is_busy() && !self.restore_when_ready {
             persist_session_proxy_expectation(settings, self, dirs, emit);
         }
     }
 
-    pub(super) fn on_task_done(&mut self, done: SysproxyTaskDone, emit: &Emitter) {
+    pub(super) fn on_task_done(&mut self, done: SysproxyTaskDone, emit: &Emitter) -> bool {
         if let Some((active_gen, _, _)) = &self.in_flight
             && *active_gen == done.generation
         {
@@ -570,7 +623,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 if self.in_flight.is_none() && self.pending.is_some() {
                     self.launch_pending();
                 }
-                return;
+                return false;
             }
         }
 
@@ -705,6 +758,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 }
             }
         }
+        true
     }
 
     async fn wait_in_flight_and_sync_state(&mut self) {
@@ -737,6 +791,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         self.latest_generation = self.latest_generation.wrapping_add(1);
         self.wait_in_flight_and_sync_state().await;
 
+        let mut applied_bypass_candidate: Option<Vec<String>> = None;
         let result = match queued_intent {
             Some(SysproxyIntent::Disable { .. }) => {
                 disable_sysproxy_if_ours(&self.service, old_port).await
@@ -756,17 +811,28 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 return true;
             }
             Some(SysproxyIntent::UpdateBypass { bypass, .. }) => {
+                applied_bypass_candidate = Some(bypass.clone());
                 follow_sysproxy_port_with_bypass(&self.service, old_port, new_port, bypass).await
             }
-            _ => follow_sysproxy_port(&self.service, old_port, new_port).await,
+            _ => {
+                let bypass = self.effective_bypass.clone();
+                applied_bypass_candidate = Some(bypass.clone());
+                follow_sysproxy_port_with_bypass(&self.service, old_port, new_port, bypass).await
+            }
         };
         match result {
             Ok(state) => {
                 self.known_state = state.clone();
+                self.applied_bypass = if state.is_ours() {
+                    applied_bypass_candidate
+                } else {
+                    None
+                };
                 emit.send(BackendEvent::SystemProxy(state));
                 true
             }
             Err(err) => {
+                self.applied_bypass = None;
                 if let Ok(actual) = inspect_sysproxy(&self.service, new_port).await {
                     self.known_state = actual;
                 }

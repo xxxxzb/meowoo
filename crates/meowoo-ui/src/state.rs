@@ -174,13 +174,20 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             }
         }
         UiCommand::ToggleRule { index, disabled } => {
-            if let Some(r) = app.rules.rules.get_mut(*index) {
+            if *index >= app.system_hosts_rule_count
+                && let Some(r) = app.rules.rules.get_mut(*index)
+            {
                 r.extra.disabled = *disabled;
             }
         }
         UiCommand::ReorderRule { from, to } => {
             let len = app.rules.rules.len();
-            if *from < len && *to < len && from != to {
+            if *from >= app.system_hosts_rule_count
+                && *to >= app.system_hosts_rule_count
+                && *from < len
+                && *to < len
+                && from != to
+            {
                 let item = app.rules.rules.remove(*from);
                 app.rules.rules.insert(*to, item);
                 for (i, r) in app.rules.rules.iter_mut().enumerate() {
@@ -282,6 +289,7 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::SubscriptionSourceLoaded { .. }
         | BackendEvent::SubscriptionEditFinished { .. }
         | BackendEvent::ConfigPath(_)
+        | BackendEvent::SystemHostsRuleCount(_)
         | BackendEvent::Toast(_) => false,
     }
 }

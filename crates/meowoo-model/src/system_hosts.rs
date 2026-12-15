@@ -165,6 +165,7 @@ pub fn merge_effective_system_proxy_bypass(
         let trimmed = entry.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('-')
+            || trimmed.eq_ignore_ascii_case("empty")
             || trimmed
                 .chars()
                 .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
@@ -351,6 +352,13 @@ not-an-ip   ignored.test
                 "db.dev.test"
             ]
         );
+        // macOS `networksetup -setproxybypassdomains <svc> Empty` clears all bypass domains;
+        // never emit literal "Empty" / "empty" from either user settings or `/etc/hosts`.
+        let merged_empty = merge_effective_system_proxy_bypass(
+            &["Empty".into(), "127.0.0.1".into()],
+            &["empty".into(), "api.dev.test".into()],
+        );
+        assert_eq!(merged_empty, vec!["127.0.0.1", "api.dev.test"]);
     }
 
     #[test]

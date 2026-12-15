@@ -33,8 +33,8 @@ pub use app_update_machine::{
 };
 pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
 pub use rule_overlay::{
-    BOOTSTRAP_RULE_SCOPE, ResolvedRule, ResolvedRules, RuleMove, RuleOverlay, RulePlacement,
-    RuleRef, apply_rule_overlay,
+    BOOTSTRAP_RULE_SCOPE, LiveRuleSlot, ResolvedRule, ResolvedRules, RuleMove, RuleOverlay,
+    RulePlacement, RuleRef, apply_rule_overlay,
 };
 pub use settings::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DEFAULT_SYSTEM_PROXY_BYPASS, DnsConfigStrategy,

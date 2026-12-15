@@ -200,6 +200,7 @@ pub enum SystemProxyBypassError {
     ContainsWhitespace { entry: String },
     ContainsControlChar { entry: String },
     LeadingHyphen { entry: String },
+    ReservedKeyword { entry: String },
     EntryTooLong { entry: String, max: usize },
     TooManyEntries { count: usize, max: usize },
 }
@@ -216,6 +217,9 @@ impl SystemProxyBypassError {
             Self::ContainsControlChar { .. } => "绕过条目不能包含控制字符或空字符".into(),
             Self::LeadingHyphen { entry } => {
                 format!("条目「{entry}」不能以「-」开头")
+            }
+            Self::ReservedKeyword { entry } => {
+                format!("条目「{entry}」为 macOS 系统保留关键字，留空即可清空绕过列表")
             }
             Self::EntryTooLong { max, .. } => {
                 format!("单条绕过地址长度不能超过 {max} 个字符")
@@ -239,6 +243,12 @@ impl fmt::Display for SystemProxyBypassError {
             }
             Self::LeadingHyphen { entry } => {
                 write!(f, "bypass entry '{entry}' must not start with '-'")
+            }
+            Self::ReservedKeyword { entry } => {
+                write!(
+                    f,
+                    "bypass entry '{entry}' is reserved by macOS networksetup (leave empty to clear)"
+                )
             }
             Self::EntryTooLong { entry, max } => {
                 write!(f, "bypass entry '{entry}' exceeds max length {max}")
@@ -270,6 +280,11 @@ pub fn validate_system_proxy_bypass_entry(raw: &str) -> Result<String, SystemPro
     }
     if raw.starts_with('-') {
         return Err(SystemProxyBypassError::LeadingHyphen {
+            entry: raw.to_string(),
+        });
+    }
+    if raw.eq_ignore_ascii_case("empty") {
+        return Err(SystemProxyBypassError::ReservedKeyword {
             entry: raw.to_string(),
         });
     }
@@ -1495,6 +1510,8 @@ impl AppSettings {
         let dirty = vec![
             "127.0.0.1".into(),
             "-flag".into(),
+            "Empty".into(),
+            "empty".into(),
             "bad host".into(),
             "bad\0null".into(),
             "127.0.0.1".into(),
@@ -1504,6 +1521,14 @@ impl AppSettings {
             sanitize_loaded_system_proxy_bypass(dirty),
             vec!["127.0.0.1", "corp.local"]
         );
+        assert!(matches!(
+            parse_system_proxy_bypass_input("Empty"),
+            Err(SystemProxyBypassError::ReservedKeyword { .. })
+        ));
+        assert!(matches!(
+            validate_system_proxy_bypass_entry("empty"),
+            Err(SystemProxyBypassError::ReservedKeyword { .. })
+        ));
 
         assert!(summarize_system_proxy_bypass(&[]).contains("为空"));
         assert_eq!(

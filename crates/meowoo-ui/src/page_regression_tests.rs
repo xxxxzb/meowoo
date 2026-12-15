@@ -9982,3 +9982,43 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
         );
     }
 }
+
+#[test]
+fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.apply_event(BackendEvent::SystemHostsRuleCount(2));
+    });
+    rt.frame(0.05);
+
+    // Clicking locked prefix rows (0 and 1) must not emit ToggleRule or ReorderRule.
+    click_key(&mut rt, "rule-up-0", 0.10);
+    click_key(&mut rt, "rule-sw-0", 0.15);
+    click_key(&mut rt, "rule-up-1", 0.20);
+    click_key(&mut rt, "rule-sw-1", 0.25);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "locked /etc/hosts prefix rows must not dispatch rule commands"
+    );
+
+    // The first managed rule (index 2) moves DOWN to index 3 rather than up into prefix row 1.
+    click_key(&mut rt, "rule-up-2", 0.30);
+    assert_eq!(
+        cmd_rx.try_recv().expect("first managed rule moves down"),
+        UiCommand::ReorderRule { from: 2, to: 3 }
+    );
+
+    // Subsequent managed rules (index 3) move UP to index 2 (staying below locked prefix).
+    click_key(&mut rt, "rule-up-3", 0.35);
+    assert_eq!(
+        cmd_rx.try_recv().expect("managed rule moves up safely"),
+        UiCommand::ReorderRule { from: 3, to: 2 }
+    );
+
+    // Managed rule switches remain interactive.
+    click_key(&mut rt, "rule-sw-2", 0.40);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("managed rule toggles"),
+        UiCommand::ToggleRule { index: 2, .. }
+    ));
+}

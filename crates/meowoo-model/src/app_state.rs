@@ -300,6 +300,7 @@ pub enum BackendEvent {
         error: Option<String>,
     },
     ConfigPath(String),
+    SystemHostsRuleCount(usize),
     Toast(ToastNotice),
 }
 
@@ -349,6 +350,8 @@ pub struct AppState {
     pub statistics: StatisticsSnapshot,
     pub connections: ConnectionsSnapshot,
     pub rules: RulesSnapshot,
+    /// Number of leading `/etc/hosts` `DIRECT` prefix rules locked at the top of `rules`.
+    pub system_hosts_rule_count: usize,
     pub rule_providers: RuleProvidersSnapshot,
     pub dns_results: Vec<DnsResultEntry>,
     pub dns_answer: Option<DnsQueryAnswer>,
@@ -440,6 +443,7 @@ impl Default for AppState {
             statistics: StatisticsSnapshot::default(),
             connections: ConnectionsSnapshot::default(),
             rules: RulesSnapshot::default(),
+            system_hosts_rule_count: 0,
             rule_providers: RuleProvidersSnapshot::default(),
             dns_results: Vec::new(),
             dns_answer: None,
@@ -770,6 +774,9 @@ impl AppState {
             BackendEvent::ConfigPath(path) => {
                 self.config_path_display = path;
             }
+            BackendEvent::SystemHostsRuleCount(count) => {
+                self.system_hosts_rule_count = count;
+            }
             BackendEvent::Toast(toast) => {
                 self.toast = Some(toast);
                 self.toast_details_open = false;
@@ -1044,6 +1051,7 @@ impl AppState {
             statistics: StatisticsSnapshot::default(),
             connections: ConnectionsSnapshot::default(),
             rules: RulesSnapshot::default(),
+            system_hosts_rule_count: 0,
             rule_providers: RuleProvidersSnapshot::default(),
             dns_results: Vec::new(),
             dns_answer: None,

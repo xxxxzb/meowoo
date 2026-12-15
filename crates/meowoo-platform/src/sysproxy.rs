@@ -714,6 +714,9 @@ struct ServiceChangePlan<'a> {
     old_port: u16,
     new_port: Option<u16>,
     new_bypass: Option<&'a [&'a str]>,
+    /// Attempted bypass list from a failed `take_over` or `follow_port_with_bypass`, so partial
+    /// writes are recognized as Meowoo-owned during rollback and restored to pre-takeover originals.
+    rollback_bypass: Option<&'a [&'a str]>,
     rollback: Option<(u16, &'a HashMap<String, ServiceProxySnapshot>)>,
     restore_partial_write: bool,
 }
@@ -996,7 +999,7 @@ impl MacSystemProxy {
         let result =
             self.apply_services(services, host, port, bypass, force, &Self::run_networksetup);
         if let Err(error) = &result
-            && let Err(rollback) = self.change_services(port, None, None, None, true)
+            && let Err(rollback) = self.change_services(port, None, None, Some(bypass), None, true)
         {
             return Err(SystemProxyError::Command(format!(
                 "{error}，恢复原代理设置失败：{rollback}"
@@ -1038,6 +1041,7 @@ impl MacSystemProxy {
             .map_err(|_| SystemProxyError::Command("无法读取原代理设置".into()))?;
         let bypass_owned: Vec<String> = bypass.iter().map(|d| (*d).to_string()).collect();
         let mut plans = Vec::new();
+        let mut applied_names = Vec::with_capacity(services.len());
         for (name, mut current) in services {
             plans.push(Self::plan_set_commands(
                 &name,
@@ -1071,9 +1075,12 @@ impl MacSystemProxy {
                 }
             }
             tracking.originals.insert(name.clone(), current);
-            tracking.applied_bypass.insert(name, bypass_owned.clone());
+            applied_names.push(name);
         }
         execute_service_command_plans(plans, runner)?;
+        for name in applied_names {
+            tracking.applied_bypass.insert(name, bypass_owned.clone());
+        }
         Ok(None)
     }
 
@@ -1082,6 +1089,7 @@ impl MacSystemProxy {
         old_port: u16,
         new_port: Option<u16>,
         new_bypass: Option<&[&str]>,
+        rollback_bypass: Option<&[&str]>,
         rollback: Option<(u16, &HashMap<String, ServiceProxySnapshot>)>,
         restore_partial_write: bool,
     ) -> Result<(), SystemProxyError> {
@@ -1096,12 +1104,22 @@ impl MacSystemProxy {
                 old_port,
                 new_port,
                 new_bypass,
+                rollback_bypass,
                 rollback,
                 restore_partial_write,
             },
             &Self::read_service_endpoints,
             &Self::run_networksetup,
-            &|port, before| self.change_services(old_port, None, None, Some((port, before)), false),
+            &|port, before| {
+                self.change_services(
+                    old_port,
+                    None,
+                    None,
+                    new_bypass,
+                    Some((port, before)),
+                    false,
+                )
+            },
         )
     }
 
@@ -1123,6 +1141,7 @@ impl MacSystemProxy {
             old_port,
             new_port,
             new_bypass,
+            rollback_bypass,
             rollback,
             restore_partial_write,
         } = plan;
@@ -1167,6 +1186,7 @@ impl MacSystemProxy {
                 &current,
                 tracking.originals.get(&name),
                 tracking.applied_bypass.get(&name).map(Vec::as_slice),
+                rollback_bypass,
                 old_port,
                 new_port,
                 new_bypass,
@@ -1275,6 +1295,7 @@ impl MacSystemProxy {
         current: &ServiceProxySnapshot,
         original: Option<&ServiceProxySnapshot>,
         applied_bypass: Option<&[String]>,
+        rollback_bypass: Option<&[&str]>,
         old_port: u16,
         new_port: Option<u16>,
         new_bypass: Option<&[&str]>,
@@ -1354,8 +1375,11 @@ impl MacSystemProxy {
             if original.auto_config && !current.auto_config && current.pac_url == original.pac_url {
                 commands.push(vec!["-setautoproxystate".into(), svc.into(), "on".into()]);
             }
-            let current_matches_applied =
-                applied_bypass.is_some_and(|applied| current.bypass_domains == *applied);
+            let current_matches_applied = applied_bypass
+                .is_some_and(|applied| current.bypass_domains == *applied)
+                || rollback_bypass.is_some_and(|attempted| {
+                    bypass_domains_match(&current.bypass_domains, attempted)
+                });
             if current_matches_applied && current.bypass_domains != original.bypass_domains {
                 let orig_refs: Vec<&str> =
                     original.bypass_domains.iter().map(String::as_str).collect();
@@ -1428,7 +1452,7 @@ impl SystemProxyBackend for MacSystemProxy {
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        self.change_services(our_port, None, None, None, false)
+        self.change_services(our_port, None, None, None, None, false)
     }
 
     fn update_owned(
@@ -1437,7 +1461,7 @@ impl SystemProxyBackend for MacSystemProxy {
         new_port: Option<u16>,
         new_bypass: Option<&[&str]>,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        self.change_services(old_port, new_port, new_bypass, None, false)?;
+        self.change_services(old_port, new_port, new_bypass, None, None, false)?;
         Ok(self.current()?.classify(new_port.unwrap_or(old_port)))
     }
 }
@@ -1854,6 +1878,7 @@ mod tests {
             &now,
             original,
             applied,
+            None,
             17890,
             Some(18890),
             None,
@@ -1867,7 +1892,7 @@ mod tests {
         // Mixed ownership (active foreign HTTPS alongside our HTTP): only restore our HTTP
         // endpoint; do NOT re-enable saved PAC or overwrite bypass domains over the foreign proxy.
         let mixed_clear = MacSystemProxy::plan_owned(
-            "Ethernet", &now, original, applied, 18890, None, None, false,
+            "Ethernet", &now, original, applied, None, 18890, None, None, false,
         );
         assert_eq!(
             mixed_clear,
@@ -1901,6 +1926,7 @@ mod tests {
                 &foreign_only,
                 original,
                 applied,
+                None,
                 18890,
                 None,
                 None,
@@ -1921,6 +1947,7 @@ mod tests {
                 &all_disabled,
                 original,
                 applied,
+                None,
                 18890,
                 None,
                 None,
@@ -1936,6 +1963,7 @@ mod tests {
                 &all_disabled,
                 original,
                 applied,
+                None,
                 18890,
                 None,
                 None,
@@ -1949,7 +1977,7 @@ mod tests {
         // Exclusively owned by us (no active foreign proxy): restores our endpoint, PAC, and bypass.
         now.https.enabled = false;
         let exclusive_clear = MacSystemProxy::plan_owned(
-            "Ethernet", &now, original, applied, 18890, None, None, false,
+            "Ethernet", &now, original, applied, None, 18890, None, None, false,
         );
         assert_eq!(
             exclusive_clear,
@@ -1964,7 +1992,7 @@ mod tests {
         now.bypass_domains.clear();
         assert_eq!(
             MacSystemProxy::plan_owned(
-                "Ethernet", &now, original, applied, 18890, None, None, false,
+                "Ethernet", &now, original, applied, None, 18890, None, None, false,
             ),
             vec![vec!["-setwebproxy", "Ethernet", "corp.example", "8080"]]
         );
@@ -1986,8 +2014,9 @@ mod tests {
         let mut current = before.clone();
         current.http.port = 18890;
         MacSystemProxy::match_moved_endpoints(&mut current, &before, 17890, 18890);
-        let commands =
-            MacSystemProxy::plan_owned("Wi-Fi", &current, None, None, 17890, None, None, false);
+        let commands = MacSystemProxy::plan_owned(
+            "Wi-Fi", &current, None, None, None, 17890, None, None, false,
+        );
         assert_eq!(
             commands,
             vec![
@@ -3015,6 +3044,7 @@ mod tests {
                     old_port: 17890,
                     new_port: None,
                     new_bypass: None,
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3045,6 +3075,7 @@ mod tests {
                     old_port: 17890,
                     new_port: Some(18890),
                     new_bypass: None,
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3090,6 +3121,7 @@ mod tests {
                     old_port: 17890,
                     new_port: None,
                     new_bypass: None,
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3211,6 +3243,7 @@ mod tests {
                     old_port: 17890,
                     new_port: Some(17890),
                     new_bypass: Some(&["127.0.0.1", "api.dev.test"]),
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3243,6 +3276,7 @@ mod tests {
                     old_port: 17890,
                     new_port: Some(17890),
                     new_bypass: Some(&[]),
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3287,6 +3321,7 @@ mod tests {
                     old_port: 17890,
                     new_port: None,
                     new_bypass: None,
+                    rollback_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -3361,5 +3396,217 @@ mod tests {
             }
         );
         assert!(foreign.backend().bypass_domains().is_empty());
+    }
+
+    #[test]
+    fn partial_failure_rollback_restores_original_bypass_for_follow_port_and_second_takeover() {
+        let ours_endpoint = |port: u16| ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port,
+        };
+
+        // Case 1: follow_port_with_bypass succeeds on Wi-Fi (new_bypass) and fails on USB LAN
+        // (still old_bypass). Rollback must restore pre-takeover originals on BOTH services.
+        let backend = MacSystemProxy::default();
+        let wifi_orig = ServiceProxySnapshot {
+            bypass_domains: vec!["corp.orig".into()],
+            ..Default::default()
+        };
+        let usb_orig = ServiceProxySnapshot {
+            bypass_domains: vec!["usb.orig".into()],
+            ..Default::default()
+        };
+        backend
+            .apply_services(
+                vec![
+                    ("Wi-Fi".into(), wifi_orig.clone()),
+                    ("USB LAN".into(), usb_orig),
+                ],
+                "127.0.0.1",
+                17890,
+                &["127.0.0.1", "old.test"],
+                false,
+                &|_| Ok(()),
+            )
+            .unwrap();
+
+        let live_before_move = HashMap::from([
+            (
+                "Wi-Fi".into(),
+                ServiceProxySnapshot {
+                    http: ours_endpoint(17890),
+                    https: ours_endpoint(17890),
+                    socks: ours_endpoint(17890),
+                    bypass_domains: vec!["127.0.0.1".into(), "old.test".into()],
+                    ..Default::default()
+                },
+            ),
+            (
+                "USB LAN".into(),
+                ServiceProxySnapshot {
+                    http: ours_endpoint(17890),
+                    https: ours_endpoint(17890),
+                    socks: ours_endpoint(17890),
+                    bypass_domains: vec!["127.0.0.1".into(), "old.test".into()],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let rollback_cmds: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        let new_bypass = ["127.0.0.1", "new.test"];
+        let err = backend
+            .change_services_with(
+                ServiceChangePlan {
+                    services: vec!["Wi-Fi".into(), "USB LAN".into()],
+                    snapshots: live_before_move,
+                    old_port: 17890,
+                    new_port: Some(17891),
+                    new_bypass: Some(&new_bypass),
+                    rollback_bypass: None,
+                    rollback: None,
+                    restore_partial_write: false,
+                },
+                &|_| None,
+                &|args| {
+                    if args.get(1).map(String::as_str) == Some("USB LAN") {
+                        Err(SystemProxyError::Command("USB LAN write failed".into()))
+                    } else {
+                        Ok(())
+                    }
+                },
+                &|port, before| {
+                    // Wi-Fi already moved to 17891 + new.test; USB LAN stayed on 17890 + old.test.
+                    let after_partial = HashMap::from([
+                        (
+                            "Wi-Fi".into(),
+                            ServiceProxySnapshot {
+                                http: ours_endpoint(port),
+                                https: ours_endpoint(port),
+                                socks: ours_endpoint(port),
+                                bypass_domains: vec!["127.0.0.1".into(), "new.test".into()],
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "USB LAN".into(),
+                            ServiceProxySnapshot {
+                                http: ours_endpoint(17890),
+                                https: ours_endpoint(17890),
+                                socks: ours_endpoint(17890),
+                                bypass_domains: vec!["127.0.0.1".into(), "old.test".into()],
+                                ..Default::default()
+                            },
+                        ),
+                    ]);
+                    backend.change_services_with(
+                        ServiceChangePlan {
+                            services: vec!["Wi-Fi".into(), "USB LAN".into()],
+                            snapshots: after_partial,
+                            old_port: 17890,
+                            new_port: None,
+                            new_bypass: None,
+                            rollback_bypass: Some(&new_bypass),
+                            rollback: Some((port, before)),
+                            restore_partial_write: false,
+                        },
+                        &|_| None,
+                        &|args| {
+                            rollback_cmds.lock().unwrap().push(args.to_vec());
+                            Ok(())
+                        },
+                        &|_, _| Ok(()),
+                    )
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("USB LAN write failed"));
+        let recorded = rollback_cmds.lock().unwrap().clone();
+        assert!(
+            recorded.contains(&vec![
+                "-setproxybypassdomains".into(),
+                "Wi-Fi".into(),
+                "corp.orig".into(),
+            ]),
+            "Wi-Fi original bypass must be restored after follow_port_with_bypass rollback: {recorded:?}"
+        );
+        assert!(
+            recorded.contains(&vec![
+                "-setproxybypassdomains".into(),
+                "USB LAN".into(),
+                "usb.orig".into(),
+            ]),
+            "USB LAN original bypass must be restored after follow_port_with_bypass rollback: {recorded:?}"
+        );
+
+        // Case 2: second force take_over with v2 fails before updating Wi-Fi bypass (OS still v1).
+        // `applied_bypass` stays at v1 until execute succeeds, so rollback restores `corp.orig`.
+        let backend2 = MacSystemProxy::default();
+        backend2
+            .apply_services(
+                vec![("Wi-Fi".into(), wifi_orig)],
+                "127.0.0.1",
+                17890,
+                &["127.0.0.1", "v1.test"],
+                false,
+                &|_| Ok(()),
+            )
+            .unwrap();
+        let wifi_at_v1 = ServiceProxySnapshot {
+            http: ours_endpoint(17890),
+            https: ours_endpoint(17890),
+            socks: ours_endpoint(17890),
+            bypass_domains: vec!["127.0.0.1".into(), "v1.test".into()],
+            ..Default::default()
+        };
+        let v2 = ["127.0.0.1", "v2.test"];
+        assert!(
+            backend2
+                .apply_services(
+                    vec![("Wi-Fi".into(), wifi_at_v1.clone())],
+                    "127.0.0.1",
+                    17890,
+                    &v2,
+                    true,
+                    &|args| {
+                        if args.first().map(String::as_str) == Some("-setproxybypassdomains") {
+                            Err(SystemProxyError::Command("bypass write failed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .is_err()
+        );
+        let takeover_rb_cmds: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        backend2
+            .change_services_with(
+                ServiceChangePlan {
+                    services: vec!["Wi-Fi".into()],
+                    snapshots: HashMap::from([("Wi-Fi".into(), wifi_at_v1)]),
+                    old_port: 17890,
+                    new_port: None,
+                    new_bypass: None,
+                    rollback_bypass: Some(&v2),
+                    rollback: None,
+                    restore_partial_write: true,
+                },
+                &|_| None,
+                &|args| {
+                    takeover_rb_cmds.lock().unwrap().push(args.to_vec());
+                    Ok(())
+                },
+                &|_, _| Ok(()),
+            )
+            .unwrap();
+        let recorded2 = takeover_rb_cmds.lock().unwrap().clone();
+        assert!(
+            recorded2.contains(&vec![
+                "-setproxybypassdomains".into(),
+                "Wi-Fi".into(),
+                "corp.orig".into(),
+            ]),
+            "second takeover failure rollback must restore corp.orig when OS stayed at v1: {recorded2:?}"
+        );
     }
 }

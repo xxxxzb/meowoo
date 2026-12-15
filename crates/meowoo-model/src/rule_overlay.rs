@@ -133,6 +133,15 @@ pub struct ResolvedRule {
     pub disabled: bool,
 }
 
+/// Classification of a live `/rules` slot after alignment with [`ResolvedRules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveRuleSlot {
+    /// Auto-injected highest-priority `/etc/hosts` `DIRECT` prefix rule (locked at top).
+    SystemHostsPrefix,
+    /// Subscription or user-managed rule tracked by [`RuleOverlay`].
+    Managed(RuleRef),
+}
+
 /// Result of merging a `RuleOverlay` onto a list of base rules, optionally preceded by
 /// auto-injected highest-priority prefix rules (such as `/etc/hosts` `DOMAIN,<host>,DIRECT`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -227,18 +236,118 @@ impl ResolvedRules {
         out
     }
 
+    /// Classifies each live `/rules` slot as either a locked `/etc/hosts` prefix rule, a
+    /// managed subscription/user rule, or unrecognized (`None`).
+    #[must_use]
+    pub fn align_slots_with_live(&self, live: &[RuleEntry]) -> Vec<Option<LiveRuleSlot>> {
+        let prefix_len = self.prefix_rules.len();
+        if live.len() == prefix_len + self.entries.len()
+            && self
+                .prefix_rules
+                .iter()
+                .zip(live.iter())
+                .all(|(raw, entry)| rule_matches_entry(raw, entry))
+        {
+            return (0..prefix_len)
+                .map(|_| Some(LiveRuleSlot::SystemHostsPrefix))
+                .chain(
+                    self.entries
+                        .iter()
+                        .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
+                )
+                .collect();
+        }
+
+        let mut out = Vec::with_capacity(live.len());
+        let mut live_idx = 0usize;
+        let mut prefix_cursor = 0usize;
+        while prefix_cursor < prefix_len && live_idx < live.len() {
+            if let Some(rel) = self.prefix_rules[prefix_cursor..]
+                .iter()
+                .position(|raw| rule_matches_entry(raw, &live[live_idx]))
+            {
+                prefix_cursor += rel + 1;
+                out.push(Some(LiveRuleSlot::SystemHostsPrefix));
+                live_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let remaining = &live[live_idx..];
+        if remaining.len() == self.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(remaining.iter())
+                .all(|(cand, entry)| rule_matches_entry(&cand.raw, entry))
+        {
+            out.extend(
+                self.entries
+                    .iter()
+                    .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
+            );
+            return out;
+        }
+
+        let mut cursor = 0usize;
+        for live_rule in remaining {
+            if let Some(rel) = self.entries[cursor..]
+                .iter()
+                .position(|cand| rule_matches_entry(&cand.raw, live_rule))
+            {
+                let matched = cursor + rel;
+                out.push(Some(LiveRuleSlot::Managed(
+                    self.entries[matched].id.clone(),
+                )));
+                cursor = matched + 1;
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    /// Resolves the [`LiveRuleSlot`] for a live `/rules` index.
+    #[must_use]
+    pub fn slot_at(&self, live: Option<&[RuleEntry]>, index: usize) -> Option<LiveRuleSlot> {
+        match live {
+            Some(live_rules) => self
+                .align_slots_with_live(live_rules)
+                .get(index)
+                .cloned()
+                .flatten(),
+            None => {
+                if index < self.prefix_rules.len() {
+                    Some(LiveRuleSlot::SystemHostsPrefix)
+                } else {
+                    self.entries
+                        .get(index - self.prefix_rules.len())
+                        .map(|e| LiveRuleSlot::Managed(e.id.clone()))
+                }
+            }
+        }
+    }
+
+    /// Returns the live `/rules` index of the first managed (non-prefix) rule, if any.
+    #[must_use]
+    pub fn first_managed_live_index(&self, live: Option<&[RuleEntry]>) -> Option<usize> {
+        match live {
+            Some(live_rules) => self
+                .align_slots_with_live(live_rules)
+                .into_iter()
+                .position(|slot| matches!(slot, Some(LiveRuleSlot::Managed(_)))),
+            None => (!self.entries.is_empty()).then_some(self.prefix_rules.len()),
+        }
+    }
+
     /// Resolves the stable `RuleRef` for a live `/rules` index.
     #[must_use]
     pub fn rule_ref_at(&self, live: Option<&[RuleEntry]>, index: usize) -> Option<RuleRef> {
-        let mapped = match live {
-            Some(live_rules) => self
-                .align_with_live(live_rules)
-                .get(index)
-                .copied()
-                .flatten(),
-            None => index.checked_sub(self.prefix_rules.len()),
-        }?;
-        self.entries.get(mapped).map(|e| e.id.clone())
+        match self.slot_at(live, index) {
+            Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+            _ => None,
+        }
     }
 
     /// Computes live `/rules` indices that must be marked `disabled: true` via `PATCH /rules/disable`.
@@ -883,6 +992,22 @@ mod tests {
             vec![1, 2]
         );
         assert_eq!(one_prefix.rule_ref_at(None, 0), None);
+        assert_eq!(
+            one_prefix.slot_at(Some(&live_coincidence), 0),
+            Some(LiveRuleSlot::SystemHostsPrefix)
+        );
+        assert_eq!(
+            one_prefix.slot_at(Some(&live_coincidence), 1),
+            Some(LiveRuleSlot::Managed(RuleRef::new(
+                "DOMAIN,api.dev.test,DIRECT",
+                0
+            )))
+        );
+        assert_eq!(
+            one_prefix.first_managed_live_index(Some(&live_coincidence)),
+            Some(1)
+        );
+        assert_eq!(one_prefix.first_managed_live_index(None), Some(1));
         assert_eq!(
             one_prefix.rule_ref_at(None, 2),
             Some(RuleRef::new("DOMAIN,api.dev.test,DIRECT", 0))
