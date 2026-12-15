@@ -6,7 +6,7 @@ Rules let a user inspect routing rules and rule providers, filter by target chip
 
 - `rules-filter-chip` / `rules-search`: target chips (`rule-chip-all`, `rule-chip-DIRECT`, `rule-chip-OpenAI`, `rule-chip-REJECT`, `rule-chip-节点选择`, etc.), `rule-search` (`Cmd+F`), and `rule-count-summary` / `rule-filtered-count`.
 - `rules-nomatch-reset`: distinguishes truly empty (`暂无规则`) from filtered no-match (`rules-nomatch`: `rule-empty-state` + `rule-clear-filter`).
-- `rules-toggle-and-reorder` / `rules-provider-refresh` / `rules-add-open`: row switches (`rule-sw-*`), move-up (`rule-up-*`), wrapped provider card grid (`rp-cards-grid`, `rp-card-*`, `rp-refresh-all`, `rp-ref-*`), and add-rule form (`rule-add-open`, `add-rule-input`, `add-rule-submit`).
+- `rules-toggle-and-reorder` / `rules-provider-refresh` / `rules-add-open`: row switches (`rule-sw-*`), move-up (`rule-up-*`; leading `/etc/hosts` `DIRECT` prefix rows are locked non-interactive at the top and the first managed rule moves down instead of crossing above them), wrapped provider card grid (`rp-cards-grid`, `rp-card-*`, `rp-refresh-all`, `rp-ref-*`), and add-rule form (`rule-add-open`, `add-rule-input`, `add-rule-submit`).
 - `rules-overlay-persistence`: persists added, reordered, and disabled rules per subscription across reload, port rebind, TUN hot-reload, subscription refresh, and app restart without mutating source profile YAML.
 
 ## How to get to it (user POV)
@@ -18,7 +18,7 @@ Rules let a user inspect routing rules and rule providers, filter by target chip
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
-- **Baseline, card corners & responsive width:** drive `--scene rules`, `--scene rules-light` (plus `--crop rule-table-card`), and `chrome-audit --scene rules --size 960x640`. Assert `page-Rules`, `rule-table-card`, `rule-table-header`, `rule-chip-all`, `rule-add-open`, and `rule-0`.
+- **Baseline, card corners & responsive width:** drive `--scene rules`, `--scene rules-light`, `--scene rules-system-hosts`, `--scene rules-system-hosts-light` (plus `--crop rule-table-card`), and `chrome-audit --scene rules --size 960x640`. Assert `page-Rules`, `rule-table-card`, `rule-table-header`, `rule-chip-all`, `rule-add-open`, and `rule-0`; on `rules-system-hosts*`, confirm locked `/etc/hosts` rows stay compact-switch aligned (`26x15`, dimmed non-interactive) while the first managed row displays `↓`.
 - **Chip filter & no-match reset:**
   - Tap `rule-chip-OpenAI` (`t=0.1`, `mark:end` at `t=0.35`) on `--scene rules`; confirm only OpenAI rules remain.
   - Drive `--scene rules-nomatch --chrome` (assert `rule-empty-state`, `rule-clear-filter`, `rule-filtered-count` present and `rule-0` absent), then tap `rule-clear-filter` (`t=0.1`, `mark:end` at `t=0.65`) and assert `rule-0` returns while empty/filter keys disappear.

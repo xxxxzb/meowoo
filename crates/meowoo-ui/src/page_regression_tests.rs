@@ -5409,6 +5409,11 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         rt.wheel(640.0, 400.0, -340.0);
         rt.frame(0.25);
         assert_input_caret_and_selection_painted(&mut rt, "set-port-in", dark, 0.30);
+
+        // Open system proxy bypass editor and verify themed caret/selection on multiline input.
+        rt.update(|s, _| s.open_sysproxy_bypass_edit());
+        rt.frame(0.40);
+        assert_input_caret_and_selection_painted(&mut rt, "set-sysproxy-bypass-in", dark, 0.45);
     }
 
     // 2. Shared search_box (`px-search`), Proxies empty input (`pe-url-in`), DNS (`dns-query-input`),
@@ -9792,4 +9797,240 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         stats_rt.frame(dt);
         assert_no_plus_lighter(&stats_rt, &format!("stats-usage-modal exit frame {f}"));
     }
+}
+
+#[test]
+fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewports() {
+    use meowoo_model::default_system_proxy_bypass;
+
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        for (w, h) in [(960.0_f32, 640.0_f32), (1280.0_f32, 820.0_f32)] {
+            let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+            let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+            let bridge = UiBridge {
+                command_tx: cmd_tx,
+                event_rx: ev_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            };
+
+            let mut app = AppState::demo_fixture(theme, false);
+            app.page = Page::Settings;
+            let mut rt = Runtime::new(
+                UiState::new(app, Some(bridge)),
+                shell::view,
+                (w, h),
+                Env::new(dark, 2.0),
+            );
+            rt.on_key = Some(on_key);
+            rt.frame(0.0);
+
+            rt.wheel(w * 0.6, h * 0.5, -240.0);
+            rt.frame(0.02);
+
+            let summary_texts = texts_under_key(&rt, "set-sysproxy-bypass-summary");
+            assert!(
+                summary_texts
+                    .iter()
+                    .any(|s| s.contains("默认优先遵循系统 /etc/hosts")),
+                "{theme:?} {w}x{h}: summary must mention /etc/hosts precedence, got {summary_texts:?}"
+            );
+            let count_texts = texts_under_key(&rt, "set-sysproxy-bypass-count");
+            assert!(
+                count_texts.iter().any(|s| s.contains("9 项")),
+                "{theme:?} {w}x{h}: expected default 9 项 badge, got {count_texts:?}"
+            );
+            assert!(rt.find("set-sysproxy-bypass-form").is_none());
+
+            // 1. Expand inline editor.
+            click_key(&mut rt, "set-sysproxy-bypass-edit", 0.05);
+            rt.frame(0.35);
+            assert!(rt.find("set-sysproxy-bypass-form").is_some());
+            assert!(rt.find("set-sysproxy-bypass-in").is_some());
+            assert!(rt.find("set-sysproxy-bypass-reset").is_some());
+            assert!(rt.find("set-sysproxy-bypass-cancel").is_some());
+            assert!(rt.find("set-sysproxy-bypass-save").is_some());
+
+            let (form_rect, _) = rt
+                .presented("set-sysproxy-bypass-form")
+                .expect("bypass form presented");
+            assert!(
+                form_rect[0] >= SIDEBAR_WIDTH && form_rect[0] + form_rect[2] <= w,
+                "{theme:?} {w}x{h}: form horizontal bounds overflow: {form_rect:?}"
+            );
+
+            // 2. Reject invalid flag & whitespace inline with zero dispatch and zero overlap.
+            for (bad_raw, expected_substr, t) in [
+                ("127.0.0.1, -setwebproxy", "不能以「-」开头", 0.40),
+                ("127.0.0.1\nbad host.local", "包含空白字符", 0.50),
+            ] {
+                click_key(&mut rt, "set-sysproxy-bypass-in", t);
+                replace_focused_input_via_keyboard(&mut rt, bad_raw, t + 0.02);
+                click_key(&mut rt, "set-sysproxy-bypass-save", t + 0.04);
+                rt.frame(t + 0.08);
+
+                assert!(
+                    cmd_rx.try_recv().is_err(),
+                    "invalid bypass '{bad_raw}' must not dispatch SetSystemProxyBypass"
+                );
+                assert!(rt.find("toast-card").is_none());
+                assert!(rt.find("set-sysproxy-bypass-form").is_some());
+                let err_texts = texts_under_key(&rt, "set-sysproxy-bypass-error");
+                assert!(
+                    err_texts.iter().any(|s| s.contains(expected_substr)),
+                    "{theme:?} {w}x{h}: expected '{expected_substr}', got {err_texts:?}"
+                );
+                let (in_rect, _) = rt
+                    .presented("set-sysproxy-bypass-in")
+                    .expect("input presented");
+                let (err_rect, _) = rt
+                    .presented("set-sysproxy-bypass-error")
+                    .expect("error presented");
+                assert_eq!(
+                    rect_intersection_area(in_rect, err_rect),
+                    0.0,
+                    "set-sysproxy-bypass-error must not overlap set-sysproxy-bypass-in"
+                );
+            }
+
+            // 3. Edit clears inline error and valid save dispatches normalized deduplicated list.
+            click_key(&mut rt, "set-sysproxy-bypass-in", 0.60);
+            replace_focused_input_via_keyboard(&mut rt, "127.0.0.1, corp.local; 127.0.0.1", 0.62);
+            assert!(rt.find("set-sysproxy-bypass-error").is_none());
+            click_key(&mut rt, "set-sysproxy-bypass-save", 0.65);
+            rt.frame(0.70);
+            assert_eq!(
+                cmd_rx.try_recv().expect("SetSystemProxyBypass dispatched"),
+                UiCommand::SetSystemProxyBypass(vec!["127.0.0.1".into(), "corp.local".into(),])
+            );
+            assert!(rt.find("set-sysproxy-bypass-form").is_none());
+            assert!(
+                texts_under_key(&rt, "set-sysproxy-bypass-count")
+                    .iter()
+                    .any(|s| s.contains("2 项"))
+            );
+
+            // 4. Empty save dispatches empty list, then one-click reset restores 9 defaults.
+            click_key(&mut rt, "set-sysproxy-bypass-edit", 0.75);
+            rt.frame(0.80);
+            click_key(&mut rt, "set-sysproxy-bypass-in", 0.82);
+            replace_focused_input_via_keyboard(&mut rt, "   ", 0.84);
+            click_key(&mut rt, "set-sysproxy-bypass-save", 0.86);
+            rt.frame(0.90);
+            assert_eq!(
+                cmd_rx
+                    .try_recv()
+                    .expect("empty SetSystemProxyBypass dispatched"),
+                UiCommand::SetSystemProxyBypass(Vec::new())
+            );
+            assert!(
+                texts_under_key(&rt, "set-sysproxy-bypass-count")
+                    .iter()
+                    .any(|s| s.contains("0 项"))
+            );
+
+            click_key(&mut rt, "set-sysproxy-bypass-edit", 0.95);
+            rt.frame(1.00);
+            click_key(&mut rt, "set-sysproxy-bypass-reset", 1.02);
+            rt.frame(1.06);
+            assert_eq!(
+                cmd_rx
+                    .try_recv()
+                    .expect("reset SetSystemProxyBypass dispatched"),
+                UiCommand::SetSystemProxyBypass(default_system_proxy_bypass())
+            );
+            assert!(rt.find("set-sysproxy-bypass-form").is_none());
+            assert!(
+                texts_under_key(&rt, "set-sysproxy-bypass-count")
+                    .iter()
+                    .any(|s| s.contains("9 项"))
+            );
+        }
+    }
+
+    // Verify both dedicated dark & light bypass scenes render cleanly in SCENES.
+    for (scene_name, dark) in [
+        ("settings-sysproxy-bypass", true),
+        ("settings-sysproxy-bypass-light", false),
+    ] {
+        let (_, init) = crate::SCENES
+            .iter()
+            .find(|(name, _)| *name == scene_name)
+            .unwrap_or_else(|| panic!("missing scene {scene_name}"));
+        let mut rt = Runtime::new(
+            UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(dark, 2.0),
+        );
+        rt.update(|s, _| init(s));
+        rt.frame(0.0);
+        rt.wheel(640.0, 400.0, -240.0);
+        rt.frame(0.05);
+        assert!(rt.find("set-sysproxy-bypass-form").is_some());
+        assert!(rt.find("set-sysproxy-bypass-in").is_some());
+        let (in_rect, _) = rt
+            .presented("set-sysproxy-bypass-in")
+            .unwrap_or_else(|| panic!("{scene_name}: set-sysproxy-bypass-in not presented"));
+        assert!(
+            in_rect[0] >= SIDEBAR_WIDTH && in_rect[0] + in_rect[2] <= 960.0 && in_rect[3] >= 40.0,
+            "{scene_name}: unexpected bypass input bounds {in_rect:?}"
+        );
+    }
+}
+
+#[test]
+fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
+    let (mut rt, cmd_rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.apply_event(BackendEvent::SystemHostsRuleCount(2));
+    });
+    rt.frame(0.05);
+
+    // Locked `/etc/hosts` switches must stay compact (26x15) and column-aligned with managed rows.
+    let (locked_sw, _) = rt.presented("rule-sw-0").expect("rule-sw-0 presented");
+    let (managed_sw, _) = rt.presented("rule-sw-2").expect("rule-sw-2 presented");
+    assert!(
+        (locked_sw[2] - 26.0).abs() <= 0.5 && (locked_sw[3] - 15.0).abs() <= 0.5,
+        "locked /etc/hosts switch must stay compact 26x15, got {locked_sw:?}"
+    );
+    assert!(
+        (locked_sw[0] - managed_sw[0]).abs() <= 0.5 && (locked_sw[2] - managed_sw[2]).abs() <= 0.5,
+        "locked switch {locked_sw:?} must align cleanly with managed switch {managed_sw:?}"
+    );
+
+    // Clicking locked prefix rows (0 and 1) must not emit ToggleRule or ReorderRule.
+    click_key(&mut rt, "rule-up-0", 0.10);
+    click_key(&mut rt, "rule-sw-0", 0.15);
+    click_key(&mut rt, "rule-up-1", 0.20);
+    click_key(&mut rt, "rule-sw-1", 0.25);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "locked /etc/hosts prefix rows must not dispatch rule commands"
+    );
+
+    // The first managed rule (index 2) moves DOWN to index 3 rather than up into prefix row 1.
+    click_key(&mut rt, "rule-up-2", 0.30);
+    assert_eq!(
+        cmd_rx.try_recv().expect("first managed rule moves down"),
+        UiCommand::ReorderRule { from: 2, to: 3 }
+    );
+
+    // Subsequent managed rules (index 3) move UP to index 2 (staying below locked prefix).
+    click_key(&mut rt, "rule-up-3", 0.35);
+    assert_eq!(
+        cmd_rx.try_recv().expect("managed rule moves up safely"),
+        UiCommand::ReorderRule { from: 3, to: 2 }
+    );
+
+    // Managed rule switches remain interactive.
+    click_key(&mut rt, "rule-sw-2", 0.40);
+    assert!(matches!(
+        cmd_rx.try_recv().expect("managed rule toggles"),
+        UiCommand::ToggleRule { index: 2, .. }
+    ));
 }

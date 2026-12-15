@@ -386,6 +386,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let row_ctx = RuleRowCtx {
         max_hits,
         total_rules,
+        locked_prefix: s.app.system_hosts_rule_count.min(total_rules),
         now_unix,
         narrow,
         is_filtered,
@@ -447,6 +448,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 struct RuleRowCtx {
     max_hits: u64,
     total_rules: usize,
+    locked_prefix: usize,
     now_unix: i64,
     narrow: bool,
     is_filtered: bool,
@@ -464,6 +466,7 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let RuleRowCtx {
         max_hits,
         total_rules,
+        locked_prefix,
         now_unix,
         narrow,
         is_filtered,
@@ -515,9 +518,12 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let pol_w = if narrow { 94.0 } else { 124.0 };
     let hit_w = if narrow { 92.0 } else { 148.0 };
     let bar_w = if narrow { 36.0 } else { 80.0 };
-    let reorder_glyph = if idx == 0 { "↓" } else { "↑" };
+    let is_locked_hosts_rule = idx < locked_prefix;
+    let managed_rules = total_rules.saturating_sub(locked_prefix);
+    let is_first_managed = idx == locked_prefix;
+    let reorder_glyph = if is_first_managed { "↓" } else { "↑" };
 
-    let reorder_btn = if is_filtered || total_rules <= 1 {
+    let reorder_btn = if is_filtered || is_locked_hosts_rule || managed_rules <= 1 {
         el().key(format!("rule-up-{idx}"))
             .w(24.0)
             .center()
@@ -525,7 +531,7 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     } else {
         el().key(format!("rule-up-{idx}"))
             .role("button")
-            .label(if idx == 0 {
+            .label(if is_first_managed {
                 "下移规则"
             } else {
                 "上移规则"
@@ -541,7 +547,7 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             .center()
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
-                if idx > 0 {
+                if !is_first_managed {
                     st.dispatch(UiCommand::ReorderRule {
                         from: idx,
                         to: idx - 1,
@@ -617,18 +623,16 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             ),
         );
     }
-    row_el = row_el.child(switch_control(
-        format!("rule-sw-{idx}"),
-        !disabled,
-        true,
-        p,
-        move |st| {
+    row_el = row_el.child(if is_locked_hosts_rule {
+        locked_rule_switch(format!("rule-sw-{idx}"), !disabled, p)
+    } else {
+        switch_control(format!("rule-sw-{idx}"), !disabled, true, p, move |st| {
             st.dispatch(UiCommand::ToggleRule {
                 index: idx,
                 disabled: !disabled,
             });
-        },
-    ));
+        })
+    });
 
     if !is_last {
         row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
@@ -637,4 +641,26 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
         row_el = row_el.opacity(0.45);
     }
     row_el
+}
+
+fn locked_rule_switch(key: String, on: bool, p: &Palette) -> El {
+    let (w, h, knob) = (26.0, 15.0, 11.0);
+    let left = if on { w - knob - 2.0 } else { 2.0 };
+    el().key(key)
+        .role("switch")
+        .label("系统 /etc/hosts 规则已锁定")
+        .checked(on)
+        .size(w, h)
+        .radius(h * 0.5)
+        .fill(if on { p.accent_fill } else { p.switch_off })
+        .opacity(0.45)
+        .child(
+            el().key("knob")
+                .size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(if on { p.knob_on } else { p.knob })
+                .absolute(left, 2.0)
+                .shadow(1.0, 2.0, p.shadow_color(0.28))
+                .a11y_hidden(),
+        )
 }

@@ -58,6 +58,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::FlushFakeIp => "FlushFakeIp",
         UiCommand::SetMixedPort(_) => "SetMixedPort",
         UiCommand::SetAllowLan(_) => "SetAllowLan",
+        UiCommand::SetSystemProxyBypass(_) => "SetSystemProxyBypass",
         UiCommand::SetDnsStrategy(_) => "SetDnsStrategy",
         UiCommand::SetIpv6(_) => "SetIpv6",
         UiCommand::SetDnsMode(_) => "SetDnsMode",
@@ -128,6 +129,7 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::SubscriptionSourceLoaded { .. } => "SubscriptionSourceLoaded",
         BackendEvent::SubscriptionEditFinished { .. } => "SubscriptionEditFinished",
         BackendEvent::ConfigPath(_) => "ConfigPath",
+        BackendEvent::SystemHostsRuleCount(_) => "SystemHostsRuleCount",
         BackendEvent::Toast(_) => "Toast",
     }
 }
@@ -222,6 +224,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::FlushFakeIp,
         UiCommand::SetMixedPort(Port::try_new(17891).unwrap()),
         UiCommand::SetAllowLan(true),
+        UiCommand::SetSystemProxyBypass(vec!["127.0.0.1".into(), "corp.local".into()]),
         UiCommand::SetDnsStrategy(DnsConfigStrategy::Override),
         UiCommand::SetIpv6(true),
         UiCommand::SetDnsMode(DnsMode::RedirHost),
@@ -291,7 +294,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 51, "expected all 51 UiCommand variants");
+    assert_eq!(seen_tags.len(), 52, "expected all 52 UiCommand variants");
 }
 
 #[test]
@@ -609,6 +612,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             error: None,
         },
         BackendEvent::ConfigPath("~/Library/Application Support/Meowoo/config.yaml".into()),
+        BackendEvent::SystemHostsRuleCount(2),
         BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Warning,
             "系统代理冲突",
@@ -628,7 +632,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 34, "expected all 34 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 35, "expected all 35 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![

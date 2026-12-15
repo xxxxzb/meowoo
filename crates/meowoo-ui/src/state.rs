@@ -10,7 +10,7 @@ use meowoo_model::{
     AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView, SubscriptionKind,
     SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
     TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState,
-    evaluate_usage_alert,
+    evaluate_usage_alert, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -99,6 +99,10 @@ pub struct UiState {
     pub port_edit: TextEdit,
     /// Inline validation error for the Settings mixed-port input (`set-port-in`).
     pub port_error: Option<String>,
+    pub sysproxy_bypass_open: bool,
+    pub sysproxy_bypass_edit: TextEdit,
+    /// Inline validation error for the Settings system-proxy bypass form (`set-sysproxy-bypass-form`).
+    pub sysproxy_bypass_error: Option<String>,
     pub sub_name_edit: TextEdit,
     pub sub_source_edit: TextEdit,
     /// Inline validation error for the Settings add-subscription form (`sub-add-form`).
@@ -170,13 +174,20 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             }
         }
         UiCommand::ToggleRule { index, disabled } => {
-            if let Some(r) = app.rules.rules.get_mut(*index) {
+            if *index >= app.system_hosts_rule_count
+                && let Some(r) = app.rules.rules.get_mut(*index)
+            {
                 r.extra.disabled = *disabled;
             }
         }
         UiCommand::ReorderRule { from, to } => {
             let len = app.rules.rules.len();
-            if *from < len && *to < len && from != to {
+            if *from >= app.system_hosts_rule_count
+                && *to >= app.system_hosts_rule_count
+                && *from < len
+                && *to < len
+                && from != to
+            {
                 let item = app.rules.rules.remove(*from);
                 app.rules.rules.insert(*to, item);
                 for (i, r) in app.rules.rules.iter_mut().enumerate() {
@@ -191,6 +202,9 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             app.connections.connections.clear();
         }
         UiCommand::SetAllowLan(v) => app.settings.allow_lan = *v,
+        UiCommand::SetSystemProxyBypass(entries) => {
+            app.settings.system_proxy_bypass = entries.clone();
+        }
         UiCommand::SetDnsStrategy(strategy) => app.settings.dns_strategy = *strategy,
         UiCommand::SetIpv6(v) => app.settings.ipv6 = *v,
         UiCommand::SetDnsMode(m) => app.settings.dns_mode = *m,
@@ -275,6 +289,7 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::SubscriptionSourceLoaded { .. }
         | BackendEvent::SubscriptionEditFinished { .. }
         | BackendEvent::ConfigPath(_)
+        | BackendEvent::SystemHostsRuleCount(_)
         | BackendEvent::Toast(_) => false,
     }
 }
@@ -349,6 +364,9 @@ impl UiState {
     pub fn new(app: AppState, bridge: Option<UiBridge>) -> Self {
         let dns_query_edit = TextEdit::new(&app.dns_query_draft);
         let port_edit = TextEdit::new(&app.port_draft);
+        let sysproxy_bypass_edit = TextEdit::new(format_system_proxy_bypass_for_editor(
+            &app.settings.system_proxy_bypass,
+        ));
         let wave_active = matches!(app.core_status, CoreStatus::Running { .. });
         let traffic_wave_proxy_amp =
             crate::chart::target_traffic_wave_amplitude(app.current_proxy_bps, wave_active, 7.0);
@@ -378,6 +396,9 @@ impl UiState {
             log_search_edit: TextEdit::new(""),
             port_edit,
             port_error: None,
+            sysproxy_bypass_open: false,
+            sysproxy_bypass_edit,
+            sysproxy_bypass_error: None,
             sub_name_edit: TextEdit::new(""),
             sub_source_edit: TextEdit::new(""),
             sub_form_error: None,
@@ -904,6 +925,7 @@ impl UiState {
         }
         if page != Page::Settings {
             self.port_error = None;
+            self.close_sysproxy_bypass_edit();
             self.sub_form_error = None;
             self.close_subscription_edit();
         }
@@ -913,6 +935,20 @@ impl UiState {
             self.stats_modal_error = None;
             self.stats_calibrate_error = None;
         }
+    }
+
+    pub fn open_sysproxy_bypass_edit(&mut self) {
+        self.sysproxy_bypass_open = true;
+        self.sysproxy_bypass_error = None;
+        self.sysproxy_bypass_edit
+            .replace_text(format_system_proxy_bypass_for_editor(
+                &self.app.settings.system_proxy_bypass,
+            ));
+    }
+
+    pub fn close_sysproxy_bypass_edit(&mut self) {
+        self.sysproxy_bypass_open = false;
+        self.sysproxy_bypass_error = None;
     }
 
     pub fn begin_subscription_edit(&mut self, sub: &SubscriptionMeta) {

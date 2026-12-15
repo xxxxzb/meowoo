@@ -185,11 +185,12 @@ impl<
         } = prepared;
         let prepare = async {
             let profile = load_active_profile_yaml(&self.dirs, &eff)?;
-            let yaml = build_runtime_config(
+            let yaml = build_runtime_config_with_system_hosts(
                 &eff,
                 self.mode,
                 under_helper && self.helper.tun_desired,
                 profile.as_deref(),
+                &self.system_hosts,
             )
             .map_err(|err| err.to_string())?;
             validate_and_commit_yaml(&self.dirs, &staged_bin, &yaml).await
@@ -427,19 +428,24 @@ impl<
                 return;
             }
         };
-        let yaml =
-            match build_runtime_config(eff, self.mode, preserve_tun, active_sub_yaml.as_deref()) {
-                Ok(y) => y,
-                Err(e) => {
-                    let _ = self
-                        .internal_tx
-                        .send(CoreEvent::UpgradeFailed {
-                            reason: format!("生成运行时配置失败：{e}"),
-                        })
-                        .await;
-                    return;
-                }
-            };
+        let yaml = match build_runtime_config_with_system_hosts(
+            eff,
+            self.mode,
+            preserve_tun,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        ) {
+            Ok(y) => y,
+            Err(e) => {
+                let _ = self
+                    .internal_tx
+                    .send(CoreEvent::UpgradeFailed {
+                        reason: format!("生成运行时配置失败：{e}"),
+                    })
+                    .await;
+                return;
+            }
+        };
 
         let apply_res = if preserve_tun {
             apply_core_tun_with_backoff(&hc, &yaml, &self.shutdown).await
@@ -463,7 +469,13 @@ impl<
                     "内核已更新，但 TUN 模式未能重新开启",
                     format_text_error("已回退为普通代理模式以保持联网。", &message),
                 );
-                match build_runtime_config(eff, self.mode, false, active_sub_yaml.as_deref()) {
+                match build_runtime_config_with_system_hosts(
+                    eff,
+                    self.mode,
+                    false,
+                    active_sub_yaml.as_deref(),
+                    &self.system_hosts,
+                ) {
                     Ok(yaml_off) => hc
                         .apply_core(yaml_off.clone(), false)
                         .await

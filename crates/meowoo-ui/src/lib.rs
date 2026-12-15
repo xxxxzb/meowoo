@@ -201,6 +201,12 @@ static SCENES: &[SceneSpec] = &[
     ("rules-nomatch", |s| {
         load_nomatch_rules_scene(s, ThemePreference::Dark)
     }),
+    ("rules-system-hosts", |s| {
+        load_system_hosts_rules_scene(s, ThemePreference::Dark)
+    }),
+    ("rules-system-hosts-light", |s| {
+        load_system_hosts_rules_scene(s, ThemePreference::Light)
+    }),
     ("dns", |s| {
         load_scene(s, Page::Dns, ThemePreference::Dark, false)
     }),
@@ -232,6 +238,14 @@ static SCENES: &[SceneSpec] = &[
     ("settings-dns-override-light", |s| {
         load_scene(s, Page::Settings, ThemePreference::Light, false);
         s.app.settings.dns_strategy = meowoo_model::DnsConfigStrategy::Override;
+    }),
+    ("settings-sysproxy-bypass", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Dark, false);
+        s.open_sysproxy_bypass_edit();
+    }),
+    ("settings-sysproxy-bypass-light", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Light, false);
+        s.open_sysproxy_bypass_edit();
     }),
     ("settings-other-app", |s| {
         load_sysproxy_conflict_scene(
@@ -975,6 +989,35 @@ fn load_nomatch_rules_scene(s: &mut UiState, theme: ThemePreference) {
     s.app.rule_policy_filter = Some("OpenAI".into());
     s.app.rule_search = "bilibili".into();
     s.rule_search_edit.replace_text("bilibili");
+}
+
+fn load_system_hosts_rules_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Rules, theme, false);
+    let prefix = vec![
+        meowoo_model::RuleEntry {
+            index: 0,
+            rule_type: "Domain".into(),
+            payload: "api.dev.local".into(),
+            proxy: "DIRECT".into(),
+            size: 0,
+            extra: meowoo_model::RuleExtra::default(),
+        },
+        meowoo_model::RuleEntry {
+            index: 1,
+            rule_type: "Domain".into(),
+            payload: "db.dev.local".into(),
+            proxy: "DIRECT".into(),
+            size: 0,
+            extra: meowoo_model::RuleExtra::default(),
+        },
+    ];
+    let mut rules = prefix;
+    for mut rule in std::mem::take(&mut s.app.rules.rules) {
+        rule.index = rules.len();
+        rules.push(rule);
+    }
+    s.app.rules.rules = rules;
+    s.app.system_hosts_rule_count = 2;
 }
 
 fn load_nomatch_logs_scene(s: &mut UiState, theme: ThemePreference) {

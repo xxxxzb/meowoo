@@ -166,6 +166,9 @@ async fn dispatch_isolated(
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::clone(credentials),
         settings: settings.clone(),
         active_port: settings.mixed_port,
@@ -485,6 +488,9 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: port,
@@ -624,6 +630,9 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: coord,
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: port,
@@ -866,6 +875,9 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
             dirs: dirs.clone(),
             store: store.clone(),
             sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+            system_hosts_path: dirs.root.join("system-hosts.isolated"),
+            system_hosts: SystemHostsSnapshot::default(),
+            system_hosts_fingerprint: None,
             keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
             settings: settings.clone(),
             active_port: settings.mixed_port,
@@ -2061,6 +2073,7 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend test",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -2217,6 +2230,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend test",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -4035,6 +4049,7 @@ async fn sysproxy_isolation_sentinel_child() {
                 reason: "sentinel isolation test",
             },
             sysproxy_policy,
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -4272,6 +4287,7 @@ rules:
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend local profile reload test",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -4807,6 +4823,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend rule persistence test",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -5004,6 +5021,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend rule persistence restart",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -5068,6 +5086,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
             sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                 reason: "live backend subscription overlay test",
             },
+            system_hosts_path: dirs.root.join("isolated-etc-hosts"),
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
         },
@@ -7207,6 +7226,7 @@ rules:
     let fast_intervals = BackendIntervals {
         accounting_poll: Duration::from_millis(150),
         accounting_flush: Duration::from_millis(300),
+        ..BackendIntervals::PRODUCTION
     };
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
@@ -7952,6 +7972,7 @@ rules:
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
     let actor_dirs = dirs.clone();
+    let actor_hosts = actor_dirs.root.join("isolated-etc-hosts");
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
             BackendLaunch {
@@ -7964,6 +7985,7 @@ rules:
                 sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                     reason: "dns strategy live test",
                 },
+                system_hosts_path: actor_hosts,
                 on_before_app_update_handoff: None,
                 shutdown: CancellationToken::new(),
             },
@@ -8306,6 +8328,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
     let actor_dirs = dirs.clone();
+    let actor_hosts = actor_dirs.root.join("isolated-etc-hosts");
     let actor_settings = initial_settings.clone();
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
@@ -8319,6 +8342,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
                 sysproxy_policy: SystemProxyPolicy::DisabledForIsolation {
                     reason: "rollback convergence test",
                 },
+                system_hosts_path: actor_hosts,
                 on_before_app_update_handoff: None,
                 shutdown: CancellationToken::new(),
             },
@@ -9059,6 +9083,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     let test_intervals = BackendIntervals {
         accounting_poll: Duration::from_millis(120),
         accounting_flush: Duration::from_millis(200),
+        ..BackendIntervals::PRODUCTION
     };
     let port_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let mixed_port =
@@ -9343,7 +9368,7 @@ async fn startup_port_strategy_bakeoff_foreign_vs_own_stale_core() {
     };
 
     let saved_port = pick_free_port();
-    let yaml = build_runtime_config(
+    let yaml = meowoo_core_manager::build_runtime_config(
         &AppSettings {
             mixed_port: saved_port,
             ..AppSettings::default()
@@ -9528,6 +9553,7 @@ async fn foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_te
         port: active_port.get(),
         force: false,
         origin: SysproxyIntentOrigin::User,
+        bypass: meowoo_model::default_system_proxy_bypass(),
     });
     drive_coord_until_idle(&mut coord, &emit).await;
     assert_eq!(
@@ -9784,6 +9810,9 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
         dirs: dirs.clone(),
         store,
         sysproxy_coord,
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(InMemoryCredentialStore::default()),
         settings,
         active_port: port_a,
@@ -10069,6 +10098,9 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: settings.clone(),
         active_port: settings.mixed_port,
@@ -10982,6 +11014,9 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: initial.clone(),
         active_port: port,
@@ -11095,6 +11130,9 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: AppSettings::default(),
         active_port: AppSettings::default().mixed_port,
@@ -11330,6 +11368,9 @@ async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades()
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: mixed_port,
@@ -11793,6 +11834,9 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(Arc::clone(&os_proxy), enabled_state),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: old_settings,
         active_port: saved_port,
@@ -12447,4 +12491,957 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         Some(false)
     );
     assert!(!coord.desired_enabled_for_persistence());
+}
+
+#[tokio::test]
+async fn backend_sysproxy_bypass_hot_update_and_system_hosts_sync_preserve_rules_alignment() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().expect("ensure layout");
+    let store = CoreStore::new(dirs.clone(), None);
+    if store.resolve_binary().is_err() {
+        eprintln!("skipping backend bypass & /etc/hosts live test: no meow binary installed");
+        return;
+    }
+
+    let hosts_path = tmp.path().join("etc-hosts.test");
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 localhost\n0.0.0.0 ad.blackhole.test\n127.0.0.1 api.dev.test\n",
+    )
+    .expect("write initial hosts");
+
+    let sub_yaml = r#"
+dns:
+  enable: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver:
+    - https://223.5.5.5/dns-query
+hosts:
+  "api.dev.test": 198.51.100.99
+  "*.dev.test": 198.51.100.88
+proxies: []
+rules:
+  - DOMAIN-SUFFIX,alpha.test,节点选择
+  - DOMAIN-SUFFIX,beta.test,DIRECT
+  - MATCH,节点选择
+"#;
+    std::fs::write(dirs.profile_path("sub-1"), sub_yaml).expect("write profile");
+
+    let port = pick_free_port();
+    let settings = AppSettings {
+        mixed_port: port,
+        active_subscription_id: Some("sub-1".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "sub-1".into(),
+            name: "测试订阅".into(),
+            kind: SubscriptionKind::LocalFile,
+            source_label: "sub-1.yaml".into(),
+            has_local_source: false,
+            node_count: 0,
+            ..SubscriptionMeta::default()
+        }],
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).expect("save initial settings");
+
+    let sysproxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let shutdown = CancellationToken::new();
+
+    let actor = tokio::spawn(run_backend_with_deps_and_hosts(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&sysproxy),
+            helper: isolated_helper(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals {
+                system_hosts_poll: Duration::from_millis(60),
+                ..BackendIntervals::PRODUCTION
+            },
+            on_before_app_update_handoff: None,
+            shutdown: shutdown.clone(),
+        },
+        hosts_path.clone(),
+        cmd_rx,
+        ev_tx,
+        waker,
+    ));
+
+    // Wait for core Running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut running = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                running = true;
+            }
+        }
+        if running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(running, "backend core did not reach Running");
+
+    // 1. Toggle system proxy ON -> InMemorySystemProxy must merge defaults + api.dev.test,
+    //    while settings.system_proxy_bypass stays unpolluted.
+    cmd_tx
+        .send(UiCommand::ToggleSystemProxy)
+        .expect("send ToggleSystemProxy");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut proxy_on = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, BackendEvent::SystemProxy(SystemProxyState::Ours { .. })) {
+                proxy_on = true;
+            }
+        }
+        if proxy_on {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(proxy_on, "system proxy did not turn on");
+    let applied_initial = sysproxy.backend().bypass_domains();
+    assert!(applied_initial.iter().any(|d| d == "127.0.0.1"));
+    assert!(
+        applied_initial.iter().any(|d| d == "api.dev.test"),
+        "expected /etc/hosts domain merged into effective bypass: {applied_initial:?}"
+    );
+    assert!(!applied_initial.iter().any(|d| d == "ad.blackhole.test"));
+    let loaded_settings = crate::load_settings_with_env(&dirs, false, None);
+    assert!(
+        !loaded_settings
+            .system_proxy_bypass
+            .iter()
+            .any(|d| d == "api.dev.test"),
+        "user-editable system_proxy_bypass must not be polluted by /etc/hosts"
+    );
+
+    // 2. Reject invalid CLI-flag bypass entry without mutating settings or OS bypass.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(vec!["-setwebproxy".into()]))
+        .expect("send invalid bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_invalid_toast = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                BackendEvent::Toast(ref t)
+                    if t.level == ToastLevel::Error && t.title.contains("绕过列表")
+            ) {
+                saw_invalid_toast = true;
+            }
+        }
+        if saw_invalid_toast {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_invalid_toast,
+        "invalid bypass entry must emit error toast"
+    );
+    assert_eq!(sysproxy.backend().bypass_domains(), applied_initial);
+
+    // 3. Hot-update custom user bypass -> persisted and merged with /etc/hosts live.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(vec![
+            "127.0.0.1".into(),
+            "corp.local".into(),
+        ]))
+        .expect("send valid custom bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains() == vec!["127.0.0.1", "corp.local", "api.dev.test"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "corp.local", "api.dev.test"]
+    );
+    let saved_custom = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(
+        saved_custom.system_proxy_bypass,
+        vec!["127.0.0.1", "corp.local"]
+    );
+
+    // 4. Toggle & Reorder a user rule with /etc/hosts prefix present (index 0 is api.dev.test,
+    //    index 1 is alpha.test, index 2 is beta.test, index 3 is MATCH).
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            index: 1,
+            disabled: true,
+        })
+        .expect("toggle alpha.test");
+    cmd_tx
+        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .expect("move beta.test above alpha.test");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let on_disk = crate::load_settings_with_env(&dirs, false, None);
+        if on_disk
+            .active_rule_overlay()
+            .is_some_and(|ov| !ov.disabled_rules.is_empty() && !ov.moves.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let overlay_saved = crate::load_settings_with_env(&dirs, false, None);
+    let ov = overlay_saved
+        .active_rule_overlay()
+        .expect("overlay persisted");
+    assert_eq!(
+        ov.disabled_rules,
+        vec![meowoo_model::RuleRef::new(
+            "DOMAIN-SUFFIX,alpha.test,节点选择",
+            0
+        )]
+    );
+
+    // 5. Modify hosts file on disk (changing len + mtime) -> auto-sync updates config.yaml,
+    //    live /rules (keeping alpha.test disabled at shifted index!), and sysproxy bypass!
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 localhost\n127.0.0.1 api.dev.test\n10.0.0.7 db.dev.test\n",
+    )
+    .expect("update hosts file");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains()
+            == vec!["127.0.0.1", "corp.local", "api.dev.test", "db.dev.test"]
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "corp.local", "api.dev.test", "db.dev.test"],
+        "periodic /etc/hosts watcher must sync effective bypass automatically"
+    );
+    let runtime_yaml = std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml");
+    assert!(
+        runtime_yaml.contains("DOMAIN,db.dev.test,DIRECT"),
+        "updated /etc/hosts domain must be injected into runtime config.yaml:\n{runtime_yaml}"
+    );
+    let secret = ensure_secret_file(&dirs).expect("secret");
+    let client = make_core_client(&dirs, secret);
+    let live_rules = client.rules().await.expect("live rules after hosts sync");
+    assert_eq!(live_rules.rules.len(), 5);
+    assert_eq!(live_rules.rules[0].payload, "api.dev.test");
+    assert_eq!(live_rules.rules[1].payload, "db.dev.test");
+    assert_eq!(live_rules.rules[2].payload, "beta.test");
+    assert!(!live_rules.rules[2].extra.disabled);
+    assert_eq!(live_rules.rules[3].payload, "alpha.test");
+    assert!(
+        live_rules.rules[3].extra.disabled,
+        "disabled user rule alpha.test must stay disabled at its shifted index after /etc/hosts hot sync"
+    );
+
+    // 6. Cleanly clear user bypass -> user list is empty, /etc/hosts domains stay in effective bypass.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(Vec::new()))
+        .expect("send empty bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains() == vec!["api.dev.test", "db.dev.test"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["api.dev.test", "db.dev.test"]
+    );
+    assert!(
+        crate::load_settings_with_env(&dirs, false, None)
+            .system_proxy_bypass
+            .is_empty()
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("backend shutdown timeout")
+        .expect("backend join");
+}
+
+#[tokio::test]
+async fn backend_rules_lock_system_hosts_prefix_against_reorder_and_toggle() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    let store = CoreStore::new(dirs.clone(), None);
+    if store.resolve_binary().is_err() {
+        eprintln!("skipping system-hosts rule lock live test: no meow binary installed");
+        return;
+    }
+    dirs.ensure_layout().expect("layout");
+
+    let hosts_path = tmp.path().join("etc-hosts");
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 localhost\n127.0.0.1 api.dev.test\n10.0.0.9 db.dev.test\n",
+    )
+    .expect("write hosts");
+
+    let sub_id = "sub-lock-test";
+    let profile_yaml = r#"proxies:
+  - name: "Mock Direct"
+    type: direct
+proxy-groups:
+  - name: "节点选择"
+    type: select
+    proxies:
+      - Mock Direct
+      - DIRECT
+rules:
+  - DOMAIN-SUFFIX,alpha.test,节点选择
+  - DOMAIN-SUFFIX,beta.test,DIRECT
+  - MATCH,节点选择
+"#;
+    std::fs::write(dirs.profile_path(sub_id), profile_yaml).expect("write profile");
+
+    let port = pick_free_port();
+    let settings = AppSettings {
+        mixed_port: port,
+        subscriptions: vec![SubscriptionMeta {
+            id: sub_id.into(),
+            name: "Lock Test".into(),
+            kind: SubscriptionKind::LocalFile,
+            source_label: "lock.yaml".into(),
+            has_local_source: false,
+            node_count: 1,
+            ..SubscriptionMeta::default()
+        }],
+        active_subscription_id: Some(sub_id.into()),
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).expect("save settings");
+
+    let sysproxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let actor = tokio::spawn(run_backend_with_deps_and_hosts(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy,
+            helper: isolated_helper(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals {
+                system_hosts_poll: Duration::from_millis(60),
+                ..BackendIntervals::PRODUCTION
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        hosts_path,
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    // Wait for core running + SystemHostsRuleCount(2).
+    let mut saw_hosts_count = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut running = false;
+    while tokio::time::Instant::now() < deadline && !(running && saw_hosts_count == Some(2)) {
+        for ev in drain_events(&ev_rx) {
+            match ev {
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running = true,
+                BackendEvent::SystemHostsRuleCount(n) => saw_hosts_count = Some(n),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(running, "meow core did not reach Running");
+    assert_eq!(saw_hosts_count, Some(2));
+
+    let secret = ensure_secret_file(&dirs).expect("secret");
+    let client = make_core_client(&dirs, secret);
+
+    // 1. Attempting to disable or cross `/etc/hosts` prefix rules must be rejected without
+    //    mutating live meow or corrupting RuleOverlay.
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            index: 0,
+            disabled: true,
+        })
+        .unwrap();
+    cmd_tx
+        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .unwrap();
+    cmd_tx
+        .send(UiCommand::ReorderRule { from: 0, to: 1 })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut info_toasts = 0usize;
+    while tokio::time::Instant::now() < deadline && info_toasts < 3 {
+        for ev in drain_events(&ev_rx) {
+            if matches!(ev, BackendEvent::Toast(ref t) if t.level == ToastLevel::Info && t.title.contains("/etc/hosts"))
+            {
+                info_toasts += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        info_toasts, 3,
+        "all 3 prefix-touching operations must be rejected with Info toast"
+    );
+
+    let live_after_reject = client.rules().await.expect("live rules");
+    let payloads: Vec<&str> = live_after_reject
+        .rules
+        .iter()
+        .map(|r| r.payload.as_str())
+        .collect();
+    assert_eq!(
+        payloads,
+        vec!["api.dev.test", "db.dev.test", "alpha.test", "beta.test", ""],
+        "live rules must remain untouched after rejecting prefix mutations"
+    );
+    assert!(
+        !live_after_reject.rules[0].extra.disabled,
+        "/etc/hosts prefix rule must remain enabled in live meow"
+    );
+    assert!(
+        crate::load_settings_with_env(&dirs, false, None)
+            .active_rule_overlay()
+            .is_none(),
+        "rejected prefix mutations must not write RuleOverlay"
+    );
+
+    // 2. Valid managed-rule reorder (beta 3 -> 2) and disable (beta at 2) stay consistent across
+    //    live meow, RuleOverlay, and config.yaml.
+    cmd_tx
+        .send(UiCommand::ReorderRule { from: 3, to: 2 })
+        .unwrap();
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            index: 2,
+            disabled: true,
+        })
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let on_disk = crate::load_settings_with_env(&dirs, false, None);
+        if on_disk
+            .active_rule_overlay()
+            .is_some_and(|ov| !ov.moves.is_empty() && !ov.disabled_rules.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let live_after_valid = client.rules().await.expect("live rules after valid ops");
+    let payloads_after: Vec<(&str, bool)> = live_after_valid
+        .rules
+        .iter()
+        .map(|r| (r.payload.as_str(), r.extra.disabled))
+        .collect();
+    assert_eq!(
+        payloads_after,
+        vec![
+            ("api.dev.test", false),
+            ("db.dev.test", false),
+            ("beta.test", true),
+            ("alpha.test", false),
+            ("", false),
+        ]
+    );
+    let saved_settings = crate::load_settings_with_env(&dirs, false, None);
+    let resolved = resolve_runtime_rules_with_system_hosts(
+        Some(profile_yaml),
+        saved_settings.active_rule_overlay(),
+        &meowoo_model::parse_system_hosts(
+            "127.0.0.1 localhost\n127.0.0.1 api.dev.test\n10.0.0.9 db.dev.test\n",
+        ),
+    )
+    .expect("resolve rules");
+    assert_eq!(
+        resolved.raw_rules(),
+        vec![
+            "DOMAIN,api.dev.test,DIRECT",
+            "DOMAIN,db.dev.test,DIRECT",
+            "DOMAIN-SUFFIX,beta.test,DIRECT",
+            "DOMAIN-SUFFIX,alpha.test,节点选择",
+            "MATCH,节点选择",
+        ],
+        "persisted RuleOverlay must match live meow order identically"
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("shutdown timeout")
+        .expect("actor join");
+}
+
+#[tokio::test]
+async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin_preservation() {
+    struct ConfigurableMockSysproxy {
+        state: Mutex<OsProxySnapshot>,
+        bypass: Mutex<Vec<String>>,
+        fail_bypass: AtomicBool,
+        fail_enable: AtomicBool,
+        delay: Duration,
+    }
+
+    impl ConfigurableMockSysproxy {
+        fn new(snap: OsProxySnapshot, delay: Duration) -> Self {
+            Self {
+                state: Mutex::new(snap),
+                bypass: Mutex::new(Vec::new()),
+                fail_bypass: AtomicBool::new(false),
+                fail_enable: AtomicBool::new(false),
+                delay,
+            }
+        }
+    }
+
+    impl SystemProxyBackend for ConfigurableMockSysproxy {
+        fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+            Ok(self.state.lock().unwrap().clone())
+        }
+
+        fn is_loopback_endpoint_alive(&self, _host: &str, _port: u16) -> bool {
+            true
+        }
+
+        fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            if self.fail_enable.load(Ordering::SeqCst) {
+                return Err(SystemProxyError::Command("simulated enable failure".into()));
+            }
+            let mut snap = self.state.lock().unwrap();
+            let ep = ProxyEndpoint {
+                enabled: true,
+                host: host.into(),
+                port,
+            };
+            snap.http = ep.clone();
+            snap.https = ep.clone();
+            snap.socks = ep;
+            snap.auto_config = false;
+            *self.bypass.lock().unwrap() = bypass.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        }
+
+        fn clear(&self, _our_port: u16) -> Result<(), SystemProxyError> {
+            *self.state.lock().unwrap() = OsProxySnapshot::default();
+            self.bypass.lock().unwrap().clear();
+            Ok(())
+        }
+
+        fn update_owned(
+            &self,
+            old_port: u16,
+            new_port: Option<u16>,
+            new_bypass: Option<&[&str]>,
+        ) -> Result<SystemProxyState, SystemProxyError> {
+            if !self.delay.is_zero() {
+                std::thread::sleep(self.delay);
+            }
+            if new_port == Some(old_port)
+                && new_bypass.is_some()
+                && self.fail_bypass.load(Ordering::SeqCst)
+            {
+                return Err(SystemProxyError::Command("simulated bypass failure".into()));
+            }
+            let mut snap = self.state.lock().unwrap();
+            let target_port = new_port.unwrap_or(old_port);
+            if snap.http.enabled && snap.http.port == old_port {
+                snap.http.port = target_port;
+                snap.https.port = target_port;
+                snap.socks.port = target_port;
+                if let Some(b) = new_bypass {
+                    *self.bypass.lock().unwrap() = b.iter().map(|s| (*s).to_string()).collect();
+                }
+                return Ok(SystemProxyState::Ours { port: target_port });
+            }
+            Ok(SystemProxyState::Off)
+        }
+    }
+
+    // 1. Failed UpdateBypass must NOT poison applied_bypass; retrying identical bypass must dispatch
+    //    to OS and succeed once recovered; duplicate call after success short-circuits cleanly.
+    let (emit, ev_rx) = test_emitter();
+    let mock = ConfigurableMockSysproxy::new(OsProxySnapshot::default(), Duration::ZERO);
+    let svc = Arc::new(SystemProxyService::new(mock));
+    let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off)
+        .with_effective_bypass(vec!["127.0.0.1".into()]);
+    coord.request_toggle(17890);
+    drive_coord_until_idle(&mut coord, &emit).await;
+    let _ = drain_events(&ev_rx);
+    assert_eq!(
+        svc.backend().bypass.lock().unwrap().as_slice(),
+        ["127.0.0.1"]
+    );
+
+    svc.backend().fail_bypass.store(true, Ordering::SeqCst);
+    assert!(coord.update_effective_bypass(
+        vec!["127.0.0.1".into(), "corp.local".into()],
+        17890,
+        UpdateBypassOrigin::User,
+    ));
+    drive_coord_until_idle(&mut coord, &emit).await;
+    let events = drain_events(&ev_rx);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error))
+    );
+    assert_eq!(
+        svc.backend().bypass.lock().unwrap().as_slice(),
+        ["127.0.0.1"]
+    );
+
+    // Retry the exact same bypass after OS recovers -> MUST return true and apply!
+    svc.backend().fail_bypass.store(false, Ordering::SeqCst);
+    assert!(
+        coord.update_effective_bypass(
+            vec!["127.0.0.1".into(), "corp.local".into()],
+            17890,
+            UpdateBypassOrigin::User,
+        ),
+        "retrying same bypass after failed OS write must NOT short-circuit"
+    );
+    drive_coord_until_idle(&mut coord, &emit).await;
+    let events = drain_events(&ev_rx);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Success))
+    );
+    assert_eq!(
+        svc.backend().bypass.lock().unwrap().as_slice(),
+        ["127.0.0.1", "corp.local"]
+    );
+    // Now that OS confirmed it, identical update cleanly returns false.
+    assert!(!coord.update_effective_bypass(
+        vec!["127.0.0.1".into(), "corp.local".into()],
+        17890,
+        UpdateBypassOrigin::User,
+    ));
+
+    // 2. blocked_enable_with_pending_bypass settles AutoRestore failure AND User Conflict persistence.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().expect("layout");
+    let mut settings = AppSettings {
+        last_session_sysproxy_enabled: Some(true),
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).expect("save");
+
+    // 2a. AutoRestore fails while UpdateBypass is pending -> auto_restore_failed must be true.
+    let mock_ar =
+        ConfigurableMockSysproxy::new(OsProxySnapshot::default(), Duration::from_millis(40));
+    mock_ar.fail_enable.store(true, Ordering::SeqCst);
+    let svc_ar = Arc::new(SystemProxyService::new(mock_ar));
+    let mut coord_ar = SysproxyCoordinator::new(svc_ar, SystemProxyState::Off);
+    coord_ar.restore_when_ready = true;
+    coord_ar
+        .reconcile_core(
+            &CoreStatus::Running {
+                pid: Some(1),
+                version: "0.30.0".into(),
+                started_at_unix: 1,
+                under_helper: false,
+            },
+            17890,
+            &emit,
+        )
+        .await;
+    assert!(coord_ar.update_effective_bypass(
+        vec!["new.dev.test".into()],
+        17890,
+        UpdateBypassOrigin::SystemHostsSync,
+    ));
+    let done = coord_ar.done_rx.recv().await.expect("auto-restore done");
+    coord_ar.finish_task(done, &mut settings, &dirs, &emit);
+    assert!(
+        coord_ar.desired_enabled_for_persistence(),
+        "AutoRestore failure with cancelled pending UpdateBypass must preserve desired_enabled_for_persistence"
+    );
+    assert_eq!(
+        crate::load_settings_with_env(&dirs, false, None).last_session_sysproxy_enabled,
+        Some(true)
+    );
+
+    // 2b. User Enable hits Conflict while UpdateBypass is pending -> disk persists Some(false).
+    let conflict_snap = OsProxySnapshot {
+        http: ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 7897,
+        },
+        ..OsProxySnapshot::default()
+    };
+    let mock_conflict = ConfigurableMockSysproxy::new(conflict_snap, Duration::from_millis(40));
+    let svc_conflict = Arc::new(SystemProxyService::new(mock_conflict));
+    let mut coord_conflict = SysproxyCoordinator::new(
+        svc_conflict,
+        SystemProxyState::OtherApp {
+            endpoint: "127.0.0.1:7897".into(),
+        },
+    );
+    coord_conflict.request_toggle(17890);
+    assert!(coord_conflict.update_effective_bypass(
+        vec!["new.dev.test".into()],
+        17890,
+        UpdateBypassOrigin::SystemHostsSync,
+    ));
+    let done = coord_conflict.done_rx.recv().await.expect("conflict done");
+    coord_conflict.finish_task(done, &mut settings, &dirs, &emit);
+    assert_eq!(
+        crate::load_settings_with_env(&dirs, false, None).last_session_sysproxy_enabled,
+        Some(false),
+        "User Enable Conflict with cancelled pending UpdateBypass must persist Some(false) to disk"
+    );
+
+    // 3. settle_for_port_change applies latest effective_bypass even when known_state.is_ours()
+    //    and pending was Enable.
+    let mock_port =
+        ConfigurableMockSysproxy::new(OsProxySnapshot::default(), Duration::from_millis(40));
+    let svc_port = Arc::new(SystemProxyService::new(mock_port));
+    let mut coord_port = SysproxyCoordinator::new(Arc::clone(&svc_port), SystemProxyState::Off)
+        .with_effective_bypass(vec!["old.test".into()]);
+    coord_port.request_toggle(17890);
+    // Double toggle while Enable(old.test) is in-flight so pending becomes Enable.
+    coord_port.request_toggle(17890);
+    coord_port.request_toggle(17890);
+    assert!(coord_port.update_effective_bypass(
+        vec!["new.test".into()],
+        17890,
+        UpdateBypassOrigin::User,
+    ));
+    assert!(coord_port.settle_for_port_change(17890, 17891, &emit).await);
+    assert_eq!(
+        svc_port.backend().bypass.lock().unwrap().as_slice(),
+        ["new.test"],
+        "settle_for_port_change must not drop pending Enable bypass when already Ours"
+    );
+
+    // 4. SystemHostsSync superseding an in-flight UpdateBypass(User) must preserve User toast.
+    let (emit2, ev_rx2) = test_emitter();
+    let mock_origin =
+        ConfigurableMockSysproxy::new(OsProxySnapshot::default(), Duration::from_millis(40));
+    let svc_origin = Arc::new(SystemProxyService::new(mock_origin));
+    let mut coord_origin = SysproxyCoordinator::new(Arc::clone(&svc_origin), SystemProxyState::Off)
+        .with_effective_bypass(vec!["127.0.0.1".into()]);
+    coord_origin.request_toggle(17890);
+    drive_coord_until_idle(&mut coord_origin, &emit2).await;
+    let _ = drain_events(&ev_rx2);
+
+    svc_origin
+        .backend()
+        .fail_bypass
+        .store(true, Ordering::SeqCst);
+    assert!(coord_origin.update_effective_bypass(
+        vec!["127.0.0.1".into(), "user.test".into()],
+        17890,
+        UpdateBypassOrigin::User,
+    ));
+    // Background /etc/hosts sync arrives while User UpdateBypass is in-flight.
+    assert!(coord_origin.update_effective_bypass(
+        vec!["127.0.0.1".into(), "user.test".into(), "hosts.test".into()],
+        17890,
+        UpdateBypassOrigin::SystemHostsSync,
+    ));
+    drive_coord_until_idle(&mut coord_origin, &emit2).await;
+    let events2 = drain_events(&ev_rx2);
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error)),
+        "SystemHostsSync superseding in-flight User UpdateBypass must still emit User error toast: {events2:?}"
+    );
+}
+
+#[tokio::test]
+async fn backend_system_hosts_sync_retries_after_transient_failure_and_reload_failure_does_not_split_sysproxy()
+ {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    let store = CoreStore::new(dirs.clone(), None);
+    if store.resolve_binary().is_err() {
+        eprintln!("skipping system-hosts recovery live test: no meow binary installed");
+        return;
+    }
+    dirs.ensure_layout().expect("layout");
+
+    let hosts_path = tmp.path().join("etc-hosts");
+    std::fs::write(&hosts_path, "127.0.0.1 initial.dev.test\n").expect("write hosts");
+
+    let sub_id = "sub-hosts-recovery";
+    let local_source = tmp.path().join("source.yaml");
+    let valid_yaml = r#"proxies:
+  - name: "Mock Direct"
+    type: direct
+proxy-groups:
+  - name: "节点选择"
+    type: select
+    proxies:
+      - Mock Direct
+      - DIRECT
+rules:
+  - MATCH,节点选择
+"#;
+    std::fs::write(&local_source, valid_yaml).expect("write source");
+    std::fs::write(dirs.profile_path(sub_id), valid_yaml).expect("write profile");
+    write_local_profile_source(&dirs, sub_id, &local_source).expect("link local source");
+
+    let port = pick_free_port();
+    let sub = SubscriptionMeta {
+        id: sub_id.into(),
+        name: "Recovery Local".into(),
+        kind: SubscriptionKind::LocalFile,
+        source_label: "source.yaml".into(),
+        has_local_source: true,
+        node_count: 1,
+        ..SubscriptionMeta::default()
+    };
+    let settings = AppSettings {
+        mixed_port: port,
+        system_proxy_bypass: vec!["127.0.0.1".into()],
+        subscriptions: vec![sub],
+        active_subscription_id: Some(sub_id.into()),
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).expect("save settings");
+
+    let sysproxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let actor = tokio::spawn(run_backend_with_deps_and_hosts(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&sysproxy),
+            helper: isolated_helper(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals {
+                system_hosts_poll: Duration::from_millis(60),
+                ..BackendIntervals::PRODUCTION
+            },
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        hosts_path.clone(),
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut running = false;
+    while tokio::time::Instant::now() < deadline && !running {
+        for ev in drain_events(&ev_rx) {
+            if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                running = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(running, "meow core did not reach Running");
+
+    cmd_tx.send(UiCommand::ToggleSystemProxy).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains() == vec!["127.0.0.1", "initial.dev.test"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "initial.dev.test"]
+    );
+
+    // 1. Break local source file, update /etc/hosts, and trigger ReloadConfig:
+    //    ReloadConfig must fail cleanly, roll back system_hosts + fingerprint, and NOT split
+    //    sysproxy bypass ahead of meow core!
+    std::fs::remove_file(&local_source).expect("remove source");
+    // Corrupt stored profile briefly too so the periodic poll also hits a transient failure.
+    std::fs::write(dirs.profile_path(sub_id), "not: [valid: yaml").expect("corrupt profile");
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 initial.dev.test\n10.0.0.55 retry.dev.test\n",
+    )
+    .expect("update hosts");
+    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_reload_err = false;
+    while tokio::time::Instant::now() < deadline && !saw_reload_err {
+        for ev in drain_events(&ev_rx) {
+            if matches!(ev, BackendEvent::Toast(t) if t.level == ToastLevel::Error) {
+                saw_reload_err = true;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        saw_reload_err,
+        "ReloadConfig with missing source must emit Error toast"
+    );
+    // Allow at least 2 FAST_TEST system-hosts poll ticks (200ms each) while profile is broken.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "initial.dev.test"],
+        "failed ReloadConfig and failed hosts hot-apply must NOT split sysproxy bypass from core"
+    );
+
+    // 2. Restore profile WITHOUT modifying /etc/hosts again: because fingerprint was NOT poisoned
+    //    on transient failure, the periodic watcher must retry and apply `retry.dev.test`!
+    std::fs::write(dirs.profile_path(sub_id), valid_yaml).expect("restore profile");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains()
+            == vec!["127.0.0.1", "initial.dev.test", "retry.dev.test"]
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "initial.dev.test", "retry.dev.test"],
+        "system_hosts watcher must retry after transient failure without touching /etc/hosts again"
+    );
+    let runtime_yaml = std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml");
+    assert!(
+        runtime_yaml.contains("DOMAIN,retry.dev.test,DIRECT"),
+        "retried /etc/hosts domain must land in config.yaml:\n{runtime_yaml}"
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("shutdown timeout")
+        .expect("actor join");
 }

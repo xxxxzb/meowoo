@@ -22,18 +22,20 @@ use meowoo_core_manager::process::{
     validate_version,
 };
 use meowoo_core_manager::{
-    CoreStore, ReleaseClient, SubscriptionFetcher, build_runtime_config,
-    build_runtime_config_with_overlay, extract_base_rules, normalize_profile_content,
-    resolve_runtime_rules,
+    CoreStore, ReleaseClient, SubscriptionFetcher, SystemHostsFingerprint,
+    build_runtime_config_with_overlay_and_system_hosts, build_runtime_config_with_system_hosts,
+    extract_base_rules, load_system_hosts_with_fingerprint, normalize_profile_content,
+    read_system_hosts_from_path, resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
 };
 use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
-    LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
-    SubscriptionKind, SubscriptionMeta, SubscriptionSourceInputKind, SystemProxyState,
-    SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel,
-    UpgradeStage, classify_subscription_source,
+    LiveRuleSlot, LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
+    SubscriptionKind, SubscriptionMeta, SubscriptionSourceInputKind, SystemHostsSnapshot,
+    SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
+    UpdateChannel, UpgradeStage, classify_subscription_source, merge_effective_system_proxy_bypass,
+    validate_system_proxy_bypass_entries,
 };
 use meowoo_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
@@ -82,6 +84,7 @@ const DELAY_TIMEOUT_MS: u16 = 5000;
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const SYSPROXY_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const SYSTEM_HOSTS_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
 const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 /// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
@@ -96,12 +99,14 @@ const RULE_PROVIDER_REFRESH_CONCURRENCY: usize = 4;
 struct BackendIntervals {
     accounting_poll: Duration,
     accounting_flush: Duration,
+    system_hosts_poll: Duration,
 }
 
 impl BackendIntervals {
     const PRODUCTION: Self = Self {
         accounting_poll: ACCOUNTING_POLL_INTERVAL,
         accounting_flush: ACCOUNTING_FLUSH_INTERVAL,
+        system_hosts_poll: SYSTEM_HOSTS_POLL_INTERVAL,
     };
 }
 
@@ -124,6 +129,7 @@ pub struct BackendLaunch {
     pub allow_auto_app_update: bool,
     pub helper_policy: HelperEndpointPolicy,
     pub sysproxy_policy: SystemProxyPolicy,
+    pub system_hosts_path: PathBuf,
     pub on_before_app_update_handoff: Option<BeforeAppUpdateHandoff>,
     pub shutdown: CancellationToken,
 }
@@ -152,6 +158,9 @@ struct BackendRuntime<
     dirs: AppDirs,
     store: CoreStore,
     sysproxy_coord: SysproxyCoordinator<B>,
+    system_hosts_path: PathBuf,
+    system_hosts: SystemHostsSnapshot,
+    system_hosts_fingerprint: Option<SystemHostsFingerprint>,
     keychain: Arc<K>,
     settings: AppSettings,
     active_port: Port,
@@ -229,7 +238,7 @@ pub async fn run_backend_with_launch(
         &launch.sysproxy_policy,
     )));
     let helper = HelperBridge::new(launch.helper_policy, Arc::new(MacHelperInstaller), false);
-    run_backend_with_deps(
+    run_backend_with_deps_and_hosts(
         BackendDeps {
             dirs: launch.dirs,
             settings: launch.settings,
@@ -241,6 +250,7 @@ pub async fn run_backend_with_launch(
             on_before_app_update_handoff: launch.on_before_app_update_handoff,
             shutdown: launch.shutdown,
         },
+        launch.system_hosts_path,
         cmd_rx,
         ev_tx,
         waker,
@@ -248,12 +258,28 @@ pub async fn run_backend_with_launch(
     .await;
 }
 
+#[cfg(test)]
 async fn run_backend_with_deps<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
     K: CredentialStore + 'static,
 >(
     deps: BackendDeps<B, H, K>,
+    cmd_rx: mpsc::Receiver<UiCommand>,
+    ev_tx: mpsc::SyncSender<BackendEvent>,
+    waker: SharedWaker,
+) {
+    let isolated_hosts = deps.dirs.root.join("system-hosts.isolated");
+    run_backend_with_deps_and_hosts(deps, isolated_hosts, cmd_rx, ev_tx, waker).await;
+}
+
+async fn run_backend_with_deps_and_hosts<
+    B: SystemProxyBackend + 'static,
+    H: HelperServiceInstaller + 'static,
+    K: CredentialStore + 'static,
+>(
+    deps: BackendDeps<B, H, K>,
+    system_hosts_path: PathBuf,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
@@ -392,6 +418,16 @@ async fn run_backend_with_deps<
     );
     app_updater.on_before_handoff = on_before_app_update_handoff;
 
+    let (system_hosts, system_hosts_fingerprint) =
+        load_system_hosts_with_fingerprint(&system_hosts_path);
+    emit.send(BackendEvent::SystemHostsRuleCount(
+        system_hosts.routing_domains.len(),
+    ));
+    let initial_effective_bypass = merge_effective_system_proxy_bypass(
+        &settings.system_proxy_bypass,
+        &system_hosts.routing_domains,
+    );
+
     let initial_sysproxy = inspect_sysproxy(&sysproxy, active_port.get()).await;
     let initial_sysproxy_state = match initial_sysproxy {
         Ok(sp_state) => {
@@ -400,12 +436,16 @@ async fn run_backend_with_deps<
         }
         Err(_) => SystemProxyState::Off,
     };
-    let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state);
+    let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state)
+        .with_effective_bypass(initial_effective_bypass);
     let inherited_sysproxy = sysproxy_coord.known_state().is_ours();
     sysproxy_coord.restore_when_ready =
         settings.last_session_sysproxy_enabled == Some(true) || inherited_sysproxy;
-    if inherited_sysproxy && settings.last_session_sysproxy_enabled != Some(true) {
-        persist_session_proxy_expectation_value(&mut settings, true, &dirs, &emit);
+    if inherited_sysproxy {
+        if settings.last_session_sysproxy_enabled != Some(true) {
+            persist_session_proxy_expectation_value(&mut settings, true, &dirs, &emit);
+        }
+        sysproxy_coord.sync_effective_bypass_if_ours(active_port.get());
     }
 
     let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
@@ -463,6 +503,9 @@ async fn run_backend_with_deps<
         dirs,
         store,
         sysproxy_coord,
+        system_hosts_path,
+        system_hosts,
+        system_hosts_fingerprint,
         keychain,
         settings,
         active_port,
@@ -507,6 +550,7 @@ async fn run_backend_with_deps<
     let mut memory_ticker = delayed_interval(MEMORY_POLL_INTERVAL);
     let mut snapshot_ticker = delayed_interval(SNAPSHOT_POLL_INTERVAL);
     let mut sysproxy_ticker = delayed_interval(SYSPROXY_POLL_INTERVAL);
+    let mut system_hosts_ticker = delayed_interval(intervals.system_hosts_poll);
     let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
     let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
     let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
@@ -758,6 +802,11 @@ async fn run_backend_with_deps<
                         .request_periodic_inspect(rt.active_port.get());
                 }
             }
+            _ = system_hosts_ticker.tick(), if rt.machine.status.is_running() => {
+                if async_cmd_rx.is_empty() {
+                    rt.sync_system_hosts_if_changed().await;
+                }
+            }
             Some(ev) = internal_rx.recv() => {
                 let fx = rt.machine.step(ev);
                 rt.emit
@@ -843,6 +892,51 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    fn effective_sysproxy_bypass(&self) -> Vec<String> {
+        merge_effective_system_proxy_bypass(
+            &self.settings.system_proxy_bypass,
+            &self.system_hosts.routing_domains,
+        )
+    }
+
+    fn reload_system_hosts_from_disk(&mut self) {
+        let (next_hosts, next_fp) = load_system_hosts_with_fingerprint(&self.system_hosts_path);
+        self.system_hosts = next_hosts;
+        self.system_hosts_fingerprint = next_fp;
+    }
+
+    async fn sync_system_hosts_if_changed(&mut self) {
+        let next_fp = system_hosts_fingerprint(&self.system_hosts_path);
+        if next_fp == self.system_hosts_fingerprint {
+            return;
+        }
+        let next_hosts = if next_fp.is_some() {
+            read_system_hosts_from_path(&self.system_hosts_path)
+        } else {
+            SystemHostsSnapshot::default()
+        };
+        if next_hosts == self.system_hosts {
+            self.system_hosts_fingerprint = next_fp;
+            return;
+        }
+        let prev_hosts = std::mem::replace(&mut self.system_hosts, next_hosts);
+        if let Err(err) = self.hot_apply_system_hosts_update().await {
+            warn!(error = %err, "failed to hot-apply updated /etc/hosts config");
+            self.system_hosts = prev_hosts;
+            return;
+        }
+        self.system_hosts_fingerprint = next_fp;
+        self.emit.send(BackendEvent::SystemHostsRuleCount(
+            self.system_hosts.routing_domains.len(),
+        ));
+        let effective = self.effective_sysproxy_bypass();
+        let _ = self.sysproxy_coord.update_effective_bypass(
+            effective,
+            self.active_port.get(),
+            UpdateBypassOrigin::SystemHostsSync,
+        );
+    }
+
     fn sync_streams_taking_over(&mut self) {
         self.streams.set_taking_over(
             self.sysproxy_coord.known_state().is_ours() || self.helper.tun_status.is_active(),
@@ -1074,15 +1168,33 @@ impl<
                     else {
                         return;
                     };
-                    let resolved_before = resolve_runtime_rules(
+                    let resolved_before = resolve_runtime_rules_with_system_hosts(
                         active_sub_yaml.as_deref(),
                         self.settings.active_rule_overlay(),
+                        &self.system_hosts,
                     )
                     .ok();
                     let live_before = c.rules().await.ok();
-                    let target_ref = resolved_before.as_ref().and_then(|res| {
-                        res.rule_ref_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
+                    let target_slot = resolved_before.as_ref().and_then(|res| {
+                        res.slot_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
                     });
+                    if matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix)) {
+                        self.emit.toast(
+                            ToastLevel::Info,
+                            "系统 /etc/hosts 规则默认置顶直连，不支持停用",
+                            None,
+                        );
+                        if let Some(r) = live_before {
+                            self.emit.send(BackendEvent::Rules(r));
+                        } else if let Ok(r) = c.rules().await {
+                            self.emit.send(BackendEvent::Rules(r));
+                        }
+                        return;
+                    }
+                    let target_ref = match target_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
                     if let Err(e) = c.set_rule_disabled(index, disabled).await {
                         self.emit
                             .toast_formatted_error("更新规则状态失败", format_client_error(&e));
@@ -1107,26 +1219,53 @@ impl<
                         return;
                     };
                     let base_rules = extract_base_rules(active_sub_yaml.as_deref()).ok();
-                    let resolved_before = resolve_runtime_rules(
+                    let resolved_before = resolve_runtime_rules_with_system_hosts(
                         active_sub_yaml.as_deref(),
                         self.settings.active_rule_overlay(),
+                        &self.system_hosts,
                     )
                     .ok();
                     let live_before = c.rules().await.ok();
                     let live_slice = live_before.as_ref().map(|s| s.rules.as_slice());
-                    let moved_ref = resolved_before
+                    let moved_slot = resolved_before
                         .as_ref()
-                        .and_then(|res| res.rule_ref_at(live_slice, from));
-                    let target_ref = resolved_before
+                        .and_then(|res| res.slot_at(live_slice, from));
+                    let target_slot = resolved_before
                         .as_ref()
-                        .and_then(|res| res.rule_ref_at(live_slice, to));
+                        .and_then(|res| res.slot_at(live_slice, to));
+                    if matches!(moved_slot, Some(LiveRuleSlot::SystemHostsPrefix))
+                        || matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix))
+                    {
+                        self.emit.toast(
+                            ToastLevel::Info,
+                            "系统 /etc/hosts 规则默认置顶直连，无法调整到其上方",
+                            None,
+                        );
+                        if let Some(r) = live_before {
+                            self.emit.send(BackendEvent::Rules(r));
+                        } else if let Ok(r) = c.rules().await {
+                            self.emit.send(BackendEvent::Rules(r));
+                        }
+                        return;
+                    }
+                    let moved_ref = match moved_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
+                    let target_ref = match target_slot {
+                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+                        _ => None,
+                    };
+                    let first_managed = resolved_before
+                        .as_ref()
+                        .and_then(|res| res.first_managed_live_index(live_slice));
                     if let Err(e) = c.reorder_rule(from, to).await {
                         self.emit
                             .toast_formatted_error("调整规则顺序失败", format_client_error(&e));
                     } else if from != to
                         && let (Some(base), Some(moved)) = (base_rules, moved_ref)
                     {
-                        let placement = if to == 0 {
+                        let placement = if from > to && first_managed == Some(to) {
                             Some(RulePlacement::Top)
                         } else if from > to {
                             target_ref.map(|anchor| RulePlacement::Before { anchor })
@@ -1357,6 +1496,43 @@ impl<
                     }
                 }
             }
+            UiCommand::SetSystemProxyBypass(raw_entries) => {
+                let normalized = match validate_system_proxy_bypass_entries(&raw_entries) {
+                    Ok(valid) => valid,
+                    Err(err) => {
+                        self.emit
+                            .send(BackendEvent::Settings(Box::new(self.settings.clone())));
+                        self.emit.toast_formatted_error(
+                            "系统代理绕过列表格式无效",
+                            format_text_error(&err.user_summary_zh(), &err.to_string()),
+                        );
+                        return;
+                    }
+                };
+                if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                    next.system_proxy_bypass = normalized;
+                }) {
+                    return;
+                }
+                let effective = self.effective_sysproxy_bypass();
+                let applied_async = self.sysproxy_coord.update_effective_bypass(
+                    effective,
+                    self.active_port.get(),
+                    UpdateBypassOrigin::User,
+                );
+                if !applied_async {
+                    if self.sysproxy_coord.latest_expected_enabled() {
+                        self.emit
+                            .toast(ToastLevel::Success, "系统代理绕过列表已是最新", None);
+                    } else {
+                        self.emit.toast(
+                            ToastLevel::Success,
+                            "已保存系统代理绕过列表",
+                            Some("开启系统代理后生效。".into()),
+                        );
+                    }
+                }
+            }
             UiCommand::SetDnsStrategy(strategy) => {
                 let mut next = self.settings.clone();
                 next.dns_strategy = strategy;
@@ -1554,6 +1730,9 @@ impl<
                 ));
             }
             UiCommand::ReloadConfig => {
+                let prev_hosts = self.system_hosts.clone();
+                let prev_fp = self.system_hosts_fingerprint;
+                self.reload_system_hosts_from_disk();
                 let active_local_sync_id =
                     self.settings
                         .active_subscription_id
@@ -1569,9 +1748,9 @@ impl<
                         })
                         .map(|sub| sub.id.clone());
 
-                if let Some(sub_id) = active_local_sync_id {
+                let reloaded = if let Some(sub_id) = active_local_sync_id {
                     self.sync_local_profile_from_source(&sub_id, LocalSyncTrigger::ReloadConfig)
-                        .await;
+                        .await
                 } else {
                     let candidate = self.settings.clone();
                     if self
@@ -1579,7 +1758,24 @@ impl<
                         .await
                     {
                         self.emit.toast(ToastLevel::Success, "配置已重新载入", None);
+                        true
+                    } else {
+                        false
                     }
+                };
+                if reloaded {
+                    self.emit.send(BackendEvent::SystemHostsRuleCount(
+                        self.system_hosts.routing_domains.len(),
+                    ));
+                    let effective = self.effective_sysproxy_bypass();
+                    let _ = self.sysproxy_coord.update_effective_bypass(
+                        effective,
+                        self.active_port.get(),
+                        UpdateBypassOrigin::SystemHostsSync,
+                    );
+                } else {
+                    self.system_hosts = prev_hosts;
+                    self.system_hosts_fingerprint = prev_fp;
                 }
             }
             UiCommand::AddRemoteSubscription { name, url } => {
@@ -1734,6 +1930,7 @@ impl<
                             self.mode,
                             &yaml,
                             self.settings.rule_overlay_for(Some(&id)),
+                            &self.system_hosts,
                         )
                         .await
                     }

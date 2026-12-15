@@ -68,6 +68,7 @@ pub const ALLOWED_PRIVILEGED_DNS_KEYS: &[&str] = &[
     "nameserver-policy-exclusive",
     "prefer-h3",
     "use-hosts",
+    "use-system-hosts",
 ];
 
 /// Strict `tun` subkey allowlist under the privileged helper.
@@ -1149,6 +1150,7 @@ pub fn validate_dns_section(dns: &Value) -> Result<(), String> {
             | "ipv6"
             | "prefer-h3"
             | "use-hosts"
+            | "use-system-hosts"
             | "direct-nameserver-follow-policy"
             | "nameserver-policy-exclusive" => {
                 if !v.is_boolean() {
@@ -1573,5 +1575,36 @@ dns:
         let err = verify_and_canonicalize_privileged_config(yaml)
             .expect_err("dns.listen port colliding with mixed-port must fail");
         assert!(err.contains("conflicts with mixed-port"), "err={err}");
+    }
+
+    #[test]
+    fn privileged_dns_allows_boolean_use_system_hosts_and_rejects_non_boolean() {
+        let valid_yaml = r#"
+mixed-port: 17890
+dns:
+  enable: true
+  use-hosts: true
+  use-system-hosts: true
+  nameserver:
+    - https://223.5.5.5/dns-query
+"#;
+        let verified = verify_and_canonicalize_privileged_config(valid_yaml)
+            .expect("boolean dns.use-system-hosts must pass");
+        assert!(verified.canonical_yaml.contains("use-system-hosts: true"));
+
+        let invalid_yaml = r#"
+mixed-port: 17890
+dns:
+  enable: true
+  use-system-hosts: "yes"
+  nameserver:
+    - https://223.5.5.5/dns-query
+"#;
+        let err = verify_and_canonicalize_privileged_config(invalid_yaml)
+            .expect_err("non-boolean dns.use-system-hosts must be rejected");
+        assert!(
+            err.contains("dns.use-system-hosts must be a boolean"),
+            "err={err}"
+        );
     }
 }

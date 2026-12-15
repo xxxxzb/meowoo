@@ -133,16 +133,37 @@ pub struct ResolvedRule {
     pub disabled: bool,
 }
 
-/// Result of merging a `RuleOverlay` onto a list of base rules.
+/// Classification of a live `/rules` slot after alignment with [`ResolvedRules`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiveRuleSlot {
+    /// Auto-injected highest-priority `/etc/hosts` `DIRECT` prefix rule (locked at top).
+    SystemHostsPrefix,
+    /// Subscription or user-managed rule tracked by [`RuleOverlay`].
+    Managed(RuleRef),
+}
+
+/// Result of merging a `RuleOverlay` onto a list of base rules, optionally preceded by
+/// auto-injected highest-priority prefix rules (such as `/etc/hosts` `DOMAIN,<host>,DIRECT`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedRules {
+    pub prefix_rules: Vec<String>,
     pub entries: Vec<ResolvedRule>,
 }
 
 impl ResolvedRules {
     #[must_use]
+    pub fn with_prefix_rules(mut self, prefix_rules: Vec<String>) -> Self {
+        self.prefix_rules = prefix_rules;
+        self
+    }
+
+    #[must_use]
     pub fn raw_rules(&self) -> Vec<String> {
-        self.entries.iter().map(|e| e.raw.clone()).collect()
+        self.prefix_rules
+            .iter()
+            .cloned()
+            .chain(self.entries.iter().map(|e| e.raw.clone()))
+            .collect()
     }
 
     #[must_use]
@@ -152,16 +173,55 @@ impl ResolvedRules {
 
     /// Maps each live `/rules` index to its index in `self.entries`.
     ///
-    /// Uses direct 1:1 mapping when lengths match; falls back to subsequence alignment when the
+    /// Leading `prefix_rules` map to `None` so auto-injected `/etc/hosts` `DIRECT` rules never
+    /// shift or alias user `RuleOverlay` indices. Falls back to subsequence alignment when the
     /// core skipped an unparseable rule line from the subscription.
     #[must_use]
     pub fn align_with_live(&self, live: &[RuleEntry]) -> Vec<Option<usize>> {
-        if self.entries.len() == live.len() {
-            return (0..live.len()).map(Some).collect();
+        let prefix_len = self.prefix_rules.len();
+        if live.len() == prefix_len + self.entries.len()
+            && self
+                .prefix_rules
+                .iter()
+                .zip(live.iter())
+                .all(|(raw, entry)| rule_matches_entry(raw, entry))
+        {
+            return (0..prefix_len)
+                .map(|_| None)
+                .chain((0..self.entries.len()).map(Some))
+                .collect();
         }
+
         let mut out = Vec::with_capacity(live.len());
+        let mut live_idx = 0usize;
+        let mut prefix_cursor = 0usize;
+        while prefix_cursor < prefix_len && live_idx < live.len() {
+            if let Some(rel) = self.prefix_rules[prefix_cursor..]
+                .iter()
+                .position(|raw| rule_matches_entry(raw, &live[live_idx]))
+            {
+                prefix_cursor += rel + 1;
+                out.push(None);
+                live_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let remaining = &live[live_idx..];
+        if remaining.len() == self.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(remaining.iter())
+                .all(|(cand, entry)| rule_matches_entry(&cand.raw, entry))
+        {
+            out.extend((0..self.entries.len()).map(Some));
+            return out;
+        }
+
         let mut cursor = 0usize;
-        for live_rule in live {
+        for live_rule in remaining {
             if let Some(rel) = self.entries[cursor..]
                 .iter()
                 .position(|cand| rule_matches_entry(&cand.raw, live_rule))
@@ -176,18 +236,118 @@ impl ResolvedRules {
         out
     }
 
+    /// Classifies each live `/rules` slot as either a locked `/etc/hosts` prefix rule, a
+    /// managed subscription/user rule, or unrecognized (`None`).
+    #[must_use]
+    pub fn align_slots_with_live(&self, live: &[RuleEntry]) -> Vec<Option<LiveRuleSlot>> {
+        let prefix_len = self.prefix_rules.len();
+        if live.len() == prefix_len + self.entries.len()
+            && self
+                .prefix_rules
+                .iter()
+                .zip(live.iter())
+                .all(|(raw, entry)| rule_matches_entry(raw, entry))
+        {
+            return (0..prefix_len)
+                .map(|_| Some(LiveRuleSlot::SystemHostsPrefix))
+                .chain(
+                    self.entries
+                        .iter()
+                        .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
+                )
+                .collect();
+        }
+
+        let mut out = Vec::with_capacity(live.len());
+        let mut live_idx = 0usize;
+        let mut prefix_cursor = 0usize;
+        while prefix_cursor < prefix_len && live_idx < live.len() {
+            if let Some(rel) = self.prefix_rules[prefix_cursor..]
+                .iter()
+                .position(|raw| rule_matches_entry(raw, &live[live_idx]))
+            {
+                prefix_cursor += rel + 1;
+                out.push(Some(LiveRuleSlot::SystemHostsPrefix));
+                live_idx += 1;
+            } else {
+                break;
+            }
+        }
+
+        let remaining = &live[live_idx..];
+        if remaining.len() == self.entries.len()
+            && self
+                .entries
+                .iter()
+                .zip(remaining.iter())
+                .all(|(cand, entry)| rule_matches_entry(&cand.raw, entry))
+        {
+            out.extend(
+                self.entries
+                    .iter()
+                    .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
+            );
+            return out;
+        }
+
+        let mut cursor = 0usize;
+        for live_rule in remaining {
+            if let Some(rel) = self.entries[cursor..]
+                .iter()
+                .position(|cand| rule_matches_entry(&cand.raw, live_rule))
+            {
+                let matched = cursor + rel;
+                out.push(Some(LiveRuleSlot::Managed(
+                    self.entries[matched].id.clone(),
+                )));
+                cursor = matched + 1;
+            } else {
+                out.push(None);
+            }
+        }
+        out
+    }
+
+    /// Resolves the [`LiveRuleSlot`] for a live `/rules` index.
+    #[must_use]
+    pub fn slot_at(&self, live: Option<&[RuleEntry]>, index: usize) -> Option<LiveRuleSlot> {
+        match live {
+            Some(live_rules) => self
+                .align_slots_with_live(live_rules)
+                .get(index)
+                .cloned()
+                .flatten(),
+            None => {
+                if index < self.prefix_rules.len() {
+                    Some(LiveRuleSlot::SystemHostsPrefix)
+                } else {
+                    self.entries
+                        .get(index - self.prefix_rules.len())
+                        .map(|e| LiveRuleSlot::Managed(e.id.clone()))
+                }
+            }
+        }
+    }
+
+    /// Returns the live `/rules` index of the first managed (non-prefix) rule, if any.
+    #[must_use]
+    pub fn first_managed_live_index(&self, live: Option<&[RuleEntry]>) -> Option<usize> {
+        match live {
+            Some(live_rules) => self
+                .align_slots_with_live(live_rules)
+                .into_iter()
+                .position(|slot| matches!(slot, Some(LiveRuleSlot::Managed(_)))),
+            None => (!self.entries.is_empty()).then_some(self.prefix_rules.len()),
+        }
+    }
+
     /// Resolves the stable `RuleRef` for a live `/rules` index.
     #[must_use]
     pub fn rule_ref_at(&self, live: Option<&[RuleEntry]>, index: usize) -> Option<RuleRef> {
-        let mapped = match live {
-            Some(live_rules) => self
-                .align_with_live(live_rules)
-                .get(index)
-                .copied()
-                .flatten(),
-            None => Some(index),
-        }?;
-        self.entries.get(mapped).map(|e| e.id.clone())
+        match self.slot_at(live, index) {
+            Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
+            _ => None,
+        }
     }
 
     /// Computes live `/rules` indices that must be marked `disabled: true` via `PATCH /rules/disable`.
@@ -223,7 +383,10 @@ pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) 
             ResolvedRule { id, raw, disabled }
         })
         .collect();
-    ResolvedRules { entries }
+    ResolvedRules {
+        prefix_rules: Vec::new(),
+        entries,
+    }
 }
 
 fn build_base_with_added(base_rules: &[String], added_rules: &[String]) -> Vec<RuleRef> {
@@ -754,6 +917,100 @@ mod tests {
                 "AND,((DOMAIN-SUFFIX,Google.COM),(DST-PORT,443)),DIRECT",
                 0
             ))
+        );
+    }
+
+    #[test]
+    fn prefix_rules_preserve_overlay_alignment_including_duplicate_and_skipped_rules() {
+        let base = strs(&[
+            "BAD-UNPARSEABLE,skip.test,DIRECT",
+            "DOMAIN,api.dev.test,DIRECT",
+            "DOMAIN-SUFFIX,example.test,节点选择",
+            "MATCH,节点选择",
+        ]);
+        let mut ov = RuleOverlay::default();
+        ov.set_disabled(RuleRef::new("DOMAIN,api.dev.test,DIRECT", 0), true);
+        ov.set_disabled(RuleRef::new("DOMAIN-SUFFIX,example.test,节点选择", 0), true);
+
+        let prefix = strs(&["DOMAIN,api.dev.test,DIRECT", "DOMAIN,db.dev.test,DIRECT"]);
+        let resolved = apply_rule_overlay(&base, Some(&ov)).with_prefix_rules(prefix);
+
+        assert_eq!(
+            resolved.raw_rules(),
+            vec![
+                "DOMAIN,api.dev.test,DIRECT",
+                "DOMAIN,db.dev.test,DIRECT",
+                "BAD-UNPARSEABLE,skip.test,DIRECT",
+                "DOMAIN,api.dev.test,DIRECT",
+                "DOMAIN-SUFFIX,example.test,节点选择",
+                "MATCH,节点选择",
+            ]
+        );
+
+        // Case 1: core loaded all prefix rules and skipped the unparseable subscription rule
+        // (note: live.len() == 5 != entries.len(), and live[0] duplicates user rule entries[1]).
+        let live_skipped = vec![
+            entry(0, "Domain", "api.dev.test", "DIRECT"),
+            entry(1, "Domain", "db.dev.test", "DIRECT"),
+            entry(2, "Domain", "api.dev.test", "DIRECT"),
+            entry(3, "DomainSuffix", "example.test", "节点选择"),
+            entry(4, "Match", "", "节点选择"),
+        ];
+        assert_eq!(
+            resolved.align_with_live(&live_skipped),
+            vec![None, None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(resolved.live_disabled_indices(&live_skipped), vec![2, 3]);
+        assert_eq!(resolved.rule_ref_at(Some(&live_skipped), 0), None);
+        assert_eq!(resolved.rule_ref_at(Some(&live_skipped), 1), None);
+        assert_eq!(
+            resolved.rule_ref_at(Some(&live_skipped), 2),
+            Some(RuleRef::new("DOMAIN,api.dev.test,DIRECT", 0))
+        );
+        assert_eq!(
+            resolved.rule_ref_at(Some(&live_skipped), 3),
+            Some(RuleRef::new("DOMAIN-SUFFIX,example.test,节点选择", 0))
+        );
+
+        // Case 2: exact coincidence where live.len() == entries.len() (1 prefix rule, 1 skipped
+        // subscription rule) must NOT trigger a shifted 1:1 shortcut.
+        let one_prefix = apply_rule_overlay(&base, Some(&ov))
+            .with_prefix_rules(strs(&["DOMAIN,api.dev.test,DIRECT"]));
+        let live_coincidence = vec![
+            entry(0, "Domain", "api.dev.test", "DIRECT"),
+            entry(1, "Domain", "api.dev.test", "DIRECT"),
+            entry(2, "DomainSuffix", "example.test", "节点选择"),
+            entry(3, "Match", "", "节点选择"),
+        ];
+        assert_eq!(live_coincidence.len(), one_prefix.entries.len());
+        assert_eq!(
+            one_prefix.align_with_live(&live_coincidence),
+            vec![None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            one_prefix.live_disabled_indices(&live_coincidence),
+            vec![1, 2]
+        );
+        assert_eq!(one_prefix.rule_ref_at(None, 0), None);
+        assert_eq!(
+            one_prefix.slot_at(Some(&live_coincidence), 0),
+            Some(LiveRuleSlot::SystemHostsPrefix)
+        );
+        assert_eq!(
+            one_prefix.slot_at(Some(&live_coincidence), 1),
+            Some(LiveRuleSlot::Managed(RuleRef::new(
+                "DOMAIN,api.dev.test,DIRECT",
+                0
+            )))
+        );
+        assert_eq!(
+            one_prefix.first_managed_live_index(Some(&live_coincidence)),
+            Some(1)
+        );
+        assert_eq!(one_prefix.first_managed_live_index(None), Some(1));
+        assert_eq!(
+            one_prefix.rule_ref_at(None, 2),
+            Some(RuleRef::new("DOMAIN,api.dev.test,DIRECT", 0))
         );
     }
 }
