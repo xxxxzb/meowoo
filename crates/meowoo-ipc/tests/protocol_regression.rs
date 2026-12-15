@@ -58,6 +58,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::FlushFakeIp => "FlushFakeIp",
         UiCommand::SetMixedPort(_) => "SetMixedPort",
         UiCommand::SetAllowLan(_) => "SetAllowLan",
+        UiCommand::SetSystemProxyBypass(_) => "SetSystemProxyBypass",
         UiCommand::SetDnsStrategy(_) => "SetDnsStrategy",
         UiCommand::SetIpv6(_) => "SetIpv6",
         UiCommand::SetDnsMode(_) => "SetDnsMode",
@@ -222,6 +223,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::FlushFakeIp,
         UiCommand::SetMixedPort(Port::try_new(17891).unwrap()),
         UiCommand::SetAllowLan(true),
+        UiCommand::SetSystemProxyBypass(vec!["127.0.0.1".into(), "corp.local".into()]),
         UiCommand::SetDnsStrategy(DnsConfigStrategy::Override),
         UiCommand::SetIpv6(true),
         UiCommand::SetDnsMode(DnsMode::RedirHost),
@@ -291,7 +293,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 51, "expected all 51 UiCommand variants");
+    assert_eq!(seen_tags.len(), 52, "expected all 52 UiCommand variants");
 }
 
 #[test]

@@ -177,6 +177,7 @@ pub enum UiCommand {
     FlushFakeIp,
     SetMixedPort(Port),
     SetAllowLan(bool),
+    SetSystemProxyBypass(Vec<String>),
     SetDnsStrategy(DnsConfigStrategy),
     SetIpv6(bool),
     SetDnsMode(DnsMode),

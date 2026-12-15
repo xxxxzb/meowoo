@@ -105,11 +105,12 @@ impl<
             if (self.helper.tun_status.is_active() || self.helper.tun_desired)
                 && self.helper.core_pid.is_some()
                 && let Ok(active_sub_yaml) = load_active_profile_yaml(&self.dirs, &self.settings)
-                && let Ok(tun_off_yaml) = build_runtime_config(
+                && let Ok(tun_off_yaml) = build_runtime_config_with_system_hosts(
                     &effective_settings(&self.settings, self.active_port),
                     self.mode,
                     false,
                     active_sub_yaml.as_deref(),
+                    &self.system_hosts,
                 )
             {
                 match hc
@@ -264,7 +265,8 @@ impl<
                 }
                 CoreEffect::ConnectStreams => {
                     if let Some(c) = self.client.clone() {
-                        replay_active_disabled_rules(&c, &self.dirs, &eff).await;
+                        replay_active_disabled_rules(&c, &self.dirs, &eff, &self.system_hosts)
+                            .await;
                         self.streams
                             .reconnect(Some(&c), true, eff.log_level, &self.emit);
                         self.streams
@@ -402,13 +404,24 @@ impl<
                 old.stop_gracefully().await;
             }
             let tun_req = self.helper.tun_desired;
-            let yaml_tun_off =
-                build_runtime_config(eff, self.mode, false, active_sub_yaml.as_deref())
-                    .map_err(|e| e.to_string())?;
+            let yaml_tun_off = build_runtime_config_with_system_hosts(
+                eff,
+                self.mode,
+                false,
+                active_sub_yaml.as_deref(),
+                &self.system_hosts,
+            )
+            .map_err(|e| e.to_string())?;
             let yaml_tun_on = if tun_req {
                 Some(
-                    build_runtime_config(eff, self.mode, true, active_sub_yaml.as_deref())
-                        .map_err(|e| e.to_string())?,
+                    build_runtime_config_with_system_hosts(
+                        eff,
+                        self.mode,
+                        true,
+                        active_sub_yaml.as_deref(),
+                        &self.system_hosts,
+                    )
+                    .map_err(|e| e.to_string())?,
                 )
             } else {
                 None
@@ -536,8 +549,14 @@ impl<
         secret: String,
     ) -> Result<(), String> {
         let binary = self.store.resolve_binary().map_err(|e| e.to_string())?;
-        let yaml = build_runtime_config(eff, self.mode, false, active_sub_yaml)
-            .map_err(|e| e.to_string())?;
+        let yaml = build_runtime_config_with_system_hosts(
+            eff,
+            self.mode,
+            false,
+            active_sub_yaml,
+            &self.system_hosts,
+        )
+        .map_err(|e| e.to_string())?;
         atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())?;
 
         validate_config(&binary, &self.dirs.home_dir, &self.dirs.config_yaml)
@@ -576,7 +595,8 @@ impl<
         step_supervision_running(&mut self.machine, version, status.core_pid, true);
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-        replay_active_disabled_rules(&control, &self.dirs, &self.settings).await;
+        replay_active_disabled_rules(&control, &self.dirs, &self.settings, &self.system_hosts)
+            .await;
         self.streams
             .reconnect(Some(&control), true, self.settings.log_level, &self.emit);
         self.client = Some(control);
@@ -592,25 +612,42 @@ impl<
         let eff_new = effective_settings(&self.settings, new_port);
         let under_helper = core_is_under_helper(&self.machine);
         let tun_req = under_helper && self.helper.tun_desired;
-        let new_yaml =
-            build_runtime_config(&eff_new, self.mode, tun_req, active_sub_yaml.as_deref())
-                .map_err(|e| e.to_string())?;
+        let new_yaml = build_runtime_config_with_system_hosts(
+            &eff_new,
+            self.mode,
+            tun_req,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        )
+        .map_err(|e| e.to_string())?;
         let old_settings = effective_settings(&self.settings, old_port);
-        let rollback_yaml =
-            build_runtime_config(&old_settings, self.mode, false, active_sub_yaml.as_deref())
-                .map_err(|err| err.to_string())?;
+        let rollback_yaml = build_runtime_config_with_system_hosts(
+            &old_settings,
+            self.mode,
+            false,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        )
+        .map_err(|err| err.to_string())?;
 
         if under_helper {
             let hc = self.helper.client().ok_or("特权助手客户端不可用")?;
             let tun_configs = if tun_req {
                 Some((
-                    build_runtime_config(&eff_new, self.mode, false, active_sub_yaml.as_deref())
-                        .map_err(|err| err.to_string())?,
-                    build_runtime_config(
+                    build_runtime_config_with_system_hosts(
+                        &eff_new,
+                        self.mode,
+                        false,
+                        active_sub_yaml.as_deref(),
+                        &self.system_hosts,
+                    )
+                    .map_err(|err| err.to_string())?,
+                    build_runtime_config_with_system_hosts(
                         &old_settings,
                         self.mode,
                         true,
                         active_sub_yaml.as_deref(),
+                        &self.system_hosts,
                     )
                     .map_err(|err| err.to_string())?,
                 ))
@@ -747,7 +784,8 @@ impl<
                 };
 
                 if let Some(c) = self.client.as_ref() {
-                    replay_active_disabled_rules(c, &self.dirs, &self.settings).await;
+                    replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts)
+                        .await;
                     self.streams.reconnect(
                         Some(c),
                         self.machine.status.is_running(),
@@ -766,7 +804,13 @@ impl<
                         self.client = Some(new_client);
                     }
                     if let Some(c) = self.client.as_ref() {
-                        replay_active_disabled_rules(c, &self.dirs, &self.settings).await;
+                        replay_active_disabled_rules(
+                            c,
+                            &self.dirs,
+                            &self.settings,
+                            &self.system_hosts,
+                        )
+                        .await;
                         let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
                         let _ =
                             step_supervision_running(&mut self.machine, ver, status.core_pid, true);
@@ -836,7 +880,7 @@ impl<
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
         if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, &self.settings).await;
+            replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;
             self.streams.reconnect(
                 Some(c),
                 self.machine.status.is_running(),

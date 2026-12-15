@@ -12,7 +12,10 @@ use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use meowoo_model::{PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind, SystemProxyState};
+use meowoo_model::{
+    DEFAULT_SYSTEM_PROXY_BYPASS, PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind,
+    SystemProxyState,
+};
 use serde_json::Value;
 use thiserror::Error;
 use tracing::debug;
@@ -25,18 +28,6 @@ const SYSPROXY_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const NETWORKSETUP_BIN: &str = "/usr/sbin/networksetup";
 const SCUTIL_BIN: &str = "/usr/sbin/scutil";
 const PLUTIL_BIN: &str = "/usr/bin/plutil";
-
-const BYPASS_DOMAINS: &[&str] = &[
-    "127.0.0.1",
-    "localhost",
-    "*.local",
-    "10.0.0.0/8",
-    "172.16.0.0/12",
-    "192.168.0.0/16",
-    "100.64.0.0/10",
-    "198.18.0.0/15",
-    "::1",
-];
 
 #[derive(Debug, Error)]
 pub enum SystemProxyError {
@@ -264,8 +255,9 @@ pub trait SystemProxyBackend: Send + Sync {
     fn enable_checked(
         &self,
         port: u16,
+        bypass: &[&str],
     ) -> Result<Option<(String, SystemProxyConflictKind)>, SystemProxyError> {
-        self.set("127.0.0.1", port, BYPASS_DOMAINS)?;
+        self.set("127.0.0.1", port, bypass)?;
         Ok(None)
     }
 
@@ -273,13 +265,15 @@ pub trait SystemProxyBackend: Send + Sync {
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
     ) -> Result<SystemProxyState, SystemProxyError> {
         let snapshot = self.current()?;
         if !snapshot.classify(old_port).is_ours() {
             return Ok(snapshot.classify(new_port.unwrap_or(old_port)));
         }
         if let Some(port) = new_port {
-            self.set("127.0.0.1", port, BYPASS_DOMAINS)?;
+            let bypass = new_bypass.unwrap_or(DEFAULT_SYSTEM_PROXY_BYPASS);
+            self.set("127.0.0.1", port, bypass)?;
             Ok(SystemProxyState::Ours { port })
         } else {
             self.clear(old_port)?;
@@ -303,25 +297,48 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
         Self { backend }
     }
 
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
     pub fn inspect(&self, our_port: u16) -> Result<SystemProxyState, SystemProxyError> {
         Ok(self.backend.current()?.classify(our_port))
     }
 
-    /// Enables Meowoo's system proxy, automatically replacing dead local loopback leftovers and
-    /// reporting a structured conflict when an active local proxy, remote proxy, or PAC is configured.
+    /// Enables Meowoo's system proxy with default bypass domains.
     pub fn enable(&self, our_port: u16) -> Result<EnableSystemProxyOutcome, SystemProxyError> {
-        let snapshot = self.backend.current()?;
-        self.enable_from_snapshot(&snapshot, our_port)
+        self.enable_with_bypass(our_port, DEFAULT_SYSTEM_PROXY_BYPASS)
     }
 
-    /// Toggles Meowoo's system proxy and re-reads any restored service settings.
+    /// Enables Meowoo's system proxy with explicit bypass domains, automatically replacing dead
+    /// local loopback leftovers and reporting a structured conflict on active/remote/PAC proxies.
+    pub fn enable_with_bypass(
+        &self,
+        our_port: u16,
+        bypass: &[&str],
+    ) -> Result<EnableSystemProxyOutcome, SystemProxyError> {
+        let snapshot = self.backend.current()?;
+        self.enable_from_snapshot(&snapshot, our_port, bypass)
+    }
+
+    /// Toggles Meowoo's system proxy using default bypass domains.
     pub fn toggle(&self, our_port: u16) -> Result<ToggleSystemProxyOutcome, SystemProxyError> {
+        self.toggle_with_bypass(our_port, DEFAULT_SYSTEM_PROXY_BYPASS)
+    }
+
+    /// Toggles Meowoo's system proxy with explicit bypass domains and re-reads restored settings.
+    pub fn toggle_with_bypass(
+        &self,
+        our_port: u16,
+        bypass: &[&str],
+    ) -> Result<ToggleSystemProxyOutcome, SystemProxyError> {
         let snapshot = self.backend.current()?;
         if snapshot.classify(our_port).is_ours() {
             self.backend.clear(our_port)?;
             return Ok(ToggleSystemProxyOutcome::Disabled(self.inspect(our_port)?));
         }
-        match self.enable_from_snapshot(&snapshot, our_port)? {
+        match self.enable_from_snapshot(&snapshot, our_port, bypass)? {
             EnableSystemProxyOutcome::Enabled(state) => {
                 Ok(ToggleSystemProxyOutcome::Enabled(state))
             }
@@ -339,15 +356,24 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
     }
 
     /// Unconditionally overwrites the macOS system proxy (including disabling PAC Auto-Config)
-    /// to point at Meowoo's `127.0.0.1:<our_port>` after explicit user confirmation.
+    /// using default bypass domains after explicit user confirmation.
     pub fn force_takeover(&self, our_port: u16) -> Result<SystemProxyState, SystemProxyError> {
-        self.backend.set("127.0.0.1", our_port, BYPASS_DOMAINS)?;
+        self.force_takeover_with_bypass(our_port, DEFAULT_SYSTEM_PROXY_BYPASS)
+    }
+
+    /// Unconditionally overwrites the macOS system proxy with explicit bypass domains.
+    pub fn force_takeover_with_bypass(
+        &self,
+        our_port: u16,
+        bypass: &[&str],
+    ) -> Result<SystemProxyState, SystemProxyError> {
+        self.backend.set("127.0.0.1", our_port, bypass)?;
         Ok(SystemProxyState::Ours { port: our_port })
     }
 
     /// Disables the system proxy ONLY if it currently points at `our_port`.
     pub fn disable_if_ours(&self, our_port: u16) -> Result<SystemProxyState, SystemProxyError> {
-        self.backend.update_owned(our_port, None)
+        self.backend.update_owned(our_port, None, None)
     }
 
     /// Updates the system proxy port ONLY if it currently points at `old_port`.
@@ -356,19 +382,41 @@ impl<B: SystemProxyBackend> SystemProxyService<B> {
         old_port: u16,
         new_port: u16,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        self.backend.update_owned(old_port, Some(new_port))
+        self.backend.update_owned(old_port, Some(new_port), None)
+    }
+
+    /// Updates the system proxy port and bypass domains ONLY if currently pointing at `old_port`.
+    pub fn follow_port_with_bypass(
+        &self,
+        old_port: u16,
+        new_port: u16,
+        bypass: &[&str],
+    ) -> Result<SystemProxyState, SystemProxyError> {
+        self.backend
+            .update_owned(old_port, Some(new_port), Some(bypass))
+    }
+
+    /// Hot-updates bypass domains ONLY on services currently owned exclusively by Meowoo at `our_port`.
+    pub fn update_bypass_if_ours(
+        &self,
+        our_port: u16,
+        bypass: &[&str],
+    ) -> Result<SystemProxyState, SystemProxyError> {
+        self.backend
+            .update_owned(our_port, Some(our_port), Some(bypass))
     }
 
     fn enable_from_snapshot(
         &self,
         snapshot: &OsProxySnapshot,
         our_port: u16,
+        bypass: &[&str],
     ) -> Result<EnableSystemProxyOutcome, SystemProxyError> {
         let conflict = Self::find_blocking_conflict(&self.backend, snapshot, our_port);
         if let Some((endpoint, kind)) = conflict {
             return Ok(EnableSystemProxyOutcome::Conflict { endpoint, kind });
         }
-        if let Some((endpoint, kind)) = self.backend.enable_checked(our_port)? {
+        if let Some((endpoint, kind)) = self.backend.enable_checked(our_port, bypass)? {
             return Ok(EnableSystemProxyOutcome::Conflict { endpoint, kind });
         }
         match snapshot.classify(our_port) {
@@ -577,6 +625,16 @@ fn bypass_domains_match(existing: &[String], desired: &[&str]) -> bool {
     existing.len() == desired.len() && existing.iter().zip(desired).all(|(a, b)| a == b)
 }
 
+fn build_bypass_command(svc: &str, bypass: &[&str]) -> Vec<String> {
+    let mut args = vec!["-setproxybypassdomains".to_string(), svc.to_string()];
+    if bypass.is_empty() {
+        args.push("Empty".to_string());
+    } else {
+        args.extend(bypass.iter().map(|d| (*d).to_string()));
+    }
+    args
+}
+
 /// Runs per-service command lists in parallel across distinct network services while keeping
 /// commands for each individual service strictly sequential to prevent macOS SCPreferences
 /// lost-update races within a single service's Proxies dictionary.
@@ -655,13 +713,20 @@ struct ServiceChangePlan<'a> {
     snapshots: HashMap<String, ServiceProxySnapshot>,
     old_port: u16,
     new_port: Option<u16>,
+    new_bypass: Option<&'a [&'a str]>,
     rollback: Option<(u16, &'a HashMap<String, ServiceProxySnapshot>)>,
     restore_partial_write: bool,
 }
 
 #[derive(Default, Debug)]
+struct MacProxyTracking {
+    originals: HashMap<String, ServiceProxySnapshot>,
+    applied_bypass: HashMap<String, Vec<String>>,
+}
+
+#[derive(Default, Debug)]
 pub(crate) struct MacSystemProxy {
-    originals: Mutex<HashMap<String, ServiceProxySnapshot>>,
+    tracking: Mutex<MacProxyTracking>,
 }
 
 impl MacSystemProxy {
@@ -746,8 +811,7 @@ impl MacSystemProxy {
 
     fn build_set_commands(svc: &str, host: &str, port: u16, bypass: &[&str]) -> Vec<Vec<String>> {
         let port_s = port.to_string();
-        let mut bypass_args = vec!["-setproxybypassdomains".to_string(), svc.to_string()];
-        bypass_args.extend(bypass.iter().map(|d| (*d).to_string()));
+        let bypass_args = build_bypass_command(svc, bypass);
         vec![
             // Disable PAC Auto-Config first so `scutil --proxy` stops reporting PAC after takeover.
             vec![
@@ -821,9 +885,7 @@ impl MacSystemProxy {
             ]);
         }
         if !bypass_domains_match(&cur.bypass_domains, bypass) {
-            let mut bypass_args = vec!["-setproxybypassdomains".to_string(), svc.to_string()];
-            bypass_args.extend(bypass.iter().map(|d| (*d).to_string()));
-            cmds.push(bypass_args);
+            cmds.push(build_bypass_command(svc, bypass));
         }
         cmds
     }
@@ -934,7 +996,7 @@ impl MacSystemProxy {
         let result =
             self.apply_services(services, host, port, bypass, force, &Self::run_networksetup);
         if let Err(error) = &result
-            && let Err(rollback) = self.change_services(port, None, None, true)
+            && let Err(rollback) = self.change_services(port, None, None, None, true)
         {
             return Err(SystemProxyError::Command(format!(
                 "{error}，恢复原代理设置失败：{rollback}"
@@ -970,10 +1032,11 @@ impl MacSystemProxy {
                 }
             }
         }
-        let mut originals = self
-            .originals
+        let mut tracking = self
+            .tracking
             .lock()
             .map_err(|_| SystemProxyError::Command("无法读取原代理设置".into()))?;
+        let bypass_owned: Vec<String> = bypass.iter().map(|d| (*d).to_string()).collect();
         let mut plans = Vec::new();
         for (name, mut current) in services {
             plans.push(Self::plan_set_commands(
@@ -983,7 +1046,8 @@ impl MacSystemProxy {
                 bypass,
                 Some(&current),
             ));
-            let previous = originals.get(&name);
+            let previous = tracking.originals.get(&name);
+            let previous_applied = tracking.applied_bypass.get(&name);
             for (endpoint, prior) in [
                 (&mut current.http, previous.map(|saved| &saved.http)),
                 (&mut current.https, previous.map(|saved| &saved.https)),
@@ -999,11 +1063,15 @@ impl MacSystemProxy {
                 if !current.auto_config && current.pac_url == original.pac_url {
                     current.auto_config = original.auto_config;
                 }
-                if bypass_domains_match(&current.bypass_domains, bypass) {
+                let matches_our_bypass = previous_applied
+                    .is_some_and(|prev| current.bypass_domains == *prev)
+                    || bypass_domains_match(&current.bypass_domains, bypass);
+                if matches_our_bypass {
                     current.bypass_domains.clone_from(&original.bypass_domains);
                 }
             }
-            originals.insert(name, current);
+            tracking.originals.insert(name.clone(), current);
+            tracking.applied_bypass.insert(name, bypass_owned.clone());
         }
         execute_service_command_plans(plans, runner)?;
         Ok(None)
@@ -1013,6 +1081,7 @@ impl MacSystemProxy {
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
         rollback: Option<(u16, &HashMap<String, ServiceProxySnapshot>)>,
         restore_partial_write: bool,
     ) -> Result<(), SystemProxyError> {
@@ -1026,12 +1095,13 @@ impl MacSystemProxy {
                 snapshots,
                 old_port,
                 new_port,
+                new_bypass,
                 rollback,
                 restore_partial_write,
             },
             &Self::read_service_endpoints,
             &Self::run_networksetup,
-            &|port, before| self.change_services(old_port, None, Some((port, before)), false),
+            &|port, before| self.change_services(old_port, None, None, Some((port, before)), false),
         )
     }
 
@@ -1052,26 +1122,30 @@ impl MacSystemProxy {
             mut snapshots,
             old_port,
             new_port,
+            new_bypass,
             rollback,
             restore_partial_write,
         } = plan;
-        let mut originals = self
-            .originals
+        let mut tracking = self
+            .tracking
             .lock()
             .map_err(|_| SystemProxyError::Command("无法读取原代理设置".into()))?;
         let enabled_services: HashSet<String> = services.iter().cloned().collect();
         let mut plans = Vec::new();
         let mut processed = Vec::new();
+        let mut bypass_updated_services = Vec::new();
         let mut before_move = HashMap::new();
         let mut incomplete = false;
+        let is_bypass_only = new_port == Some(old_port) && new_bypass.is_some();
+
         for name in services {
-            let tracked = originals.contains_key(&name);
+            let tracked = tracking.originals.contains_key(&name);
             let snapshot_owned_by_us = snapshots.get(&name).is_some_and(|snap| {
                 is_our_endpoint(&snap.http, old_port)
                     || is_our_endpoint(&snap.https, old_port)
                     || is_our_endpoint(&snap.socks, old_port)
             });
-            if !originals.is_empty() && !tracked && !snapshot_owned_by_us {
+            if !tracking.originals.is_empty() && !tracked && !snapshot_owned_by_us {
                 continue;
             }
             let Some(mut current) = snapshots.remove(&name).or_else(|| fallback_reader(&name))
@@ -1084,12 +1158,18 @@ impl MacSystemProxy {
             {
                 Self::match_moved_endpoints(&mut current, before, old_port, port);
             }
+            let (owned_any, has_foreign_enabled) = Self::service_ownership(&current, old_port);
+            if new_port.is_some() && new_bypass.is_some() && owned_any && !has_foreign_enabled {
+                bypass_updated_services.push(name.clone());
+            }
             plans.push(Self::plan_owned(
                 &name,
                 &current,
-                originals.get(&name),
+                tracking.originals.get(&name),
+                tracking.applied_bypass.get(&name).map(Vec::as_slice),
                 old_port,
                 new_port,
+                new_bypass,
                 restore_partial_write,
             ));
             if new_port.is_some() {
@@ -1098,10 +1178,31 @@ impl MacSystemProxy {
             processed.push(name);
         }
         let result = execute_service_command_plans(plans, runner);
+        if is_bypass_only && (result.is_err() || incomplete) {
+            if let Some(desired) = new_bypass {
+                let rollback_plans: Vec<Vec<Vec<String>>> = bypass_updated_services
+                    .iter()
+                    .filter_map(|name| {
+                        let before = before_move.get(name)?;
+                        if bypass_domains_match(&before.bypass_domains, desired) {
+                            return None;
+                        }
+                        let refs: Vec<&str> =
+                            before.bypass_domains.iter().map(String::as_str).collect();
+                        Some(vec![build_bypass_command(name, &refs)])
+                    })
+                    .collect();
+                let _ = execute_service_command_plans(rollback_plans, runner);
+            }
+            result?;
+            return Err(SystemProxyError::Command(
+                "部分网络服务的代理归属未知，已撤销绕过列表更新".into(),
+            ));
+        }
         if let Some(port) = new_port
             && (result.is_err() || incomplete)
         {
-            drop(originals);
+            drop(tracking);
             rollback_runner(port, &before_move).map_err(|error| {
                 SystemProxyError::Command(format!("端口跟随及恢复原代理设置均失败：{error}"))
             })?;
@@ -1110,11 +1211,25 @@ impl MacSystemProxy {
             )));
         }
         result?;
+        if let Some(desired) = new_bypass
+            && new_port.is_some()
+        {
+            let desired_owned: Vec<String> = desired.iter().map(|d| (*d).to_string()).collect();
+            for name in bypass_updated_services {
+                tracking.applied_bypass.insert(name, desired_owned.clone());
+            }
+        }
         if new_port.is_none() {
             for name in processed {
-                originals.remove(&name);
+                tracking.originals.remove(&name);
+                tracking.applied_bypass.remove(&name);
             }
-            originals.retain(|name, _| enabled_services.contains(name));
+            tracking
+                .originals
+                .retain(|name, _| enabled_services.contains(name));
+            tracking
+                .applied_bypass
+                .retain(|name, _| enabled_services.contains(name));
         }
         if incomplete {
             return Err(SystemProxyError::Command(
@@ -1122,6 +1237,19 @@ impl MacSystemProxy {
             ));
         }
         Ok(())
+    }
+
+    fn service_ownership(current: &ServiceProxySnapshot, our_port: u16) -> (bool, bool) {
+        let mut owned_any = false;
+        let mut has_foreign_enabled = false;
+        for endpoint in [&current.http, &current.https, &current.socks] {
+            if is_our_endpoint(endpoint, our_port) {
+                owned_any = true;
+            } else if endpoint.enabled {
+                has_foreign_enabled = true;
+            }
+        }
+        (owned_any, has_foreign_enabled)
     }
 
     fn match_moved_endpoints(
@@ -1141,12 +1269,15 @@ impl MacSystemProxy {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_owned(
         svc: &str,
         current: &ServiceProxySnapshot,
         original: Option<&ServiceProxySnapshot>,
+        applied_bypass: Option<&[String]>,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
         restore_partial_write: bool,
     ) -> Vec<Vec<String>> {
         if original.is_none() && new_port.is_none() {
@@ -1180,12 +1311,14 @@ impl MacSystemProxy {
             }
             owned_any = true;
             if let Some(port) = new_port {
-                commands.push(vec![
-                    flag.into(),
-                    svc.into(),
-                    "127.0.0.1".into(),
-                    port.to_string(),
-                ]);
+                if port != old_port {
+                    commands.push(vec![
+                        flag.into(),
+                        svc.into(),
+                        "127.0.0.1".into(),
+                        port.to_string(),
+                    ]);
+                }
                 continue;
             }
             if let Some(previous) = prior.filter(|saved| !saved.host.is_empty() && saved.port != 0)
@@ -1202,26 +1335,31 @@ impl MacSystemProxy {
             }
             commands.push(vec![format!("{flag}state"), svc.into(), "off".into()]);
         }
+        if new_port.is_some() {
+            if let Some(desired_bypass) = new_bypass
+                && owned_any
+                && !has_foreign_enabled
+                && !bypass_domains_match(&current.bypass_domains, desired_bypass)
+            {
+                commands.push(build_bypass_command(svc, desired_bypass));
+            }
+            return commands;
+        }
         // Only restore saved PAC/bypass when rolling back our own partial take_over write
         // or when this service is still owned exclusively by us; never clobber a foreign
         // proxy's settings or re-enable PAC after the user manually disabled all proxies.
         if let Some(original) = original
-            && new_port.is_none()
             && (restore_partial_write || (owned_any && !has_foreign_enabled))
         {
             if original.auto_config && !current.auto_config && current.pac_url == original.pac_url {
                 commands.push(vec!["-setautoproxystate".into(), svc.into(), "on".into()]);
             }
-            if bypass_domains_match(&current.bypass_domains, BYPASS_DOMAINS)
-                && current.bypass_domains != original.bypass_domains
-            {
-                let mut restore = vec!["-setproxybypassdomains".into(), svc.into()];
-                if original.bypass_domains.is_empty() {
-                    restore.push("Empty".into());
-                } else {
-                    restore.extend(original.bypass_domains.iter().cloned());
-                }
-                commands.push(restore);
+            let current_matches_applied =
+                applied_bypass.is_some_and(|applied| current.bypass_domains == *applied);
+            if current_matches_applied && current.bypass_domains != original.bypass_domains {
+                let orig_refs: Vec<&str> =
+                    original.bypass_domains.iter().map(String::as_str).collect();
+                commands.push(build_bypass_command(svc, &orig_refs));
             }
         }
         commands
@@ -1284,20 +1422,22 @@ impl SystemProxyBackend for MacSystemProxy {
     fn enable_checked(
         &self,
         port: u16,
+        bypass: &[&str],
     ) -> Result<Option<(String, SystemProxyConflictKind)>, SystemProxyError> {
-        self.take_over("127.0.0.1", port, BYPASS_DOMAINS, false)
+        self.take_over("127.0.0.1", port, bypass, false)
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        self.change_services(our_port, None, None, false)
+        self.change_services(our_port, None, None, None, false)
     }
 
     fn update_owned(
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        self.change_services(old_port, new_port, None, false)?;
+        self.change_services(old_port, new_port, new_bypass, None, false)?;
         Ok(self.current()?.classify(new_port.unwrap_or(old_port)))
     }
 }
@@ -1362,14 +1502,20 @@ pub fn resolve_system_proxy_policy_from_env(headless: bool) -> SystemProxyPolicy
     resolve_system_proxy_policy(headless || live_headless, env_no_sysproxy.as_deref())
 }
 
+#[derive(Default, Debug)]
+struct InMemoryProxyState {
+    snapshot: OsProxySnapshot,
+    bypass_domains: Vec<String>,
+}
+
 /// Side-effect-free in-memory [`SystemProxyBackend`] for isolated verification and tests.
 ///
-/// Tracks proxy state in process memory so startup inspection, periodic polling, UI toggles,
-/// port changes, and shutdown cleanup stay internally consistent without invoking macOS
-/// `scutil`, `networksetup`, or `plutil` or probing host loopback sockets.
+/// Tracks proxy state and applied bypass domains in process memory so startup inspection, periodic
+/// polling, UI toggles, hot bypass edits, port changes, and shutdown cleanup stay internally
+/// consistent without invoking macOS `scutil`, `networksetup`, or `plutil` or probing host sockets.
 #[derive(Default, Debug)]
 pub struct InMemorySystemProxy {
-    snapshot: Mutex<OsProxySnapshot>,
+    state: Mutex<InMemoryProxyState>,
 }
 
 impl InMemorySystemProxy {
@@ -1381,8 +1527,19 @@ impl InMemorySystemProxy {
     #[must_use]
     pub fn with_snapshot(snapshot: OsProxySnapshot) -> Self {
         Self {
-            snapshot: Mutex::new(snapshot),
+            state: Mutex::new(InMemoryProxyState {
+                snapshot,
+                bypass_domains: Vec::new(),
+            }),
         }
+    }
+
+    #[must_use]
+    pub fn bypass_domains(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .map(|guard| guard.bypass_domains.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -1391,54 +1548,70 @@ impl SystemProxyBackend for InMemorySystemProxy {
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
     ) -> Result<SystemProxyState, SystemProxyError> {
-        let mut snapshot = self
-            .snapshot
+        let mut state = self
+            .state
             .lock()
             .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))?;
+        let mut owned_any = false;
+        let mut has_foreign_enabled = false;
         let OsProxySnapshot {
             http, https, socks, ..
-        } = &mut *snapshot;
+        } = &mut state.snapshot;
         for endpoint in [http, https, socks] {
             if is_our_endpoint(endpoint, old_port) {
+                owned_any = true;
                 if let Some(port) = new_port {
                     endpoint.port = port;
                 } else {
                     *endpoint = ProxyEndpoint::default();
                 }
+            } else if endpoint.enabled {
+                has_foreign_enabled = true;
             }
         }
-        Ok(snapshot.classify(new_port.unwrap_or(old_port)))
+        if owned_any && !has_foreign_enabled {
+            if new_port.is_none() {
+                state.bypass_domains.clear();
+            } else if let Some(bypass) = new_bypass {
+                state.bypass_domains = bypass.iter().map(|d| (*d).to_string()).collect();
+            }
+        }
+        Ok(state.snapshot.classify(new_port.unwrap_or(old_port)))
     }
+
     fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
         Ok(self
-            .snapshot
+            .state
             .lock()
             .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))?
+            .snapshot
             .clone())
     }
 
-    fn set(&self, host: &str, port: u16, _bypass: &[&str]) -> Result<(), SystemProxyError> {
+    fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
         let ep = ProxyEndpoint {
             enabled: true,
             host: host.to_string(),
             port,
         };
-        *self
-            .snapshot
+        let mut state = self
+            .state
             .lock()
-            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))? =
-            OsProxySnapshot {
-                http: ep.clone(),
-                https: ep.clone(),
-                socks: ep,
-                auto_config: false,
-            };
+            .map_err(|_| SystemProxyError::Command("in-memory sysproxy lock poisoned".into()))?;
+        state.snapshot = OsProxySnapshot {
+            http: ep.clone(),
+            https: ep.clone(),
+            socks: ep,
+            auto_config: false,
+        };
+        state.bypass_domains = bypass.iter().map(|d| (*d).to_string()).collect();
         Ok(())
     }
 
     fn clear(&self, our_port: u16) -> Result<(), SystemProxyError> {
-        self.update_owned(our_port, None).map(|_| ())
+        self.update_owned(our_port, None, None).map(|_| ())
     }
 
     fn is_loopback_endpoint_alive(&self, _host: &str, _port: u16) -> bool {
@@ -1495,10 +1668,11 @@ impl SystemProxyBackend for PolicySystemProxy {
     fn enable_checked(
         &self,
         port: u16,
+        bypass: &[&str],
     ) -> Result<Option<(String, SystemProxyConflictKind)>, SystemProxyError> {
         match &self.0 {
-            PolicySystemProxyInner::Mac(mac) => mac.enable_checked(port),
-            PolicySystemProxyInner::Isolated(mem) => mem.enable_checked(port),
+            PolicySystemProxyInner::Mac(mac) => mac.enable_checked(port, bypass),
+            PolicySystemProxyInner::Isolated(mem) => mem.enable_checked(port, bypass),
         }
     }
 
@@ -1506,10 +1680,13 @@ impl SystemProxyBackend for PolicySystemProxy {
         &self,
         old_port: u16,
         new_port: Option<u16>,
+        new_bypass: Option<&[&str]>,
     ) -> Result<SystemProxyState, SystemProxyError> {
         match &self.0 {
-            PolicySystemProxyInner::Mac(mac) => mac.update_owned(old_port, new_port),
-            PolicySystemProxyInner::Isolated(mem) => mem.update_owned(old_port, new_port),
+            PolicySystemProxyInner::Mac(mac) => mac.update_owned(old_port, new_port, new_bypass),
+            PolicySystemProxyInner::Isolated(mem) => {
+                mem.update_owned(old_port, new_port, new_bypass)
+            }
         }
     }
     fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
@@ -1628,7 +1805,7 @@ mod tests {
                 services.clone(),
                 "127.0.0.1",
                 17890,
-                BYPASS_DOMAINS,
+                DEFAULT_SYSTEM_PROXY_BYPASS,
                 false,
                 &|_| panic!("unexpected write"),
             )
@@ -1641,12 +1818,18 @@ mod tests {
             ))
         );
         backend
-            .apply_services(services, "127.0.0.1", 17890, BYPASS_DOMAINS, true, &|_| {
-                Ok(())
-            })
+            .apply_services(
+                services,
+                "127.0.0.1",
+                17890,
+                DEFAULT_SYSTEM_PROXY_BYPASS,
+                true,
+                &|_| Ok(()),
+            )
             .unwrap();
-        let originals = backend.originals.lock().unwrap();
-        let original = originals.get("Ethernet");
+        let tracking = backend.tracking.lock().unwrap();
+        let original = tracking.originals.get("Ethernet");
+        let applied = tracking.applied_bypass.get("Ethernet").map(Vec::as_slice);
         assert_eq!(original, Some(&corporate));
         let mut now = ServiceProxySnapshot {
             http: ProxyEndpoint {
@@ -1660,14 +1843,22 @@ mod tests {
                 port: 8081,
             },
             pac_url: corporate.pac_url,
-            bypass_domains: BYPASS_DOMAINS
+            bypass_domains: DEFAULT_SYSTEM_PROXY_BYPASS
                 .iter()
                 .map(|item| (*item).to_owned())
                 .collect(),
             ..Default::default()
         };
-        let follow =
-            MacSystemProxy::plan_owned("Ethernet", &now, original, 17890, Some(18890), false);
+        let follow = MacSystemProxy::plan_owned(
+            "Ethernet",
+            &now,
+            original,
+            applied,
+            17890,
+            Some(18890),
+            None,
+            false,
+        );
         assert_eq!(
             follow,
             vec![vec!["-setwebproxy", "Ethernet", "127.0.0.1", "18890"]]
@@ -1675,8 +1866,9 @@ mod tests {
         now.http.port = 18890;
         // Mixed ownership (active foreign HTTPS alongside our HTTP): only restore our HTTP
         // endpoint; do NOT re-enable saved PAC or overwrite bypass domains over the foreign proxy.
-        let mixed_clear =
-            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false);
+        let mixed_clear = MacSystemProxy::plan_owned(
+            "Ethernet", &now, original, applied, 18890, None, None, false,
+        );
         assert_eq!(
             mixed_clear,
             vec![vec!["-setwebproxy", "Ethernet", "corp.example", "8080"]]
@@ -1704,8 +1896,17 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            MacSystemProxy::plan_owned("Ethernet", &foreign_only, original, 18890, None, false)
-                .is_empty()
+            MacSystemProxy::plan_owned(
+                "Ethernet",
+                &foreign_only,
+                original,
+                applied,
+                18890,
+                None,
+                None,
+                false,
+            )
+            .is_empty()
         );
         // User manually turned off all manual proxies while pac_url / bypass remain unchanged:
         // normal clear must NOT silently re-enable the old PAC.
@@ -1715,13 +1916,31 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            MacSystemProxy::plan_owned("Ethernet", &all_disabled, original, 18890, None, false)
-                .is_empty()
+            MacSystemProxy::plan_owned(
+                "Ethernet",
+                &all_disabled,
+                original,
+                applied,
+                18890,
+                None,
+                None,
+                false,
+            )
+            .is_empty()
         );
         // Partial take_over write rollback (restore_partial_write = true) still restores PAC &
         // bypass even if no protocol endpoint had been written to our port yet.
         assert_eq!(
-            MacSystemProxy::plan_owned("Ethernet", &all_disabled, original, 18890, None, true),
+            MacSystemProxy::plan_owned(
+                "Ethernet",
+                &all_disabled,
+                original,
+                applied,
+                18890,
+                None,
+                None,
+                true,
+            ),
             vec![
                 vec!["-setautoproxystate", "Ethernet", "on"],
                 vec!["-setproxybypassdomains", "Ethernet", "corp.example"],
@@ -1729,8 +1948,9 @@ mod tests {
         );
         // Exclusively owned by us (no active foreign proxy): restores our endpoint, PAC, and bypass.
         now.https.enabled = false;
-        let exclusive_clear =
-            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false);
+        let exclusive_clear = MacSystemProxy::plan_owned(
+            "Ethernet", &now, original, applied, 18890, None, None, false,
+        );
         assert_eq!(
             exclusive_clear,
             vec![
@@ -1743,7 +1963,9 @@ mod tests {
         now.pac_url = "changed".into();
         now.bypass_domains.clear();
         assert_eq!(
-            MacSystemProxy::plan_owned("Ethernet", &now, original, 18890, None, false),
+            MacSystemProxy::plan_owned(
+                "Ethernet", &now, original, applied, 18890, None, None, false,
+            ),
             vec![vec!["-setwebproxy", "Ethernet", "corp.example", "8080"]]
         );
     }
@@ -1764,7 +1986,8 @@ mod tests {
         let mut current = before.clone();
         current.http.port = 18890;
         MacSystemProxy::match_moved_endpoints(&mut current, &before, 17890, 18890);
-        let commands = MacSystemProxy::plan_owned("Wi-Fi", &current, None, 17890, None, false);
+        let commands =
+            MacSystemProxy::plan_owned("Wi-Fi", &current, None, None, 17890, None, None, false);
         assert_eq!(
             commands,
             vec![
@@ -2075,7 +2298,12 @@ mod tests {
 
     #[test]
     fn mac_set_commands_disable_pac_and_configure_all_proxy_protocols() {
-        let cmds = MacSystemProxy::build_set_commands("Wi-Fi", "127.0.0.1", 17890, BYPASS_DOMAINS);
+        let cmds = MacSystemProxy::build_set_commands(
+            "Wi-Fi",
+            "127.0.0.1",
+            17890,
+            DEFAULT_SYSTEM_PROXY_BYPASS,
+        );
         assert_eq!(cmds[0], vec!["-setautoproxystate", "Wi-Fi", "off"]);
         assert_eq!(cmds[1], vec!["-setwebproxy", "Wi-Fi", "127.0.0.1", "17890"]);
         assert_eq!(
@@ -2240,8 +2468,13 @@ mod tests {
 
     #[test]
     fn plan_set_and_clear_commands_skip_matching_state_and_preserve_pac_first_order() {
-        let full_set =
-            MacSystemProxy::plan_set_commands("Wi-Fi", "127.0.0.1", 17890, BYPASS_DOMAINS, None);
+        let full_set = MacSystemProxy::plan_set_commands(
+            "Wi-Fi",
+            "127.0.0.1",
+            17890,
+            DEFAULT_SYSTEM_PROXY_BYPASS,
+            None,
+        );
         assert_eq!(full_set.len(), 5);
         assert_eq!(full_set[0][0], "-setautoproxystate");
 
@@ -2257,14 +2490,17 @@ mod tests {
             socks: ep,
             auto_config: false,
             pac_url: String::new(),
-            bypass_domains: BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+            bypass_domains: DEFAULT_SYSTEM_PROXY_BYPASS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         };
         assert!(
             MacSystemProxy::plan_set_commands(
                 "Wi-Fi",
                 "127.0.0.1",
                 17890,
-                BYPASS_DOMAINS,
+                DEFAULT_SYSTEM_PROXY_BYPASS,
                 Some(&matching)
             )
             .is_empty()
@@ -2289,13 +2525,16 @@ mod tests {
             },
             auto_config: false,
             pac_url: String::new(),
-            bypass_domains: BYPASS_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+            bypass_domains: DEFAULT_SYSTEM_PROXY_BYPASS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
         };
         let set_cmds = MacSystemProxy::plan_set_commands(
             "Wi-Fi",
             "127.0.0.1",
             17890,
-            BYPASS_DOMAINS,
+            DEFAULT_SYSTEM_PROXY_BYPASS,
             Some(&off_same_bypass),
         );
         assert_eq!(
@@ -2336,7 +2575,7 @@ mod tests {
             "Wi-Fi",
             "127.0.0.1",
             17890,
-            BYPASS_DOMAINS,
+            DEFAULT_SYSTEM_PROXY_BYPASS,
             Some(&partial_pac),
         );
         assert_eq!(
@@ -2775,6 +3014,7 @@ mod tests {
                     snapshots: make_snapshots(),
                     old_port: 17890,
                     new_port: None,
+                    new_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -2804,6 +3044,7 @@ mod tests {
                     snapshots: make_snapshots(),
                     old_port: 17890,
                     new_port: Some(18890),
+                    new_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -2848,6 +3089,7 @@ mod tests {
                     snapshots: HashMap::new(),
                     old_port: 17890,
                     new_port: None,
+                    new_bypass: None,
                     rollback: None,
                     restore_partial_write: false,
                 },
@@ -2881,5 +3123,243 @@ mod tests {
                 vec!["-setsocksfirewallproxystate", "Wi-Fi", "off"],
             ]
         );
+    }
+
+    #[test]
+    fn custom_and_empty_bypass_hot_update_preserves_originals_and_emits_empty_sentinel() {
+        // 1. Empty bypass must pass `"Empty"` to macOS `networksetup -setproxybypassdomains`.
+        let empty_set = MacSystemProxy::build_set_commands("Wi-Fi", "127.0.0.1", 17890, &[]);
+        assert_eq!(
+            empty_set[4],
+            vec!["-setproxybypassdomains", "Wi-Fi", "Empty"]
+        );
+
+        let cur_non_empty = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            https: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            socks: ProxyEndpoint {
+                enabled: true,
+                host: "127.0.0.1".into(),
+                port: 17890,
+            },
+            auto_config: false,
+            pac_url: String::new(),
+            bypass_domains: vec!["127.0.0.1".into()],
+        };
+        assert_eq!(
+            MacSystemProxy::plan_set_commands(
+                "Wi-Fi",
+                "127.0.0.1",
+                17890,
+                &[],
+                Some(&cur_non_empty)
+            ),
+            vec![vec!["-setproxybypassdomains", "Wi-Fi", "Empty"]]
+        );
+
+        // 2. Take over from corporate original -> hot-edit to custom -> hot-edit to empty ->
+        //    disable must still restore the original corporate bypass list.
+        let backend = MacSystemProxy::default();
+        let corporate = ServiceProxySnapshot {
+            http: ProxyEndpoint {
+                enabled: true,
+                host: "corp.example".into(),
+                port: 8080,
+            },
+            bypass_domains: vec!["corp.internal".into(), "*.corp.example".into()],
+            ..Default::default()
+        };
+        backend
+            .apply_services(
+                vec![("Wi-Fi".into(), corporate.clone())],
+                "127.0.0.1",
+                17890,
+                &["127.0.0.1", "localhost"],
+                true,
+                &|_| Ok(()),
+            )
+            .unwrap();
+
+        let our_ep = ProxyEndpoint {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: 17890,
+        };
+        let mut live_wifi = ServiceProxySnapshot {
+            http: our_ep.clone(),
+            https: our_ep.clone(),
+            socks: our_ep,
+            bypass_domains: vec!["127.0.0.1".into(), "localhost".into()],
+            ..Default::default()
+        };
+
+        // Hot-update bypass to a new custom list (no proxy endpoint commands should be emitted).
+        let hot_cmds: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        backend
+            .change_services_with(
+                ServiceChangePlan {
+                    services: vec!["Wi-Fi".into()],
+                    snapshots: HashMap::from([("Wi-Fi".into(), live_wifi.clone())]),
+                    old_port: 17890,
+                    new_port: Some(17890),
+                    new_bypass: Some(&["127.0.0.1", "api.dev.test"]),
+                    rollback: None,
+                    restore_partial_write: false,
+                },
+                &|_| None,
+                &|args| {
+                    hot_cmds.lock().unwrap().push(args.to_vec());
+                    Ok(())
+                },
+                &|_, _| panic!("bypass-only update must not invoke port-follow teardown rollback"),
+            )
+            .unwrap();
+        assert_eq!(
+            hot_cmds.lock().unwrap().clone(),
+            vec![vec![
+                "-setproxybypassdomains",
+                "Wi-Fi",
+                "127.0.0.1",
+                "api.dev.test"
+            ]]
+        );
+        live_wifi.bypass_domains = vec!["127.0.0.1".into(), "api.dev.test".into()];
+
+        // Hot-update bypass to empty -> emits `"Empty"`, originals still preserved.
+        let empty_cmds: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        backend
+            .change_services_with(
+                ServiceChangePlan {
+                    services: vec!["Wi-Fi".into()],
+                    snapshots: HashMap::from([("Wi-Fi".into(), live_wifi.clone())]),
+                    old_port: 17890,
+                    new_port: Some(17890),
+                    new_bypass: Some(&[]),
+                    rollback: None,
+                    restore_partial_write: false,
+                },
+                &|_| None,
+                &|args| {
+                    empty_cmds.lock().unwrap().push(args.to_vec());
+                    Ok(())
+                },
+                &|_, _| panic!("unexpected rollback"),
+            )
+            .unwrap();
+        assert_eq!(
+            empty_cmds.lock().unwrap().clone(),
+            vec![vec!["-setproxybypassdomains", "Wi-Fi", "Empty"]]
+        );
+        live_wifi.bypass_domains.clear();
+
+        // Repeated apply_services with a different bypass still keeps original corporate snapshot.
+        backend
+            .apply_services(
+                vec![("Wi-Fi".into(), live_wifi.clone())],
+                "127.0.0.1",
+                17890,
+                &["only.dev.test"],
+                true,
+                &|_| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            backend.tracking.lock().unwrap().originals.get("Wi-Fi"),
+            Some(&corporate)
+        );
+        live_wifi.bypass_domains = vec!["only.dev.test".into()];
+
+        // Turning off system proxy restores original corporate proxy & bypass list.
+        let clear_cmds: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+        backend
+            .change_services_with(
+                ServiceChangePlan {
+                    services: vec!["Wi-Fi".into()],
+                    snapshots: HashMap::from([("Wi-Fi".into(), live_wifi)]),
+                    old_port: 17890,
+                    new_port: None,
+                    new_bypass: None,
+                    rollback: None,
+                    restore_partial_write: false,
+                },
+                &|_| None,
+                &|args| {
+                    clear_cmds.lock().unwrap().push(args.to_vec());
+                    Ok(())
+                },
+                &|_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(
+            clear_cmds.lock().unwrap().clone(),
+            vec![
+                vec!["-setwebproxy", "Wi-Fi", "corp.example", "8080"],
+                vec!["-setsecurewebproxystate", "Wi-Fi", "off"],
+                vec!["-setsocksfirewallproxystate", "Wi-Fi", "off"],
+                vec![
+                    "-setproxybypassdomains",
+                    "Wi-Fi",
+                    "corp.internal",
+                    "*.corp.example"
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn in_memory_system_proxy_records_custom_and_hot_updated_bypass_and_ignores_foreign() {
+        let svc = SystemProxyService::new(InMemorySystemProxy::new());
+        assert!(svc.backend().bypass_domains().is_empty());
+
+        svc.enable_with_bypass(17890, &["127.0.0.1", "api.dev.test"])
+            .unwrap();
+        assert_eq!(
+            svc.backend().bypass_domains(),
+            vec!["127.0.0.1", "api.dev.test"]
+        );
+
+        svc.update_bypass_if_ours(17890, &["corp.local", "db.dev.test"])
+            .unwrap();
+        assert_eq!(
+            svc.backend().bypass_domains(),
+            vec!["corp.local", "db.dev.test"]
+        );
+
+        svc.update_bypass_if_ours(17890, &[]).unwrap();
+        assert!(svc.backend().bypass_domains().is_empty());
+
+        svc.update_bypass_if_ours(17890, &["restore.test"]).unwrap();
+        assert_eq!(svc.backend().bypass_domains(), vec!["restore.test"]);
+
+        svc.disable_if_ours(17890).unwrap();
+        assert!(svc.backend().bypass_domains().is_empty());
+
+        // Foreign proxy must remain completely untouched by update_bypass_if_ours.
+        let foreign =
+            SystemProxyService::new(InMemorySystemProxy::with_snapshot(OsProxySnapshot {
+                http: ProxyEndpoint {
+                    enabled: true,
+                    host: "10.0.0.5".into(),
+                    port: 8080,
+                },
+                ..OsProxySnapshot::default()
+            }));
+        assert_eq!(
+            foreign
+                .update_bypass_if_ours(17890, &["should.not.apply"])
+                .unwrap(),
+            SystemProxyState::OtherApp {
+                endpoint: "10.0.0.5:8080".into()
+            }
+        );
+        assert!(foreign.backend().bypass_domains().is_empty());
     }
 }

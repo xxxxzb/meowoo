@@ -1,6 +1,7 @@
 //! User settings, subscription metadata (credentials stay in Keychain), and system takeover states.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +166,203 @@ pub const DEFAULT_DNS_UPSTREAM: &str = "https://223.5.5.5/dns-query";
 /// Legacy v0.4.2 default DoH upstream migrated on load when `dns_strategy` is absent.
 const LEGACY_DEFAULT_DNS_UPSTREAM: &str = "https://1.1.1.1/dns-query";
 
+/// Default macOS system-proxy bypass domains/CIDRs matching Meowoo's historical baseline.
+pub const DEFAULT_SYSTEM_PROXY_BYPASS: &[&str] = &[
+    "127.0.0.1",
+    "localhost",
+    "*.local",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "198.18.0.0/15",
+    "::1",
+];
+
+/// Maximum number of user-configured entries allowed in `AppSettings::system_proxy_bypass`.
+pub const MAX_SYSTEM_PROXY_BYPASS_ENTRIES: usize = 512;
+
+/// Maximum UTF-8 byte length for a single system-proxy bypass entry.
+pub const MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN: usize = 253;
+
+#[must_use]
+pub fn default_system_proxy_bypass() -> Vec<String> {
+    DEFAULT_SYSTEM_PROXY_BYPASS
+        .iter()
+        .map(|item| (*item).to_string())
+        .collect()
+}
+
+/// Validation failure returned when parsing or checking system-proxy bypass entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SystemProxyBypassError {
+    EmptyEntry,
+    ContainsWhitespace { entry: String },
+    ContainsControlChar { entry: String },
+    LeadingHyphen { entry: String },
+    EntryTooLong { entry: String, max: usize },
+    TooManyEntries { count: usize, max: usize },
+}
+
+impl SystemProxyBypassError {
+    /// Concise Chinese message suitable for inline UI validation and error toasts.
+    #[must_use]
+    pub fn user_summary_zh(&self) -> String {
+        match self {
+            Self::EmptyEntry => "绕过条目不能为空".into(),
+            Self::ContainsWhitespace { entry } => {
+                format!("条目「{entry}」包含空白字符，请改用换行、逗号或分号分隔")
+            }
+            Self::ContainsControlChar { .. } => "绕过条目不能包含控制字符或空字符".into(),
+            Self::LeadingHyphen { entry } => {
+                format!("条目「{entry}」不能以「-」开头")
+            }
+            Self::EntryTooLong { max, .. } => {
+                format!("单条绕过地址长度不能超过 {max} 个字符")
+            }
+            Self::TooManyEntries { count, max } => {
+                format!("绕过条目过多（{count} 条），最多支持 {max} 条")
+            }
+        }
+    }
+}
+
+impl fmt::Display for SystemProxyBypassError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyEntry => f.write_str("bypass entry must not be empty"),
+            Self::ContainsWhitespace { entry } => {
+                write!(f, "bypass entry '{entry}' must not contain whitespace")
+            }
+            Self::ContainsControlChar { .. } => {
+                f.write_str("bypass entry must not contain control or NUL characters")
+            }
+            Self::LeadingHyphen { entry } => {
+                write!(f, "bypass entry '{entry}' must not start with '-'")
+            }
+            Self::EntryTooLong { entry, max } => {
+                write!(f, "bypass entry '{entry}' exceeds max length {max}")
+            }
+            Self::TooManyEntries { count, max } => {
+                write!(f, "too many bypass entries ({count} > {max})")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SystemProxyBypassError {}
+
+/// Validates a single system-proxy bypass entry (rejects empty tokens, whitespace, control/NUL
+/// characters, leading `-` flags to prevent CLI injection, and overlong tokens).
+pub fn validate_system_proxy_bypass_entry(raw: &str) -> Result<String, SystemProxyBypassError> {
+    if raw.is_empty() {
+        return Err(SystemProxyBypassError::EmptyEntry);
+    }
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(SystemProxyBypassError::ContainsControlChar {
+            entry: raw.to_string(),
+        });
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err(SystemProxyBypassError::ContainsWhitespace {
+            entry: raw.to_string(),
+        });
+    }
+    if raw.starts_with('-') {
+        return Err(SystemProxyBypassError::LeadingHyphen {
+            entry: raw.to_string(),
+        });
+    }
+    if raw.len() > MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN {
+        return Err(SystemProxyBypassError::EntryTooLong {
+            entry: raw.to_string(),
+            max: MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN,
+        });
+    }
+    Ok(raw.to_string())
+}
+
+/// Validates and deduplicates (ASCII case-insensitively, preserving first-seen order) a list of
+/// system-proxy bypass entries.
+pub fn validate_system_proxy_bypass_entries(
+    entries: &[String],
+) -> Result<Vec<String>, SystemProxyBypassError> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
+    for raw in entries {
+        let valid = validate_system_proxy_bypass_entry(raw)?;
+        if seen.insert(valid.to_ascii_lowercase()) {
+            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
+                return Err(SystemProxyBypassError::TooManyEntries {
+                    count: out.len() + 1,
+                    max: MAX_SYSTEM_PROXY_BYPASS_ENTRIES,
+                });
+            }
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses free-form text from the Settings bypass editor into validated, deduplicated entries.
+///
+/// Accepts newlines (`\n`/`\r`), commas (`,`/`，`), and semicolons (`;`/`；`) as separators.
+/// Empty or separator-only input yields `Ok(vec![])` so the user can intentionally clear bypass.
+pub fn parse_system_proxy_bypass_input(raw: &str) -> Result<Vec<String>, SystemProxyBypassError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for segment in raw.split(['\n', '\r', ',', ';', '，', '；']) {
+        let trimmed = segment.trim_matches(' ');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = validate_system_proxy_bypass_entry(trimmed)?;
+        if seen.insert(valid.to_ascii_lowercase()) {
+            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
+                return Err(SystemProxyBypassError::TooManyEntries {
+                    count: out.len() + 1,
+                    max: MAX_SYSTEM_PROXY_BYPASS_ENTRIES,
+                });
+            }
+            out.push(valid);
+        }
+    }
+    Ok(out)
+}
+
+#[must_use]
+pub fn format_system_proxy_bypass_for_editor(entries: &[String]) -> String {
+    entries.join("\n")
+}
+
+/// Formats a concise one-line Chinese summary of the user's configured bypass entries for the
+/// Settings Network card.
+#[must_use]
+pub fn summarize_system_proxy_bypass(entries: &[String]) -> String {
+    match entries.len() {
+        0 => "当前为空（不绕过自定义地址）".into(),
+        1..=4 => entries.join(", "),
+        n => format!("{} 等 {n} 项", entries[..3].join(", ")),
+    }
+}
+
+fn sanitize_loaded_system_proxy_bypass(entries: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(entries.len());
+    let mut seen = HashSet::with_capacity(entries.len());
+    for raw in entries {
+        let trimmed = raw.trim_matches(' ');
+        if let Ok(valid) = validate_system_proxy_bypass_entry(trimmed)
+            && seen.insert(valid.to_ascii_lowercase())
+        {
+            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
+                break;
+            }
+            out.push(valid);
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
     pub theme: ThemePreference,
@@ -172,6 +370,9 @@ pub struct AppSettings {
     pub window_material: WindowMaterial,
     pub mixed_port: Port,
     pub allow_lan: bool,
+    /// User-editable macOS system-proxy bypass domains/CIDRs (applied with `/etc/hosts` domains
+    /// merged at runtime without mutating this list).
+    pub system_proxy_bypass: Vec<String>,
     pub dns_strategy: DnsConfigStrategy,
     pub ipv6: bool,
     pub dns_mode: DnsMode,
@@ -290,6 +491,13 @@ where
     deserializer.deserialize_option(OptOutboundModeVisitor)
 }
 
+fn deserialize_optional_string_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<Vec<String>>::deserialize(deserializer)
+}
+
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawAppSettings {
@@ -298,6 +506,8 @@ struct RawAppSettings {
     window_material: WindowMaterial,
     mixed_port: Port,
     allow_lan: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_string_vec")]
+    system_proxy_bypass: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_present_dns_strategy")]
     dns_strategy: Option<DnsConfigStrategy>,
     ipv6: bool,
@@ -332,6 +542,7 @@ impl Default for RawAppSettings {
             window_material: d.window_material,
             mixed_port: d.mixed_port,
             allow_lan: d.allow_lan,
+            system_proxy_bypass: None,
             dns_strategy: None,
             ipv6: d.ipv6,
             dns_mode: d.dns_mode,
@@ -364,11 +575,16 @@ impl<'de> Deserialize<'de> for AppSettings {
             } else {
                 raw.dns_upstream
             };
+        let system_proxy_bypass = match raw.system_proxy_bypass {
+            Some(entries) => sanitize_loaded_system_proxy_bypass(entries),
+            None => default_system_proxy_bypass(),
+        };
         Ok(Self {
             theme: raw.theme,
             window_material: raw.window_material,
             mixed_port: raw.mixed_port,
             allow_lan: raw.allow_lan,
+            system_proxy_bypass,
             dns_strategy: raw.dns_strategy.unwrap_or_default(),
             ipv6: raw.ipv6,
             dns_mode: raw.dns_mode,
@@ -396,6 +612,7 @@ impl Default for AppSettings {
             window_material: WindowMaterial::Solid,
             mixed_port: Port::DEFAULT_MIXED,
             allow_lan: false,
+            system_proxy_bypass: default_system_proxy_bypass(),
             dns_strategy: DnsConfigStrategy::Subscription,
             ipv6: false,
             dns_mode: DnsMode::FakeIp,
@@ -1184,5 +1401,118 @@ impl AppSettings {
         assert!(violations[0].contains("custom_notes"));
         assert!(violations[0].contains("remove_subscription_state"));
         assert!(violations[1].contains("prune_orphaned_subscription_state"));
+    }
+
+    #[test]
+    fn system_proxy_bypass_parser_validates_dedups_and_rejects_cli_injection() {
+        assert_eq!(DEFAULT_SYSTEM_PROXY_BYPASS.len(), 9);
+        assert_eq!(
+            AppSettings::default().system_proxy_bypass,
+            default_system_proxy_bypass()
+        );
+
+        let parsed = parse_system_proxy_bypass_input(
+            " 127.0.0.1, localhost\n*.local; 10.0.0.0/8，LOCALHOST；::1 \r\n\n",
+        )
+        .expect("valid bypass input");
+        assert_eq!(
+            parsed,
+            vec!["127.0.0.1", "localhost", "*.local", "10.0.0.0/8", "::1"]
+        );
+
+        // Empty / separator-only input is valid and clears the bypass list.
+        assert_eq!(
+            parse_system_proxy_bypass_input("  \n , ; ").expect("empty bypass allowed"),
+            Vec::<String>::new()
+        );
+
+        // Reject whitespace, control chars, NUL, and leading hyphen (CLI flag injection).
+        assert!(matches!(
+            parse_system_proxy_bypass_input("good.local\nbad host.local"),
+            Err(SystemProxyBypassError::ContainsWhitespace { .. })
+        ));
+        assert!(matches!(
+            parse_system_proxy_bypass_input("good.local, -setwebproxy"),
+            Err(SystemProxyBypassError::LeadingHyphen { .. })
+        ));
+        assert!(matches!(
+            parse_system_proxy_bypass_input("good\0bad"),
+            Err(SystemProxyBypassError::ContainsControlChar { .. })
+        ));
+        assert!(matches!(
+            parse_system_proxy_bypass_input("good\x07bad"),
+            Err(SystemProxyBypassError::ContainsControlChar { .. })
+        ));
+        assert!(matches!(
+            parse_system_proxy_bypass_input("good\tbad"),
+            Err(SystemProxyBypassError::ContainsControlChar { .. })
+        ));
+        assert!(matches!(
+            validate_system_proxy_bypass_entry(&"a".repeat(MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN + 1)),
+            Err(SystemProxyBypassError::EntryTooLong { .. })
+        ));
+
+        let too_many: Vec<String> = (0..=MAX_SYSTEM_PROXY_BYPASS_ENTRIES)
+            .map(|i| format!("host-{i}.test"))
+            .collect();
+        assert!(matches!(
+            validate_system_proxy_bypass_entries(&too_many),
+            Err(SystemProxyBypassError::TooManyEntries { .. })
+        ));
+    }
+
+    #[test]
+    fn legacy_and_explicit_empty_system_proxy_bypass_deserialize_compatibly() {
+        use serde::de::Deserialize;
+        use serde::de::value::{Error as DeError, MapDeserializer};
+
+        // Missing field in legacy settings.json -> 9 default entries.
+        let legacy: Vec<(&str, &str)> = vec![("theme", "dark")];
+        let parsed =
+            AppSettings::deserialize(MapDeserializer::<_, DeError>::new(legacy.into_iter()))
+                .expect("legacy settings deserialize");
+        assert_eq!(parsed.system_proxy_bypass, default_system_proxy_bypass());
+
+        // Null field -> 9 default entries.
+        let null_field = vec![("system_proxy_bypass", ())];
+        let parsed_null =
+            AppSettings::deserialize(MapDeserializer::<_, DeError>::new(null_field.into_iter()))
+                .expect("null system_proxy_bypass deserializes");
+        assert_eq!(
+            parsed_null.system_proxy_bypass,
+            default_system_proxy_bypass()
+        );
+
+        // Explicit empty list stays empty, and invalid hand-edited entries are sanitized out.
+        let empty_raw = RawAppSettings {
+            system_proxy_bypass: Some(Vec::new()),
+            ..RawAppSettings::default()
+        };
+        assert!(
+            sanitize_loaded_system_proxy_bypass(empty_raw.system_proxy_bypass.unwrap()).is_empty()
+        );
+
+        let dirty = vec![
+            "127.0.0.1".into(),
+            "-flag".into(),
+            "bad host".into(),
+            "bad\0null".into(),
+            "127.0.0.1".into(),
+            "corp.local".into(),
+        ];
+        assert_eq!(
+            sanitize_loaded_system_proxy_bypass(dirty),
+            vec!["127.0.0.1", "corp.local"]
+        );
+
+        assert!(summarize_system_proxy_bypass(&[]).contains("为空"));
+        assert_eq!(
+            summarize_system_proxy_bypass(&["127.0.0.1".into(), "localhost".into()]),
+            "127.0.0.1, localhost"
+        );
+        assert_eq!(
+            summarize_system_proxy_bypass(&default_system_proxy_bypass()),
+            "127.0.0.1, localhost, *.local 等 9 项"
+        );
     }
 }

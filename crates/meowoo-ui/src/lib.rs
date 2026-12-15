@@ -233,6 +233,14 @@ static SCENES: &[SceneSpec] = &[
         load_scene(s, Page::Settings, ThemePreference::Light, false);
         s.app.settings.dns_strategy = meowoo_model::DnsConfigStrategy::Override;
     }),
+    ("settings-sysproxy-bypass", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Dark, false);
+        s.open_sysproxy_bypass_edit();
+    }),
+    ("settings-sysproxy-bypass-light", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Light, false);
+        s.open_sysproxy_bypass_edit();
+    }),
     ("settings-other-app", |s| {
         load_sysproxy_conflict_scene(
             s,

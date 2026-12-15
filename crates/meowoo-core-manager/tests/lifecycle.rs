@@ -994,4 +994,111 @@ rules:
         assert!(ans_b.answer.is_some());
         core_b.stop_gracefully().await;
     }
+
+    #[tokio::test]
+    async fn live_meow_honors_system_hosts_overrides_direct_rules_and_overlay_alignment() {
+        use meowoo_core_manager::{
+            build_runtime_config_with_system_hosts, resolve_runtime_rules_with_system_hosts,
+        };
+        use meowoo_model::{RuleRef, parse_system_hosts};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+        let Ok(binary) = store.resolve_binary() else {
+            eprintln!("skipping live system-hosts lifecycle test: no meow binary installed");
+            return;
+        };
+        let secret = ensure_secret_file(&dirs).unwrap();
+        let mixed_port = free_port();
+
+        let sub_yaml = r#"
+dns:
+  enable: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver:
+    - https://223.5.5.5/dns-query
+hosts:
+  "api.dev.test": 198.51.100.99
+  "*.wild.test": 198.51.100.88
+proxies: []
+rules:
+  - DOMAIN-SUFFIX,example.test,节点选择
+  - MATCH,节点选择
+"#;
+        let system_hosts = parse_system_hosts(
+            "\
+127.0.0.1 localhost
+0.0.0.0 ads.blackhole.test
+198.51.100.11 api.dev.test
+198.51.100.22 app.wild.test
+198.51.100.33 custom.dev.test
+",
+        );
+
+        let mut settings = AppSettings {
+            mixed_port,
+            ..AppSettings::default()
+        };
+        settings
+            .active_rule_overlay_mut()
+            .set_disabled(RuleRef::new("DOMAIN-SUFFIX,example.test,节点选择", 0), true);
+
+        let yaml = build_runtime_config_with_system_hosts(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(sub_yaml),
+            &system_hosts,
+        )
+        .unwrap();
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+        let _ = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
+
+        let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        health_check(&client, mixed_port.get(), Duration::from_secs(5))
+            .await
+            .expect("meow must start with system hosts overrides and use-system-hosts");
+
+        let api_ans = client.dns_query("api.dev.test").await.unwrap();
+        assert!(
+            api_ans
+                .answer
+                .as_deref()
+                .is_some_and(|a| a.contains("198.51.100.11")),
+            "expected /etc/hosts override 198.51.100.11 for api.dev.test, got {api_ans:?}"
+        );
+        let wild_ans = client.dns_query("app.wild.test").await.unwrap();
+        assert!(
+            wild_ans
+                .answer
+                .as_deref()
+                .is_some_and(|a| a.contains("198.51.100.22")),
+            "expected /etc/hosts wildcard override 198.51.100.22 for app.wild.test, got {wild_ans:?}"
+        );
+
+        let live_rules = client.rules().await.unwrap();
+        assert_eq!(live_rules.rules.len(), 5);
+        assert_eq!(live_rules.rules[0].payload, "api.dev.test");
+        assert_eq!(live_rules.rules[0].proxy, "DIRECT");
+        assert_eq!(live_rules.rules[1].payload, "app.wild.test");
+        assert_eq!(live_rules.rules[2].payload, "custom.dev.test");
+        assert_eq!(live_rules.rules[3].payload, "example.test");
+
+        let resolved = resolve_runtime_rules_with_system_hosts(
+            Some(sub_yaml),
+            settings.active_rule_overlay(),
+            &system_hosts,
+        )
+        .unwrap();
+        assert_eq!(resolved.live_disabled_indices(&live_rules.rules), vec![3]);
+
+        core.stop_gracefully().await;
+    }
 }

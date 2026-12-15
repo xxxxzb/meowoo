@@ -31,6 +31,21 @@ pub(super) async fn follow_sysproxy_port<B: SystemProxyBackend + 'static>(
         .map_err(|e| SystemProxyError::Command(e.to_string()))?
 }
 
+pub(super) async fn follow_sysproxy_port_with_bypass<B: SystemProxyBackend + 'static>(
+    sysproxy: &Arc<SystemProxyService<B>>,
+    old_port: u16,
+    new_port: u16,
+    bypass: Vec<String>,
+) -> Result<SystemProxyState, SystemProxyError> {
+    let svc = Arc::clone(sysproxy);
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<&str> = bypass.iter().map(String::as_str).collect();
+        svc.follow_port_with_bypass(old_port, new_port, &refs)
+    })
+    .await
+    .map_err(|e| SystemProxyError::Command(e.to_string()))?
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SysproxyIntentOrigin {
     User,
@@ -38,11 +53,23 @@ pub(super) enum SysproxyIntentOrigin {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpdateBypassOrigin {
+    User,
+    SystemHostsSync,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SysproxyIntent {
     Enable {
         port: u16,
         force: bool,
         origin: SysproxyIntentOrigin,
+        bypass: Vec<String>,
+    },
+    UpdateBypass {
+        port: u16,
+        bypass: Vec<String>,
+        origin: UpdateBypassOrigin,
     },
     Disable {
         port: u16,
@@ -50,13 +77,15 @@ pub(super) enum SysproxyIntent {
 }
 
 impl SysproxyIntent {
-    const fn wants_enabled(self) -> bool {
-        matches!(self, Self::Enable { .. })
+    fn wants_enabled(&self) -> bool {
+        matches!(self, Self::Enable { .. } | Self::UpdateBypass { .. })
     }
 
-    const fn port(self) -> u16 {
+    fn port(&self) -> u16 {
         match self {
-            Self::Enable { port, .. } | Self::Disable { port } => port,
+            Self::Enable { port, .. }
+            | Self::UpdateBypass { port, .. }
+            | Self::Disable { port } => *port,
         }
     }
 }
@@ -70,6 +99,7 @@ pub(super) enum InspectEmitPolicy {
 enum SysproxyExecOutcome {
     Enable(Result<EnableSystemProxyOutcome, SystemProxyError>),
     ForceTakeover(Result<SystemProxyState, SystemProxyError>),
+    UpdateBypass(Result<SystemProxyState, SystemProxyError>),
     Disable(Result<SystemProxyState, SystemProxyError>),
 }
 
@@ -92,6 +122,7 @@ pub(super) struct SysproxyCoordinator<B: SystemProxyBackend + 'static> {
     explicit_enable_pending: bool,
     cleaned_after_failure: bool,
     service: Arc<SystemProxyService<B>>,
+    effective_bypass: Vec<String>,
     known_state: SystemProxyState,
     latest_generation: u64,
     in_flight: Option<(u64, SysproxyIntent, tokio::task::JoinHandle<()>)>,
@@ -116,6 +147,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             explicit_enable_pending: false,
             cleaned_after_failure: false,
             service,
+            effective_bypass: meowoo_model::default_system_proxy_bypass(),
             known_state: initial_state,
             latest_generation: 0,
             in_flight: None,
@@ -126,6 +158,11 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             inspect_tx,
             inspect_rx,
         }
+    }
+
+    pub(super) fn with_effective_bypass(mut self, bypass: Vec<String>) -> Self {
+        self.effective_bypass = bypass;
+        self
     }
 
     pub(super) fn service(&self) -> &Arc<SystemProxyService<B>> {
@@ -189,6 +226,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 | EnableSystemProxyOutcome::ReplacedStale { state: st, .. },
             ))
             | SysproxyExecOutcome::ForceTakeover(Ok(st))
+            | SysproxyExecOutcome::UpdateBypass(Ok(st))
             | SysproxyExecOutcome::Disable(Ok(st)) => {
                 self.known_state = st.clone();
             }
@@ -202,6 +240,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             }
             SysproxyExecOutcome::Enable(Err(_))
             | SysproxyExecOutcome::ForceTakeover(Err(_))
+            | SysproxyExecOutcome::UpdateBypass(Err(_))
             | SysproxyExecOutcome::Disable(Err(_)) => {
                 if let Some(st) = &done.fallback_state {
                     self.known_state = st.clone();
@@ -228,6 +267,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 port,
                 force: false,
                 origin: SysproxyIntentOrigin::AutoRestore,
+                bypass: self.effective_bypass.clone(),
             });
         }
     }
@@ -248,7 +288,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
     pub(super) fn latest_expected_enabled(&self) -> bool {
         if self.restore_when_ready {
             true
-        } else if let Some((_, intent)) = self.pending {
+        } else if let Some((_, intent)) = &self.pending {
             intent.wants_enabled()
         } else if let Some((_, intent, _)) = &self.in_flight {
             intent.wants_enabled()
@@ -272,6 +312,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                 port,
                 force: false,
                 origin: SysproxyIntentOrigin::User,
+                bypass: self.effective_bypass.clone(),
             }
         };
         self.enqueue(intent);
@@ -302,7 +343,81 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             port,
             force: true,
             origin: SysproxyIntentOrigin::User,
+            bypass: self.effective_bypass.clone(),
         });
+    }
+
+    /// Updates the stored effective bypass list (user bypass + `/etc/hosts` custom domains) and
+    /// hot-applies it asynchronously when Meowoo currently owns or is enabling the system proxy.
+    ///
+    /// Returns `true` when an async OS update is scheduled/pending so the caller can defer user
+    /// confirmation until the OS write settles.
+    pub(super) fn update_effective_bypass(
+        &mut self,
+        next_bypass: Vec<String>,
+        port: u16,
+        origin: UpdateBypassOrigin,
+    ) -> bool {
+        if self.effective_bypass == next_bypass {
+            return false;
+        }
+        self.effective_bypass = next_bypass.clone();
+        match &mut self.pending {
+            Some((_, SysproxyIntent::Enable { bypass, .. })) => {
+                *bypass = next_bypass;
+                return true;
+            }
+            Some((_, SysproxyIntent::Disable { .. })) => return false,
+            Some((
+                _,
+                SysproxyIntent::UpdateBypass {
+                    port: pending_port,
+                    bypass,
+                    origin: pending_origin,
+                },
+            )) => {
+                *pending_port = port;
+                *bypass = next_bypass;
+                if origin == UpdateBypassOrigin::User {
+                    *pending_origin = UpdateBypassOrigin::User;
+                }
+                return true;
+            }
+            None => {}
+        }
+        if matches!(self.in_flight, Some((_, SysproxyIntent::Disable { .. }, _))) {
+            return false;
+        }
+        let should_apply = matches!(
+            self.in_flight,
+            Some((
+                _,
+                SysproxyIntent::Enable { .. } | SysproxyIntent::UpdateBypass { .. },
+                _
+            ))
+        ) || self.known_state.is_ours();
+        if should_apply {
+            self.enqueue(SysproxyIntent::UpdateBypass {
+                port,
+                bypass: next_bypass,
+                origin,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-applies the current effective bypass list on startup when inheriting an already-enabled
+    /// Meowoo system proxy.
+    pub(super) fn sync_effective_bypass_if_ours(&mut self, port: u16) {
+        if self.known_state.is_ours() && !self.is_busy() {
+            self.enqueue(SysproxyIntent::UpdateBypass {
+                port,
+                bypass: self.effective_bypass.clone(),
+                origin: UpdateBypassOrigin::SystemHostsSync,
+            });
+        }
     }
 
     pub(super) fn enqueue(&mut self, intent: SysproxyIntent) {
@@ -320,21 +435,37 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         };
         let svc = Arc::clone(&self.service);
         let tx = self.done_tx.clone();
+        let intent_for_task = intent.clone();
         let handle = tokio::spawn(async move {
-            let join_res = tokio::task::spawn_blocking(move || match intent {
+            let intent_for_exec = intent_for_task.clone();
+            let join_res = tokio::task::spawn_blocking(move || match intent_for_exec {
                 SysproxyIntent::Enable {
-                    port, force: false, ..
+                    port,
+                    force: false,
+                    bypass,
+                    ..
                 } => {
-                    let res = svc.enable(port);
+                    let refs: Vec<&str> = bypass.iter().map(String::as_str).collect();
+                    let res = svc.enable_with_bypass(port, &refs);
                     let fallback = res.is_err().then(|| svc.inspect(port).ok()).flatten();
                     (SysproxyExecOutcome::Enable(res), fallback)
                 }
                 SysproxyIntent::Enable {
-                    port, force: true, ..
+                    port,
+                    force: true,
+                    bypass,
+                    ..
                 } => {
-                    let res = svc.force_takeover(port);
+                    let refs: Vec<&str> = bypass.iter().map(String::as_str).collect();
+                    let res = svc.force_takeover_with_bypass(port, &refs);
                     let fallback = res.is_err().then(|| svc.inspect(port).ok()).flatten();
                     (SysproxyExecOutcome::ForceTakeover(res), fallback)
+                }
+                SysproxyIntent::UpdateBypass { port, bypass, .. } => {
+                    let refs: Vec<&str> = bypass.iter().map(String::as_str).collect();
+                    let res = svc.update_bypass_if_ours(port, &refs);
+                    let fallback = res.is_err().then(|| svc.inspect(port).ok()).flatten();
+                    (SysproxyExecOutcome::UpdateBypass(res), fallback)
                 }
                 SysproxyIntent::Disable { port } => {
                     let res = svc.disable_if_ours(port);
@@ -347,25 +478,28 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             let msg = match join_res {
                 Ok((outcome, fallback_state)) => SysproxyTaskDone {
                     generation,
-                    intent,
+                    intent: intent_for_task,
                     outcome,
                     fallback_state,
                     aborted: false,
                 },
                 Err(join_err) => {
                     let err = SystemProxyError::Command(join_err.to_string());
-                    let outcome = match intent {
+                    let outcome = match &intent_for_task {
                         SysproxyIntent::Enable { force: false, .. } => {
                             SysproxyExecOutcome::Enable(Err(err))
                         }
                         SysproxyIntent::Enable { force: true, .. } => {
                             SysproxyExecOutcome::ForceTakeover(Err(err))
                         }
+                        SysproxyIntent::UpdateBypass { .. } => {
+                            SysproxyExecOutcome::UpdateBypass(Err(err))
+                        }
                         SysproxyIntent::Disable { .. } => SysproxyExecOutcome::Disable(Err(err)),
                     };
                     SysproxyTaskDone {
                         generation,
-                        intent,
+                        intent: intent_for_task,
                         outcome,
                         fallback_state: None,
                         aborted: true,
@@ -418,12 +552,26 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         // Always keep `known_state` synchronized with the latest real OS result.
         self.sync_known_state_from_done(&done);
 
-        // Discard stale generation completions and immediately launch the latest coalesced intent.
+        // Discard stale generation completions and immediately launch the latest coalesced intent,
+        // EXCEPT when an Enable hit a Conflict or error while only a follow-up UpdateBypass was
+        // queued: cancel that redundant UpdateBypass so the conflict prompt / error is never lost.
         if done.generation != self.latest_generation {
-            if self.in_flight.is_none() && self.pending.is_some() {
-                self.launch_pending();
+            let blocked_enable_with_pending_bypass =
+                matches!(self.pending, Some((_, SysproxyIntent::UpdateBypass { .. })))
+                    && matches!(
+                        done.outcome,
+                        SysproxyExecOutcome::Enable(
+                            Ok(EnableSystemProxyOutcome::Conflict { .. }) | Err(_)
+                        ) | SysproxyExecOutcome::ForceTakeover(Err(_))
+                    );
+            if blocked_enable_with_pending_bypass {
+                self.pending = None;
+            } else {
+                if self.in_flight.is_none() && self.pending.is_some() {
+                    self.launch_pending();
+                }
+                return;
             }
-            return;
         }
 
         let port = done.intent.port();
@@ -431,6 +579,27 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             SysproxyExecOutcome::Enable(Ok(EnableSystemProxyOutcome::Enabled(st)))
             | SysproxyExecOutcome::Disable(Ok(st)) => {
                 emit.send(BackendEvent::SystemProxy(st));
+            }
+            SysproxyExecOutcome::UpdateBypass(Ok(st)) => {
+                let is_ours = st.is_ours();
+                emit.send(BackendEvent::SystemProxy(st));
+                if matches!(
+                    done.intent,
+                    SysproxyIntent::UpdateBypass {
+                        origin: UpdateBypassOrigin::User,
+                        ..
+                    }
+                ) {
+                    if is_ours {
+                        emit.toast(ToastLevel::Success, "已更新并应用系统代理绕过列表", None);
+                    } else {
+                        emit.toast(
+                            ToastLevel::Success,
+                            "已保存系统代理绕过列表",
+                            Some("开启系统代理后生效。".into()),
+                        );
+                    }
+                }
             }
             SysproxyExecOutcome::Enable(Ok(EnableSystemProxyOutcome::ReplacedStale {
                 state,
@@ -504,6 +673,37 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
                     emit.toast_formatted_error("接管系统代理失败", format_sysproxy_error(&err));
                 }
             }
+            SysproxyExecOutcome::UpdateBypass(Err(err)) => {
+                let rollback = done
+                    .fallback_state
+                    .unwrap_or_else(|| self.known_state.clone());
+                emit.send(BackendEvent::SystemProxy(rollback));
+                let is_user = matches!(
+                    done.intent,
+                    SysproxyIntent::UpdateBypass {
+                        origin: UpdateBypassOrigin::User,
+                        ..
+                    }
+                );
+                if done.aborted {
+                    warn!(error = %err, "update system proxy bypass task aborted");
+                    if is_user {
+                        emit.toast(
+                            ToastLevel::Error,
+                            "更新系统代理绕过列表失败",
+                            Some("系统代理后台任务异常中断，请重试。".into()),
+                        );
+                    }
+                } else {
+                    warn!(error = %err, "update system proxy bypass failed");
+                    if is_user {
+                        emit.toast_formatted_error(
+                            "更新系统代理绕过列表失败",
+                            format_sysproxy_error(&err),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -541,13 +741,22 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             Some(SysproxyIntent::Disable { .. }) => {
                 disable_sysproxy_if_ours(&self.service, old_port).await
             }
-            Some(SysproxyIntent::Enable { force, origin, .. }) if !self.known_state.is_ours() => {
+            Some(SysproxyIntent::Enable {
+                force,
+                origin,
+                bypass,
+                ..
+            }) if !self.known_state.is_ours() => {
                 self.enqueue(SysproxyIntent::Enable {
                     port: new_port,
                     force,
                     origin,
+                    bypass,
                 });
                 return true;
+            }
+            Some(SysproxyIntent::UpdateBypass { bypass, .. }) => {
+                follow_sysproxy_port_with_bypass(&self.service, old_port, new_port, bypass).await
             }
             _ => follow_sysproxy_port(&self.service, old_port, new_port).await,
         };

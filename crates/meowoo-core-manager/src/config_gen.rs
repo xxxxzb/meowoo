@@ -14,14 +14,14 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use meowoo_helper_proto::config_policy::RESERVED_HOME_FILENAMES;
 use meowoo_helper_proto::{
-    ALLOWED_LAN_SOURCES, SAFE_SUBSCRIPTION_DNS_KEYS, sanitize_hosts_map,
-    sanitize_providers_section, validate_delay_probe_url, validate_dns_listen,
+    ALLOWED_LAN_SOURCES, MAX_HOSTS_ENTRIES, MAX_HOSTS_VALUES_PER_ENTRY, SAFE_SUBSCRIPTION_DNS_KEYS,
+    sanitize_hosts_map, sanitize_providers_section, validate_delay_probe_url, validate_dns_listen,
     validate_proxy_entry,
 };
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
 use meowoo_model::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
-    apply_rule_overlay,
+    SystemHostsSnapshot, apply_rule_overlay, hosts_pattern_matches_domain,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -299,8 +299,21 @@ pub fn resolve_runtime_rules(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
 ) -> Result<ResolvedRules, ConfigGenError> {
+    resolve_runtime_rules_with_system_hosts(
+        subscription_yaml,
+        overlay,
+        &SystemHostsSnapshot::default(),
+    )
+}
+
+/// Resolves the merged runtime rule list preceded by highest-priority `/etc/hosts` `DIRECT` rules.
+pub fn resolve_runtime_rules_with_system_hosts(
+    subscription_yaml: Option<&str>,
+    overlay: Option<&RuleOverlay>,
+    system_hosts: &SystemHostsSnapshot,
+) -> Result<ResolvedRules, ConfigGenError> {
     let base = extract_base_rules(subscription_yaml)?;
-    Ok(apply_rule_overlay(&base, overlay))
+    Ok(apply_rule_overlay(&base, overlay).with_prefix_rules(system_hosts.direct_rules()))
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings (including the active scope's
@@ -313,12 +326,32 @@ pub fn build_runtime_config(
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
 ) -> Result<String, ConfigGenError> {
-    build_runtime_config_with_overlay(
+    build_runtime_config_with_overlay_and_system_hosts(
         settings,
         mode,
         tun_enabled,
         subscription_yaml,
         settings.active_rule_overlay(),
+        &SystemHostsSnapshot::default(),
+    )
+}
+
+/// Builds a complete runtime `config.yaml` combining user settings, active `RuleOverlay`, a
+/// whitelisted subscription, and parsed system `/etc/hosts` entries.
+pub fn build_runtime_config_with_system_hosts(
+    settings: &AppSettings,
+    mode: OutboundMode,
+    tun_enabled: bool,
+    subscription_yaml: Option<&str>,
+    system_hosts: &SystemHostsSnapshot,
+) -> Result<String, ConfigGenError> {
+    build_runtime_config_with_overlay_and_system_hosts(
+        settings,
+        mode,
+        tun_enabled,
+        subscription_yaml,
+        settings.active_rule_overlay(),
+        system_hosts,
     )
 }
 
@@ -345,6 +378,8 @@ fn build_override_dns_block(settings: &AppSettings) -> Value {
         "fake-ip-range": "198.18.0.1/16",
         "default-nameserver": ["223.5.5.5", "119.29.29.29"],
         "nameserver": nameservers,
+        "use-hosts": true,
+        "use-system-hosts": true,
         "fake-ip-filter": [
             "*.lan",
             "*.local",
@@ -550,10 +585,83 @@ fn build_subscription_dns_block(
         .get("enable")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if dns_enabled && !has_non_empty_nameserver(&clean) {
-        return None;
+    if dns_enabled {
+        if !has_non_empty_nameserver(&clean) {
+            return None;
+        }
+        clean.insert("use-hosts".into(), json!(true));
+        clean.insert("use-system-hosts".into(), json!(true));
     }
     Some(Value::Object(clean))
+}
+
+fn hosts_value_from_ips(ips: &[String]) -> Option<Value> {
+    match ips {
+        [] => None,
+        [single] => Some(Value::String(single.clone())),
+        many => Some(Value::Array(
+            many.iter()
+                .take(MAX_HOSTS_VALUES_PER_ENTRY)
+                .cloned()
+                .map(Value::String)
+                .collect(),
+        )),
+    }
+}
+
+fn is_wildcard_hosts_key(key: &str) -> bool {
+    key.starts_with("*.") || key.starts_with("+.") || key.starts_with('.') || key.contains('*')
+}
+
+/// Ensures `/etc/hosts` takes priority over subscription YAML `hosts:` for every exact collision
+/// or wildcard-shadowed entry without exceeding [`MAX_HOSTS_ENTRIES`]. Non-colliding `/etc/hosts`
+/// domains remain handled directly by `meow-rs`'s native `SystemHosts` watcher.
+fn apply_system_hosts_overrides(
+    clean_hosts: &mut Map<String, Value>,
+    system_hosts: &SystemHostsSnapshot,
+) {
+    if system_hosts.entries.is_empty() || clean_hosts.is_empty() {
+        return;
+    }
+
+    let sub_keys: Vec<String> = clean_hosts.keys().cloned().collect();
+    let mut protected: HashSet<String> = HashSet::new();
+
+    for (host, ips) in &system_hosts.entries {
+        let Some(value) = hosts_value_from_ips(ips) else {
+            continue;
+        };
+        let exact_collisions: Vec<String> = sub_keys
+            .iter()
+            .filter(|k| k.trim().trim_end_matches('.').eq_ignore_ascii_case(host))
+            .cloned()
+            .collect();
+        let shadowed = !exact_collisions.is_empty()
+            || sub_keys
+                .iter()
+                .any(|k| hosts_pattern_matches_domain(k, host));
+        if !shadowed {
+            continue;
+        }
+
+        for colliding in exact_collisions {
+            clean_hosts.remove(&colliding);
+        }
+        if !clean_hosts.contains_key(host) && clean_hosts.len() >= MAX_HOSTS_ENTRIES {
+            let evict_key = clean_hosts
+                .keys()
+                .find(|k| !protected.contains(k.as_str()) && !is_wildcard_hosts_key(k))
+                .or_else(|| clean_hosts.keys().find(|k| !protected.contains(k.as_str())))
+                .cloned();
+            if let Some(evict) = evict_key {
+                clean_hosts.remove(&evict);
+            } else {
+                break;
+            }
+        }
+        clean_hosts.insert(host.clone(), value);
+        protected.insert(host.clone());
+    }
 }
 
 fn normalize_subscription_provider_path(raw: &str) -> Option<String> {
@@ -721,6 +829,26 @@ pub fn build_runtime_config_with_overlay(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
 ) -> Result<String, ConfigGenError> {
+    build_runtime_config_with_overlay_and_system_hosts(
+        settings,
+        mode,
+        tun_enabled,
+        subscription_yaml,
+        overlay,
+        &SystemHostsSnapshot::default(),
+    )
+}
+
+/// Builds a complete runtime `config.yaml` with explicit `RuleOverlay` and parsed `/etc/hosts`
+/// snapshot so production reads `/etc/hosts` while unit tests remain deterministic.
+pub fn build_runtime_config_with_overlay_and_system_hosts(
+    settings: &AppSettings,
+    mode: OutboundMode,
+    tun_enabled: bool,
+    subscription_yaml: Option<&str>,
+    overlay: Option<&RuleOverlay>,
+    system_hosts: &SystemHostsSnapshot,
+) -> Result<String, ConfigGenError> {
     let sub_map = match subscription_yaml {
         Some(raw_yaml) => {
             let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
@@ -764,8 +892,9 @@ pub fn build_runtime_config_with_overlay(
 
     if settings.dns_strategy == DnsConfigStrategy::Subscription
         && let Some(hosts_val) = sub_map.as_ref().and_then(|map| map.get("hosts"))
-        && let Some(clean_hosts) = sanitize_hosts_map(hosts_val)
+        && let Some(mut clean_hosts) = sanitize_hosts_map(hosts_val)
     {
+        apply_system_hosts_overrides(&mut clean_hosts, system_hosts);
         out.insert("hosts".into(), Value::Object(clean_hosts));
     }
 
@@ -878,7 +1007,8 @@ pub fn build_runtime_config_with_overlay(
         );
     }
 
-    let resolved_rules = apply_rule_overlay(&base_rules, overlay);
+    let resolved_rules =
+        apply_rule_overlay(&base_rules, overlay).with_prefix_rules(system_hosts.direct_rules());
     out.insert(
         "rules".into(),
         Value::Array(
@@ -2129,5 +2259,219 @@ rules:
             }
             other => panic!("expected DownloadFailed(ResponseBody), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn system_hosts_overrides_subscription_dns_hosts_and_prepends_direct_rules() {
+        use meowoo_model::{RuleEntry, RuleExtra, RuleRef, parse_system_hosts};
+
+        // 1. Override strategy always enforces use-hosts + use-system-hosts.
+        let override_settings = AppSettings {
+            dns_strategy: DnsConfigStrategy::Override,
+            ..AppSettings::default()
+        };
+        let override_yaml =
+            build_runtime_config(&override_settings, OutboundMode::Rule, false, None).unwrap();
+        let parsed_override: Value = serde_saphyr::from_str(&override_yaml).unwrap();
+        assert_eq!(parsed_override["dns"]["use-hosts"], json!(true));
+        assert_eq!(parsed_override["dns"]["use-system-hosts"], json!(true));
+        meowoo_helper_proto::verify_and_canonicalize_privileged_config(&override_yaml)
+            .expect("override config with use-system-hosts must satisfy helper policy");
+
+        // 2. Subscription strategy with dns.enable: true and use-hosts: false / use-system-hosts: false
+        //    must force both to true, override exact & wildcard hosts collisions, and prepend DIRECT rules.
+        let sub_yaml = r#"
+dns:
+  enable: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver:
+    - https://doh.pub/dns-query
+hosts:
+  "Api.Example.Test": 9.9.9.9
+  "*.dev.test": 8.8.8.8
+  "keep.other.test": 1.1.1.1
+proxies: []
+rules:
+  - DOMAIN-SUFFIX,example.test,节点选择
+  - MATCH,节点选择
+"#;
+        let hosts_text = "\
+127.0.0.1 localhost broadcasthost
+0.0.0.0 ad.blocked.test
+:: ad6.blocked.test
+127.0.0.1 api.example.test
+::1 api.example.test
+10.0.0.5 app.dev.test
+10.0.0.6 standalone.local.test
+";
+        let system_hosts = parse_system_hosts(hosts_text);
+        let mut settings = AppSettings::default();
+        settings
+            .active_rule_overlay_mut()
+            .set_disabled(RuleRef::new("DOMAIN-SUFFIX,example.test,节点选择", 0), true);
+
+        let yaml = build_runtime_config_with_system_hosts(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(sub_yaml),
+            &system_hosts,
+        )
+        .unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(parsed["dns"]["use-hosts"], json!(true));
+        assert_eq!(parsed["dns"]["use-system-hosts"], json!(true));
+
+        let hosts_map = parsed["hosts"].as_object().expect("hosts map");
+        assert!(
+            !hosts_map.contains_key("Api.Example.Test"),
+            "mixed-case subscription collision must be replaced"
+        );
+        assert_eq!(hosts_map["api.example.test"], json!(["127.0.0.1", "::1"]));
+        assert_eq!(hosts_map["*.dev.test"], json!("8.8.8.8"));
+        assert_eq!(hosts_map["app.dev.test"], json!("10.0.0.5"));
+        assert_eq!(hosts_map["keep.other.test"], json!("1.1.1.1"));
+        assert!(
+            !hosts_map.contains_key("standalone.local.test"),
+            "non-colliding /etc/hosts entries stay handled by meow SystemHosts"
+        );
+        assert!(!hosts_map.contains_key("ad.blocked.test"));
+
+        assert_eq!(
+            parsed["rules"],
+            json!([
+                "DOMAIN,api.example.test,DIRECT",
+                "DOMAIN,app.dev.test,DIRECT",
+                "DOMAIN,standalone.local.test,DIRECT",
+                "DOMAIN-SUFFIX,example.test,节点选择",
+                "MATCH,节点选择"
+            ])
+        );
+
+        let resolved = resolve_runtime_rules_with_system_hosts(
+            Some(sub_yaml),
+            settings.active_rule_overlay(),
+            &system_hosts,
+        )
+        .unwrap();
+        let live = vec![
+            RuleEntry {
+                index: 0,
+                rule_type: "Domain".into(),
+                payload: "api.example.test".into(),
+                proxy: "DIRECT".into(),
+                size: -1,
+                extra: RuleExtra::default(),
+            },
+            RuleEntry {
+                index: 1,
+                rule_type: "Domain".into(),
+                payload: "app.dev.test".into(),
+                proxy: "DIRECT".into(),
+                size: -1,
+                extra: RuleExtra::default(),
+            },
+            RuleEntry {
+                index: 2,
+                rule_type: "Domain".into(),
+                payload: "standalone.local.test".into(),
+                proxy: "DIRECT".into(),
+                size: -1,
+                extra: RuleExtra::default(),
+            },
+            RuleEntry {
+                index: 3,
+                rule_type: "DomainSuffix".into(),
+                payload: "example.test".into(),
+                proxy: "节点选择".into(),
+                size: -1,
+                extra: RuleExtra::default(),
+            },
+            RuleEntry {
+                index: 4,
+                rule_type: "Match".into(),
+                payload: String::new(),
+                proxy: "节点选择".into(),
+                size: -1,
+                extra: RuleExtra::default(),
+            },
+        ];
+        assert_eq!(resolved.live_disabled_indices(&live), vec![3]);
+        assert_eq!(resolved.rule_ref_at(Some(&live), 0), None);
+        assert_eq!(
+            resolved.rule_ref_at(Some(&live), 3),
+            Some(RuleRef::new("DOMAIN-SUFFIX,example.test,节点选择", 0))
+        );
+
+        meowoo_helper_proto::verify_and_canonicalize_privileged_config(&yaml)
+            .expect("merged subscription + system hosts config must satisfy helper policy");
+
+        // 3. Non-TUN subscription with explicit dns.enable: false preserves dns.enable: false.
+        let sub_dns_off = r#"
+dns:
+  enable: false
+proxies: []
+rules:
+  - MATCH,节点选择
+"#;
+        let yaml_off = build_runtime_config_with_system_hosts(
+            &AppSettings::default(),
+            OutboundMode::Rule,
+            false,
+            Some(sub_dns_off),
+            &system_hosts,
+        )
+        .unwrap();
+        let parsed_off: Value = serde_saphyr::from_str(&yaml_off).unwrap();
+        assert_eq!(parsed_off["dns"]["enable"], json!(false));
+
+        // 4. Subscription hosts already at MAX_HOSTS_ENTRIES stays bounded when inserting wildcard override.
+        let mut full_hosts = Map::new();
+        full_hosts.insert("*.shadow.test".into(), json!("8.8.8.8"));
+        for i in 1..MAX_HOSTS_ENTRIES {
+            full_hosts.insert(format!("fill-{i}.example.test"), json!("1.1.1.1"));
+        }
+        assert_eq!(full_hosts.len(), MAX_HOSTS_ENTRIES);
+        let override_hosts = parse_system_hosts("10.0.0.99 app.shadow.test\n");
+        apply_system_hosts_overrides(&mut full_hosts, &override_hosts);
+        assert!(full_hosts.len() <= MAX_HOSTS_ENTRIES);
+        assert_eq!(full_hosts["app.shadow.test"], json!("10.0.0.99"));
+        meowoo_helper_proto::validate_hosts_section(&Value::Object(full_hosts))
+            .expect("bounded hosts map must still pass helper validation");
+    }
+
+    #[test]
+    fn config_gen_handles_50k_blackhole_hosts_safely_within_bounds() {
+        use meowoo_model::{MAX_SYSTEM_HOSTS_ROUTING_DOMAINS, parse_system_hosts};
+
+        let mut raw = String::with_capacity(2 * 1024 * 1024);
+        for i in 0..50_000 {
+            raw.push_str(&format!("0.0.0.0 ad-{i}.blackhole.invalid\n"));
+        }
+        for i in 0..300 {
+            raw.push_str(&format!("127.0.0.1 dev-{i}.corp.test\n"));
+        }
+        let system_hosts = parse_system_hosts(&raw);
+        let yaml = build_runtime_config_with_system_hosts(
+            &AppSettings::default(),
+            OutboundMode::Rule,
+            false,
+            None,
+            &system_hosts,
+        )
+        .unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        let rules = parsed["rules"].as_array().expect("rules array");
+        assert_eq!(rules.len(), MAX_SYSTEM_HOSTS_ROUTING_DOMAINS + 1);
+        assert_eq!(rules[0], json!("DOMAIN,dev-0.corp.test,DIRECT"));
+        assert_eq!(
+            rules[MAX_SYSTEM_HOSTS_ROUTING_DOMAINS],
+            json!("MATCH,节点选择")
+        );
+        assert!(!yaml.contains("blackhole.invalid"));
+
+        meowoo_helper_proto::verify_and_canonicalize_privileged_config(&yaml)
+            .expect("50k-blackhole config must satisfy helper policy");
     }
 }

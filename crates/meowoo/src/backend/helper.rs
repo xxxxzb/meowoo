@@ -111,15 +111,20 @@ impl<
             else {
                 return;
             };
-            let yaml =
-                match build_runtime_config(&eff, self.mode, false, active_sub_yaml.as_deref()) {
-                    Ok(y) => y,
-                    Err(e) => {
-                        self.emit
-                            .toast_formatted_error("关闭 TUN 失败", format_config_gen_error(&e));
-                        return;
-                    }
-                };
+            let yaml = match build_runtime_config_with_system_hosts(
+                &eff,
+                self.mode,
+                false,
+                active_sub_yaml.as_deref(),
+                &self.system_hosts,
+            ) {
+                Ok(y) => y,
+                Err(e) => {
+                    self.emit
+                        .toast_formatted_error("关闭 TUN 失败", format_config_gen_error(&e));
+                    return;
+                }
+            };
             match hc.apply_core(yaml.clone(), false).await {
                 Ok(status) => {
                     let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
@@ -128,7 +133,13 @@ impl<
                     self.helper.core_pid = status.core_pid;
                     self.emit.send(BackendEvent::Tun(TunStatus::Off));
                     if let Some(c) = self.client.as_ref() {
-                        replay_active_disabled_rules(c, &self.dirs, &self.settings).await;
+                        replay_active_disabled_rules(
+                            c,
+                            &self.dirs,
+                            &self.settings,
+                            &self.system_hosts,
+                        )
+                        .await;
                         if let Ok(cfg) = c.configs().await {
                             self.emit.send(BackendEvent::Config(cfg));
                         }
@@ -198,11 +209,12 @@ impl<
                     else {
                         return;
                     };
-                    let yaml = match build_runtime_config(
+                    let yaml = match build_runtime_config_with_system_hosts(
                         &eff,
                         self.mode,
                         true,
                         active_sub_yaml.as_deref(),
+                        &self.system_hosts,
                     ) {
                         Ok(y) => y,
                         Err(e) => {
@@ -221,7 +233,13 @@ impl<
                             self.helper.core_pid = st.core_pid;
                             self.emit.send(BackendEvent::Tun(TunStatus::Running));
                             if let Some(c) = self.client.as_ref() {
-                                replay_active_disabled_rules(c, &self.dirs, &self.settings).await;
+                                replay_active_disabled_rules(
+                                    c,
+                                    &self.dirs,
+                                    &self.settings,
+                                    &self.system_hosts,
+                                )
+                                .await;
                                 if let Ok(cfg) = c.configs().await {
                                     self.emit.send(BackendEvent::Config(cfg));
                                 }
@@ -550,9 +568,13 @@ impl<
             );
             return;
         };
-        let Ok(yaml) =
-            build_runtime_config(&eff, self.mode, enable_tun, active_sub_yaml.as_deref())
-        else {
+        let Ok(yaml) = build_runtime_config_with_system_hosts(
+            &eff,
+            self.mode,
+            enable_tun,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        ) else {
             self.emit.toast(
                 ToastLevel::Error,
                 "切换至特权助手失败",
@@ -623,9 +645,13 @@ impl<
                 } else {
                     TunStatus::Off
                 };
-                if let Ok(yaml_off) =
-                    build_runtime_config(&eff, self.mode, false, active_sub_yaml.as_deref())
-                    && let Ok(st) = hc.apply_core(yaml_off.clone(), false).await
+                if let Ok(yaml_off) = build_runtime_config_with_system_hosts(
+                    &eff,
+                    self.mode,
+                    false,
+                    active_sub_yaml.as_deref(),
+                    &self.system_hosts,
+                ) && let Ok(st) = hc.apply_core(yaml_off.clone(), false).await
                 {
                     let _ = atomic_write_private(&self.dirs.config_yaml, yaml_off.as_bytes());
                     self.helper.core_pid = st.core_pid;

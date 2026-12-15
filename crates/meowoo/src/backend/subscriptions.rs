@@ -280,6 +280,7 @@ impl<
                         self.mode,
                         &res.body,
                         None,
+                        &self.system_hosts,
                     ),
                 )
                 .await
@@ -386,6 +387,7 @@ impl<
                                 self.mode,
                                 &res.body,
                                 self.settings.rule_overlay_for(Some(&id)),
+                                &self.system_hosts,
                             ),
                         )
                         .await
@@ -514,6 +516,7 @@ impl<
                         self.mode,
                         &res.body,
                         self.settings.rule_overlay_for(Some(&id)),
+                        &self.system_hosts,
                     ),
                 )
                 .await
@@ -902,6 +905,7 @@ impl<
             self.mode,
             &normalized,
             self.settings.rule_overlay_for(Some(id)),
+            &self.system_hosts,
         )
         .await
         {
@@ -997,6 +1001,7 @@ impl<
             self.mode,
             &normalized,
             overlay,
+            &self.system_hosts,
         )
         .await
         {
@@ -1036,6 +1041,7 @@ impl<
             self.mode,
             &normalized,
             overlay,
+            &self.system_hosts,
         )
         .await
         {
@@ -1371,6 +1377,7 @@ async fn validate_download(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn validate_candidate_profile(
     dirs: &AppDirs,
     store: &CoreStore,
@@ -1379,12 +1386,19 @@ pub(super) async fn validate_candidate_profile(
     mode: OutboundMode,
     profile_yaml: &str,
     candidate_overlay: Option<&RuleOverlay>,
+    system_hosts: &SystemHostsSnapshot,
 ) -> Result<(), String> {
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let eff = effective_settings(settings, active_port);
-    let yaml =
-        build_runtime_config_with_overlay(&eff, mode, false, Some(profile_yaml), candidate_overlay)
-            .map_err(|e| e.to_string())?;
+    let yaml = build_runtime_config_with_overlay_and_system_hosts(
+        &eff,
+        mode,
+        false,
+        Some(profile_yaml),
+        candidate_overlay,
+        system_hosts,
+    )
+    .map_err(|e| e.to_string())?;
     let candidate_path = dirs.root.join("config.candidate.yaml");
     atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
     let check = validate_config(&binary, &dirs.home_dir, &candidate_path).await;

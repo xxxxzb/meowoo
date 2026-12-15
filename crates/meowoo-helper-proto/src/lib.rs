@@ -64,6 +64,7 @@ pub const SAFE_SUBSCRIPTION_DNS_KEYS: &[&str] = &[
     "nameserver-policy-exclusive",
     "prefer-h3",
     "use-hosts",
+    "use-system-hosts",
 ];
 
 /// Hardcoded allowlist of LAN CIDR ranges the helper permits when `allow-lan: true`.

@@ -11,6 +11,7 @@ pub mod rule_overlay;
 pub mod settings;
 pub mod stats;
 pub mod subscription_usage;
+pub mod system_hosts;
 pub mod traffic_ledger;
 pub mod traffic_stats;
 pub mod types;
@@ -36,10 +37,14 @@ pub use rule_overlay::{
     RuleRef, apply_rule_overlay,
 };
 pub use settings::{
-    AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, HelperServiceState,
+    AppSettings, DEFAULT_DNS_UPSTREAM, DEFAULT_SYSTEM_PROXY_BYPASS, DnsConfigStrategy,
+    HelperServiceState, MAX_SYSTEM_PROXY_BYPASS_ENTRIES, MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN,
     PAC_AUTO_CONFIG_ENDPOINT, PROXY_URI_SCHEMES, SubscriptionKind, SubscriptionMeta,
-    SubscriptionSourceInputKind, SystemProxyConflictKind, SystemProxyState,
+    SubscriptionSourceInputKind, SystemProxyBypassError, SystemProxyConflictKind, SystemProxyState,
     SystemProxyTakeoverPrompt, TunStatus, classify_subscription_source,
+    default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
+    parse_system_proxy_bypass_input, summarize_system_proxy_bypass,
+    validate_system_proxy_bypass_entries, validate_system_proxy_bypass_entry,
 };
 pub use stats::{
     MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,
@@ -49,6 +54,11 @@ pub use stats::{
     evaluate_usage_alert, resolve_node_multiplier, resolve_usage_view,
 };
 pub use subscription_usage::{BillingCycle, BillingCycleRule};
+pub use system_hosts::{
+    MAX_SYSTEM_HOSTS_IPS_PER_HOST, MAX_SYSTEM_HOSTS_PARSED_ENTRIES,
+    MAX_SYSTEM_HOSTS_ROUTING_DOMAINS, SystemHostsSnapshot, hosts_pattern_matches_domain,
+    is_system_default_host, merge_effective_system_proxy_bypass, parse_system_hosts,
+};
 pub use traffic_ledger::{
     ConnectionSampleOutcome, DailyTrafficBucket, LedgerCalibrationSource,
     PendingStatisticsFallback, SECS_PER_DAY, SECS_PER_HOUR, SampledTrafficDelta,

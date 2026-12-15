@@ -6,6 +6,8 @@ use meowoo_model::{
     HelperServiceState, LogLevel, Port, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemProxyState, ThemePreference, TunStatus, UiCommand,
     UpdateChannel, UpgradeStage, UsageSourceState, WindowMaterial, classify_subscription_source,
+    default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
+    parse_system_proxy_bypass_input, summarize_system_proxy_bypass,
 };
 use rune::{Cursor, El, Shadow, TextEdit, Transition, col, el, icon, row, text};
 
@@ -907,6 +909,221 @@ fn system_proxy_row(s: &UiState, p: &Palette) -> El {
         }))
 }
 
+fn system_proxy_bypass_row(s: &UiState, p: &Palette) -> El {
+    let editing = s.sysproxy_bypass_open;
+    let count = s.app.settings.system_proxy_bypass.len();
+    let summary = summarize_system_proxy_bypass(&s.app.settings.system_proxy_bypass);
+
+    let title_row = row()
+        .items_center()
+        .gap(8.0)
+        .child(text("绕过系统代理").font(sans(13.0, 500.0)).color(p.ink))
+        .child(
+            el().key("set-sysproxy-bypass-count")
+                .child(tag(format!("{count} 项"), p)),
+        );
+
+    let subtitle_el = el()
+        .key("set-sysproxy-bypass-summary")
+        .w_full()
+        .min_w(0.0)
+        .child(
+            text(format!("{summary} · 默认优先遵循系统 /etc/hosts"))
+                .font(sans(12.0, 400.0).lh(17.0))
+                .color(p.ink3)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        );
+
+    let mut header = row()
+        .key("set-sysproxy-bypass-row")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(16.0)
+        .items_center()
+        .justify_between()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(title_row)
+                .child(subtitle_el),
+        )
+        .child(button_ghost(
+            "set-sysproxy-bypass-edit",
+            None,
+            "编辑",
+            editing,
+            false,
+            p,
+            |st| {
+                if st.sysproxy_bypass_open {
+                    st.close_sysproxy_bypass_edit();
+                } else {
+                    st.open_sysproxy_bypass_edit();
+                }
+            },
+        ));
+    if !editing {
+        header = header.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
+        return header;
+    }
+
+    let has_err = s.sysproxy_bypass_error.is_some();
+    let field = themed_text_input(&s.sysproxy_bypass_edit, mono(12.0, 400.0).lh(18.0), p)
+        .key("set-sysproxy-bypass-in")
+        .w_full()
+        .min_w(0.0)
+        .placeholder("例如：127.0.0.1, localhost, *.local, 10.0.0.0/8", p.ink3)
+        .on_edit(|st: &mut UiState| &mut st.sysproxy_bypass_edit)
+        .on_input_change(|st: &mut UiState, _| {
+            st.sysproxy_bypass_error = None;
+        })
+        .on_submit(|st: &mut UiState, _| {
+            st.sysproxy_bypass_edit.insert("\n");
+            st.sysproxy_bypass_error = None;
+        });
+
+    let mut input_box = el()
+        .w_full()
+        .min_w(0.0)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(p.field_bg)
+        .border(1.0, if has_err { p.bad } else { p.line2 })
+        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
+        .child(
+            el().w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .clip_rounded(6.0)
+                .child(rune::auto_grow(field, 3, 6)),
+        );
+    if has_err {
+        input_box = input_box.box_shadow(Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: 0.0,
+            spread: 3.0,
+            color: p.bad_soft,
+            inset: false,
+        });
+    }
+
+    let mut form = col()
+        .key("set-sysproxy-bypass-form")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .border_sides([1.0, 0.0, 1.0, 0.0], p.line)
+        .transition(
+            Transition::offset(0.0, -8.0)
+                .combined(Transition::opacity())
+                .springs(motion::OVERLAY_SPRINGS),
+        )
+        .child(
+            text("支持每行一条、逗号或分号分隔（域名、通配符或 CIDR）；留空可清空绕过列表。默认优先遵循系统 /etc/hosts。")
+                .font(sans(11.5, 400.0).lh(16.0))
+                .color(p.ink3)
+                .w_full()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(input_box);
+
+    if let Some(err) = &s.sysproxy_bypass_error {
+        form = form.child(
+            row()
+                .key("set-sysproxy-bypass-error")
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .transition(
+                    Transition::offset(0.0, -4.0)
+                        .combined(Transition::opacity())
+                        .springs(motion::OVERLAY_SPRINGS),
+                )
+                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
+                .child(
+                    text(err)
+                        .font(sans(11.5, 500.0).lh(16.0))
+                        .color(p.bad_ink)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                ),
+        );
+    }
+
+    form = form.child(
+        row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(8.0)
+            .child(button_ghost(
+                "set-sysproxy-bypass-reset",
+                None,
+                "恢复默认",
+                false,
+                false,
+                p,
+                reset_sysproxy_bypass,
+            ))
+            .child(
+                row()
+                    .items_center()
+                    .gap(8.0)
+                    .child(button_tonal(
+                        "set-sysproxy-bypass-cancel",
+                        None,
+                        "取消",
+                        p,
+                        UiState::close_sysproxy_bypass_edit,
+                    ))
+                    .child(button_primary(
+                        "set-sysproxy-bypass-save",
+                        None,
+                        "保存",
+                        p,
+                        submit_sysproxy_bypass,
+                    )),
+            ),
+    );
+
+    col().w_full().min_w(0.0).child(header).child(form)
+}
+
+fn submit_sysproxy_bypass(st: &mut UiState) {
+    match parse_system_proxy_bypass_input(&st.sysproxy_bypass_edit.text) {
+        Ok(entries) => {
+            st.sysproxy_bypass_error = None;
+            if st.dispatch(UiCommand::SetSystemProxyBypass(entries)) {
+                st.close_sysproxy_bypass_edit();
+            }
+        }
+        Err(err) => {
+            st.sysproxy_bypass_error = Some(err.user_summary_zh());
+        }
+    }
+}
+
+fn reset_sysproxy_bypass(st: &mut UiState) {
+    let defaults = default_system_proxy_bypass();
+    st.sysproxy_bypass_edit
+        .replace_text(format_system_proxy_bypass_for_editor(&defaults));
+    st.sysproxy_bypass_error = None;
+    if st.dispatch(UiCommand::SetSystemProxyBypass(defaults)) {
+        st.close_sysproxy_bypass_edit();
+    }
+}
+
 fn tun_row(s: &UiState, p: &Palette) -> El {
     let tun_on = s.app.tun_status.is_active();
     let busy = s.app.tun_status.is_busy() || s.app.helper_service.is_busy();
@@ -1237,6 +1454,7 @@ fn network_section(s: &UiState, p: &Palette) -> El {
         .key("set-network-card")
         .w_full()
         .child(system_proxy_row(s, p))
+        .child(system_proxy_bypass_row(s, p))
         .child(tun_row(s, p))
         .child(helper_service_row(s, p))
         .child(port_row(s, p))

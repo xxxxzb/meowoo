@@ -166,6 +166,9 @@ async fn dispatch_isolated(
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::clone(credentials),
         settings: settings.clone(),
         active_port: settings.mixed_port,
@@ -485,6 +488,9 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: port,
@@ -624,6 +630,9 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: coord,
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: port,
@@ -866,6 +875,9 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
             dirs: dirs.clone(),
             store: store.clone(),
             sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
+            system_hosts_path: dirs.root.join("system-hosts.isolated"),
+            system_hosts: SystemHostsSnapshot::default(),
+            system_hosts_fingerprint: None,
             keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
             settings: settings.clone(),
             active_port: settings.mixed_port,
@@ -7207,6 +7219,7 @@ rules:
     let fast_intervals = BackendIntervals {
         accounting_poll: Duration::from_millis(150),
         accounting_flush: Duration::from_millis(300),
+        ..BackendIntervals::PRODUCTION
     };
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
@@ -9059,6 +9072,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     let test_intervals = BackendIntervals {
         accounting_poll: Duration::from_millis(120),
         accounting_flush: Duration::from_millis(200),
+        ..BackendIntervals::PRODUCTION
     };
     let port_probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let mixed_port =
@@ -9343,7 +9357,7 @@ async fn startup_port_strategy_bakeoff_foreign_vs_own_stale_core() {
     };
 
     let saved_port = pick_free_port();
-    let yaml = build_runtime_config(
+    let yaml = meowoo_core_manager::build_runtime_config(
         &AppSettings {
             mixed_port: saved_port,
             ..AppSettings::default()
@@ -9528,6 +9542,7 @@ async fn foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_te
         port: active_port.get(),
         force: false,
         origin: SysproxyIntentOrigin::User,
+        bypass: meowoo_model::default_system_proxy_bypass(),
     });
     drive_coord_until_idle(&mut coord, &emit).await;
     assert_eq!(
@@ -9784,6 +9799,9 @@ async fn helper_tun_port_change_orchestrates_three_steps_retries_and_degrades_cl
         dirs: dirs.clone(),
         store,
         sysproxy_coord,
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(InMemoryCredentialStore::default()),
         settings,
         active_port: port_a,
@@ -10069,6 +10087,9 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: settings.clone(),
         active_port: settings.mixed_port,
@@ -10982,6 +11003,9 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: initial.clone(),
         active_port: port,
@@ -11095,6 +11119,9 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: AppSettings::default(),
         active_port: AppSettings::default().mixed_port,
@@ -11330,6 +11357,9 @@ async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades()
             )),
             SystemProxyState::Off,
         ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings,
         active_port: mixed_port,
@@ -11793,6 +11823,9 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(Arc::clone(&os_proxy), enabled_state),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
         keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
         settings: old_settings,
         active_port: saved_port,
@@ -12447,4 +12480,290 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         Some(false)
     );
     assert!(!coord.desired_enabled_for_persistence());
+}
+
+#[tokio::test]
+async fn backend_sysproxy_bypass_hot_update_and_system_hosts_sync_preserve_rules_alignment() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().expect("ensure layout");
+    let store = CoreStore::new(dirs.clone(), None);
+    if store.resolve_binary().is_err() {
+        eprintln!("skipping backend bypass & /etc/hosts live test: no meow binary installed");
+        return;
+    }
+
+    let hosts_path = tmp.path().join("etc-hosts.test");
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 localhost\n0.0.0.0 ad.blackhole.test\n127.0.0.1 api.dev.test\n",
+    )
+    .expect("write initial hosts");
+
+    let sub_yaml = r#"
+dns:
+  enable: true
+  use-hosts: false
+  use-system-hosts: false
+  nameserver:
+    - https://223.5.5.5/dns-query
+hosts:
+  "api.dev.test": 198.51.100.99
+  "*.dev.test": 198.51.100.88
+proxies: []
+rules:
+  - DOMAIN-SUFFIX,alpha.test,节点选择
+  - DOMAIN-SUFFIX,beta.test,DIRECT
+  - MATCH,节点选择
+"#;
+    std::fs::write(dirs.profile_path("sub-1"), sub_yaml).expect("write profile");
+
+    let port = pick_free_port();
+    let settings = AppSettings {
+        mixed_port: port,
+        active_subscription_id: Some("sub-1".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "sub-1".into(),
+            name: "测试订阅".into(),
+            kind: SubscriptionKind::LocalFile,
+            source_label: "sub-1.yaml".into(),
+            has_local_source: false,
+            node_count: 0,
+            ..SubscriptionMeta::default()
+        }],
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).expect("save initial settings");
+
+    let sysproxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let waker: SharedWaker = Arc::new(Mutex::new(None));
+    let shutdown = CancellationToken::new();
+
+    let actor = tokio::spawn(run_backend_with_deps_and_hosts(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&sysproxy),
+            helper: isolated_helper(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals {
+                system_hosts_poll: Duration::from_millis(60),
+                ..BackendIntervals::PRODUCTION
+            },
+            on_before_app_update_handoff: None,
+            shutdown: shutdown.clone(),
+        },
+        hosts_path.clone(),
+        cmd_rx,
+        ev_tx,
+        waker,
+    ));
+
+    // Wait for core Running.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    let mut running = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, BackendEvent::CoreStatus(CoreStatus::Running { .. })) {
+                running = true;
+            }
+        }
+        if running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(running, "backend core did not reach Running");
+
+    // 1. Toggle system proxy ON -> InMemorySystemProxy must merge defaults + api.dev.test,
+    //    while settings.system_proxy_bypass stays unpolluted.
+    cmd_tx
+        .send(UiCommand::ToggleSystemProxy)
+        .expect("send ToggleSystemProxy");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut proxy_on = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, BackendEvent::SystemProxy(SystemProxyState::Ours { .. })) {
+                proxy_on = true;
+            }
+        }
+        if proxy_on {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(proxy_on, "system proxy did not turn on");
+    let applied_initial = sysproxy.backend().bypass_domains();
+    assert!(applied_initial.iter().any(|d| d == "127.0.0.1"));
+    assert!(
+        applied_initial.iter().any(|d| d == "api.dev.test"),
+        "expected /etc/hosts domain merged into effective bypass: {applied_initial:?}"
+    );
+    assert!(!applied_initial.iter().any(|d| d == "ad.blackhole.test"));
+    let loaded_settings = crate::load_settings_with_env(&dirs, false, None);
+    assert!(
+        !loaded_settings
+            .system_proxy_bypass
+            .iter()
+            .any(|d| d == "api.dev.test"),
+        "user-editable system_proxy_bypass must not be polluted by /etc/hosts"
+    );
+
+    // 2. Reject invalid CLI-flag bypass entry without mutating settings or OS bypass.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(vec!["-setwebproxy".into()]))
+        .expect("send invalid bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut saw_invalid_toast = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(
+                ev,
+                BackendEvent::Toast(ref t)
+                    if t.level == ToastLevel::Error && t.title.contains("绕过列表")
+            ) {
+                saw_invalid_toast = true;
+            }
+        }
+        if saw_invalid_toast {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_invalid_toast,
+        "invalid bypass entry must emit error toast"
+    );
+    assert_eq!(sysproxy.backend().bypass_domains(), applied_initial);
+
+    // 3. Hot-update custom user bypass -> persisted and merged with /etc/hosts live.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(vec![
+            "127.0.0.1".into(),
+            "corp.local".into(),
+        ]))
+        .expect("send valid custom bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains() == vec!["127.0.0.1", "corp.local", "api.dev.test"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "corp.local", "api.dev.test"]
+    );
+    let saved_custom = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(
+        saved_custom.system_proxy_bypass,
+        vec!["127.0.0.1", "corp.local"]
+    );
+
+    // 4. Toggle & Reorder a user rule with /etc/hosts prefix present (index 0 is api.dev.test,
+    //    index 1 is alpha.test, index 2 is beta.test, index 3 is MATCH).
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            index: 1,
+            disabled: true,
+        })
+        .expect("toggle alpha.test");
+    cmd_tx
+        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .expect("move beta.test above alpha.test");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let on_disk = crate::load_settings_with_env(&dirs, false, None);
+        if on_disk
+            .active_rule_overlay()
+            .is_some_and(|ov| !ov.disabled_rules.is_empty() && !ov.moves.is_empty())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let overlay_saved = crate::load_settings_with_env(&dirs, false, None);
+    let ov = overlay_saved
+        .active_rule_overlay()
+        .expect("overlay persisted");
+    assert_eq!(
+        ov.disabled_rules,
+        vec![meowoo_model::RuleRef::new(
+            "DOMAIN-SUFFIX,alpha.test,节点选择",
+            0
+        )]
+    );
+
+    // 5. Modify hosts file on disk (changing len + mtime) -> auto-sync updates config.yaml,
+    //    live /rules (keeping alpha.test disabled at shifted index!), and sysproxy bypass!
+    std::fs::write(
+        &hosts_path,
+        "127.0.0.1 localhost\n127.0.0.1 api.dev.test\n10.0.0.7 db.dev.test\n",
+    )
+    .expect("update hosts file");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains()
+            == vec!["127.0.0.1", "corp.local", "api.dev.test", "db.dev.test"]
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["127.0.0.1", "corp.local", "api.dev.test", "db.dev.test"],
+        "periodic /etc/hosts watcher must sync effective bypass automatically"
+    );
+    let runtime_yaml = std::fs::read_to_string(&dirs.config_yaml).expect("read config.yaml");
+    assert!(
+        runtime_yaml.contains("DOMAIN,db.dev.test,DIRECT"),
+        "updated /etc/hosts domain must be injected into runtime config.yaml:\n{runtime_yaml}"
+    );
+    let secret = ensure_secret_file(&dirs).expect("secret");
+    let client = make_core_client(&dirs, secret);
+    let live_rules = client.rules().await.expect("live rules after hosts sync");
+    assert_eq!(live_rules.rules.len(), 5);
+    assert_eq!(live_rules.rules[0].payload, "api.dev.test");
+    assert_eq!(live_rules.rules[1].payload, "db.dev.test");
+    assert_eq!(live_rules.rules[2].payload, "beta.test");
+    assert!(!live_rules.rules[2].extra.disabled);
+    assert_eq!(live_rules.rules[3].payload, "alpha.test");
+    assert!(
+        live_rules.rules[3].extra.disabled,
+        "disabled user rule alpha.test must stay disabled at its shifted index after /etc/hosts hot sync"
+    );
+
+    // 6. Cleanly clear user bypass -> user list is empty, /etc/hosts domains stay in effective bypass.
+    cmd_tx
+        .send(UiCommand::SetSystemProxyBypass(Vec::new()))
+        .expect("send empty bypass");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sysproxy.backend().bypass_domains() == vec!["api.dev.test", "db.dev.test"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        sysproxy.backend().bypass_domains(),
+        vec!["api.dev.test", "db.dev.test"]
+    );
+    assert!(
+        crate::load_settings_with_env(&dirs, false, None)
+            .system_proxy_bypass
+            .is_empty()
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("backend shutdown timeout")
+        .expect("backend join");
 }

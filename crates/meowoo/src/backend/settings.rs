@@ -93,7 +93,7 @@ impl<
         self.emit
             .send(BackendEvent::Settings(Box::new(candidate.clone())));
         let proxies = if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, candidate).await;
+            replay_active_disabled_rules(c, &self.dirs, candidate, &self.system_hosts).await;
             let visibility = if record_subscription_transition {
                 visibility.with_tray()
             } else {
@@ -114,8 +114,14 @@ impl<
         let active_sub_yaml = load_active_profile_yaml(&self.dirs, eff)?;
         let under_helper = core_is_under_helper(&self.machine);
         let tun_req = under_helper && self.helper.tun_desired;
-        let yaml = build_runtime_config(eff, self.mode, tun_req, active_sub_yaml.as_deref())
-            .map_err(|e| e.to_string())?;
+        let yaml = build_runtime_config_with_system_hosts(
+            eff,
+            self.mode,
+            tun_req,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        )
+        .map_err(|e| e.to_string())?;
 
         if !under_helper {
             let binary = self.store.resolve_binary().map_err(|e| e.to_string())?;
@@ -162,14 +168,34 @@ impl<
         Ok(())
     }
 
+    pub(super) async fn hot_apply_system_hosts_update(&mut self) -> Result<(), String> {
+        let eff = effective_settings(&self.settings, self.active_port);
+        let (yaml, _disabled) = self.hot_apply_config(&eff, false).await?;
+        let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
+        if let Some(c) = self.client.as_ref() {
+            replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;
+            if self.streams.is_main_visible()
+                && let Ok(rules) = c.rules().await
+            {
+                self.emit.send(BackendEvent::Rules(rules));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn sync_runtime_config_on_disk(&self) {
         let eff = effective_settings(&self.settings, self.active_port);
         let Ok(active_sub_yaml) = load_active_profile_yaml(&self.dirs, &self.settings) else {
             return;
         };
         let tun_req = core_is_under_helper(&self.machine) && self.helper.tun_desired;
-        if let Ok(yaml) = build_runtime_config(&eff, self.mode, tun_req, active_sub_yaml.as_deref())
-        {
+        if let Ok(yaml) = build_runtime_config_with_system_hosts(
+            &eff,
+            self.mode,
+            tun_req,
+            active_sub_yaml.as_deref(),
+            &self.system_hosts,
+        ) {
             let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
         }
     }
@@ -179,6 +205,7 @@ pub(super) async fn replay_active_disabled_rules(
     client: &CoreClient,
     dirs: &AppDirs,
     settings: &AppSettings,
+    system_hosts: &SystemHostsSnapshot,
 ) {
     let Some(overlay) = settings.active_rule_overlay() else {
         return;
@@ -189,7 +216,11 @@ pub(super) async fn replay_active_disabled_rules(
     let Ok(active_sub_yaml) = load_active_profile_yaml(dirs, settings) else {
         return;
     };
-    let Ok(resolved) = resolve_runtime_rules(active_sub_yaml.as_deref(), Some(overlay)) else {
+    let Ok(resolved) = resolve_runtime_rules_with_system_hosts(
+        active_sub_yaml.as_deref(),
+        Some(overlay),
+        system_hosts,
+    ) else {
         return;
     };
     if !resolved.has_disabled() {
