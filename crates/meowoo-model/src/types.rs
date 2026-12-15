@@ -666,9 +666,9 @@ mod tests {
         assert_ne!(build_a, build_b);
         assert_ne!(build_a, plain);
         let mut set = std::collections::HashSet::new();
-        assert!(set.insert(build_a.clone()));
-        assert!(set.insert(build_b.clone()));
-        assert!(set.insert(plain.clone()));
+        assert!(set.insert(build_a));
+        assert!(set.insert(build_b));
+        assert!(set.insert(plain));
 
         // Compatibility floor/ceiling ignore +build.
         assert_eq!(

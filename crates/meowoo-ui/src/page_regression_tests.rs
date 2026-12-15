@@ -9306,11 +9306,9 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
             // Walk back to the start of the current element builder chain (`;`, `{`, `}`, `child(`, `Some(`)
             // and forward to the first `.child(` or `;` on the same element.
             let before = &cleaned[..pos];
-            let chain_start = before
-                .rfind(|c| matches!(c, ';' | '{' | '}'))
-                .map_or(0, |idx| idx + 1);
+            let chain_start = before.rfind([';', '{', '}']).map_or(0, |idx| idx + 1);
             let after_end = cleaned[pos..]
-                .find(|c| matches!(c, ';' | '{' | '}'))
+                .find([';', '{', '}'])
                 .map_or(cleaned.len(), |idx| pos + idx);
             let after_before_child = cleaned[pos..after_end]
                 .find(".child(")
