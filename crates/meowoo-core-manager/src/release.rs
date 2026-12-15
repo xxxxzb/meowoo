@@ -2,6 +2,7 @@
 //!
 //! All requests route explicitly through Meowoo's own loopback mixed port (never the system proxy).
 
+use std::cmp::Ordering;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
@@ -273,12 +274,23 @@ impl ReleaseClient {
         let current = CoreVersion::parse_api_version(current_version)
             .unwrap_or_else(|| CoreVersion::new(0, 0, 0));
         match asset.version.parse::<CoreVersion>() {
-            Ok(latest) => Ok(CoreUpdateInfo {
-                latest_version: asset.version,
-                channel,
-                compatibility: latest.compatibility(),
-                is_newer: latest > current,
-            }),
+            Ok(latest) => {
+                let is_newer = match latest.cmp_precedence(&current) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => {
+                        channel == UpdateChannel::Alpha
+                            && latest.build.is_some()
+                            && latest.build != current.build
+                    }
+                };
+                Ok(CoreUpdateInfo {
+                    latest_version: asset.version,
+                    channel,
+                    compatibility: latest.compatibility(),
+                    is_newer,
+                })
+            }
             Err(_) if channel == UpdateChannel::Alpha => Ok(CoreUpdateInfo {
                 is_newer: !current_version.eq_ignore_ascii_case(&asset.version),
                 latest_version: asset.version,
@@ -455,7 +467,7 @@ fn parse_atom_latest_tag(xml: &str) -> Option<String> {
     if tag.is_empty() {
         None
     } else {
-        Some(tag.to_string())
+        Some(tag.replace("%2B", "+").replace("%2b", "+"))
     }
 }
 
@@ -490,6 +502,9 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
     };
     let repo_prefix = base_url.path().trim_end_matches('/');
     let expected_download_prefix = format!("{repo_prefix}/releases/download/{tag}/");
+    let encoded_tag = tag.replace('+', "%2B");
+    let encoded_download_prefix =
+        (encoded_tag != tag).then(|| format!("{repo_prefix}/releases/download/{encoded_tag}/"));
 
     let mut matches: Vec<(usize, String, String)> = Vec::new();
     let mut cursor = 0;
@@ -511,7 +526,15 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
         {
             continue;
         }
-        let Some(name) = resolved.path().strip_prefix(&expected_download_prefix) else {
+        let Some(name) = resolved
+            .path()
+            .strip_prefix(&expected_download_prefix)
+            .or_else(|| {
+                encoded_download_prefix
+                    .as_deref()
+                    .and_then(|prefix| resolved.path().strip_prefix(prefix))
+            })
+        else {
             continue;
         };
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -1133,6 +1156,107 @@ mod tests {
             matches!(http_err, ReleaseError::Http(_)),
             "expected reqwest https_only error, got {http_err:?}"
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_update_handles_semver_build_metadata_on_stable_and_alpha_channels() {
+        let target = current_target_triple();
+        let stable_archive = format!("meow-v0.31.2-{target}.tar.gz");
+        let alpha_tag = "v0.31.2-alpha+f93bcf5";
+        let alpha_archive = format!("meow-{alpha_tag}-{target}.tar.gz");
+        let digest = "d".repeat(64);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/meow-rs/meow-rs/releases/latest".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: serde_json::json!({ "tag_name": "v0.31.2" })
+                    .to_string()
+                    .into_bytes(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/v0.31.2".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<a href="/meow-rs/meow-rs/releases/download/v0.31.2/{stable_archive}">bin</a> sha256:{digest}"#
+                )
+                .into_bytes(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases.atom".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/atom+xml",
+                body: format!(
+                    r#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/{}"/></entry></feed>"#,
+                    alpha_tag.replace('+', "%2B")
+                )
+                .into_bytes(),
+            },
+        );
+        routes.insert(
+            format!("/meow-rs/meow-rs/releases/expanded_assets/{alpha_tag}"),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<a href="/meow-rs/meow-rs/releases/download/v0.31.2-alpha%2Bf93bcf5/{alpha_archive}">bin</a> sha256:{digest}"#
+                )
+                .into_bytes(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let client = ReleaseClient::with_endpoints(
+            format!("{base_url}/meow-rs/meow-rs"),
+            format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("construct test client");
+
+        // Running 0.31.2+e82adf4 already satisfies Stable v0.31.2 (SemVer precedence ignores +build).
+        let same_stable = client
+            .check_update("0.31.2+e82adf4", UpdateChannel::Stable)
+            .await
+            .expect("stable check for same version with +build");
+        assert_eq!(same_stable.latest_version, "0.31.2");
+        assert!(!same_stable.is_newer);
+
+        // Running 0.31.2-alpha+e82adf4 is older than Stable v0.31.2.
+        let alpha_to_stable = client
+            .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Stable)
+            .await
+            .expect("stable check from alpha +build");
+        assert!(alpha_to_stable.is_newer);
+
+        // On Alpha, a new +gitsha build supersedes a different +gitsha build of the same prerelease,
+        // while the exact same +gitsha reports up to date.
+        let alpha_new_build = client
+            .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Alpha)
+            .await
+            .expect("alpha check with different +build");
+        assert_eq!(alpha_new_build.latest_version, "0.31.2-alpha+f93bcf5");
+        assert!(alpha_new_build.is_newer);
+
+        let alpha_same_build = client
+            .check_update("0.31.2-alpha+f93bcf5", UpdateChannel::Alpha)
+            .await
+            .expect("alpha check with identical +build");
+        assert!(!alpha_same_build.is_newer);
+
+        // Already on stable 0.31.2+e82adf4 must not downgrade to 0.31.2-alpha+f93bcf5.
+        let stable_vs_alpha = client
+            .check_update("0.31.2+e82adf4", UpdateChannel::Alpha)
+            .await
+            .expect("alpha check from newer stable +build");
+        assert!(!stable_vs_alpha.is_newer);
 
         server.abort();
     }

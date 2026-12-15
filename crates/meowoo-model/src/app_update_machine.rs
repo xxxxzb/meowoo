@@ -714,6 +714,9 @@ mod tests {
         assert!("0.3.0-rc..1".parse::<AppVersion>().is_err());
         assert!("01.2.3".parse::<AppVersion>().is_err());
         assert!("+1.2.3".parse::<AppVersion>().is_err());
+        assert!("0.31.2+e82adf4".parse::<AppVersion>().is_err());
+        assert!("0.31.2-rc.1+e82adf4".parse::<AppVersion>().is_err());
+        assert_eq!(AppVersion::parse_str("0.31.2+e82adf4"), None);
     }
 
     #[test]
@@ -729,7 +732,7 @@ mod tests {
             let c_old: crate::types::CoreVersion = older.parse().unwrap();
             let c_new: crate::types::CoreVersion = newer.parse().unwrap();
             assert!(a_new > a_old, "{newer} > {older}");
-            assert!(c_new > c_old, "{newer} > {older}");
+            assert!(c_new.cmp_precedence(&c_old).is_gt(), "{newer} > {older}");
         }
     }
 

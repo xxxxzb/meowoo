@@ -2449,6 +2449,31 @@ mod tests {
             under_helper: false,
         }));
         assert_eq!(state.core_version_display(), "0.31.2");
+        assert_eq!(
+            state.core_compatibility,
+            CompatibilityStatus::UnverifiedHigher
+        );
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.30.99+e82adf4".into(),
+            pid: Some(1235),
+            started_at_unix: 1_764_640_010,
+            under_helper: false,
+        }));
+        assert_eq!(state.core_version_display(), "0.30.99+e82adf4");
+        assert_eq!(state.core_compatibility, CompatibilityStatus::Supported);
+
+        state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "0.31.2-alpha+e82adf4".into(),
+            pid: Some(1236),
+            started_at_unix: 1_764_640_020,
+            under_helper: false,
+        }));
+        assert_eq!(state.core_version_display(), "0.31.2-alpha+e82adf4");
+        assert_eq!(
+            state.core_compatibility,
+            CompatibilityStatus::UnverifiedHigher
+        );
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
         assert_eq!(state.core_version_display(), "—");

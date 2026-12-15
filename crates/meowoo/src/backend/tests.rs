@@ -11094,3 +11094,273 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
 
     accept_task.abort();
 }
+
+#[test]
+fn validate_core_binary_version_handles_build_metadata_across_channels() {
+    use meowoo_model::{CoreVersion, UpdateChannel};
+
+    let stable_with_build: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
+    let stable_other_build: CoreVersion = "0.31.2+deadbee".parse().unwrap();
+    let alpha_with_build: CoreVersion = "0.31.2-alpha+e82adf4".parse().unwrap();
+    let below_min: CoreVersion = "0.29.9+e82adf4".parse().unwrap();
+
+    // Stable release tag without +build accepts a binary carrying +build metadata.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2",
+            &stable_with_build
+        )
+        .is_ok()
+    );
+    // Pinned +build tag requires matching +build.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2+e82adf4",
+            &stable_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2+e82adf4",
+            &stable_other_build
+        )
+        .is_err()
+    );
+    // Stable rejects alpha prerelease for stable tag.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2",
+            &alpha_with_build
+        )
+        .is_err()
+    );
+    // Alpha rolling tag accepts +build prerelease, while SemVer alpha tag enforces matching +build.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "Prerelease-Alpha",
+            &alpha_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "0.31.2-alpha+e82adf4",
+            &alpha_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "0.31.2-alpha+f93bcf5",
+            &alpha_with_build
+        )
+        .is_err()
+    );
+    // Both channels reject binaries below the minimum supported floor.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "Prerelease-Alpha",
+            &below_min
+        )
+        .is_err()
+    );
+    assert!(
+        core_update::validate_core_binary_version(UpdateChannel::Stable, "0.29.9", &below_min)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades() {
+    use meowoo_core_manager::compute_sha256_hex;
+    use meowoo_model::{CompatibilityStatus, CoreVersion, UpdateChannel};
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn tar_gz_binary(tmp_root: &Path, tag: &str, script: &[u8]) -> (Vec<u8>, String) {
+        let stage = tmp_root.join(format!("pkg-{tag}"));
+        std::fs::create_dir_all(&stage).unwrap();
+        let bin = stage.join("meow");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive_path = tmp_root.join(format!("pkg-{tag}.tar.gz"));
+        let status = std::process::Command::new("/usr/bin/tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage)
+            .arg("meow")
+            .status()
+            .expect("run /usr/bin/tar");
+        assert!(status.success(), "tar -czf failed: {status}");
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let sha = compute_sha256_hex(&bytes);
+        (bytes, sha)
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let store = CoreStore::new(dirs.clone(), None);
+
+    let mixed_port = pick_free_port();
+    let _mixed_listener = tokio::net::TcpListener::bind(("127.0.0.1", mixed_port.get()))
+        .await
+        .expect("bind fake mixed port");
+
+    let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake control listener");
+    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
+    let reported_version = Arc::new(Mutex::new("0.31.2-alpha+e82adf4".to_string()));
+    let srv_ver = Arc::clone(&reported_version);
+    let srv_port = mixed_port.get();
+    let ctrl_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = ctrl_listener.accept().await else {
+                break;
+            };
+            let ver = srv_ver.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /version") {
+                    format!(r#"{{"version":"{ver}"}}"#)
+                } else if first_line.starts_with("GET /configs") {
+                    format!(
+                        r#"{{"mixed-port":{srv_port},"allow-lan":false,"mode":"rule","log-level":"info"}}"#
+                    )
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (emit, _ev_rx) = test_emitter();
+    let (internal_tx, mut internal_rx) = async_mpsc::channel(8);
+    let settings = AppSettings {
+        mixed_port,
+        update_channel: UpdateChannel::Alpha,
+        ..AppSettings::default()
+    };
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(100), false);
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: store.clone(),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::new(),
+            )),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings,
+        active_port: mixed_port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None)),
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit,
+    };
+
+    for (ver_str, prev_expected) in [
+        ("0.31.2-alpha+e82adf4", None),
+        ("0.31.2-alpha+f93bcf5", Some("0.31.2-alpha+e82adf4")),
+    ] {
+        *reported_version.lock().unwrap() = ver_str.to_string();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'Meow Meta {ver_str}'; exit 0; fi\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nexec /bin/sleep 30\n"
+        );
+        let (archive, sha) = tar_gz_binary(tmp.path(), ver_str, script.as_bytes());
+        let staged_bin = store
+            .stage_verified_archive(ver_str, "meow.tar.gz", &archive, &sha)
+            .expect("stage +build archive");
+        let parsed = meowoo_core_manager::validate_version(&staged_bin)
+            .await
+            .expect("validate_version -v on +build");
+        assert_eq!(parsed.to_string(), ver_str);
+        assert_eq!(
+            parsed.compatibility(),
+            CompatibilityStatus::UnverifiedHigher
+        );
+        core_update::validate_core_binary_version(UpdateChannel::Alpha, ver_str, &parsed)
+            .expect("validate_core_binary_version");
+
+        let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+            target_version: ver_str.to_string(),
+        });
+        rt.run_upgrade_flow(core_update::PreparedCore {
+            channel: UpdateChannel::Alpha,
+            version: ver_str.to_string(),
+            sha: sha.clone(),
+            binary: staged_bin.clone(),
+        })
+        .await;
+
+        let ev = internal_rx.recv().await.expect("upgrade result event");
+        match ev {
+            CoreEvent::UpgradeSucceeded { version, .. } => {
+                assert_eq!(version, ver_str);
+                let api_parsed = CoreVersion::parse_api_version(&version)
+                    .expect("parse /version response with +build");
+                assert_eq!(api_parsed, parsed);
+                let _ = rt.machine.step(CoreEvent::UpgradeSucceeded {
+                    version,
+                    pid: rt.managed_core.as_ref().and_then(ManagedCore::pid),
+                    started_at_unix: unix_now(),
+                    under_helper: false,
+                });
+            }
+            other => panic!("expected UpgradeSucceeded for {ver_str}, got {other:?}"),
+        }
+
+        let ptr = store.read_pointer().unwrap().expect("pointer committed");
+        assert_eq!(ptr.version, ver_str);
+        assert_eq!(ptr.previous.as_deref(), prev_expected);
+        assert_eq!(
+            std::fs::metadata(&staged_bin).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+    }
+
+    if let Some(mut core) = rt.managed_core.take() {
+        core.stop_gracefully().await;
+    }
+    ctrl_server.abort();
+}

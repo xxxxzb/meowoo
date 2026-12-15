@@ -550,4 +550,36 @@ mod tests {
             "old ManagedCore drop/stop must never delete newer instance's control_sock"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn validate_version_accepts_semver_build_metadata_and_rejects_malformed_plus() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let write_fake_core = |name: &str, out: &str| {
+            let path = tmp.path().join(name);
+            fs::write(&path, format!("#!/bin/sh\necho '{out}'\n")).expect("write script");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            path
+        };
+
+        let alpha = write_fake_core("meow-alpha", "Meow Meta 0.31.2-alpha+e82adf4 darwin arm64");
+        let parsed_alpha = validate_version(&alpha).await.expect("parse alpha +build");
+        assert_eq!(parsed_alpha.to_string(), "0.31.2-alpha+e82adf4");
+        assert_eq!(parsed_alpha.build.as_deref(), Some("e82adf4"));
+
+        let stable = write_fake_core("meow-stable", "Meow Meta 0.31.2+e82adf4");
+        let parsed_stable = validate_version(&stable)
+            .await
+            .expect("parse stable +build");
+        assert_eq!(parsed_stable.to_string(), "0.31.2+e82adf4");
+        assert_eq!(parsed_stable.pre, None);
+
+        let bad = write_fake_core("meow-bad", "Meow Meta 0.31.2+bad_char");
+        assert!(matches!(
+            validate_version(&bad).await,
+            Err(ProcessError::VersionCheck(_))
+        ));
+    }
 }
