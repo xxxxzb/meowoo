@@ -83,13 +83,28 @@ pub(super) async fn prepare_core_update(
         _ = shutdown.cancelled() => return Err("升级任务已取消".into()),
         res = validate_version(&prepared.binary) => res.map_err(|err| err.to_string())?,
     };
-    if channel != UpdateChannel::Alpha && actual.to_string() != prepared.version {
-        return Err(format!(
-            "版本不匹配：预期 {}，实际 {actual}",
-            prepared.version
-        ));
-    }
+    validate_core_binary_version(channel, &prepared.version, &actual)?;
     Ok(prepared)
+}
+
+pub(super) fn validate_core_binary_version(
+    channel: UpdateChannel,
+    expected_version: &str,
+    actual: &meowoo_model::CoreVersion,
+) -> Result<(), String> {
+    if actual.compatibility() == meowoo_model::CompatibilityStatus::BelowMinimum {
+        return Err(format!("内核版本 {actual} 低于最低支持版本"));
+    }
+    match expected_version.parse::<meowoo_model::CoreVersion>() {
+        Ok(expected) if actual.matches_release_tag(&expected) => Ok(()),
+        Ok(_) => Err(format!(
+            "版本不匹配：预期 {expected_version}，实际 {actual}"
+        )),
+        Err(_) if channel == UpdateChannel::Alpha => Ok(()),
+        Err(_) => Err(format!(
+            "版本不匹配：预期 {expected_version}，实际 {actual}"
+        )),
+    }
 }
 
 impl<
@@ -426,7 +441,12 @@ impl<
                 }
             };
 
-        let applied = match hc.apply_core(yaml.clone(), preserve_tun).await {
+        let apply_res = if preserve_tun {
+            apply_core_tun_with_backoff(&hc, &yaml, &self.shutdown).await
+        } else {
+            hc.apply_core(yaml.clone(), false).await
+        };
+        let applied = match apply_res {
             Ok(status) => Ok((status, yaml)),
             Err(HelperClientError::Remote { code, message })
                 if preserve_tun && (code == "tun_blocked" || code == "tun_apply_failed") =>

@@ -25,7 +25,9 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - Drive `--scene overview`, `--scene overview-light`, `--scene overview-usage-estimate`, `--scene overview-usage-estimate-light`, `--scene overview-usage-unset` at `1280x820` and `960x640` with `--chrome` (plus `--crop ov-mem-cell`). Assert `page-Overview`, `nav-Proxies`, `tb-theme`, `ov-today-cell`, `ov-mem-total`, `ov-mem-client`, `ov-mem-core`, `ov-exit-card`, `ov-exit-stability`, `ov-usage-card`, `ov-usage-go-stats`, `ov-top-hosts-card`, and `ov-rule-hits-card`.
   - Drive `--scene overview-exit-flow`, `--scene overview-exit-failures`, and `--scene overview-light` at `--size 960x640 --crop ov-exit-card --chrome`; inspect `ov-exit-stability` for green `通畅`, amber `失败 3 次`, and `稳定性 · 测速` (`100%`).
   - Tap `ov-usage-go-stats` (`t=0.1`, `mark:end` at `t=0.4`) on `--scene overview-usage-estimate`; assert `page-Stats` and `stats-usage-view` present, and verify `backup-local` / `nebula` figures match across Overview, Menubar, Settings, and Stats.
-- **Toast wrap scenes:** drive `--scene toast-long-title-light` and `--scene toast-port-fallback-light` at `--size 960x640 --chrome` and inspect PNG wrapping.
+- **Toast wrap & expandable detail scenes:**
+  - Drive `--scene toast-long-title-light` and `--scene toast-port-fallback-light` at `--size 960x640 --chrome` and inspect PNG wrapping.
+  - Drive `--scene toast-detail`, `--scene toast-detail-light`, `--scene toast-detail-glass`, and `--scene toast-detail-light-glass` at `--size 960x640` with a script tapping `toast-more` then `toast-collapse` and `--strip 370,360,440,280 --frames 126 --every 6`; inspect every `.strip.png` and mid-transition `.png` to confirm zero white-flash blowout and zero button overflow outside `toast-card`.
 - **Navigation, shortcuts & theme toggle:**
   - On `--scene overview`, tap `nav-Proxies` (`t=0.1`), tap `tb-theme` (`t=0.3`), `mark:end` (`t=0.5`); assert `page-Proxies` present, `page-Overview` absent.
   - Press `Cmd+,` (`t=0.1`, `mark:end` at `t=0.3`) on `--scene overview`; assert `page-Settings`, `theme-深色`, `theme-浅色` present.

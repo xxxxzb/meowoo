@@ -470,60 +470,7 @@ impl<
                             return false;
                         }
                     };
-
-                    // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
-                    // before tearing down and handing off bundle replacement to the detached helper.
-                    let resume = match self.app_updater.on_before_handoff.as_ref() {
-                        Some(hook) => Some(hook().await),
-                        None => None,
-                    };
-                    let restore_proxy = self.sysproxy_coord.latest_expected_enabled();
-
-                    // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
-                    self.teardown_core_and_proxy().await;
-                    self.emit
-                        .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-
-                    // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
-                    if let Err(err) = handoff.spawn_detached() {
-                        handoff.cleanup();
-                        self.sysproxy_coord.restore_when_ready = restore_proxy;
-                        if let Some(resume) = resume {
-                            resume();
-                        }
-                        self.emit.send(BackendEvent::SystemProxy(
-                            self.sysproxy_coord.known_state().clone(),
-                        ));
-                        let fail_fx =
-                            self.app_updater
-                                .machine
-                                .step(AppUpdateEvent::HandoffFailed {
-                                    reason: format!("启动独立更新器进程失败: {err}"),
-                                });
-                        self.emit.send(BackendEvent::AppUpdateStatus(
-                            self.app_updater.machine.status.clone(),
-                        ));
-                        for fx in fail_fx {
-                            if let AppUpdateEffect::NotifyError { title, detail } = fx {
-                                self.emit.toast_formatted_error(
-                                    title,
-                                    format_text_error(
-                                        "启动应用更新器失败，正在恢复本地代理内核。",
-                                        &detail,
-                                    ),
-                                );
-                            }
-                        }
-                        let restart_fx = self.machine.step(CoreEvent::StartRequested);
-                        self.emit
-                            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                        self.execute_effects(restart_fx).await;
-                        return false;
-                    }
-
-                    // 4. Signal Rune UI to tear down tray and quit so the helper can swap & relaunch.
-                    self.emit.send(BackendEvent::RequestAppQuitForUpdate);
-                    return true;
+                    return self.execute_apply_and_restart_handoff(handoff).await;
                 }
                 AppUpdateEffect::OpenExternalUrl { url } => {
                     if let Err(err) = open_external_url(&url) {
@@ -545,6 +492,69 @@ impl<
             }
         }
         false
+    }
+
+    pub(super) async fn execute_apply_and_restart_handoff(
+        &mut self,
+        handoff: meowoo_platform::app_update::PreparedHandoff,
+    ) -> bool {
+        // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
+        // before tearing down and handing off bundle replacement to the detached helper.
+        let resume = match self.app_updater.on_before_handoff.as_ref() {
+            Some(hook) => Some(hook().await),
+            None => None,
+        };
+        let restore_proxy = self.sysproxy_coord.desired_enabled_for_persistence();
+        let restore_tun = self.helper.tun_desired || self.helper.tun_status.is_active();
+        let restore_mode = self.mode;
+
+        // Force-persist the real current session state before tearing down core/proxy
+        // so the relaunched app restores sysproxy, TUN, and outbound mode faithfully.
+        self.persist_session_continuity_before_restart(restore_proxy, restore_tun, restore_mode);
+
+        // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
+        self.teardown_core_and_proxy().await;
+        self.emit
+            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+
+        // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
+        if let Err(err) = handoff.spawn_detached() {
+            handoff.cleanup();
+            self.sysproxy_coord.restore_when_ready = restore_proxy;
+            self.helper.tun_desired = restore_tun;
+            if let Some(resume) = resume {
+                resume();
+            }
+            self.emit.send(BackendEvent::SystemProxy(
+                self.sysproxy_coord.known_state().clone(),
+            ));
+            let fail_fx = self
+                .app_updater
+                .machine
+                .step(AppUpdateEvent::HandoffFailed {
+                    reason: format!("启动独立更新器进程失败: {err}"),
+                });
+            self.emit.send(BackendEvent::AppUpdateStatus(
+                self.app_updater.machine.status.clone(),
+            ));
+            for fx in fail_fx {
+                if let AppUpdateEffect::NotifyError { title, detail } = fx {
+                    self.emit.toast_formatted_error(
+                        title,
+                        format_text_error("启动应用更新器失败，正在恢复本地代理内核。", &detail),
+                    );
+                }
+            }
+            let restart_fx = self.machine.step(CoreEvent::StartRequested);
+            self.emit
+                .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+            self.execute_effects(restart_fx).await;
+            return false;
+        }
+
+        // 4. Signal Rune UI to tear down tray and quit so the helper can swap & relaunch.
+        self.emit.send(BackendEvent::RequestAppQuitForUpdate);
+        true
     }
 }
 

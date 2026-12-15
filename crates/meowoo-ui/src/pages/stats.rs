@@ -1333,7 +1333,6 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
         .fill((if p.dark { p.pop } else { p.card_top }).alpha(0.94))
         .border(1.0, p.line2)
         .shadow(14.0, 36.0, p.shadow_color(if p.dark { 0.60 } else { 0.22 }))
-        .dissolve()
         .transition(
             Transition::scale(0.96)
                 .combined(Transition::opacity())

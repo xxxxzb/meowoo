@@ -1,5 +1,48 @@
 use super::*;
 
+const TUN_RECOVERY_RETRY_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+];
+
+/// Applies a TUN-enabled helper config, retrying bounded times on transient `tun_apply_failed`
+/// (e.g. macOS `SIGTERM -> utun` teardown races right after an app restart or core stop).
+pub(super) async fn apply_core_tun_with_backoff(
+    hc: &HelperClient,
+    yaml: &str,
+    shutdown: &CancellationToken,
+) -> Result<meowoo_helper_proto::HelperStatus, HelperClientError> {
+    let mut attempt = 0usize;
+    loop {
+        match hc.apply_core(yaml.to_owned(), true).await {
+            Err(HelperClientError::Remote { code, message }) if code == "tun_apply_failed" => {
+                let Some(&delay) = TUN_RECOVERY_RETRY_BACKOFFS.get(attempt) else {
+                    return Err(HelperClientError::Remote { code, message });
+                };
+                attempt += 1;
+                warn!(
+                    attempt,
+                    delay_ms = delay.as_millis(),
+                    error = %message,
+                    "TUN apply failed with transient tun_apply_failed; retrying after backoff"
+                );
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        return Err(HelperClientError::Remote {
+                            code: "shutting_down".into(),
+                            message: "cancelled during TUN recovery backoff".into(),
+                        });
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PortChangeOutcome {
     pub(super) tun_degraded: bool,
@@ -52,9 +95,41 @@ impl<
         if let Some(mut core) = self.managed_core.take() {
             core.stop_gracefully().await;
         }
-        if (core_is_under_helper(&self.machine) || self.helper.core_pid.is_some())
-            && let Some(hc) = self.helper.client()
-        {
+        let should_stop_helper_core = core_is_under_helper(&self.machine)
+            || self.pending_under_helper
+            || self.helper.core_pid.is_some()
+            || self.helper.should_supervise_under_helper();
+        if should_stop_helper_core && let Some(hc) = self.helper.client() {
+            // If TUN is currently active, hot-disable TUN before SIGTERM so macOS tears down
+            // utun/DNS/routes cleanly and the relaunched instance avoids a utun race.
+            if (self.helper.tun_status.is_active() || self.helper.tun_desired)
+                && self.helper.core_pid.is_some()
+                && let Ok(active_sub_yaml) = load_active_profile_yaml(&self.dirs, &self.settings)
+                && let Ok(tun_off_yaml) = build_runtime_config(
+                    &effective_settings(&self.settings, self.active_port),
+                    self.mode,
+                    false,
+                    active_sub_yaml.as_deref(),
+                )
+            {
+                match hc
+                    .clone()
+                    .with_timeout(Duration::from_secs(4))
+                    .apply_core(tun_off_yaml, false)
+                    .await
+                {
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    Err(err) => {
+                        warn!(
+                            error = %err,
+                            "pre-disabling TUN before helper teardown failed; proceeding with stop_core"
+                        );
+                    }
+                }
+            }
+
             // Confirm the helper actually stopped its core before the process exits: an ignored
             // stop error leaves the old core holding the saved mixed port, and the relaunched
             // instance then falls back to a temporary port (losing TUN/system-proxy continuity).
@@ -65,7 +140,7 @@ impl<
             if !stop_ok {
                 warn!("helper stop_core unconfirmed during teardown; retrying once");
                 stop_ok = matches!(
-                    hc.with_timeout(Duration::from_secs(8)).stop_core().await,
+                    hc.clone().with_timeout(Duration::from_secs(8)).stop_core().await,
                     Ok(st) if !st.core_running
                 );
             }
@@ -88,6 +163,7 @@ impl<
             }
             self.helper.core_pid = None;
             self.helper.tun_status = TunStatus::Off;
+            self.pending_under_helper = false;
         }
         let _ = self.machine.step(CoreEvent::StopRequested);
     }
@@ -169,11 +245,14 @@ impl<
                     if let Some(mut core) = self.managed_core.take() {
                         core.stop_gracefully().await;
                     }
-                    if self.helper.core_pid.is_some()
+                    if (self.helper.core_pid.is_some()
+                        || core_is_under_helper(&self.machine)
+                        || self.pending_under_helper)
                         && let Some(hc) = self.helper.client()
                     {
                         let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
                         self.helper.core_pid = None;
+                        self.pending_under_helper = false;
                         if self.helper.tun_status.is_active() {
                             self.helper.tun_status = TunStatus::Off;
                             self.emit.send(BackendEvent::Tun(TunStatus::Off));
@@ -323,11 +402,48 @@ impl<
                 old.stop_gracefully().await;
             }
             let tun_req = self.helper.tun_desired;
-            let yaml = build_runtime_config(eff, self.mode, tun_req, active_sub_yaml.as_deref())
-                .map_err(|e| e.to_string())?;
-            match hc.apply_core(yaml.clone(), tun_req).await {
+            let yaml_tun_off =
+                build_runtime_config(eff, self.mode, false, active_sub_yaml.as_deref())
+                    .map_err(|e| e.to_string())?;
+            let yaml_tun_on = if tun_req {
+                Some(
+                    build_runtime_config(eff, self.mode, true, active_sub_yaml.as_deref())
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+
+            // Two-phase cold start when restoring TUN on an idle helper: bring up the base core
+            // with TUN off first, then hot-switch TUN on with backoff retries so a transient macOS
+            // `SIGTERM -> utun` teardown race after restart does not drop TUN.
+            let mut base_ready_status = None;
+            let apply_res = if let Some(tun_yaml) = yaml_tun_on.as_deref() {
+                if self.helper.core_pid.is_none() {
+                    match hc.apply_core(yaml_tun_off.clone(), false).await {
+                        Ok(base_status) => {
+                            let _ = atomic_write_private(
+                                &self.dirs.config_yaml,
+                                yaml_tun_off.as_bytes(),
+                            );
+                            self.helper.core_pid = base_status.core_pid;
+                            self.helper.consecutive_probe_failures = 0;
+                            base_ready_status = Some(base_status);
+                            apply_core_tun_with_backoff(&hc, tun_yaml, &self.shutdown).await
+                        }
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    apply_core_tun_with_backoff(&hc, tun_yaml, &self.shutdown).await
+                }
+            } else {
+                hc.apply_core(yaml_tun_off.clone(), false).await
+            };
+
+            match apply_res {
                 Ok(status) => {
-                    let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
+                    let applied_yaml = yaml_tun_on.as_deref().unwrap_or(&yaml_tun_off);
+                    let _ = atomic_write_private(&self.dirs.config_yaml, applied_yaml.as_bytes());
                     self.helper.core_pid = status.core_pid;
                     self.helper.consecutive_probe_failures = 0;
                     let next_tun = if status.tun_enabled {
@@ -379,14 +495,14 @@ impl<
                         "恢复 TUN 模式失败",
                         format_text_error("无法恢复 TUN 模式，已回退为普通代理模式。", &message),
                     );
-                    let fallback_yaml =
-                        build_runtime_config(eff, self.mode, false, active_sub_yaml.as_deref())
-                            .map_err(|e| e.to_string())?;
-                    let st = hc
-                        .apply_core(fallback_yaml.clone(), false)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    let _ = atomic_write_private(&self.dirs.config_yaml, fallback_yaml.as_bytes());
+                    let st = if let Some(base_st) = base_ready_status {
+                        base_st
+                    } else {
+                        hc.apply_core(yaml_tun_off.clone(), false)
+                            .await
+                            .map_err(|e| e.to_string())?
+                    };
+                    let _ = atomic_write_private(&self.dirs.config_yaml, yaml_tun_off.as_bytes());
                     self.helper.core_pid = st.core_pid;
                     self.client = Some(make_helper_core_client(&st)?);
                     return Ok(true);

@@ -12,6 +12,7 @@ pub const MIN_SUPPORTED_CORE: CoreVersion = CoreVersion {
     minor: 30,
     patch: 0,
     pre: None,
+    build: None,
 };
 
 /// Highest meow-rs core version verified against contract tests.
@@ -20,15 +21,23 @@ pub const MAX_VERIFIED_CORE: CoreVersion = CoreVersion {
     minor: 30,
     patch: 99,
     pre: None,
+    build: None,
 };
 
-/// Parsed semantic version of a meow-rs core binary.
+/// Parsed SemVer 2.0.0 version of a meow-rs core binary, including optional `+build` metadata.
+///
+/// `PartialEq`, `Eq`, and `Hash` compare exact build identity (including `build`), whereas
+/// [`CoreVersion::cmp_precedence`] implements SemVer 2.0.0 precedence and ignores `build`.
+/// `Ord`/`PartialOrd` are intentionally omitted so exact build identity and precedence ordering
+/// cannot be conflated or violate Rust's `Eq`/`Ord` contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CoreVersion {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
     pub pre: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
 }
 
 impl CoreVersion {
@@ -39,7 +48,18 @@ impl CoreVersion {
             minor,
             patch,
             pre: None,
+            build: None,
         }
+    }
+
+    /// Returns true if `build` is valid SemVer 2.0.0 build metadata (non-empty dot-separated
+    /// identifiers matching `[0-9A-Za-z-]+`).
+    #[must_use]
+    pub fn is_valid_build_metadata(build: &str) -> bool {
+        !build.is_empty()
+            && build.split('.').all(|part| {
+                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
     }
 
     /// Parses the output of `meow -v`, expecting `Meow Meta <semver>` (with optional leading `v`).
@@ -55,18 +75,38 @@ impl CoreVersion {
         None
     }
 
-    /// Parses `/version` JSON strings such as `"v0.30.0"` or `"0.30.0-alpha.1"`.
+    /// Parses `/version` JSON strings such as `"v0.30.0"`, `"0.31.2-alpha+e82adf4"`, or `"0.31.2+e82adf4"`.
     #[must_use]
     pub fn parse_api_version(raw: &str) -> Option<Self> {
         raw.trim().parse().ok()
     }
 
+    /// Compares SemVer 2.0.0 precedence (`major.minor.patch[-pre]`), ignoring `+build` metadata.
+    #[must_use]
+    pub fn cmp_precedence(&self, other: &Self) -> Ordering {
+        compare_semver(
+            (self.major, self.minor, self.patch, self.pre.as_deref()),
+            (other.major, other.minor, other.patch, other.pre.as_deref()),
+        )
+    }
+
+    /// Returns true when this binary version satisfies an expected release tag: identical
+    /// `major.minor.patch[-pre]`, and matching `+build` whenever `expected` pins one.
+    #[must_use]
+    pub fn matches_release_tag(&self, expected: &Self) -> bool {
+        self.major == expected.major
+            && self.minor == expected.minor
+            && self.patch == expected.patch
+            && self.pre == expected.pre
+            && (expected.build.is_none() || self.build == expected.build)
+    }
+
     /// Evaluates compatibility against the app's supported floor and verified ceiling.
     #[must_use]
     pub fn compatibility(&self) -> CompatibilityStatus {
-        if self < &MIN_SUPPORTED_CORE {
+        if self.cmp_precedence(&MIN_SUPPORTED_CORE).is_lt() {
             CompatibilityStatus::BelowMinimum
-        } else if self > &MAX_VERIFIED_CORE {
+        } else if self.cmp_precedence(&MAX_VERIFIED_CORE).is_gt() {
             CompatibilityStatus::UnverifiedHigher
         } else {
             CompatibilityStatus::Supported
@@ -113,16 +153,18 @@ fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> 
     part.parse::<u64>().map_err(|_| err)
 }
 
-pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
-    let s = s.trim();
+fn is_valid_prerelease_part(part: &str) -> bool {
+    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    let is_numeric = part.bytes().all(|b| b.is_ascii_digit());
+    !(is_numeric && part.len() > 1 && part.starts_with('0'))
+}
+
+fn parse_semver_trimmed(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
     let s = s.strip_prefix('v').unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
-        Some((c, p))
-            if !p.is_empty()
-                && p.split('.').all(|part| {
-                    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                }) =>
-        {
+        Some((c, p)) if !p.is_empty() && p.split('.').all(is_valid_prerelease_part) => {
             (c, Some(p.to_string()))
         }
         Some(_) => return Err("invalid prerelease tag"),
@@ -136,6 +178,10 @@ pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &
         return Err("unexpected extra version component");
     }
     Ok((major, minor, patch, pre))
+}
+
+pub(crate) fn parse_semver(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
+    parse_semver_trimmed(s.trim())
 }
 
 pub(crate) fn fmt_semver(
@@ -152,24 +198,13 @@ pub(crate) fn fmt_semver(
     Ok(())
 }
 
-impl Ord for CoreVersion {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_semver(
-            (self.major, self.minor, self.patch, self.pre.as_deref()),
-            (other.major, other.minor, other.patch, other.pre.as_deref()),
-        )
-    }
-}
-
-impl PartialOrd for CoreVersion {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 impl fmt::Display for CoreVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt_semver(f, self.major, self.minor, self.patch, self.pre.as_deref())
+        fmt_semver(f, self.major, self.minor, self.patch, self.pre.as_deref())?;
+        if let Some(build) = self.build.as_deref() {
+            write!(f, "+{build}")?;
+        }
+        Ok(())
     }
 }
 
@@ -177,12 +212,23 @@ impl FromStr for CoreVersion {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let (major, minor, patch, pre) = parse_semver(s)?;
+        let trimmed = s.trim();
+        let (without_build, build) = match trimmed.split_once('+') {
+            Some((prefix, build_raw)) => {
+                if !Self::is_valid_build_metadata(build_raw) {
+                    return Err("invalid build metadata");
+                }
+                (prefix, Some(build_raw.to_string()))
+            }
+            None => (trimmed, None),
+        };
+        let (major, minor, patch, pre) = parse_semver_trimmed(without_build)?;
         Ok(Self {
             major,
             minor,
             patch,
             pre,
+            build,
         })
     }
 }
@@ -571,7 +617,11 @@ mod tests {
 
         let old = CoreVersion::new(0, 29, 9);
         assert_eq!(old.compatibility(), CompatibilityStatus::BelowMinimum);
-        assert!(CoreVersion::new(0, 30, 0) > "0.30.0-alpha.1".parse().unwrap());
+        assert!(
+            CoreVersion::new(0, 30, 0)
+                .cmp_precedence(&"0.30.0-alpha.1".parse().unwrap())
+                .is_gt()
+        );
     }
 
     #[test]
@@ -580,11 +630,128 @@ mod tests {
         let a10: CoreVersion = "0.30.0-alpha.10".parse().unwrap();
         let rc1: CoreVersion = "0.30.0-rc.1".parse().unwrap();
         let stable: CoreVersion = "0.30.0".parse().unwrap();
-        assert!(a10 > a2);
-        assert!(rc1 > a10);
-        assert!(stable > rc1);
+        assert!(a10.cmp_precedence(&a2).is_gt());
+        assert!(rc1.cmp_precedence(&a10).is_gt());
+        assert!(stable.cmp_precedence(&rc1).is_gt());
         assert!("01.30.0".parse::<CoreVersion>().is_err());
         assert!("0.30.0-alpha..1".parse::<CoreVersion>().is_err());
+    }
+
+    #[test]
+    fn core_version_parses_retains_and_ignores_build_metadata_in_precedence() {
+        let alpha_cli =
+            CoreVersion::parse_cli_output("Meow Meta 0.31.2-alpha+e82adf4 darwin arm64\n").unwrap();
+        assert_eq!(alpha_cli.major, 0);
+        assert_eq!(alpha_cli.minor, 31);
+        assert_eq!(alpha_cli.patch, 2);
+        assert_eq!(alpha_cli.pre.as_deref(), Some("alpha"));
+        assert_eq!(alpha_cli.build.as_deref(), Some("e82adf4"));
+        assert_eq!(alpha_cli.to_string(), "0.31.2-alpha+e82adf4");
+        assert_eq!(
+            alpha_cli.compatibility(),
+            CompatibilityStatus::UnverifiedHigher
+        );
+
+        let stable_cli = CoreVersion::parse_cli_output("Meow Meta 0.31.2+e82adf4\n").unwrap();
+        assert_eq!(stable_cli.pre, None);
+        assert_eq!(stable_cli.build.as_deref(), Some("e82adf4"));
+        assert_eq!(stable_cli.to_string(), "0.31.2+e82adf4");
+
+        // Hyphen inside +build must not be mistaken for a prerelease separator.
+        let hyphen_build = CoreVersion::parse_api_version("v0.30.5+git-2026.001").unwrap();
+        assert_eq!(hyphen_build.pre, None);
+        assert_eq!(hyphen_build.build.as_deref(), Some("git-2026.001"));
+        assert_eq!(hyphen_build.compatibility(), CompatibilityStatus::Supported);
+
+        // Precedence ignores +build, while exact equality and Hash preserve distinct builds.
+        let build_a: CoreVersion = "0.31.2-alpha+e82adf4".parse().unwrap();
+        let build_b: CoreVersion = "0.31.2-alpha+f93bcf5".parse().unwrap();
+        let plain: CoreVersion = "0.31.2-alpha".parse().unwrap();
+        assert_eq!(build_a.cmp_precedence(&build_b), Ordering::Equal);
+        assert_eq!(build_a.cmp_precedence(&plain), Ordering::Equal);
+        assert_ne!(build_a, build_b);
+        assert_ne!(build_a, plain);
+        let mut set = std::collections::HashSet::new();
+        assert!(set.insert(build_a));
+        assert!(set.insert(build_b));
+        assert!(set.insert(plain));
+
+        // Compatibility floor/ceiling ignore +build.
+        assert_eq!(
+            "0.30.0+e82adf4"
+                .parse::<CoreVersion>()
+                .unwrap()
+                .compatibility(),
+            CompatibilityStatus::Supported
+        );
+        assert_eq!(
+            "0.30.99+e82adf4"
+                .parse::<CoreVersion>()
+                .unwrap()
+                .compatibility(),
+            CompatibilityStatus::Supported
+        );
+        assert_eq!(
+            "0.30.0-alpha+e82adf4"
+                .parse::<CoreVersion>()
+                .unwrap()
+                .compatibility(),
+            CompatibilityStatus::BelowMinimum
+        );
+
+        // Release tag matching allows unpinned tags to accept +build binaries while enforcing pinned builds.
+        let tag_plain: CoreVersion = "0.31.2".parse().unwrap();
+        let bin_with_build: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
+        let tag_pinned: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
+        let bin_other_build: CoreVersion = "0.31.2+deadbee".parse().unwrap();
+        assert!(bin_with_build.matches_release_tag(&tag_plain));
+        assert!(bin_with_build.matches_release_tag(&tag_pinned));
+        assert!(!bin_other_build.matches_release_tag(&tag_pinned));
+        assert!(!tag_plain.matches_release_tag(&tag_pinned));
+        assert!(!alpha_cli.matches_release_tag(&tag_plain));
+
+        for invalid in [
+            "0.31.2+",
+            "0.31.2-alpha+",
+            "0.31.2+.e82adf4",
+            "0.31.2+e82adf4.",
+            "0.31.2+a..b",
+            "0.31.2+a+b",
+            "0.31.2+bad_char",
+            "0.31.2+bad/char",
+            "0.31.2+bad char",
+            "0.31.2-+e82adf4",
+            "+e82adf4",
+            "0.31.2 +e82adf4",
+            "0.31.2-alpha +e82adf4",
+            "0.31.2\t+e82adf4",
+            "0.31.2\n+e82adf4",
+            "v0.31.2 +e82adf4",
+            "0.31.2-01",
+            "0.31.2-00",
+            "0.31.2-01+e82adf4",
+            "0.31.2-alpha.01+e82adf4",
+        ] {
+            assert!(
+                invalid.parse::<CoreVersion>().is_err(),
+                "invalid SemVer input {invalid:?} must be rejected"
+            );
+        }
+
+        // SemVer 2.0.0 §9: single "0" and alphanumeric identifiers with leading zeros remain valid,
+        // and outer whitespace around a whole version string is still trimmed.
+        for valid in [
+            "0.31.2-0+e82adf4",
+            "0.31.2-01a+e82adf4",
+            "0.31.2-alpha.0+e82adf4",
+            "0.31.2-0-1+e82adf4",
+            " 0.31.2-alpha+e82adf4 ",
+        ] {
+            assert!(
+                valid.parse::<CoreVersion>().is_ok(),
+                "valid SemVer input {valid:?} must parse"
+            );
+        }
     }
 
     #[test]

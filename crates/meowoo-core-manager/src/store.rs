@@ -346,7 +346,7 @@ fn storage_version(canonical: &str, digest: &str) -> String {
     }
 }
 
-fn is_safe_release_tag(tag: &str) -> bool {
+fn is_safe_tag_base(tag: &str) -> bool {
     !tag.is_empty()
         && !tag.starts_with('.')
         && !tag.contains("..")
@@ -355,13 +355,23 @@ fn is_safe_release_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
+fn is_safe_release_tag(tag: &str) -> bool {
+    match tag.split_once('+') {
+        Some((base, build)) => {
+            is_safe_tag_base(base) && CoreVersion::is_valid_build_metadata(build)
+        }
+        None => is_safe_tag_base(tag),
+    }
+}
+
 fn sanitize_ver(version: &str) -> String {
-    version
-        .trim()
-        .trim_start_matches('v')
+    let trimmed = version.trim();
+    trimmed
+        .strip_prefix('v')
+        .unwrap_or(trimmed)
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
                 c
             } else {
                 '_'
@@ -791,5 +801,94 @@ mod tests {
         assert_eq!(after_rollback.version, "0.30.0");
         assert_eq!(after_rollback.sha256, compute_sha256_hex(b"bin-v1"));
         assert!(!after_rollback.sha256.is_empty());
+    }
+
+    #[test]
+    fn semver_build_metadata_isolates_directories_prevents_false_already_active_and_supports_rollback()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs, None);
+
+        for invalid in [
+            "0.31.2+",
+            "0.31.2+.e82adf4",
+            "0.31.2+e82adf4.",
+            "0.31.2+a..b",
+            "0.31.2+a+b",
+            "0.31.2+bad_char",
+        ] {
+            let tar = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"bin")]);
+            let sha = compute_sha256_hex(&tar);
+            assert!(
+                matches!(
+                    store.stage_verified_archive(invalid, "meow.tar.gz", &tar, &sha),
+                    Err(StoreError::InvalidVersion(_))
+                ),
+                "invalid build version {invalid:?} must be rejected"
+            );
+        }
+
+        let tar_a = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-a")]);
+        let sha_a = compute_sha256_hex(&tar_a);
+        let ver_a = "v0.31.2-alpha+e82adf4";
+        let bin_a = store
+            .stage_verified_archive(ver_a, "meow-a.tar.gz", &tar_a, &sha_a)
+            .expect("stage first +sha build");
+        let archive_a = store
+            .archive_path_for_version(ver_a, "meow-a.tar.gz")
+            .expect("archive path for +sha build");
+        assert_eq!(
+            bin_a.parent(),
+            archive_a.parent(),
+            "binary and archive for +build version must share one directory"
+        );
+        let ptr_a = store.commit_version(ver_a, &sha_a).unwrap();
+        assert_eq!(ptr_a.version, "0.31.2-alpha+e82adf4");
+
+        // Re-staging the identical +sha build must still report AlreadyActive.
+        assert!(matches!(
+            store.stage_verified_archive("0.31.2-alpha+e82adf4", "meow-a.tar.gz", &tar_a, &sha_a),
+            Err(StoreError::AlreadyActive)
+        ));
+
+        // Staging a different +sha build with identical major.minor.patch-pre must NOT collide
+        // on disk and must NOT falsely report AlreadyActive.
+        let tar_b = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-b")]);
+        let sha_b = compute_sha256_hex(&tar_b);
+        let ver_b = "0.31.2-alpha+f93bcf5";
+        let bin_b = store
+            .stage_verified_archive(ver_b, "meow-b.tar.gz", &tar_b, &sha_b)
+            .expect("stage second +sha build");
+        assert_ne!(bin_a, bin_b);
+        assert_eq!(fs::read(&bin_a).unwrap(), b"build-a");
+        assert_eq!(fs::read(&bin_b).unwrap(), b"build-b");
+
+        let ptr_b = store.commit_version(ver_b, &sha_b).unwrap();
+        assert_eq!(ptr_b.version, "0.31.2-alpha+f93bcf5");
+        assert_eq!(ptr_b.previous.as_deref(), Some("0.31.2-alpha+e82adf4"));
+
+        // Upgrading to a third +sha build prunes the oldest while preserving current + previous.
+        let tar_c = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-c")]);
+        let sha_c = compute_sha256_hex(&tar_c);
+        let ver_c = "0.31.2-alpha+9999aaa";
+        let bin_c = store
+            .stage_verified_archive(ver_c, "meow-c.tar.gz", &tar_c, &sha_c)
+            .expect("stage third +sha build");
+        store.commit_version(ver_c, &sha_c).unwrap();
+        assert!(!bin_a.exists(), "oldest +sha build must be pruned");
+        assert!(
+            bin_b.exists(),
+            "previous +sha build must remain for rollback"
+        );
+        assert!(bin_c.exists(), "current +sha build must remain active");
+
+        let rolled = store.rollback().unwrap();
+        assert_eq!(rolled, bin_b);
+        assert_eq!(
+            store.read_pointer().unwrap().unwrap().version,
+            "0.31.2-alpha+f93bcf5"
+        );
     }
 }

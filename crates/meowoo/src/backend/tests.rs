@@ -2587,7 +2587,7 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         os_proxy: Arc<SystemProxyService<meowoo_platform::InMemorySystemProxy>>,
         helper: HelperBridge<SessionMockInstaller>,
         enable_tun_and_proxy: bool,
-    ) -> (Port, SystemProxyState, bool) {
+    ) -> (Port, SystemProxyState, bool, OutboundMode, Vec<ToastNotice>) {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
         let actor = tokio::spawn(run_backend_with_deps(
@@ -2607,13 +2607,15 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
             Arc::new(Mutex::new(None)),
         ));
 
-        // Single drain loop: accumulate port / proxy / TUN / running so early events are
-        // never discarded, and flip both switches once the core is up (first session only).
+        // Single drain loop: accumulate port / proxy / TUN / mode / running so early events are
+        // never discarded, and flip switches once the core is up (first session only).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut port = None;
         let mut proxy = SystemProxyState::Off;
         let mut tun_active = false;
         let mut running = false;
+        let mut observed_mode = OutboundMode::Rule;
+        let mut toasts = Vec::new();
         let mut toggled = !enable_tun_and_proxy;
         while tokio::time::Instant::now() < deadline {
             while let Ok(ev) = ev_rx.try_recv() {
@@ -2623,19 +2625,32 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
                     BackendEvent::Tun(TunStatus::Running) => tun_active = true,
                     BackendEvent::Tun(TunStatus::Off) => tun_active = false,
                     BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running = true,
+                    BackendEvent::Config(cfg) => {
+                        observed_mode = OutboundMode::parse_lenient(&cfg.mode);
+                    }
+                    BackendEvent::Toast(t) => toasts.push(t),
                     _ => {}
                 }
             }
             if !toggled && running {
                 cmd_tx.send(UiCommand::ToggleTun).expect("tun on");
                 cmd_tx.send(UiCommand::ToggleSystemProxy).expect("proxy on");
+                cmd_tx
+                    .send(UiCommand::SetMode(OutboundMode::Global))
+                    .expect("mode global");
                 toggled = true;
             }
             let settled = port.is_some()
                 && if enable_tun_and_proxy {
-                    toggled && tun_active && proxy.is_ours()
+                    toggled
+                        && tun_active
+                        && proxy.is_ours()
+                        && observed_mode == OutboundMode::Global
                 } else {
-                    running && tun_active && proxy.is_ours()
+                    running
+                        && tun_active
+                        && proxy.is_ours()
+                        && observed_mode == OutboundMode::Global
                 };
             if settled {
                 break;
@@ -2651,13 +2666,18 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
             proxy.is_ours(),
             "session must end with the system proxy owned by us"
         );
+        assert_eq!(
+            observed_mode,
+            OutboundMode::Global,
+            "session must observe Global outbound mode"
+        );
 
         cmd_tx.send(UiCommand::Quit).expect("quit");
         tokio::time::timeout(Duration::from_secs(20), actor)
             .await
             .expect("session shutdown timeout")
             .expect("session panic");
-        (port, proxy, tun_active)
+        (port, proxy, tun_active, observed_mode, toasts)
     }
 
     fn reload(dirs: &AppDirs) -> AppSettings {
@@ -2667,13 +2687,13 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         .expect("parse settings.json")
     }
 
-    // 1. Cold open: turn TUN + system proxy on, then quit. Expectations must be persisted.
+    // 1. Cold open: turn TUN + system proxy on and switch to Global, then quit.
     let initial = AppSettings {
         mixed_port: saved_port,
         ..AppSettings::default()
     };
     save_settings(&dirs, &initial).unwrap();
-    let (port1, proxy1, tun1) = run_session(
+    let (port1, proxy1, tun1, mode1, toasts1) = run_session(
         &dirs,
         reload(&dirs),
         Arc::clone(&os_proxy),
@@ -2682,24 +2702,30 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
     )
     .await;
     assert_eq!(port1, saved_port, "cold open must use the saved port");
-    assert!(tun1 && proxy1.is_ours());
+    assert!(tun1 && proxy1.is_ours() && mode1 == OutboundMode::Global);
+    assert!(
+        !toasts1.iter().any(|t| t.title.contains("已被占用")),
+        "cold open must not emit port-occupied toast: {toasts1:?}"
+    );
     let after1 = reload(&dirs);
     assert_eq!(after1.last_session_tun_enabled, Some(true));
     assert_eq!(after1.last_session_sysproxy_enabled, Some(true));
+    assert_eq!(
+        after1.last_session_outbound_mode,
+        Some(OutboundMode::Global)
+    );
     assert_eq!(
         after1.mixed_port, saved_port,
         "saved port must never be rewritten"
     );
 
     // 2. App restart: teardown disabled the OS proxy; the new session must restore it
-    //    on the same port together with TUN, purely from settings.json.
-    // Teardown must have confirmed the helper stopped its core, so the saved port is free
-    // for the next session instead of forcing a temporary-port fallback.
+    //    on the same port together with TUN and Global mode, purely from settings.json.
     assert!(
         is_loopback_port_free(saved_port.get()),
         "teardown must release the saved port before the next session starts"
     );
-    let (port2, proxy2, tun2) = run_session(
+    let (port2, proxy2, tun2, mode2, toasts2) = run_session(
         &dirs,
         reload(&dirs),
         Arc::clone(&os_proxy),
@@ -2713,10 +2739,18 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         proxy2.is_ours(),
         "app restart must restore the desired system proxy state"
     );
+    assert_eq!(
+        mode2,
+        OutboundMode::Global,
+        "app restart must restore Global mode"
+    );
+    assert!(
+        !toasts2.iter().any(|t| t.title.contains("已被占用")),
+        "app restart must not emit port-occupied toast: {toasts2:?}"
+    );
 
-    // 3. App-update restart: same restore path, but the previous session ended while the
-    //    helper still supervised a live core (the update handoff case).
-    let (port3, proxy3, tun3) = run_session(
+    // 3. App-update restart: same restore path across back-to-back helper restarts.
+    let (port3, proxy3, tun3, mode3, toasts3) = run_session(
         &dirs,
         reload(&dirs),
         Arc::clone(&os_proxy),
@@ -2727,6 +2761,15 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
     assert_eq!(port3, saved_port, "update restart must keep the saved port");
     assert!(tun3, "update restart must restore TUN");
     assert!(proxy3.is_ours(), "update restart must restore system proxy");
+    assert_eq!(
+        mode3,
+        OutboundMode::Global,
+        "update restart must restore Global mode"
+    );
+    assert!(
+        !toasts3.iter().any(|t| t.title.contains("已被占用")),
+        "update restart must not emit port-occupied toast: {toasts3:?}"
+    );
 
     fixture.shutdown().await;
 }
@@ -2741,26 +2784,48 @@ fn settings_json_session_expectations_roundtrip_migrate_and_stay_omitted_by_defa
     let with_expectations = AppSettings {
         last_session_tun_enabled: Some(true),
         last_session_sysproxy_enabled: Some(false),
+        last_session_outbound_mode: Some(OutboundMode::Global),
         ..AppSettings::default()
     };
     save_settings(&dirs, &with_expectations).unwrap();
     let reloaded = crate::load_settings_with_env(&dirs, false, None);
     assert_eq!(reloaded.last_session_tun_enabled, Some(true));
     assert_eq!(reloaded.last_session_sysproxy_enabled, Some(false));
+    assert_eq!(
+        reloaded.last_session_outbound_mode,
+        Some(OutboundMode::Global)
+    );
+    assert_eq!(reloaded.effective_outbound_mode(), OutboundMode::Global);
 
-    // Legacy settings.json (v0.7.2 and earlier) has neither field -> treated as off.
+    // Legacy settings.json (v0.8.0 and earlier) lacks session-fidelity fields -> clean defaults.
     std::fs::write(&dirs.settings_json, r#"{"theme":"dark","mixed_port":7890}"#)
         .expect("write legacy settings");
     let legacy = crate::load_settings_with_env(&dirs, false, None);
     assert_eq!(legacy.mixed_port, Port::DEFAULT_MIXED);
     assert_eq!(legacy.last_session_tun_enabled, None);
     assert_eq!(legacy.last_session_sysproxy_enabled, None);
+    assert_eq!(legacy.last_session_outbound_mode, None);
+    assert_eq!(legacy.effective_outbound_mode(), OutboundMode::Rule);
+
+    // Explicit null and unknown future values in real JSON must fall back to None without discarding settings.json.
+    for raw_json in [
+        r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":null}"#,
+        r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":"future-mode"}"#,
+    ] {
+        std::fs::write(&dirs.settings_json, raw_json).expect("write tolerant outbound settings");
+        let loaded = crate::load_settings_with_env(&dirs, false, None);
+        assert_eq!(loaded.theme, meowoo_model::ThemePreference::Light);
+        assert_eq!(loaded.mixed_port, Port::DEV_MIXED);
+        assert_eq!(loaded.last_session_outbound_mode, None);
+        assert_eq!(loaded.effective_outbound_mode(), OutboundMode::Rule);
+    }
 
     // Defaults keep the fields off disk so untouched installs stay byte-compatible.
     save_settings(&dirs, &AppSettings::default()).unwrap();
     let raw = std::fs::read_to_string(&dirs.settings_json).expect("read settings.json");
     assert!(!raw.contains("last_session_tun_enabled"));
     assert!(!raw.contains("last_session_sysproxy_enabled"));
+    assert!(!raw.contains("last_session_outbound_mode"));
 }
 
 #[cfg(unix)]
@@ -9470,6 +9535,7 @@ async fn foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_te
     coord.enqueue(SysproxyIntent::Enable {
         port: active_port.get(),
         force: false,
+        origin: SysproxyIntentOrigin::User,
     });
     drive_coord_until_idle(&mut coord, &emit).await;
     assert_eq!(
@@ -11093,4 +11159,1322 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     );
 
     accept_task.abort();
+}
+
+#[test]
+fn validate_core_binary_version_handles_build_metadata_across_channels() {
+    use meowoo_model::{CoreVersion, UpdateChannel};
+
+    let stable_with_build: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
+    let stable_other_build: CoreVersion = "0.31.2+deadbee".parse().unwrap();
+    let alpha_with_build: CoreVersion = "0.31.2-alpha+e82adf4".parse().unwrap();
+    let below_min: CoreVersion = "0.29.9+e82adf4".parse().unwrap();
+
+    // Stable release tag without +build accepts a binary carrying +build metadata.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2",
+            &stable_with_build
+        )
+        .is_ok()
+    );
+    // Pinned +build tag requires matching +build.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2+e82adf4",
+            &stable_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2+e82adf4",
+            &stable_other_build
+        )
+        .is_err()
+    );
+    // Stable rejects alpha prerelease for stable tag.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Stable,
+            "0.31.2",
+            &alpha_with_build
+        )
+        .is_err()
+    );
+    // Alpha rolling tag accepts +build prerelease, while SemVer alpha tag enforces matching +build.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "Prerelease-Alpha",
+            &alpha_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "0.31.2-alpha+e82adf4",
+            &alpha_with_build
+        )
+        .is_ok()
+    );
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "0.31.2-alpha+f93bcf5",
+            &alpha_with_build
+        )
+        .is_err()
+    );
+    // Both channels reject binaries below the minimum supported floor.
+    assert!(
+        core_update::validate_core_binary_version(
+            UpdateChannel::Alpha,
+            "Prerelease-Alpha",
+            &below_min
+        )
+        .is_err()
+    );
+    assert!(
+        core_update::validate_core_binary_version(UpdateChannel::Stable, "0.29.9", &below_min)
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades() {
+    use meowoo_core_manager::compute_sha256_hex;
+    use meowoo_model::{CompatibilityStatus, CoreVersion, UpdateChannel};
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    fn tar_gz_binary(tmp_root: &Path, tag: &str, script: &[u8]) -> (Vec<u8>, String) {
+        let stage = tmp_root.join(format!("pkg-{tag}"));
+        std::fs::create_dir_all(&stage).unwrap();
+        let bin = stage.join("meow");
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let archive_path = tmp_root.join(format!("pkg-{tag}.tar.gz"));
+        let status = std::process::Command::new("/usr/bin/tar")
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage)
+            .arg("meow")
+            .status()
+            .expect("run /usr/bin/tar");
+        assert!(status.success(), "tar -czf failed: {status}");
+        let bytes = std::fs::read(&archive_path).unwrap();
+        let sha = compute_sha256_hex(&bytes);
+        (bytes, sha)
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let store = CoreStore::new(dirs.clone(), None);
+
+    let mixed_port = pick_free_port();
+    let _mixed_listener = tokio::net::TcpListener::bind(("127.0.0.1", mixed_port.get()))
+        .await
+        .expect("bind fake mixed port");
+
+    let ctrl_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake control listener");
+    let ctrl_addr = ctrl_listener.local_addr().expect("ctrl addr");
+    let reported_version = Arc::new(Mutex::new("0.31.2-alpha+e82adf4".to_string()));
+    let srv_ver = Arc::clone(&reported_version);
+    let srv_port = mixed_port.get();
+    let ctrl_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = ctrl_listener.accept().await else {
+                break;
+            };
+            let ver = srv_ver.lock().unwrap().clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /version") {
+                    format!(r#"{{"version":"{ver}"}}"#)
+                } else if first_line.starts_with("GET /configs") {
+                    format!(
+                        r#"{{"mixed-port":{srv_port},"allow-lan":false,"mode":"rule","log-level":"info"}}"#
+                    )
+                } else {
+                    "{}".to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (emit, _ev_rx) = test_emitter();
+    let (internal_tx, mut internal_rx) = async_mpsc::channel(8);
+    let settings = AppSettings {
+        mixed_port,
+        update_channel: UpdateChannel::Alpha,
+        ..AppSettings::default()
+    };
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(100), false);
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: store.clone(),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(
+                meowoo_platform::InMemorySystemProxy::new(),
+            )),
+            SystemProxyState::Off,
+        ),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings,
+        active_port: mixed_port,
+        mode: OutboundMode::Rule,
+        machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: isolated_helper(),
+        client: Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None)),
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit,
+    };
+
+    for (ver_str, prev_expected) in [
+        ("0.31.2-alpha+e82adf4", None),
+        ("0.31.2-alpha+f93bcf5", Some("0.31.2-alpha+e82adf4")),
+    ] {
+        *reported_version.lock().unwrap() = ver_str.to_string();
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'Meow Meta {ver_str}'; exit 0; fi\nif [ \"$1\" = \"-t\" ]; then exit 0; fi\nexec /bin/sleep 30\n"
+        );
+        let (archive, sha) = tar_gz_binary(tmp.path(), ver_str, script.as_bytes());
+        let staged_bin = store
+            .stage_verified_archive(ver_str, "meow.tar.gz", &archive, &sha)
+            .expect("stage +build archive");
+        let parsed = meowoo_core_manager::validate_version(&staged_bin)
+            .await
+            .expect("validate_version -v on +build");
+        assert_eq!(parsed.to_string(), ver_str);
+        assert_eq!(
+            parsed.compatibility(),
+            CompatibilityStatus::UnverifiedHigher
+        );
+        core_update::validate_core_binary_version(UpdateChannel::Alpha, ver_str, &parsed)
+            .expect("validate_core_binary_version");
+
+        let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+            target_version: ver_str.to_string(),
+        });
+        rt.run_upgrade_flow(core_update::PreparedCore {
+            channel: UpdateChannel::Alpha,
+            version: ver_str.to_string(),
+            sha: sha.clone(),
+            binary: staged_bin.clone(),
+        })
+        .await;
+
+        let ev = internal_rx.recv().await.expect("upgrade result event");
+        match ev {
+            CoreEvent::UpgradeSucceeded { version, .. } => {
+                assert_eq!(version, ver_str);
+                let api_parsed = CoreVersion::parse_api_version(&version)
+                    .expect("parse /version response with +build");
+                assert_eq!(api_parsed, parsed);
+                let _ = rt.machine.step(CoreEvent::UpgradeSucceeded {
+                    version,
+                    pid: rt.managed_core.as_ref().and_then(ManagedCore::pid),
+                    started_at_unix: unix_now(),
+                    under_helper: false,
+                });
+            }
+            other => panic!("expected UpgradeSucceeded for {ver_str}, got {other:?}"),
+        }
+
+        let ptr = store.read_pointer().unwrap().expect("pointer committed");
+        assert_eq!(ptr.version, ver_str);
+        assert_eq!(ptr.previous.as_deref(), prev_expected);
+        assert_eq!(
+            std::fs::metadata(&staged_bin).unwrap().permissions().mode() & 0o111,
+            0o111
+        );
+    }
+
+    if let Some(mut core) = rt.managed_core.take() {
+        core.stop_gracefully().await;
+    }
+    ctrl_server.abort();
+}
+
+#[cfg(unix)]
+struct RestartMockHelper {
+    socket: PathBuf,
+    api_sock: PathBuf,
+    applied_calls: Arc<Mutex<Vec<(u16, String, bool)>>>,
+    stop_calls: Arc<std::sync::atomic::AtomicU32>,
+    fail_tun_apply_remaining: Arc<std::sync::atomic::AtomicU32>,
+    state: Arc<tokio::sync::Mutex<RestartMockHelperState>>,
+    cancel: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+struct RestartMockHelperState {
+    core_running: bool,
+    core_pid: Option<u32>,
+    tun_enabled: bool,
+    mixed_port: u16,
+    mode: String,
+    port_holder: Option<tokio::net::TcpListener>,
+}
+
+#[cfg(unix)]
+impl RestartMockHelper {
+    async fn start(tmp: &Path) -> Self {
+        use meowoo_helper_proto::{
+            HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, decode_request,
+            encode_response,
+        };
+        use std::sync::atomic::AtomicU32;
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let socket = tmp.join("restart-mock-helper.sock");
+        let api_sock = tmp.join("restart-mock-api.sock");
+        let applied_calls: Arc<Mutex<Vec<(u16, String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let stop_calls = Arc::new(AtomicU32::new(0));
+        let fail_tun_apply_remaining = Arc::new(AtomicU32::new(0));
+        let state = Arc::new(tokio::sync::Mutex::new(RestartMockHelperState {
+            core_running: false,
+            core_pid: None,
+            tun_enabled: false,
+            mixed_port: 0,
+            mode: "rule".into(),
+            port_holder: None,
+        }));
+        let cancel = CancellationToken::new();
+
+        // Mock control Unix API serving `/version`, `/configs`, `PATCH /configs`, `/proxies`, `/rules`.
+        let api_listener = tokio::net::UnixListener::bind(&api_sock).expect("bind mock api sock");
+        let api_state = Arc::clone(&state);
+        let api_cancel = cancel.clone();
+        let api_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = api_cancel.cancelled() => break,
+                    accepted = api_listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { continue };
+                        let st = Arc::clone(&api_state);
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 4096];
+                            let Ok(n) = stream.read(&mut buf).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let first_line = req.lines().next().unwrap_or("");
+                            let (status_line, body) = if first_line.starts_with("GET /version") {
+                                ("200 OK", r#"{"version":"0.30.5"}"#.to_string())
+                            } else if first_line.starts_with("PATCH /configs") {
+                                if let Some((_, raw_body)) = req.split_once("\r\n\r\n")
+                                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_body)
+                                    && let Some(m) = val.get("mode").and_then(serde_json::Value::as_str)
+                                {
+                                    st.lock().await.mode = m.to_string();
+                                }
+                                ("204 No Content", String::new())
+                            } else if first_line.starts_with("GET /configs") {
+                                let guard = st.lock().await;
+                                let body = serde_json::json!({
+                                    "mixed-port": guard.mixed_port,
+                                    "allow-lan": false,
+                                    "mode": guard.mode,
+                                    "log-level": "info",
+                                    "tun": { "enable": guard.tun_enabled }
+                                })
+                                .to_string();
+                                ("200 OK", body)
+                            } else if first_line.starts_with("GET /proxies") {
+                                ("200 OK", r#"{"proxies":{}}"#.to_string())
+                            } else if first_line.starts_with("GET /rules") {
+                                ("200 OK", r#"{"rules":[]}"#.to_string())
+                            } else {
+                                ("200 OK", "{}".to_string())
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let helper_listener =
+            tokio::net::UnixListener::bind(&socket).expect("bind mock helper sock");
+        let srv_state = Arc::clone(&state);
+        let srv_calls = Arc::clone(&applied_calls);
+        let srv_stops = Arc::clone(&stop_calls);
+        let srv_fails = Arc::clone(&fail_tun_apply_remaining);
+        let srv_api = api_sock.clone();
+        let srv_cancel = cancel.clone();
+        let helper_task = tokio::spawn(async move {
+            let make_status = |g: &RestartMockHelperState, api: &Path| HelperStatus {
+                protocol_version: PROTOCOL_VERSION,
+                core_running: g.core_running,
+                core_version: Some("0.30.5".into()),
+                core_pid: g.core_pid,
+                tun_enabled: g.tun_enabled,
+                restart_count: 0,
+                gave_up: false,
+                control_socket_path: Some(api.display().to_string()),
+            };
+            loop {
+                tokio::select! {
+                    _ = srv_cancel.cancelled() => break,
+                    accepted = helper_listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let st = Arc::clone(&srv_state);
+                        let calls = Arc::clone(&srv_calls);
+                        let stops = Arc::clone(&srv_stops);
+                        let fails = Arc::clone(&srv_fails);
+                        let api = srv_api.clone();
+                        tokio::spawn(async move {
+                            let (r, mut w) = stream.into_split();
+                            let mut reader = BufReader::new(r);
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let resp = match decode_request(line.as_bytes()) {
+                                Ok(HelperRequest::Ping | HelperRequest::Status) => {
+                                    let g = st.lock().await;
+                                    HelperResponse::Ok {
+                                        status: make_status(&g, &api),
+                                    }
+                                }
+                                Ok(HelperRequest::ApplyCore {
+                                    config_yaml,
+                                    tun_enabled,
+                                }) => {
+                                    let parsed: serde_json::Value =
+                                        serde_saphyr::from_str(&config_yaml)
+                                            .expect("valid yaml in ApplyCore");
+                                    let port = parsed
+                                        .get("mixed-port")
+                                        .and_then(serde_json::Value::as_u64)
+                                        .and_then(|p| u16::try_from(p).ok())
+                                        .expect("mixed-port");
+                                    let mode = parsed
+                                        .get("mode")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("rule")
+                                        .to_string();
+                                    calls.lock().unwrap().push((port, mode.clone(), tun_enabled));
+
+                                    if tun_enabled
+                                        && fails
+                                            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                                                left.checked_sub(1)
+                                            })
+                                            .is_ok()
+                                    {
+                                        HelperResponse::Error {
+                                            code: "tun_apply_failed".into(),
+                                            message: "simulated macOS utun teardown race".into(),
+                                        }
+                                    } else {
+                                        let mut g = st.lock().await;
+                                        if g.port_holder.is_none() || g.mixed_port != port {
+                                            g.port_holder = None;
+                                            match tokio::net::TcpListener::bind(("127.0.0.1", port))
+                                                .await
+                                            {
+                                                Ok(listener) => g.port_holder = Some(listener),
+                                                Err(err) => {
+                                                    let bytes = encode_response(
+                                                        &HelperResponse::Error {
+                                                            code: "spawn_failed".into(),
+                                                            message: format!(
+                                                                "bind 127.0.0.1:{port} failed: {err}"
+                                                            ),
+                                                        },
+                                                    )
+                                                    .expect("encode error");
+                                                    let _ = w.write_all(&bytes).await;
+                                                    let _ = w.shutdown().await;
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        g.core_running = true;
+                                        g.core_pid = Some(4242);
+                                        g.tun_enabled = tun_enabled;
+                                        g.mixed_port = port;
+                                        g.mode = mode;
+                                        HelperResponse::Ok {
+                                            status: make_status(&g, &api),
+                                        }
+                                    }
+                                }
+                                Ok(HelperRequest::StopCore) => {
+                                    stops.fetch_add(1, Ordering::AcqRel);
+                                    let mut g = st.lock().await;
+                                    g.core_running = false;
+                                    g.core_pid = None;
+                                    g.tun_enabled = false;
+                                    g.port_holder = None;
+                                    HelperResponse::Ok {
+                                        status: make_status(&g, &api),
+                                    }
+                                }
+                                _ => HelperResponse::Error {
+                                    code: "unexpected".into(),
+                                    message: "unexpected request".into(),
+                                },
+                            };
+                            let bytes = encode_response(&resp).expect("encode helper response");
+                            let _ = w.write_all(&bytes).await;
+                            let _ = w.shutdown().await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            socket,
+            api_sock,
+            applied_calls,
+            stop_calls,
+            fail_tun_apply_remaining,
+            state,
+            cancel,
+            tasks: vec![api_task, helper_task],
+        }
+    }
+
+    async fn seed_running_core(&self, port: Port, mode: OutboundMode, tun_enabled: bool) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port.get()))
+            .await
+            .expect("bind seeded helper port");
+        let mut g = self.state.lock().await;
+        g.core_running = true;
+        g.core_pid = Some(4242);
+        g.tun_enabled = tun_enabled;
+        g.mixed_port = port.get();
+        g.mode = mode.as_api_str().to_string();
+        g.port_holder = Some(listener);
+    }
+
+    fn bridge(&self) -> HelperBridge<SessionMockInstaller> {
+        HelperBridge::new(
+            HelperEndpointPolicy::IsolatedOverride(self.socket.clone()),
+            Arc::new(SessionMockInstaller {
+                installed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }),
+            false,
+        )
+    }
+
+    async fn shutdown(self) {
+        self.cancel.cancel();
+        self.state.lock().await.port_holder = None;
+        for t in self.tasks {
+            t.abort();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores_port_sysproxy_tun_and_mode()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let saved_port = pick_free_port();
+    let helper_srv = RestartMockHelper::start(tmp.path()).await;
+    helper_srv
+        .seed_running_core(saved_port, OutboundMode::Global, true)
+        .await;
+
+    let os_proxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let enabled_state = os_proxy
+        .force_takeover(saved_port.get())
+        .expect("enable sysproxy");
+    assert_eq!(
+        enabled_state,
+        SystemProxyState::Ours {
+            port: saved_port.get()
+        }
+    );
+
+    // Prepare a real same-volume PreparedHandoff backed by a harmless marker script so
+    // `execute_apply_and_restart_handoff` exercises the genuine production handoff path.
+    let apps_dir = tmp.path().join("apps");
+    let target_app = apps_dir.join("Meowoo.app");
+    let staged_app = tmp.path().join("staged/Meowoo.app");
+    for (dir, ver) in [(&target_app, "0.8.0"), (&staged_app, "0.9.0")] {
+        let macos = dir.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos).expect("create app dirs");
+        std::fs::write(
+            dir.join("Contents/Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>meowoo</string>
+<key>CFBundleIdentifier</key><string>app.meowoo</string>
+<key>CFBundleShortVersionString</key><string>{ver}</string>
+</dict></plist>"#
+            ),
+        )
+        .expect("write plist");
+        let bin = macos.join("meowoo");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write app bin");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let handoff_marker = tmp.path().join("handoff-ran.txt");
+    let fake_current_exe = tmp.path().join("fake-meowoo-helper-runner");
+    std::fs::write(
+        &fake_current_exe,
+        format!(
+            "#!/bin/sh\necho ok > '{}'\nexit 0\n",
+            handoff_marker.display()
+        ),
+    )
+    .expect("write fake exe");
+    std::fs::set_permissions(&fake_current_exe, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake exe");
+    let handoff = prepare_same_volume_handoff(
+        &target_app,
+        &staged_app,
+        &fake_current_exe,
+        "0.9.0",
+        Some(dirs.root.join(ROLLBACK_NOTICE_FILENAME)),
+        LaunchModeArg::DirectExec,
+    )
+    .expect("prepare same-volume handoff");
+
+    // Start old runtime with unsaved (`None`) last_session_* fields on disk so ApplyAndRestart
+    // MUST force-persist the true active sysproxy + TUN + Global mode before tearing down.
+    let old_settings = AppSettings {
+        mixed_port: saved_port,
+        last_session_tun_enabled: None,
+        last_session_sysproxy_enabled: None,
+        last_session_outbound_mode: None,
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &old_settings).unwrap();
+
+    let (emit, ev_rx) = test_emitter();
+    let (internal_tx, _internal_rx) = async_mpsc::channel(8);
+    let mut old_helper = helper_srv.bridge();
+    old_helper.service_state = HelperServiceState::Installed;
+    old_helper.tun_desired = true;
+    old_helper.tun_status = TunStatus::Running;
+    old_helper.core_pid = Some(4242);
+    let mut old_machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut old_machine, "0.30.5".into(), Some(4242), true);
+    let mut old_rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(Arc::clone(&os_proxy), enabled_state),
+        keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+        settings: old_settings,
+        active_port: saved_port,
+        mode: OutboundMode::Global,
+        machine: old_machine,
+        managed_core: None,
+        pending_under_helper: false,
+        helper: old_helper,
+        client: Some(CoreClient::new(
+            ControlEndpoint::Unix(helper_srv.api_sock.clone()),
+            None,
+        )),
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
+
+    assert!(
+        !is_loopback_port_free(saved_port.get()),
+        "old helper core must hold saved_port prior to ApplyAndRestart"
+    );
+    let quit_for_update = old_rt.execute_apply_and_restart_handoff(handoff).await;
+    assert!(
+        quit_for_update,
+        "ApplyAndRestart handoff must complete and request app quit"
+    );
+    assert!(
+        drain_events(&ev_rx)
+            .iter()
+            .any(|ev| matches!(ev, BackendEvent::RequestAppQuitForUpdate)),
+        "ApplyAndRestart must emit RequestAppQuitForUpdate"
+    );
+    assert!(
+        helper_srv.stop_calls.load(Ordering::Acquire) >= 1,
+        "teardown must stop helper-managed core"
+    );
+    assert!(
+        is_loopback_port_free(saved_port.get()),
+        "ApplyAndRestart teardown must release saved_port before new instance starts"
+    );
+    assert_eq!(
+        os_proxy.inspect(saved_port.get()).unwrap(),
+        SystemProxyState::Off,
+        "teardown must cleanly disable OS system proxy"
+    );
+
+    let persisted = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(persisted.last_session_sysproxy_enabled, Some(true));
+    assert_eq!(persisted.last_session_tun_enabled, Some(true));
+    assert_eq!(
+        persisted.last_session_outbound_mode,
+        Some(OutboundMode::Global)
+    );
+    assert_eq!(persisted.mixed_port, saved_port);
+
+    // Boot a brand-new backend instance from the persisted settings.json and assert full continuity.
+    helper_srv.applied_calls.lock().unwrap().clear();
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx_new) = mpsc::sync_channel::<BackendEvent>(256);
+    let new_actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: persisted,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&os_proxy),
+            helper: helper_srv.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut active_port = None;
+    let mut proxy_state = SystemProxyState::Off;
+    let mut tun_state = TunStatus::Off;
+    let mut ui_mode = None;
+    let mut core_running = false;
+    let mut toasts = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx_new.try_recv() {
+            match ev {
+                BackendEvent::ActivePort(p) => active_port = Some(p),
+                BackendEvent::SystemProxy(st) => proxy_state = st,
+                BackendEvent::Tun(t) => tun_state = t,
+                BackendEvent::Config(cfg) => ui_mode = Some(OutboundMode::parse_lenient(&cfg.mode)),
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => core_running = true,
+                BackendEvent::Toast(t) => toasts.push(t),
+                _ => {}
+            }
+        }
+        if core_running
+            && active_port == Some(saved_port)
+            && matches!(proxy_state, SystemProxyState::Ours { port } if port == saved_port.get())
+            && tun_state == TunStatus::Running
+            && ui_mode == Some(OutboundMode::Global)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(active_port, Some(saved_port));
+    assert!(
+        !toasts.iter().any(|t| t.title.contains("已被占用")),
+        "restarted instance must not emit port-occupied toast: {toasts:?}"
+    );
+    assert_eq!(
+        proxy_state,
+        SystemProxyState::Ours {
+            port: saved_port.get()
+        }
+    );
+    assert_eq!(tun_state, TunStatus::Running);
+    assert_eq!(ui_mode, Some(OutboundMode::Global));
+    assert_eq!(helper_srv.state.lock().await.mode, "global");
+
+    // Also verify switching to Direct persists and survives a subsequent restart.
+    cmd_tx
+        .send(UiCommand::SetMode(OutboundMode::Direct))
+        .expect("set direct mode");
+    let mode_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < mode_deadline {
+        if crate::load_settings_with_env(&dirs, false, None).last_session_outbound_mode
+            == Some(OutboundMode::Direct)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        crate::load_settings_with_env(&dirs, false, None).last_session_outbound_mode,
+        Some(OutboundMode::Direct)
+    );
+    cmd_tx.send(UiCommand::Quit).expect("quit");
+    tokio::time::timeout(Duration::from_secs(10), new_actor)
+        .await
+        .expect("new actor shutdown timeout")
+        .expect("new actor panic");
+
+    // Third launch restores Direct mode to both core and UI.
+    let (cmd_tx3, cmd_rx3) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx3, ev_rx3) = mpsc::sync_channel::<BackendEvent>(256);
+    let third_actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: crate::load_settings_with_env(&dirs, false, None),
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&os_proxy),
+            helper: helper_srv.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        cmd_rx3,
+        ev_tx3,
+        Arc::new(Mutex::new(None)),
+    ));
+    let d3 = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut mode3 = None;
+    let mut running3 = false;
+    while tokio::time::Instant::now() < d3 {
+        while let Ok(ev) = ev_rx3.try_recv() {
+            match ev {
+                BackendEvent::Config(cfg) => mode3 = Some(OutboundMode::parse_lenient(&cfg.mode)),
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running3 = true,
+                _ => {}
+            }
+        }
+        if running3 && mode3 == Some(OutboundMode::Direct) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(mode3, Some(OutboundMode::Direct));
+    assert_eq!(helper_srv.state.lock().await.mode, "direct");
+    cmd_tx3.send(UiCommand::Quit).expect("quit third");
+    tokio::time::timeout(Duration::from_secs(10), third_actor)
+        .await
+        .expect("third actor shutdown timeout")
+        .expect("third actor panic");
+
+    helper_srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "internal cross-process sentinel child for stale meow.pid port holding test"]
+fn stale_port_holder_sentinel_child() {
+    let port: u16 = std::env::var("MEOWOO_TEST_HOLD_PORT")
+        .expect("MEOWOO_TEST_HOLD_PORT")
+        .parse()
+        .expect("valid port");
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind held port");
+    std::thread::sleep(Duration::from_secs(30));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_or_warning() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let saved_port = pick_free_port();
+
+    // Spawn a genuine stale `meow` process matching `-d <dirs.home_dir> -f <dirs.config_yaml>`
+    // that holds `saved_port` on 127.0.0.1 and record its PID in `dirs.pid_file`.
+    let fake_meow = tmp.path().join("meow");
+    let current_exe = std::env::current_exe().expect("current test exe");
+    std::fs::write(
+        &fake_meow,
+        format!(
+            "#!/bin/sh\ntrap 'kill \"$child\" 2>/dev/null; exit 0' TERM INT\n\"{}\" --exact backend::tests::stale_port_holder_sentinel_child --ignored >/dev/null 2>&1 &\nchild=$!\nwait \"$child\"\n",
+            current_exe.display()
+        ),
+    )
+    .expect("write fake meow wrapper");
+    std::fs::set_permissions(&fake_meow, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod fake meow");
+
+    let mut stale_child = std::process::Command::new(&fake_meow)
+        .arg("-d")
+        .arg(&dirs.home_dir)
+        .arg("-f")
+        .arg(&dirs.config_yaml)
+        .env("MEOWOO_TEST_HOLD_PORT", saved_port.get().to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn stale meow");
+    std::fs::write(&dirs.pid_file, stale_child.id().to_string()).expect("write stale meow.pid");
+
+    let bind_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while is_loopback_port_free(saved_port.get()) && tokio::time::Instant::now() < bind_deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        !is_loopback_port_free(saved_port.get()),
+        "stale own meow must hold saved_port before cold start"
+    );
+
+    let helper_srv = RestartMockHelper::start(tmp.path()).await;
+    let os_proxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let settings = AppSettings {
+        mixed_port: saved_port,
+        last_session_sysproxy_enabled: Some(true),
+        last_session_tun_enabled: Some(true),
+        last_session_outbound_mode: Some(OutboundMode::Global),
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).unwrap();
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&os_proxy),
+            helper: helper_srv.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut active_port = None;
+    let mut proxy_state = SystemProxyState::Off;
+    let mut tun_state = TunStatus::Off;
+    let mut ui_mode = None;
+    let mut running = false;
+    let mut toasts = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                BackendEvent::ActivePort(p) => active_port = Some(p),
+                BackendEvent::SystemProxy(st) => proxy_state = st,
+                BackendEvent::Tun(t) => tun_state = t,
+                BackendEvent::Config(cfg) => ui_mode = Some(OutboundMode::parse_lenient(&cfg.mode)),
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running = true,
+                BackendEvent::Toast(t) => toasts.push(t),
+                _ => {}
+            }
+        }
+        if running
+            && active_port == Some(saved_port)
+            && matches!(proxy_state, SystemProxyState::Ours { port } if port == saved_port.get())
+            && tun_state == TunStatus::Running
+            && ui_mode == Some(OutboundMode::Global)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = stale_child.wait();
+    assert_eq!(
+        active_port,
+        Some(saved_port),
+        "cold start must reap own stale meow.pid and reclaim saved_port"
+    );
+    assert!(
+        !dirs.pid_file.exists(),
+        "stale meow.pid must be removed after reaping"
+    );
+    assert!(
+        !toasts.iter().any(|t| t.title.contains("已被占用")),
+        "reaping own stale meow.pid must emit zero port-occupied warnings: {toasts:?}"
+    );
+    assert_eq!(
+        proxy_state,
+        SystemProxyState::Ours {
+            port: saved_port.get()
+        }
+    );
+    assert_eq!(tun_state, TunStatus::Running);
+    assert_eq!(ui_mode, Some(OutboundMode::Global));
+    assert_eq!(helper_srv.state.lock().await.mode, "global");
+
+    // Verify safety: an unrelated process whose PID is placed in meow.pid is NEVER killed.
+    let mut unrelated = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn unrelated sleep");
+    std::fs::write(&dirs.pid_file, unrelated.id().to_string()).expect("write unrelated pid");
+    reap_stale_pid(&dirs).await;
+    assert!(
+        matches!(unrelated.try_wait(), Ok(None)),
+        "reap_stale_pid must NEVER kill an unrelated process"
+    );
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+
+    cmd_tx.send(UiCommand::Quit).expect("quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor panic");
+    helper_srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_tun_recovery_uses_two_phase_hot_switch_and_retries_transient_tun_apply_failed()
+{
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let saved_port = pick_free_port();
+
+    let helper_srv = RestartMockHelper::start(tmp.path()).await;
+    // Simulate 2 transient macOS `SIGTERM -> utun` teardown race errors before TUN succeeds.
+    helper_srv
+        .fail_tun_apply_remaining
+        .store(2, Ordering::Release);
+
+    let os_proxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    let settings = AppSettings {
+        mixed_port: saved_port,
+        last_session_sysproxy_enabled: Some(true),
+        last_session_tun_enabled: Some(true),
+        last_session_outbound_mode: Some(OutboundMode::Direct),
+        ..AppSettings::default()
+    };
+    save_settings(&dirs, &settings).unwrap();
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&os_proxy),
+            helper: helper_srv.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut active_port = None;
+    let mut proxy_state = SystemProxyState::Off;
+    let mut tun_state = TunStatus::Off;
+    let mut ui_mode = None;
+    let mut running = false;
+    let mut toasts = Vec::new();
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                BackendEvent::ActivePort(p) => active_port = Some(p),
+                BackendEvent::SystemProxy(st) => proxy_state = st,
+                BackendEvent::Tun(t) => tun_state = t,
+                BackendEvent::Config(cfg) => ui_mode = Some(OutboundMode::parse_lenient(&cfg.mode)),
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running = true,
+                BackendEvent::Toast(t) => toasts.push(t),
+                _ => {}
+            }
+        }
+        if running
+            && active_port == Some(saved_port)
+            && matches!(proxy_state, SystemProxyState::Ours { port } if port == saved_port.get())
+            && tun_state == TunStatus::Running
+            && ui_mode == Some(OutboundMode::Direct)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(active_port, Some(saved_port));
+    assert_eq!(tun_state, TunStatus::Running);
+    assert_eq!(
+        proxy_state,
+        SystemProxyState::Ours {
+            port: saved_port.get()
+        }
+    );
+    assert_eq!(ui_mode, Some(OutboundMode::Direct));
+    assert_eq!(helper_srv.state.lock().await.mode, "direct");
+    assert_eq!(
+        *helper_srv.applied_calls.lock().unwrap(),
+        vec![
+            (saved_port.get(), "direct".to_string(), false),
+            (saved_port.get(), "direct".to_string(), true),
+            (saved_port.get(), "direct".to_string(), true),
+            (saved_port.get(), "direct".to_string(), true),
+        ],
+        "cold start must run two-phase TUN off -> hot-switch TUN on with backoff retries"
+    );
+    assert!(
+        !toasts
+            .iter()
+            .any(|t| t.title.contains("已被占用") || t.title.contains("恢复 TUN 模式失败")),
+        "recovered cold start must emit zero conflict or TUN failure toasts: {toasts:?}"
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor panic");
+    helper_srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_sysproxy_on_transient_failure()
+ {
+    // 1. Legacy settings.json missing `last_session_outbound_mode` falls back to OutboundMode::Rule
+    //    synced to both core and UI, while startup-inherited active TUN + sysproxy are persisted.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().expect("layout");
+    let saved_port = pick_free_port();
+
+    std::fs::write(
+        &dirs.settings_json,
+        format!(r#"{{"theme":"dark","mixed_port":{}}}"#, saved_port.get()),
+    )
+    .expect("write legacy settings.json");
+    let legacy_loaded = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(legacy_loaded.last_session_outbound_mode, None);
+    assert_eq!(legacy_loaded.effective_outbound_mode(), OutboundMode::Rule);
+    assert_eq!(legacy_loaded.last_session_tun_enabled, None);
+    assert_eq!(legacy_loaded.last_session_sysproxy_enabled, None);
+
+    let helper_srv = RestartMockHelper::start(tmp.path()).await;
+    helper_srv
+        .seed_running_core(saved_port, OutboundMode::Rule, true)
+        .await;
+    let os_proxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    os_proxy
+        .force_takeover(saved_port.get())
+        .expect("seed inherited OS proxy");
+
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings: legacy_loaded,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&os_proxy),
+            helper: helper_srv.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        cmd_rx,
+        ev_tx,
+        Arc::new(Mutex::new(None)),
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut active_port = None;
+    let mut ui_mode = None;
+    let mut running = false;
+    while tokio::time::Instant::now() < deadline {
+        while let Ok(ev) = ev_rx.try_recv() {
+            match ev {
+                BackendEvent::ActivePort(p) => active_port = Some(p),
+                BackendEvent::Config(cfg) => ui_mode = Some(OutboundMode::parse_lenient(&cfg.mode)),
+                BackendEvent::CoreStatus(CoreStatus::Running { .. }) => running = true,
+                _ => {}
+            }
+        }
+        if running && active_port == Some(saved_port) && ui_mode == Some(OutboundMode::Rule) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(active_port, Some(saved_port));
+    assert_eq!(ui_mode, Some(OutboundMode::Rule));
+    assert_eq!(helper_srv.state.lock().await.mode, "rule");
+
+    let persisted_after_inherit = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(
+        persisted_after_inherit.last_session_tun_enabled,
+        Some(true),
+        "startup-inherited active TUN must be persisted to settings.json"
+    );
+    assert_eq!(
+        persisted_after_inherit.last_session_sysproxy_enabled,
+        Some(true),
+        "startup-inherited active system proxy must be persisted to settings.json"
+    );
+
+    cmd_tx.send(UiCommand::Quit).expect("quit");
+    tokio::time::timeout(Duration::from_secs(10), actor)
+        .await
+        .expect("actor shutdown timeout")
+        .expect("actor panic");
+    helper_srv.shutdown().await;
+
+    // 2. Transient startup sysproxy auto-restore failure must NOT overwrite
+    //    `last_session_sysproxy_enabled = Some(true)` on disk.
+    let fail_dirs = AppDirs::from_root(tmp.path().join("sysproxy-fail"));
+    fail_dirs.ensure_layout().expect("layout");
+    let mut fail_settings = AppSettings {
+        mixed_port: saved_port,
+        last_session_sysproxy_enabled: Some(true),
+        ..AppSettings::default()
+    };
+    save_settings(&fail_dirs, &fail_settings).unwrap();
+
+    struct TransientFailProxy {
+        inner: meowoo_platform::InMemorySystemProxy,
+        fail_writes: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl SystemProxyBackend for TransientFailProxy {
+        fn current(&self) -> Result<OsProxySnapshot, SystemProxyError> {
+            self.inner.current()
+        }
+        fn set(&self, host: &str, port: u16, bypass: &[&str]) -> Result<(), SystemProxyError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(SystemProxyError::Command(
+                    "transient networksetup failure".into(),
+                ));
+            }
+            self.inner.set(host, port, bypass)
+        }
+        fn clear(&self, port: u16) -> Result<(), SystemProxyError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(SystemProxyError::Command(
+                    "transient networksetup failure".into(),
+                ));
+            }
+            self.inner.clear(port)
+        }
+        fn is_loopback_endpoint_alive(&self, host: &str, port: u16) -> bool {
+            self.inner.is_loopback_endpoint_alive(host, port)
+        }
+    }
+
+    let fail_writes = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let failing_svc = Arc::new(SystemProxyService::new(TransientFailProxy {
+        inner: meowoo_platform::InMemorySystemProxy::new(),
+        fail_writes: Arc::clone(&fail_writes),
+    }));
+    let mut coord = SysproxyCoordinator::new(failing_svc, SystemProxyState::Off);
+    coord.restore_when_ready = true;
+    let (emit, _ev) = test_emitter();
+    let mut machine = CoreMachine::new();
+    let _ = step_supervision_running(&mut machine, "0.30.5".into(), Some(1), false);
+    coord
+        .reconcile_core(&machine.status, saved_port.get(), &emit)
+        .await;
+    let done = coord
+        .done_rx
+        .recv()
+        .await
+        .expect("startup auto-restore completion");
+    coord.finish_task(done, &mut fail_settings, &fail_dirs, &emit);
+
+    assert_eq!(
+        fail_settings.last_session_sysproxy_enabled,
+        Some(true),
+        "transient startup sysproxy restore failure must not clear in-memory expectation"
+    );
+    assert_eq!(
+        crate::load_settings_with_env(&fail_dirs, false, None).last_session_sysproxy_enabled,
+        Some(true),
+        "transient startup sysproxy restore failure must not overwrite settings.json with false"
+    );
+    assert!(
+        coord.desired_enabled_for_persistence(),
+        "ApplyAndRestart persistence must still preserve true after transient startup failure"
+    );
+
+    // Once the transient OS failure clears, explicit user toggles update settings.json normally.
+    fail_writes.store(false, Ordering::Release);
+    let intended = coord.toggle_for_core(true, saved_port.get(), &emit);
+    persist_session_proxy_expectation_value(&mut fail_settings, intended, &fail_dirs, &emit);
+    let done2 = coord.done_rx.recv().await.expect("explicit toggle done");
+    coord.finish_task(done2, &mut fail_settings, &fail_dirs, &emit);
+    assert_eq!(
+        crate::load_settings_with_env(&fail_dirs, false, None).last_session_sysproxy_enabled,
+        Some(true)
+    );
+    let intended_off = coord.toggle_for_core(true, saved_port.get(), &emit);
+    assert!(!intended_off);
+    persist_session_proxy_expectation_value(&mut fail_settings, intended_off, &fail_dirs, &emit);
+    let done3 = coord.done_rx.recv().await.expect("explicit disable done");
+    coord.finish_task(done3, &mut fail_settings, &fail_dirs, &emit);
+    assert_eq!(
+        crate::load_settings_with_env(&fail_dirs, false, None).last_session_sysproxy_enabled,
+        Some(false)
+    );
+    assert!(!coord.desired_enabled_for_persistence());
 }

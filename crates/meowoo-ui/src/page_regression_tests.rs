@@ -9226,3 +9226,588 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
     );
     assert_eq!(rt.state.sub_edit_name_edit.text, "InProgressEdit");
 }
+
+#[test]
+fn no_fill_combined_with_dissolve_in_ui_crate() {
+    use std::path::Path;
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    fn strip_comments_and_strings(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let len = bytes.len();
+        let mut out = String::with_capacity(len);
+        let mut i = 0;
+        while i < len {
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                let mut depth = 1usize;
+                i += 2;
+                while i < len && depth > 0 {
+                    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if i + 1 < len && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            // Raw string literals: r"...", r#"..."#, br#"..."#
+            if bytes[i] == b'r'
+                && (i == 0
+                    || !is_ident_byte(bytes[i - 1])
+                    || (bytes[i - 1] == b'b' && (i == 1 || !is_ident_byte(bytes[i - 2]))))
+            {
+                let mut j = i + 1;
+                while j < len && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let hashes = j - (i + 1);
+                    i = j + 1;
+                    while i < len {
+                        if bytes[i] == b'"'
+                            && i + hashes < len
+                            && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                        {
+                            i += 1 + hashes;
+                            break;
+                        }
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                    out.push(' ');
+                    continue;
+                }
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < len && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' && i + 1 < len {
+                        i += 2;
+                    } else {
+                        if bytes[i] == b'\n' {
+                            out.push('\n');
+                        }
+                        i += 1;
+                    }
+                }
+                if i < len {
+                    i += 1;
+                }
+                out.push(' ');
+                continue;
+            }
+            // Single-byte and escaped char literals (`'{'`, `'\''`, `'\"'`) without touching lifetimes (`'a`).
+            if bytes[i] == b'\'' {
+                if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
+                    i += 4;
+                    out.push(' ');
+                    continue;
+                }
+                if i + 2 < len
+                    && bytes[i + 1] != b'\''
+                    && bytes[i + 1] != b'\\'
+                    && bytes[i + 2] == b'\''
+                {
+                    i += 3;
+                    out.push(' ');
+                    continue;
+                }
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+        out
+    }
+
+    fn is_method_call(bytes: &[u8], dot_pos: usize, name: &str) -> bool {
+        if bytes[dot_pos] != b'.'
+            || (dot_pos > 0 && bytes[dot_pos - 1] == b'.')
+            || (dot_pos + 1 < bytes.len() && bytes[dot_pos + 1] == b'.')
+        {
+            return false;
+        }
+        let mut i = dot_pos + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && is_ident_byte(bytes[i]) {
+            i += 1;
+        }
+        if &bytes[start..i] != name.as_bytes() {
+            return false;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i < bytes.len() && bytes[i] == b'('
+    }
+
+    fn chain_has_own_fill(bytes: &[u8], dot_pos: usize) -> bool {
+        // Walk backward along the same receiver's method chain at balanced delimiter depth 0,
+        // skipping nested argument expressions (including `if/else` blocks, closures, and `.child(...)`).
+        let mut depth = 0usize;
+        let mut i = dot_pos;
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' | b'}' | b']' => depth += 1,
+                b'(' | b'{' | b'[' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b';' | b',' | b'=' if depth == 0 => break,
+                b'.' if depth == 0 && is_method_call(bytes, i, "fill") => return true,
+                _ => {}
+            }
+        }
+
+        // Walk forward along the same receiver's method chain at balanced delimiter depth 0.
+        depth = 0;
+        i = dot_pos + 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'(' | b'{' | b'[' => depth += 1,
+                b')' | b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b';' | b',' if depth == 0 => break,
+                b'.' if depth == 0 && is_method_call(bytes, i, "fill") => return true,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    fn find_fill_dissolve_violations(src: &str) -> Vec<usize> {
+        let cleaned = strip_comments_and_strings(src);
+        let bytes = cleaned.as_bytes();
+        let mut violations = Vec::new();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'.'
+                && is_method_call(bytes, i, "dissolve")
+                && chain_has_own_fill(bytes, i)
+            {
+                let line = bytes[..i].iter().filter(|&&b| b == b'\n').count() + 1;
+                violations.push(line);
+            }
+        }
+        violations
+    }
+
+    // Self-tests: catch every `.fill()` + `.dissolve()` combination on the same element—including
+    // the exact pre-fix `toast-card` pattern with `if/else` braces in `.fill(...)` and `.shadow(...)`—
+    // while allowing fill-less `.dissolve()` wrappers around filled children.
+    assert_eq!(
+        find_fill_dissolve_violations("col().fill(p.pop).border(1.0, p.line).dissolve().child(a);"),
+        vec![1]
+    );
+    assert_eq!(
+        find_fill_dissolve_violations("col().dissolve().fill(p.pop).child(a);"),
+        vec![1]
+    );
+    let pre_fix_toast_card = r#"
+        let mut body = col()
+            .key("toast-card")
+            .w(380.0)
+            .padding(14.0)
+            .gap(8.0)
+            .radius(R_MD)
+            .continuous_corners()
+            .backdrop_blur(14.0)
+            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
+            .border(1.0, p.line2)
+            .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+            .dissolve()
+            .transition(Transition::offset(0.0, 14.0))
+            .child(row().child(el().fill(dot_color)));
+    "#;
+    assert_eq!(find_fill_dissolve_violations(pre_fix_toast_card), vec![13]);
+    let reversed_with_braces = r#"
+        col()
+            .dissolve()
+            .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
+            .child(a);
+    "#;
+    assert_eq!(find_fill_dissolve_violations(reversed_with_braces), vec![3]);
+    assert_eq!(
+        find_fill_dissolve_violations(
+            "col().fill(p.pop).on_press(|st: &mut UiState| { st.x = 1; }).dissolve();"
+        ),
+        vec![1]
+    );
+    assert_eq!(
+        find_fill_dissolve_violations("el().dissolve().child(el().fill(p.pop)).fill(p.card);"),
+        vec![1]
+    );
+    assert!(
+        find_fill_dissolve_violations(
+            "el().dissolve().child(el().fill(p.pop)).child(el().fill(p.card));"
+        )
+        .is_empty()
+    );
+    assert!(find_fill_dissolve_violations("el().child(el().fill(p.pop)).dissolve();").is_empty());
+    assert!(
+        find_fill_dissolve_violations(
+            "col().fill(p.bg).child(el().dissolve().child(text(\"hi\")));"
+        )
+        .is_empty()
+    );
+
+    let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&ui_src, &mut files);
+    files.sort();
+
+    let mut offenders = Vec::new();
+    for path in files {
+        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read ui source");
+        for line in find_fill_dissolve_violations(&src) {
+            offenders.push(format!("{}:{line}", path.display()));
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "combining `.fill(...)` with `.dissolve()` activates additive PlusLighter blending on the element's own fill and blows cards out to white:\n{}",
+        offenders.join("\n")
+    );
+}
+
+#[test]
+fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_across_themes_and_materials()
+ {
+    use meowoo_model::WindowMaterial;
+    use rune::render::{Blend, Instance, LayerSpec};
+
+    let plus_lighter_marker = Instance::begin_layer(
+        [0.0; 4],
+        [0.0; 4],
+        LayerSpec {
+            blend: Blend::PlusLighter,
+            ..Default::default()
+        },
+    );
+    let kind_layer = plus_lighter_marker.params[1];
+    let plus_lighter_flag = plus_lighter_marker.params[0];
+
+    let assert_no_plus_lighter = |rt: &Runtime<UiState>, label: &str| {
+        let count = rt
+            .instances
+            .iter()
+            .filter(|inst| {
+                (inst.params[1] - kind_layer).abs() < 0.01
+                    && (inst.params[0] - plus_lighter_flag).abs() < 0.01
+            })
+            .count();
+        assert_eq!(
+            count, 0,
+            "{label}: emitted {count} Blend::PlusLighter layer instances"
+        );
+    };
+
+    let dt = 1.0 / 60.0;
+
+    for (theme, dark, material) in [
+        (ThemePreference::Dark, true, WindowMaterial::Solid),
+        (ThemePreference::Light, false, WindowMaterial::Solid),
+        (ThemePreference::Dark, true, WindowMaterial::Glass),
+        (ThemePreference::Light, false, WindowMaterial::Glass),
+    ] {
+        let mut app = AppState::demo_fixture(theme, false);
+        app.page = Page::Overview;
+        app.settings.window_material = material;
+        app.toast = None;
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(dark, 2.0),
+        );
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            s.show_toast_with_detail(
+                ToastLevel::Error,
+                "下载订阅失败",
+                Some("无法连接到订阅服务器，目标地址拒绝连接，请检查链接或服务状态。".into()),
+                Some(
+                    "target: https://sub.nebula.example\nkind: ConnectionRefused\nerror: tcp connect error: Connection refused (os error 61)"
+                        .into(),
+                ),
+            );
+        });
+        for f in 0..40 {
+            rt.frame(dt);
+            assert_no_plus_lighter(&rt, &format!("{theme:?}/{material:?} enter frame {f}"));
+        }
+
+        let check_frame = |rt: &Runtime<UiState>, phase: &str, frame_idx: usize| {
+            let label = format!("{theme:?}/{material:?} {phase} frame {frame_idx}");
+            assert_no_plus_lighter(rt, &label);
+
+            let ([cx, cy, cw, ch], _) = rt
+                .presented("toast-card")
+                .unwrap_or_else(|| panic!("{label}: toast-card must remain presented"));
+            assert!(
+                ((cy + ch) - 620.0).abs() <= 1.0,
+                "{label}: toast-card bottom {} drifted from pinned 620.0 (rect=[{cx}, {cy}, {cw}, {ch}])",
+                cy + ch
+            );
+
+            let assert_inside_card = |rect: [f32; 4], desc: &str| {
+                let [x, y, w, h] = rect;
+                assert!(
+                    x >= cx - 0.5
+                        && y >= cy - 0.5
+                        && x + w <= cx + cw + 0.5
+                        && y + h <= cy + ch + 0.5,
+                    "{label}: {desc} rect [{x}, {y}, {w}, {h}] overflowed toast-card [{cx}, {cy}, {cw}, {ch}]"
+                );
+            };
+
+            // Every toast descendant (both live presented rects and any exiting el.rect) must
+            // remain strictly inside toast-card's presented rect.
+            let mut detail_rects: Vec<([f32; 4], bool)> = Vec::new();
+            let mut action_rects: Vec<([f32; 4], bool)> = Vec::new();
+            for el in rt.elements() {
+                let Some(key) = el.key.as_deref() else {
+                    continue;
+                };
+                if !key.starts_with("toast-") || key == "toast-card" || key == "toast-card-body" {
+                    continue;
+                }
+                assert_inside_card(el.rect, &format!("{key} (el.rect, exiting={})", el.exiting));
+                if !el.exiting
+                    && let Some((presented_rect, _)) = rt.presented(key)
+                {
+                    assert_inside_card(presented_rect, &format!("{key} (presented)"));
+                }
+                if key == "toast-detail-box" {
+                    detail_rects.push((el.rect, el.exiting));
+                } else if key == "toast-actions" {
+                    action_rects.push((el.rect, el.exiting));
+                }
+            }
+
+            if let Some((detail_rect, _)) = rt.presented("toast-detail-box") {
+                detail_rects.push((detail_rect, false));
+            }
+            if let Some((actions_rect, _)) = rt.presented("toast-actions") {
+                action_rects.push((actions_rect, false));
+            }
+            for &(detail_rect, detail_exiting) in &detail_rects {
+                for &(actions_rect, actions_exiting) in &action_rects {
+                    assert_eq!(
+                        rect_intersection_area(detail_rect, actions_rect),
+                        0.0,
+                        "{label}: toast-detail-box (exiting={detail_exiting}) {detail_rect:?} overlapped toast-actions (exiting={actions_exiting}) {actions_rect:?}"
+                    );
+                }
+            }
+
+            // On Dark theme, no filled surface covering toast-card may blow out to near-white luminance.
+            if dark {
+                let scale = 2.0f32;
+                let card_px = [cx * scale, cy * scale, cw * scale, ch * scale];
+                for inst in &rt.instances {
+                    if inst.params[1] == 0.0
+                        && inst.fill[3] >= 0.7
+                        && (inst.rect[2] - card_px[2]).abs() <= 4.0
+                        && (inst.rect[3] - card_px[3]).abs() <= 4.0
+                        && (inst.rect[0] - card_px[0]).abs() <= 4.0
+                        && (inst.rect[1] - card_px[1]).abs() <= 4.0
+                    {
+                        let luma =
+                            0.2126 * inst.fill[0] + 0.7152 * inst.fill[1] + 0.0722 * inst.fill[2];
+                        assert!(
+                            luma < 0.35,
+                            "{label}: dark toast-card fill luminance {luma:.3} blew out (rgba={:?})",
+                            inst.fill
+                        );
+                    }
+                }
+            }
+        };
+
+        check_frame(&rt, "initial", 0);
+
+        // Expand via toast-more and audit frame 0 immediately plus 39 consecutive 60fps frames.
+        click_key(&mut rt, "toast-more", dt);
+        assert!(rt.state.app.toast_details_open);
+        check_frame(&rt, "expand", 0);
+        for f in 1..40 {
+            rt.frame(dt);
+            check_frame(&rt, "expand", f);
+        }
+        assert!(rt.find("toast-detail-box").is_some());
+        assert!(rt.find("toast-copy").is_some());
+        assert!(rt.find("toast-collapse").is_some());
+
+        // Collapse via toast-collapse and audit frame 0 immediately plus 39 consecutive 60fps frames.
+        click_key(&mut rt, "toast-collapse", dt);
+        assert!(!rt.state.app.toast_details_open);
+        check_frame(&rt, "collapse", 0);
+        for f in 1..40 {
+            rt.frame(dt);
+            check_frame(&rt, "collapse", f);
+        }
+        assert!(rt.find("toast-detail-box").is_none());
+        assert!(rt.find("toast-more").is_some());
+        assert!(
+            !rt.elements().iter().any(|el| el.exiting
+                && matches!(
+                    el.key.as_deref(),
+                    Some("toast-detail-box" | "toast-copy" | "toast-collapse")
+                )),
+            "{theme:?}/{material:?}: collapsed toast must not leave exiting detail or action nodes"
+        );
+
+        // Re-expand and then replace with a new toast (no click on toast-collapse, so tx.instant()
+        // does not run): verify toast-detail-box disappears immediately without lingering/overlapping.
+        click_key(&mut rt, "toast-more", dt);
+        assert!(rt.state.app.toast_details_open);
+        check_frame(&rt, "re-expand", 0);
+        for f in 1..40 {
+            rt.frame(dt);
+            check_frame(&rt, "re-expand", f);
+        }
+        assert!(rt.find("toast-detail-box").is_some());
+
+        rt.update(|s, _| {
+            s.show_toast_with_detail(
+                ToastLevel::Error,
+                "切换核心失败",
+                Some("新版本核心启动超时，已自动回退到上一可用版本。".into()),
+                Some("stage: health-check\nreason: timeout after 5s".into()),
+            );
+        });
+        assert!(!rt.state.app.toast_details_open);
+        for f in 0..40 {
+            rt.frame(dt);
+            check_frame(&rt, "replace-expanded", f);
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some("toast-detail-box")),
+                "{theme:?}/{material:?} replace-expanded frame {f}: toast-detail-box must not linger after toast replacement"
+            );
+        }
+        assert!(rt.find("toast-more").is_some());
+
+        // Also test replacing a detailed toast with a compact toast (no summary/detail) and dismissing.
+        rt.update(|s, _| {
+            s.show_toast(ToastLevel::Success, "配置已保存", None);
+        });
+        for f in 0..40 {
+            rt.frame(dt);
+            check_frame(&rt, "replace-compact", f);
+        }
+        rt.update(|s, _| {
+            s.app.toast = None;
+            s.app.toast_details_open = false;
+        });
+        for f in 0..40 {
+            rt.frame(dt);
+            assert_no_plus_lighter(&rt, &format!("{theme:?}/{material:?} dismiss frame {f}"));
+        }
+    }
+
+    // Also verify sysproxy-takeover-card and stats-usage-modal emit zero PlusLighter layers
+    // across true 60fps enter and exit transitions.
+    let mut takeover_app = AppState::demo_fixture(ThemePreference::Light, false);
+    takeover_app.sysproxy_takeover = None;
+    let mut takeover_rt = Runtime::new(
+        UiState::new(takeover_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    takeover_rt.frame(0.0);
+    takeover_rt.update(|s, _| {
+        s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
+            endpoint: "127.0.0.1:7890".into(),
+            our_port: 17890,
+            kind: SystemProxyConflictKind::ActiveLocalProxy,
+        });
+    });
+    for f in 0..40 {
+        takeover_rt.frame(dt);
+        assert_no_plus_lighter(
+            &takeover_rt,
+            &format!("sysproxy-takeover-card enter frame {f}"),
+        );
+    }
+    takeover_rt.update(|s, _| {
+        s.app.sysproxy_takeover = None;
+    });
+    for f in 0..40 {
+        takeover_rt.frame(dt);
+        assert_no_plus_lighter(
+            &takeover_rt,
+            &format!("sysproxy-takeover-card exit frame {f}"),
+        );
+    }
+
+    let mut stats_app = AppState::demo_fixture(ThemePreference::Light, false);
+    stats_app.page = Page::Stats;
+    stats_app.stats.tab = StatsTab::Usage;
+    let mut stats_rt = Runtime::new(
+        UiState::new(stats_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    stats_rt.frame(0.0);
+    stats_rt.update(|s, _| {
+        s.open_stats_usage_modal();
+    });
+    for f in 0..40 {
+        stats_rt.frame(dt);
+        assert_no_plus_lighter(&stats_rt, &format!("stats-usage-modal enter frame {f}"));
+    }
+    stats_rt.update(|s, _| {
+        s.stats_config_modal_open = false;
+    });
+    for f in 0..40 {
+        stats_rt.frame(dt);
+        assert_no_plus_lighter(&stats_rt, &format!("stats-usage-modal exit frame {f}"));
+    }
+}

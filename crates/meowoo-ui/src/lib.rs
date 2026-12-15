@@ -23,7 +23,7 @@ use meowoo_model::{
     HelperServiceState, LogLevel, ManualUpdateReason, PAC_AUTO_CONFIG_ENDPOINT, Page, Port,
     ProxiesSnapshot, ProxyNode, RegionCode, RegionFilter, StatsTab, SystemProxyConflictKind,
     SystemProxyState, SystemProxyTakeoverPrompt, ThemePreference, TrafficWindow, TunStatus,
-    UpgradeStage,
+    UpgradeStage, WindowMaterial,
 };
 use rune::{
     AnyWindowSpec, App, AppSpec, Chrome, Key, KeyEvent, RunOptions, Tx, Waker, WindowOptions,
@@ -69,6 +69,18 @@ static SCENES: &[SceneSpec] = &[
             None,
             None,
         ));
+    }),
+    ("toast-detail", |s| {
+        load_toast_detail_scene(s, ThemePreference::Dark, WindowMaterial::Solid)
+    }),
+    ("toast-detail-light", |s| {
+        load_toast_detail_scene(s, ThemePreference::Light, WindowMaterial::Solid)
+    }),
+    ("toast-detail-glass", |s| {
+        load_toast_detail_scene(s, ThemePreference::Dark, WindowMaterial::Glass)
+    }),
+    ("toast-detail-light-glass", |s| {
+        load_toast_detail_scene(s, ThemePreference::Light, WindowMaterial::Glass)
     }),
     ("overview-usage-estimate", |s| {
         load_overview_usage_scene(s, ThemePreference::Dark, "backup-local", false)
@@ -700,6 +712,21 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
     s.bump_overview_rev();
+}
+
+fn load_toast_detail_scene(s: &mut UiState, theme: ThemePreference, material: WindowMaterial) {
+    load_scene(s, Page::Overview, theme, false);
+    s.app.settings.window_material = material;
+    s.app.toast = Some(meowoo_model::ToastNotice::new(
+        meowoo_model::ToastLevel::Error,
+        "下载订阅失败",
+        Some("无法连接到订阅服务器，目标地址拒绝连接，请检查链接或服务状态。".into()),
+        Some(
+            "target: https://sub.nebula.example\nkind: ConnectionRefused\nerror: tcp connect error: Connection refused (os error 61)"
+                .into(),
+        ),
+    ));
+    s.app.toast_details_open = false;
 }
 
 fn load_exit_stability_scene(s: &mut UiState, theme: ThemePreference, failures: bool) {

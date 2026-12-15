@@ -717,6 +717,13 @@ mod tests {
     }
 
     #[test]
+    fn app_version_strictly_rejects_semver_build_metadata() {
+        assert!("0.31.2+e82adf4".parse::<AppVersion>().is_err());
+        assert!("0.31.2-rc.1+e82adf4".parse::<AppVersion>().is_err());
+        assert_eq!(AppVersion::parse_str("0.31.2+e82adf4"), None);
+    }
+
+    #[test]
     fn app_version_and_core_version_share_semver_ordering() {
         let pairs = [
             ("0.30.0-alpha.2", "0.30.0-alpha.10"),
@@ -729,7 +736,7 @@ mod tests {
             let c_old: crate::types::CoreVersion = older.parse().unwrap();
             let c_new: crate::types::CoreVersion = newer.parse().unwrap();
             assert!(a_new > a_old, "{newer} > {older}");
-            assert!(c_new > c_old, "{newer} > {older}");
+            assert!(c_new.cmp_precedence(&c_old).is_gt(), "{newer} > {older}");
         }
     }
 
