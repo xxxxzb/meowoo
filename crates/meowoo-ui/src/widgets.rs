@@ -802,25 +802,17 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
         ToastLevel::Warning => p.warn,
         ToastLevel::Error => p.bad,
     };
-    let mut body = col()
-        .key("toast-card")
-        .w(380.0)
+    let mut inner = col()
+        .key("toast-card-body")
+        .w_full()
         .padding(14.0)
         .gap(8.0)
         .radius(R_MD)
         .continuous_corners()
-        .backdrop_blur(14.0)
-        .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
-        .border(1.0, p.line2)
-        .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
-        .dissolve()
-        .transition(
-            Transition::offset(0.0, 14.0)
-                .combined(Transition::opacity())
-                .springs(motion::OVERLAY_SPRINGS),
-        )
+        .clip_rounded(R_MD)
         .child(
             row()
+                .key("toast-header")
                 .items_start()
                 .gap(8.0)
                 .child(el().size(7.0, 7.0).mt(5.5).radius(3.5).fill(dot_color))
@@ -851,7 +843,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                 ),
         );
     if let Some(summary) = &toast.summary {
-        body = body.child(
+        inner = inner.child(
             text(summary)
                 .key("toast-summary")
                 .font(sans(12.0, 400.0).lh(17.0))
@@ -864,7 +856,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
     if let Some(detail) = &toast.detail {
         if s.app.toast_details_open {
             let copy_text = detail.clone();
-            body = body
+            inner = inner
                 .child(
                     el().key("toast-detail-box")
                         .w_full()
@@ -872,11 +864,6 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                         .radius(6.0)
                         .continuous_corners()
                         .fill(p.field_bg)
-                        .transition(
-                            Transition::offset(0.0, -6.0)
-                                .combined(Transition::opacity())
-                                .springs(motion::OVERLAY_SPRINGS),
-                        )
                         .border(1.0, p.line)
                         .child(
                             text(detail)
@@ -890,10 +877,12 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                 )
                 .child(
                     row()
+                        .key("toast-actions")
                         .w_full()
-                        .justify_end()
+                        .justify_between()
                         .items_center()
                         .gap(8.0)
+                        .child(el().key("toast-actions-spacer").grow(1.0))
                         .child(
                             el().key("toast-copy")
                                 .px(6.0)
@@ -901,6 +890,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                                 .radius(4.0)
                                 .hover(p.nav_hover)
                                 .cursor(Cursor::Pointer)
+                                .transition(Transition::none())
                                 .on_press_tx(move |_: &mut UiState, tx| {
                                     tx.copy(copy_text.clone());
                                 })
@@ -913,7 +903,11 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                                 .radius(4.0)
                                 .hover(p.nav_hover)
                                 .cursor(Cursor::Pointer)
-                                .on_press(|st: &mut UiState| st.app.toast_details_open = false)
+                                .transition(Transition::none())
+                                .on_press_tx(|st: &mut UiState, tx| {
+                                    st.app.toast_details_open = false;
+                                    tx.instant();
+                                })
                                 .child(text("收起").font(sans(11.0, 500.0)).color(p.accent)),
                         ),
                 );
@@ -923,17 +917,21 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
             } else {
                 "点击右侧「详情」查看原始诊断信息"
             };
-            body = body.child(
+            inner = inner.child(
                 row()
+                    .key("toast-actions")
                     .w_full()
                     .items_center()
                     .justify_between()
+                    .gap(8.0)
                     .child(
                         text(hint)
+                            .key("toast-hint")
                             .font(sans(11.0, 400.0))
                             .color(p.ink3)
                             .grow(1.0)
-                            .min_w(0.0),
+                            .min_w(0.0)
+                            .transition(Transition::none()),
                     )
                     .child(
                         el().key("toast-more")
@@ -942,13 +940,32 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                             .radius(4.0)
                             .hover(p.nav_hover)
                             .cursor(Cursor::Pointer)
-                            .on_press(|st: &mut UiState| st.app.toast_details_open = true)
+                            .transition(Transition::none())
+                            .on_press_tx(|st: &mut UiState, tx| {
+                                st.app.toast_details_open = true;
+                                tx.instant();
+                            })
                             .child(text("详情").font(sans(11.0, 500.0)).color(p.accent)),
                     ),
             );
         }
     }
-    Some(body)
+    Some(
+        el().key("toast-card")
+            .w(380.0)
+            .radius(R_MD)
+            .continuous_corners()
+            .backdrop_blur(14.0)
+            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
+            .border(1.0, p.line2)
+            .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+            .transition(
+                Transition::offset(0.0, 14.0)
+                    .combined(Transition::opacity())
+                    .springs(motion::OVERLAY_SPRINGS),
+            )
+            .child(inner),
+    )
 }
 
 pub fn sysproxy_takeover_card(s: &UiState, p: &Palette) -> Option<El> {
@@ -965,7 +982,6 @@ pub fn sysproxy_takeover_card(s: &UiState, p: &Palette) -> Option<El> {
             .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
             .border(1.0, p.warn.alpha(0.55))
             .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
-            .dissolve()
             .transition(
                 Transition::scale(0.96)
                     .combined(Transition::opacity())
