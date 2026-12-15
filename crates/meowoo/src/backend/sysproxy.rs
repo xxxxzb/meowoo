@@ -32,9 +32,21 @@ pub(super) async fn follow_sysproxy_port<B: SystemProxyBackend + 'static>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SysproxyIntentOrigin {
+    User,
+    AutoRestore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SysproxyIntent {
-    Enable { port: u16, force: bool },
-    Disable { port: u16 },
+    Enable {
+        port: u16,
+        force: bool,
+        origin: SysproxyIntentOrigin,
+    },
+    Disable {
+        port: u16,
+    },
 }
 
 impl SysproxyIntent {
@@ -76,6 +88,7 @@ pub(super) struct SysproxyTaskDone {
 /// discards stale generation completions so UI switches never flicker or invert state.
 pub(super) struct SysproxyCoordinator<B: SystemProxyBackend + 'static> {
     pub(super) restore_when_ready: bool,
+    auto_restore_failed: bool,
     explicit_enable_pending: bool,
     cleaned_after_failure: bool,
     service: Arc<SystemProxyService<B>>,
@@ -99,6 +112,7 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         let (inspect_tx, inspect_rx) = async_mpsc::channel(4);
         Self {
             restore_when_ready: false,
+            auto_restore_failed: false,
             explicit_enable_pending: false,
             cleaned_after_failure: false,
             service,
@@ -210,7 +224,11 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             && std::mem::take(&mut self.restore_when_ready)
             && !self.known_state.is_ours()
         {
-            self.enqueue(SysproxyIntent::Enable { port, force: false });
+            self.enqueue(SysproxyIntent::Enable {
+                port,
+                force: false,
+                origin: SysproxyIntentOrigin::AutoRestore,
+            });
         }
     }
 
@@ -239,16 +257,28 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         }
     }
 
+    /// Desired enabled state to persist across restarts: preserves an expected `true` if a
+    /// startup auto-restore failed transiently and the user has not explicitly turned proxy off.
+    pub(super) fn desired_enabled_for_persistence(&self) -> bool {
+        self.latest_expected_enabled() || self.auto_restore_failed
+    }
+
     pub(super) fn request_toggle(&mut self, port: u16) {
+        self.auto_restore_failed = false;
         let intent = if self.latest_expected_enabled() {
             SysproxyIntent::Disable { port }
         } else {
-            SysproxyIntent::Enable { port, force: false }
+            SysproxyIntent::Enable {
+                port,
+                force: false,
+                origin: SysproxyIntentOrigin::User,
+            }
         };
         self.enqueue(intent);
     }
 
     pub(super) fn toggle_for_core(&mut self, running: bool, port: u16, emit: &Emitter) -> bool {
+        self.auto_restore_failed = false;
         if !running && !self.is_busy() && !self.known_state.is_ours() {
             self.explicit_enable_pending = !self.explicit_enable_pending;
             self.restore_when_ready = self.explicit_enable_pending;
@@ -267,7 +297,12 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
     }
 
     pub(super) fn request_force_takeover(&mut self, port: u16) {
-        self.enqueue(SysproxyIntent::Enable { port, force: true });
+        self.auto_restore_failed = false;
+        self.enqueue(SysproxyIntent::Enable {
+            port,
+            force: true,
+            origin: SysproxyIntentOrigin::User,
+        });
     }
 
     pub(super) fn enqueue(&mut self, intent: SysproxyIntent) {
@@ -287,12 +322,16 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         let tx = self.done_tx.clone();
         let handle = tokio::spawn(async move {
             let join_res = tokio::task::spawn_blocking(move || match intent {
-                SysproxyIntent::Enable { port, force: false } => {
+                SysproxyIntent::Enable {
+                    port, force: false, ..
+                } => {
                     let res = svc.enable(port);
                     let fallback = res.is_err().then(|| svc.inspect(port).ok()).flatten();
                     (SysproxyExecOutcome::Enable(res), fallback)
                 }
-                SysproxyIntent::Enable { port, force: true } => {
+                SysproxyIntent::Enable {
+                    port, force: true, ..
+                } => {
                     let res = svc.force_takeover(port);
                     let fallback = res.is_err().then(|| svc.inspect(port).ok()).flatten();
                     (SysproxyExecOutcome::ForceTakeover(res), fallback)
@@ -346,7 +385,24 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
         emit: &Emitter,
     ) {
         let current = self.latest_generation == done.generation;
+        let is_auto_restore = matches!(
+            done.intent,
+            SysproxyIntent::Enable {
+                origin: SysproxyIntentOrigin::AutoRestore,
+                ..
+            }
+        );
         self.on_task_done(done, emit);
+        if is_auto_restore {
+            if self.known_state.is_ours() {
+                self.auto_restore_failed = false;
+            } else if current {
+                // Transient startup/recovery restore failures must not clobber the persisted
+                // `last_session_sysproxy_enabled = Some(true)` expectation on disk.
+                self.auto_restore_failed = true;
+                return;
+            }
+        }
         if current && !self.is_busy() && !self.restore_when_ready {
             persist_session_proxy_expectation(settings, self, dirs, emit);
         }
@@ -485,10 +541,11 @@ impl<B: SystemProxyBackend + 'static> SysproxyCoordinator<B> {
             Some(SysproxyIntent::Disable { .. }) => {
                 disable_sysproxy_if_ours(&self.service, old_port).await
             }
-            Some(SysproxyIntent::Enable { force, .. }) if !self.known_state.is_ours() => {
+            Some(SysproxyIntent::Enable { force, origin, .. }) if !self.known_state.is_ours() => {
                 self.enqueue(SysproxyIntent::Enable {
                     port: new_port,
                     force,
+                    origin,
                 });
                 return true;
             }

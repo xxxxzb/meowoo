@@ -441,7 +441,12 @@ impl<
                 }
             };
 
-        let applied = match hc.apply_core(yaml.clone(), preserve_tun).await {
+        let apply_res = if preserve_tun {
+            apply_core_tun_with_backoff(&hc, &yaml, &self.shutdown).await
+        } else {
+            hc.apply_core(yaml.clone(), false).await
+        };
+        let applied = match apply_res {
             Ok(status) => Ok((status, yaml)),
             Err(HelperClientError::Remote { code, message })
                 if preserve_tun && (code == "tun_blocked" || code == "tun_apply_failed") =>

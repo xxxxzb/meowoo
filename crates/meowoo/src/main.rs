@@ -466,6 +466,7 @@ fn main() {
         std::env::var_os("MEOWOO_MIXED_PORT").as_deref(),
     );
     let mut initial_state = AppState::default();
+    initial_state.mode = settings.effective_outbound_mode();
     initial_state.port_draft = settings.mixed_port.to_string();
     initial_state.settings = settings.clone();
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();

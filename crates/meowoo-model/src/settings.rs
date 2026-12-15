@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::rule_overlay::{BOOTSTRAP_RULE_SCOPE, RuleOverlay};
 use crate::stats::StatsUsageConfig;
-use crate::types::{DnsMode, LogLevel, Port, ThemePreference, UpdateChannel, WindowMaterial};
+use crate::types::{
+    DnsMode, LogLevel, OutboundMode, Port, ThemePreference, UpdateChannel, WindowMaterial,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -186,6 +188,10 @@ pub struct AppSettings {
     /// `None` on legacy settings.json written before this field existed (treated as off).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_session_sysproxy_enabled: Option<bool>,
+    /// Last session's desired outbound mode, restored on startup/restart/upgrade-restart.
+    /// `None` on legacy settings.json written before this field existed (treated as `Rule`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_outbound_mode: Option<OutboundMode>,
     pub active_subscription_id: Option<String>,
     pub subscriptions: Vec<SubscriptionMeta>,
     /// Per-subscription (or bootstrap) structured rule overlays (`add` / `reorder` / `disable`).
@@ -263,6 +269,8 @@ struct RawAppSettings {
     last_session_tun_enabled: Option<bool>,
     #[serde(default)]
     last_session_sysproxy_enabled: Option<bool>,
+    #[serde(default)]
+    last_session_outbound_mode: Option<OutboundMode>,
     active_subscription_id: Option<String>,
     subscriptions: Vec<SubscriptionMeta>,
     #[serde(default)]
@@ -291,6 +299,7 @@ impl Default for RawAppSettings {
             update_channel: d.update_channel,
             last_session_tun_enabled: d.last_session_tun_enabled,
             last_session_sysproxy_enabled: d.last_session_sysproxy_enabled,
+            last_session_outbound_mode: d.last_session_outbound_mode,
             active_subscription_id: d.active_subscription_id,
             subscriptions: d.subscriptions,
             rule_overlays: d.rule_overlays,
@@ -327,6 +336,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             update_channel: raw.update_channel,
             last_session_tun_enabled: raw.last_session_tun_enabled,
             last_session_sysproxy_enabled: raw.last_session_sysproxy_enabled,
+            last_session_outbound_mode: raw.last_session_outbound_mode,
             active_subscription_id: raw.active_subscription_id,
             subscriptions: raw.subscriptions,
             rule_overlays: raw.rule_overlays,
@@ -353,6 +363,7 @@ impl Default for AppSettings {
             update_channel: UpdateChannel::Stable,
             last_session_tun_enabled: None,
             last_session_sysproxy_enabled: None,
+            last_session_outbound_mode: None,
             active_subscription_id: None,
             subscriptions: Vec::new(),
             rule_overlays: BTreeMap::new(),
@@ -363,6 +374,16 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Returns the persisted outbound mode, defaulting to [`OutboundMode::Rule`] for legacy
+    /// `settings.json` files that predate `last_session_outbound_mode`.
+    #[must_use]
+    pub const fn effective_outbound_mode(&self) -> OutboundMode {
+        match self.last_session_outbound_mode {
+            Some(mode) => mode,
+            None => OutboundMode::Rule,
+        }
+    }
+
     #[must_use]
     pub fn rule_scope_key(subscription_id: Option<&str>) -> &str {
         subscription_id
@@ -760,6 +781,8 @@ mod tests {
         .expect("legacy map must deserialize");
         assert_eq!(parsed.last_session_tun_enabled, None);
         assert_eq!(parsed.last_session_sysproxy_enabled, None);
+        assert_eq!(parsed.last_session_outbound_mode, None);
+        assert_eq!(parsed.effective_outbound_mode(), OutboundMode::Rule);
     }
 
     #[test]

@@ -44,9 +44,9 @@ use meowoo_platform::app_update::{
     verify_and_unpack_app_bundle,
 };
 use meowoo_platform::helper::{
-    HelperClientError, HelperEndpointPolicy, HelperInstallError, HelperInstallRequest,
-    HelperServiceInstaller, MacHelperInstaller, collect_seed_geodata_files, current_effective_uid,
-    locate_helper_binary,
+    HelperClient, HelperClientError, HelperEndpointPolicy, HelperInstallError,
+    HelperInstallRequest, HelperServiceInstaller, MacHelperInstaller, collect_seed_geodata_files,
+    current_effective_uid, locate_helper_binary,
 };
 use meowoo_platform::{
     CredentialStore, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
@@ -260,7 +260,7 @@ async fn run_backend_with_deps<
 ) {
     let BackendDeps {
         dirs,
-        settings,
+        mut settings,
         allow_auto_app_update,
         sysproxy,
         mut helper,
@@ -288,23 +288,74 @@ async fn run_backend_with_deps<
     emit.send(BackendEvent::Tun(init_tun_state));
 
     // Restore the previous session's desired TUN/system-proxy state. When the helper already
-    // reports TUN running, keep it; otherwise seed `tun_desired` from the persisted expectation
-    // so startup/restart/upgrade-restart re-applies it instead of silently dropping TUN.
-    if settings.last_session_tun_enabled == Some(true) && !helper.tun_status.is_active() {
+    // reports TUN running, keep and persist it; otherwise seed `tun_desired` from the persisted
+    // expectation so startup/restart/upgrade-restart re-applies it instead of silently dropping TUN.
+    if helper.tun_status.is_active() && settings.last_session_tun_enabled != Some(true) {
+        persist_session_tun_expectation(&mut settings, &helper, &dirs, &emit);
+    } else if settings.last_session_tun_enabled == Some(true) && !helper.tun_status.is_active() {
         helper.tun_desired = true;
     }
 
-    let helper_already_owns_saved_port = if helper.should_supervise_under_helper()
+    let mut helper_already_owns_saved_port = false;
+    let mut inherited_helper_mode = None;
+    if helper.should_supervise_under_helper()
         && helper.core_pid.is_some()
         && let Some(hc) = helper.client()
-        && let Ok(st) = hc.with_timeout(Duration::from_secs(2)).status().await
-        && let Ok(c) = make_helper_core_client(&st)
-        && let Ok(cfg) = c.with_timeout(Duration::from_secs(2)).configs().await
+        && let Ok(st) = hc
+            .clone()
+            .with_timeout(Duration::from_secs(2))
+            .status()
+            .await
+        && st.core_running
     {
-        cfg.mixed_port == settings.mixed_port.get()
-    } else {
-        false
-    };
+        match make_helper_core_client(&st) {
+            Ok(c) => match c.with_timeout(Duration::from_secs(2)).configs().await {
+                Ok(cfg) => {
+                    inherited_helper_mode = Some(OutboundMode::parse_lenient(&cfg.mode));
+                    if cfg.mixed_port == settings.mixed_port.get() {
+                        helper_already_owns_saved_port = true;
+                    }
+                }
+                Err(err) => {
+                    if !is_loopback_port_free(settings.mixed_port.get()) {
+                        warn!(
+                            error = %err,
+                            port = settings.mixed_port.get(),
+                            "helper core running but unresponsive on startup; stopping stale helper core before port selection"
+                        );
+                        let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
+                        helper.core_pid = None;
+                        if helper.tun_status.is_active() {
+                            helper.tun_status = TunStatus::Off;
+                            emit.send(BackendEvent::Tun(TunStatus::Off));
+                        }
+                    }
+                }
+            },
+            Err(err) => {
+                if !is_loopback_port_free(settings.mixed_port.get()) {
+                    warn!(
+                        error = %err,
+                        port = settings.mixed_port.get(),
+                        "helper core control endpoint unavailable on startup; stopping stale helper core before port selection"
+                    );
+                    let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
+                    helper.core_pid = None;
+                    if helper.tun_status.is_active() {
+                        helper.tun_status = TunStatus::Off;
+                        emit.send(BackendEvent::Tun(TunStatus::Off));
+                    }
+                }
+            }
+        }
+    }
+
+    // Reap any leftover `meow` process recorded in our own `meow.pid` (strictly verified by
+    // executable name and exact `-d <home_dir> -f <config_yaml>`) BEFORE checking port availability,
+    // so our own stale core never triggers a false port-occupied toast or ephemeral fallback.
+    if !helper_already_owns_saved_port {
+        reap_stale_pid(&dirs).await;
+    }
 
     // Never collide with another proxy already holding the saved mixed port on startup,
     // and never overwrite `settings.mixed_port` with a temporary fallback port.
@@ -320,6 +371,24 @@ async fn run_backend_with_deps<
         .await
     };
     emit.send(BackendEvent::ActivePort(active_port));
+
+    let initial_mode = settings
+        .last_session_outbound_mode
+        .or(inherited_helper_mode)
+        .unwrap_or(OutboundMode::Rule);
+    if settings.last_session_outbound_mode.is_none()
+        && let Some(mode) = inherited_helper_mode
+        && mode != OutboundMode::Rule
+    {
+        persist_session_outbound_mode(&mut settings, mode, &dirs, &emit);
+    }
+    emit.send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
+        mixed_port: active_port.get(),
+        allow_lan: settings.allow_lan,
+        mode: initial_mode.as_api_str().to_string(),
+        log_level: settings.log_level.as_api_str().to_string(),
+        ..meowoo_model::CoreConfigSnapshot::default()
+    }));
 
     let mut app_updater = AppUpdateRuntime::new(
         &dirs,
@@ -338,8 +407,12 @@ async fn run_backend_with_deps<
         Err(_) => SystemProxyState::Off,
     };
     let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state);
-    sysproxy_coord.restore_when_ready = settings.last_session_sysproxy_enabled == Some(true)
-        || sysproxy_coord.known_state().is_ours();
+    let inherited_sysproxy = sysproxy_coord.known_state().is_ours();
+    sysproxy_coord.restore_when_ready =
+        settings.last_session_sysproxy_enabled == Some(true) || inherited_sysproxy;
+    if inherited_sysproxy && settings.last_session_sysproxy_enabled != Some(true) {
+        persist_session_proxy_expectation_value(&mut settings, true, &dirs, &emit);
+    }
 
     let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
     streams.taking_over = sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active();
@@ -399,7 +472,7 @@ async fn run_backend_with_deps<
         keychain,
         settings,
         active_port,
-        mode: OutboundMode::Rule,
+        mode: initial_mode,
         machine: CoreMachine::new(),
         managed_core: None,
         pending_under_helper: false,
@@ -827,6 +900,23 @@ impl<
         }
     }
 
+    pub(super) fn persist_session_continuity_before_restart(
+        &mut self,
+        sysproxy_enabled: bool,
+        tun_enabled: bool,
+        outbound_mode: OutboundMode,
+    ) {
+        self.settings.last_session_sysproxy_enabled = Some(sysproxy_enabled);
+        self.settings.last_session_tun_enabled = Some(tun_enabled);
+        self.settings.last_session_outbound_mode = Some(outbound_mode);
+        if let Err(err) = save_settings(&self.dirs, &self.settings) {
+            warn!(
+                error = %err,
+                "failed to force-persist session continuity state before restart"
+            );
+        }
+    }
+
     async fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::SetMode(next_mode) => {
@@ -839,6 +929,12 @@ impl<
                         }
                     } else {
                         self.mode = next_mode;
+                        persist_session_outbound_mode(
+                            &mut self.settings,
+                            next_mode,
+                            &self.dirs,
+                            &self.emit,
+                        );
                         if let Ok(cfg) = c.configs().await {
                             self.emit.send(BackendEvent::Config(cfg));
                         } else {
@@ -860,6 +956,12 @@ impl<
                     }
                 } else {
                     self.mode = next_mode;
+                    persist_session_outbound_mode(
+                        &mut self.settings,
+                        next_mode,
+                        &self.dirs,
+                        &self.emit,
+                    );
                     self.emit
                         .send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
                             mixed_port: self.active_port.get(),
@@ -2520,6 +2622,23 @@ fn persist_session_tun_expectation<H: HelperServiceInstaller + 'static>(
         settings.last_session_tun_enabled = desired;
         if !save_or_notify(dirs, settings, emit) {
             settings.last_session_tun_enabled = previous;
+        }
+    }
+}
+
+/// Persists the desired outbound mode (`Rule` / `Global` / `Direct`). Only writes when changed.
+fn persist_session_outbound_mode(
+    settings: &mut AppSettings,
+    mode: OutboundMode,
+    dirs: &AppDirs,
+    emit: &Emitter,
+) {
+    let desired = Some(mode);
+    if settings.last_session_outbound_mode != desired {
+        let previous = settings.last_session_outbound_mode;
+        settings.last_session_outbound_mode = desired;
+        if !save_or_notify(dirs, settings, emit) {
+            settings.last_session_outbound_mode = previous;
         }
     }
 }

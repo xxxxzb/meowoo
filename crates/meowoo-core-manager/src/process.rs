@@ -20,7 +20,9 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
-const STALE_REAP_GRACE: Duration = Duration::from_millis(300);
+const STALE_REAP_GRACE: Duration = Duration::from_millis(1000);
+#[cfg(unix)]
+const STALE_REAP_KILL_WAIT: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const STALE_REAP_POLL: Duration = Duration::from_millis(50);
 
@@ -178,7 +180,7 @@ fn cmdline_matches_managed_core(cmdline: &str, dirs: &AppDirs) -> bool {
 #[cfg(unix)]
 async fn ps_matches_managed_core(ps_bin: &str, pid: u32, dirs: &AppDirs) -> bool {
     let Ok(out) = Command::new(ps_bin)
-        .args(["-p", &pid.to_string(), "-o", "command="])
+        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -242,6 +244,15 @@ pub async fn reap_stale_pid(dirs: &AppDirs) {
                     .kill_on_drop(true)
                     .status()
                     .await;
+                let kill_deadline = tokio::time::Instant::now() + STALE_REAP_KILL_WAIT;
+                while tokio::time::Instant::now() < kill_deadline {
+                    if !ps_matches_managed_core(ps_bin, pid, dirs).await {
+                        break;
+                    }
+                    let remaining =
+                        kill_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(STALE_REAP_POLL.min(remaining)).await;
+                }
             }
         }
     }
