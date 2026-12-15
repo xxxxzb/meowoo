@@ -623,20 +623,16 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             ),
         );
     }
-    row_el = row_el.child(switch_control(
-        format!("rule-sw-{idx}"),
-        !disabled,
-        !is_locked_hosts_rule,
-        p,
-        move |st| {
-            if !is_locked_hosts_rule {
-                st.dispatch(UiCommand::ToggleRule {
-                    index: idx,
-                    disabled: !disabled,
-                });
-            }
-        },
-    ));
+    row_el = row_el.child(if is_locked_hosts_rule {
+        locked_rule_switch(format!("rule-sw-{idx}"), !disabled, p)
+    } else {
+        switch_control(format!("rule-sw-{idx}"), !disabled, true, p, move |st| {
+            st.dispatch(UiCommand::ToggleRule {
+                index: idx,
+                disabled: !disabled,
+            });
+        })
+    });
 
     if !is_last {
         row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
@@ -645,4 +641,26 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
         row_el = row_el.opacity(0.45);
     }
     row_el
+}
+
+fn locked_rule_switch(key: String, on: bool, p: &Palette) -> El {
+    let (w, h, knob) = (26.0, 15.0, 11.0);
+    let left = if on { w - knob - 2.0 } else { 2.0 };
+    el().key(key)
+        .role("switch")
+        .label("系统 /etc/hosts 规则已锁定")
+        .checked(on)
+        .size(w, h)
+        .radius(h * 0.5)
+        .fill(if on { p.accent_fill } else { p.switch_off })
+        .opacity(0.45)
+        .child(
+            el().key("knob")
+                .size(knob, knob)
+                .radius(knob * 0.5)
+                .fill(if on { p.knob_on } else { p.knob })
+                .absolute(left, 2.0)
+                .shadow(1.0, 2.0, p.shadow_color(0.28))
+                .a11y_hidden(),
+        )
 }

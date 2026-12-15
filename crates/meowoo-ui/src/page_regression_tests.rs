@@ -9991,6 +9991,18 @@ fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
     });
     rt.frame(0.05);
 
+    // Locked `/etc/hosts` switches must stay compact (26x15) and column-aligned with managed rows.
+    let (locked_sw, _) = rt.presented("rule-sw-0").expect("rule-sw-0 presented");
+    let (managed_sw, _) = rt.presented("rule-sw-2").expect("rule-sw-2 presented");
+    assert!(
+        (locked_sw[2] - 26.0).abs() <= 0.5 && (locked_sw[3] - 15.0).abs() <= 0.5,
+        "locked /etc/hosts switch must stay compact 26x15, got {locked_sw:?}"
+    );
+    assert!(
+        (locked_sw[0] - managed_sw[0]).abs() <= 0.5 && (locked_sw[2] - managed_sw[2]).abs() <= 0.5,
+        "locked switch {locked_sw:?} must align cleanly with managed switch {managed_sw:?}"
+    );
+
     // Clicking locked prefix rows (0 and 1) must not emit ToggleRule or ReorderRule.
     click_key(&mut rt, "rule-up-0", 0.10);
     click_key(&mut rt, "rule-sw-0", 0.15);

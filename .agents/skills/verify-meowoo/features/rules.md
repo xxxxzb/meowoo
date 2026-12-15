@@ -18,7 +18,7 @@ Rules let a user inspect routing rules and rule providers, filter by target chip
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
-- **Baseline, card corners & responsive width:** drive `--scene rules`, `--scene rules-light` (plus `--crop rule-table-card`), and `chrome-audit --scene rules --size 960x640`. Assert `page-Rules`, `rule-table-card`, `rule-table-header`, `rule-chip-all`, `rule-add-open`, and `rule-0`.
+- **Baseline, card corners & responsive width:** drive `--scene rules`, `--scene rules-light`, `--scene rules-system-hosts`, `--scene rules-system-hosts-light` (plus `--crop rule-table-card`), and `chrome-audit --scene rules --size 960x640`. Assert `page-Rules`, `rule-table-card`, `rule-table-header`, `rule-chip-all`, `rule-add-open`, and `rule-0`; on `rules-system-hosts*`, confirm locked `/etc/hosts` rows stay compact-switch aligned (`26x15`, dimmed non-interactive) while the first managed row displays `↓`.
 - **Chip filter & no-match reset:**
   - Tap `rule-chip-OpenAI` (`t=0.1`, `mark:end` at `t=0.35`) on `--scene rules`; confirm only OpenAI rules remain.
   - Drive `--scene rules-nomatch --chrome` (assert `rule-empty-state`, `rule-clear-filter`, `rule-filtered-count` present and `rule-0` absent), then tap `rule-clear-filter` (`t=0.1`, `mark:end` at `t=0.65`) and assert `rule-0` returns while empty/filter keys disappear.
