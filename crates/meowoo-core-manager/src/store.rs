@@ -908,14 +908,11 @@ mod tests {
         let ptr_a = store.commit_version(ver_a, &sha_a).unwrap();
         assert_eq!(ptr_a.version, "0.31.2-alpha+e82adf4");
 
-        // Re-staging the identical +sha build must still report AlreadyActive.
         assert!(matches!(
             store.stage_verified_archive("0.31.2-alpha+e82adf4", "meow-a.tar.gz", &tar_a, &sha_a),
             Err(StoreError::AlreadyActive)
         ));
 
-        // Staging a different +sha build with identical major.minor.patch-pre must NOT collide
-        // on disk and must NOT falsely report AlreadyActive.
         let tar_b = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-b")]);
         let sha_b = compute_sha256_hex(&tar_b);
         let ver_b = "0.31.2-alpha+f93bcf5";
@@ -930,7 +927,6 @@ mod tests {
         assert_eq!(ptr_b.version, "0.31.2-alpha+f93bcf5");
         assert_eq!(ptr_b.previous.as_deref(), Some("0.31.2-alpha+e82adf4"));
 
-        // Upgrading to a third +sha build prunes the oldest while preserving current + previous.
         let tar_c = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-c")]);
         let sha_c = compute_sha256_hex(&tar_c);
         let ver_c = "0.31.2-alpha+9999aaa";

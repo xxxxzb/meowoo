@@ -9277,7 +9277,6 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
                 }
                 continue;
             }
-            // Raw string literals: r"...", r#"..."#, br#"..."#
             if bytes[i] == b'r'
                 && (i == 0
                     || !is_ident_byte(bytes[i - 1])
@@ -9325,7 +9324,6 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
                 out.push(' ');
                 continue;
             }
-            // Single-byte and escaped char literals (`'{'`, `'\''`, `'\"'`) without touching lifetimes (`'a`).
             if bytes[i] == b'\'' {
                 if i + 3 < len && bytes[i + 1] == b'\\' && bytes[i + 3] == b'\'' {
                     i += 4;
@@ -9373,8 +9371,6 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
     }
 
     fn chain_has_own_fill(bytes: &[u8], dot_pos: usize) -> bool {
-        // Walk backward along the same receiver's method chain at balanced delimiter depth 0,
-        // skipping nested argument expressions (including `if/else` blocks, closures, and `.child(...)`).
         let mut depth = 0usize;
         let mut i = dot_pos;
         while i > 0 {
@@ -9393,7 +9389,6 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
             }
         }
 
-        // Walk forward along the same receiver's method chain at balanced delimiter depth 0.
         depth = 0;
         i = dot_pos + 1;
         while i < bytes.len() {
@@ -9430,9 +9425,6 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
         violations
     }
 
-    // Self-tests: catch every `.fill()` + `.dissolve()` combination on the same element—including
-    // the exact pre-fix `toast-card` pattern with `if/else` braces in `.fill(...)` and `.shadow(...)`—
-    // while allowing fill-less `.dissolve()` wrappers around filled children.
     assert_eq!(
         find_fill_dissolve_violations("col().fill(p.pop).border(1.0, p.line).dissolve().child(a);"),
         vec![1]
@@ -9603,8 +9595,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
                 );
             };
 
-            // Every toast descendant (both live presented rects and any exiting el.rect) must
-            // remain strictly inside toast-card's presented rect.
             let mut detail_rects: Vec<([f32; 4], bool)> = Vec::new();
             let mut action_rects: Vec<([f32; 4], bool)> = Vec::new();
             for el in rt.elements() {
@@ -9643,7 +9633,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
                 }
             }
 
-            // On Dark theme, no filled surface covering toast-card may blow out to near-white luminance.
             if dark {
                 let scale = 2.0f32;
                 let card_px = [cx * scale, cy * scale, cw * scale, ch * scale];
@@ -9669,7 +9658,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
 
         check_frame(&rt, "initial", 0);
 
-        // Expand via toast-more and audit frame 0 immediately plus 39 consecutive 60fps frames.
         click_key(&mut rt, "toast-more", dt);
         assert!(rt.state.app.toast_details_open);
         check_frame(&rt, "expand", 0);
@@ -9681,7 +9669,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         assert!(rt.find("toast-copy").is_some());
         assert!(rt.find("toast-collapse").is_some());
 
-        // Collapse via toast-collapse and audit frame 0 immediately plus 39 consecutive 60fps frames.
         click_key(&mut rt, "toast-collapse", dt);
         assert!(!rt.state.app.toast_details_open);
         check_frame(&rt, "collapse", 0);
@@ -9700,8 +9687,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
             "{theme:?}/{material:?}: collapsed toast must not leave exiting detail or action nodes"
         );
 
-        // Re-expand and then replace with a new toast (no click on toast-collapse, so tx.instant()
-        // does not run): verify toast-detail-box disappears immediately without lingering/overlapping.
         click_key(&mut rt, "toast-more", dt);
         assert!(rt.state.app.toast_details_open);
         check_frame(&rt, "re-expand", 0);
@@ -9732,7 +9717,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         }
         assert!(rt.find("toast-more").is_some());
 
-        // Also test replacing a detailed toast with a compact toast (no summary/detail) and dismissing.
         rt.update(|s, _| {
             s.show_toast(ToastLevel::Success, "配置已保存", None);
         });
@@ -9750,8 +9734,6 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         }
     }
 
-    // Also verify sysproxy-takeover-card and stats-usage-modal emit zero PlusLighter layers
-    // across true 60fps enter and exit transitions.
     let mut takeover_app = AppState::demo_fixture(ThemePreference::Light, false);
     takeover_app.sysproxy_takeover = None;
     let mut takeover_rt = Runtime::new(

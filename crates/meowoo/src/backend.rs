@@ -287,9 +287,6 @@ async fn run_backend_with_deps<
     emit.send(BackendEvent::HelperService(init_helper_state));
     emit.send(BackendEvent::Tun(init_tun_state));
 
-    // Restore the previous session's desired TUN/system-proxy state. When the helper already
-    // reports TUN running, keep and persist it; otherwise seed `tun_desired` from the persisted
-    // expectation so startup/restart/upgrade-restart re-applies it instead of silently dropping TUN.
     if helper.tun_status.is_active() && settings.last_session_tun_enabled != Some(true) {
         persist_session_tun_expectation(&mut settings, &helper, &dirs, &emit);
     } else if settings.last_session_tun_enabled == Some(true) && !helper.tun_status.is_active() {
@@ -350,9 +347,6 @@ async fn run_backend_with_deps<
         }
     }
 
-    // Reap any leftover `meow` process recorded in our own `meow.pid` (strictly verified by
-    // executable name and exact `-d <home_dir> -f <config_yaml>`) BEFORE checking port availability,
-    // so our own stale core never triggers a false port-occupied toast or ephemeral fallback.
     if !helper_already_owns_saved_port {
         reap_stale_pid(&dirs).await;
     }
@@ -2626,7 +2620,6 @@ fn persist_session_tun_expectation<H: HelperServiceInstaller + 'static>(
     }
 }
 
-/// Persists the desired outbound mode (`Rule` / `Global` / `Direct`). Only writes when changed.
 fn persist_session_outbound_mode(
     settings: &mut AppSettings,
     mode: OutboundMode,

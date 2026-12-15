@@ -1224,7 +1224,6 @@ mod tests {
         )
         .expect("construct test client");
 
-        // Running 0.31.2+e82adf4 already satisfies Stable v0.31.2 (SemVer precedence ignores +build).
         let same_stable = client
             .check_update("0.31.2+e82adf4", UpdateChannel::Stable)
             .await
@@ -1232,15 +1231,12 @@ mod tests {
         assert_eq!(same_stable.latest_version, "0.31.2");
         assert!(!same_stable.is_newer);
 
-        // Running 0.31.2-alpha+e82adf4 is older than Stable v0.31.2.
         let alpha_to_stable = client
             .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Stable)
             .await
             .expect("stable check from alpha +build");
         assert!(alpha_to_stable.is_newer);
 
-        // On Alpha, a new +gitsha build supersedes a different +gitsha build of the same prerelease,
-        // while the exact same +gitsha reports up to date.
         let alpha_new_build = client
             .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Alpha)
             .await
@@ -1254,7 +1250,6 @@ mod tests {
             .expect("alpha check with identical +build");
         assert!(!alpha_same_build.is_newer);
 
-        // Already on stable 0.31.2+e82adf4 must not downgrade to 0.31.2-alpha+f93bcf5.
         let stable_vs_alpha = client
             .check_update("0.31.2+e82adf4", UpdateChannel::Alpha)
             .await

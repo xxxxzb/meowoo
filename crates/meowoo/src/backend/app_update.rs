@@ -444,7 +444,6 @@ impl<
                     });
                 }
                 AppUpdateEffect::ApplyAndRestart { version } => {
-                    // 1. Prepare and verify same-volume 0700 handoff BEFORE tearing down proxy/core.
                     let handoff = prepare_verified_handoff(&self.app_updater, &version).await;
                     let handoff = match handoff {
                         Ok(h) => h,
@@ -498,8 +497,6 @@ impl<
         &mut self,
         handoff: meowoo_platform::app_update::PreparedHandoff,
     ) -> bool {
-        // 1.5. Gracefully shut down any active `meowoo-window` process over `ui.sock`
-        // before tearing down and handing off bundle replacement to the detached helper.
         let resume = match self.app_updater.on_before_handoff.as_ref() {
             Some(hook) => Some(hook().await),
             None => None,
@@ -508,16 +505,12 @@ impl<
         let restore_tun = self.helper.tun_desired || self.helper.tun_status.is_active();
         let restore_mode = self.mode;
 
-        // Force-persist the real current session state before tearing down core/proxy
-        // so the relaunched app restores sysproxy, TUN, and outbound mode faithfully.
         self.persist_session_continuity_before_restart(restore_proxy, restore_tun, restore_mode);
 
-        // 2. Strict graceful teardown: flush traffic ledger -> cancel delay tests -> restore sysproxy -> drop streams -> stop core.
         self.teardown_core_and_proxy().await;
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
 
-        // 3. Spawn detached helper; if spawn fails, recover core so the user is never stranded.
         if let Err(err) = handoff.spawn_detached() {
             handoff.cleanup();
             self.sysproxy_coord.restore_when_ready = restore_proxy;
@@ -552,7 +545,6 @@ impl<
             return false;
         }
 
-        // 4. Signal Rune UI to tear down tray and quit so the helper can swap & relaunch.
         self.emit.send(BackendEvent::RequestAppQuitForUpdate);
         true
     }
