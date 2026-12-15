@@ -456,6 +456,10 @@ fn validate_release_tag(tag: &str) -> Result<(), ReleaseError> {
     Ok(())
 }
 
+fn decode_tag_plus(raw: &str) -> String {
+    raw.replace("%2B", "+").replace("%2b", "+")
+}
+
 fn parse_atom_latest_tag(xml: &str) -> Option<String> {
     const MARKER: &str = "/releases/tag/";
     let start = xml.find(MARKER)? + MARKER.len();
@@ -467,7 +471,7 @@ fn parse_atom_latest_tag(xml: &str) -> Option<String> {
     if tag.is_empty() {
         None
     } else {
-        Some(tag.replace("%2B", "+").replace("%2b", "+"))
+        Some(decode_tag_plus(tag))
     }
 }
 
@@ -500,11 +504,12 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
     let Ok(base_url) = Url::parse(web_base.trim_end_matches('/')) else {
         return Vec::new();
     };
+    let expected_tag = decode_tag_plus(tag);
+    if expected_tag.is_empty() {
+        return Vec::new();
+    }
     let repo_prefix = base_url.path().trim_end_matches('/');
-    let expected_download_prefix = format!("{repo_prefix}/releases/download/{tag}/");
-    let encoded_tag = tag.replace('+', "%2B");
-    let encoded_download_prefix =
-        (encoded_tag != tag).then(|| format!("{repo_prefix}/releases/download/{encoded_tag}/"));
+    let download_prefix = format!("{repo_prefix}/releases/download/");
 
     let mut matches: Vec<(usize, String, String)> = Vec::new();
     let mut cursor = 0;
@@ -526,17 +531,15 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
         {
             continue;
         }
-        let Some(name) = resolved
-            .path()
-            .strip_prefix(&expected_download_prefix)
-            .or_else(|| {
-                encoded_download_prefix
-                    .as_deref()
-                    .and_then(|prefix| resolved.path().strip_prefix(prefix))
-            })
-        else {
+        let Some(after_download) = resolved.path().strip_prefix(&download_prefix) else {
             continue;
         };
+        let Some((href_tag, name)) = after_download.split_once('/') else {
+            continue;
+        };
+        if decode_tag_plus(href_tag) != expected_tag {
+            continue;
+        }
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             continue;
         }
@@ -1259,5 +1262,75 @@ mod tests {
         assert!(!stable_vs_alpha.is_newer);
 
         server.abort();
+    }
+
+    #[test]
+    fn parse_expanded_assets_html_matches_literal_plus_uppercase_and_lowercase_percent_encoding() {
+        let digest = "e".repeat(64);
+        let web_base = "https://github.com/meow-rs/meow-rs";
+
+        for (tag, href_segments) in [
+            (
+                "v0.31.2-alpha+e82adf4",
+                [
+                    "v0.31.2-alpha+e82adf4",
+                    "v0.31.2-alpha%2Be82adf4",
+                    "v0.31.2-alpha%2be82adf4",
+                ],
+            ),
+            (
+                "v0.31.2+e82adf4",
+                ["v0.31.2+e82adf4", "v0.31.2%2Be82adf4", "v0.31.2%2be82adf4"],
+            ),
+        ] {
+            for seg in href_segments {
+                let html = format!(
+                    r#"<ul>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/{seg}/meow-{tag}-aarch64-apple-darwin.tar.gz">bin</a>
+    <span>sha256:{digest}</span>
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/{seg}/meow-{tag}-aarch64-apple-darwin.tar.gz.sha256">sha</a>
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/{}/wrong-case.tar.gz">wrong case</a>
+  </li>
+  <li>
+    <a href="/meow-rs/meow-rs/releases/download/{}/double-encoded.tar.gz">double encoded</a>
+  </li>
+</ul>"#,
+                    tag.replace("e82adf4", "E82ADF4").replace('+', "%2b"),
+                    tag.replace('+', "%252b"),
+                );
+
+                let assets = parse_expanded_assets_html(&html, web_base, tag);
+                assert_eq!(assets.len(), 2, "tag={tag} seg={seg}");
+                assert_eq!(
+                    assets[0].name,
+                    format!("meow-{tag}-aarch64-apple-darwin.tar.gz")
+                );
+                assert_eq!(
+                    assets[0].browser_download_url,
+                    format!(
+                        "{web_base}/releases/download/{seg}/meow-{tag}-aarch64-apple-darwin.tar.gz"
+                    )
+                );
+                assert_eq!(
+                    assets[0].digest.as_deref(),
+                    Some(format!("sha256:{digest}").as_str())
+                );
+                assert_eq!(
+                    assets[1].name,
+                    format!("meow-{tag}-aarch64-apple-darwin.tar.gz.sha256")
+                );
+            }
+        }
+
+        let atom_lower = r#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/v0.31.2-alpha%2be82adf4"/></entry></feed>"#;
+        assert_eq!(
+            parse_atom_latest_tag(atom_lower).as_deref(),
+            Some("v0.31.2-alpha+e82adf4")
+        );
     }
 }
