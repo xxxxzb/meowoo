@@ -1,6 +1,7 @@
 //! Signed update manifest schema v1, strict GitHub release URL validation, and streaming downloader.
 
 use std::collections::BTreeMap;
+use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ const PROGRESS_EMIT_STEP_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ManifestError {
-    #[error("HTTP 请求失败: {0}")]
+    #[error("HTTP 请求失败: {}", format_http_error(.0))]
     Http(#[from] reqwest::Error),
     #[error("解析更新清单失败: {0}")]
     Json(#[from] serde_json::Error),
@@ -143,15 +144,37 @@ fn is_loopback_http(url: &Url) -> bool {
         && url.password().is_none()
 }
 
+fn format_http_error(err: &reqwest::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
+    while let Some(source) = current {
+        let msg = source.to_string();
+        if !msg.is_empty() && parts.last().map(String::as_str) != Some(msg.as_str()) {
+            parts.push(msg);
+        }
+        current = source.source();
+    }
+    if parts.is_empty() {
+        err.to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
 fn has_path_traversal(url: &Url, raw: &str) -> bool {
+    // Only inspect the scheme/authority/path portion before `?` or `#`; GitHub release-asset
+    // redirects include percent-encoded MIME types (`%2F`) and base64 signatures in the query.
+    let raw_before_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    let lower_raw_path = raw_before_query.to_ascii_lowercase();
     let lower_path = url.path().to_ascii_lowercase();
-    let lower_raw = raw.to_ascii_lowercase();
-    if lower_raw.contains("%2e")
-        || lower_raw.contains("%2f")
-        || lower_raw.contains("%5c")
-        || lower_raw.contains('\\')
-        || lower_raw.contains("/../")
-        || lower_raw.ends_with("/..")
+    if lower_raw_path.contains("%2e")
+        || lower_raw_path.contains("%2f")
+        || lower_raw_path.contains("%5c")
+        || lower_raw_path.contains('\\')
+        || lower_raw_path.contains("/../")
+        || lower_raw_path.ends_with("/..")
+        || lower_raw_path.contains("/./")
+        || lower_raw_path.ends_with("/.")
         || lower_path.contains("%2e")
         || lower_path.contains("%2f")
         || lower_path.contains("%5c")
@@ -922,6 +945,199 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+
+        server.abort();
+    }
+
+    #[test]
+    fn redirect_policy_allows_github_release_asset_signed_query_and_rejects_path_traversal() {
+        let allowed_urls = [
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1/meowoo-update-manifest.json",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1480526094/33c1bdbd-992b-4d4e-89e3-7c5ac62f722b?sp=r&sv=2018-11-09&sr=b&spr=https&rscd=attachment%3B+filename%3Dmeowoo-update-manifest.json&rsct=application%2Foctet-stream&sig=7DLqaS1YCPXSl72mxef6K0XkFDwLDeB8Nt1%2FzhhtpR8%3D&response-content-type=application%2Foctet-stream",
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123/456?response-content-type=application%2Foctet-stream&sig=abc%2Fdef%2Eghi%3D",
+            "https://github-releases.githubusercontent.com/123/asset?rsct=application%2Foctet-stream",
+        ];
+        for raw in allowed_urls {
+            let parsed = Url::parse(raw).expect("valid redirect url");
+            assert!(
+                is_allowed_redirect(&parsed, UrlPolicy::ProductionGithubOnly),
+                "expected GitHub release redirect to be allowed: {raw}"
+            );
+        }
+
+        let rejected_urls = [
+            "https://github.com/xxxxzb/meowoo/releases/%2e%2e/secret",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/foo%2ebar?sp=r",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/a%2Fb?sp=r",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/a%5Cb?sp=r",
+            "https://github.com/other/repo/releases/download/v0.8.1/meowoo-update-manifest.json",
+            "https://evil.example.com/github-production-release-asset/123?rsct=application%2Foctet-stream",
+            "http://release-assets.githubusercontent.com/github-production-release-asset/123",
+            "https://release-assets.githubusercontent.com:8443/github-production-release-asset/123",
+            "https://user:pass@release-assets.githubusercontent.com/github-production-release-asset/123",
+        ];
+        for raw in rejected_urls {
+            let parsed = Url::parse(raw).expect("valid url");
+            assert!(
+                !is_allowed_redirect(&parsed, UrlPolicy::ProductionGithubOnly),
+                "expected untrusted or traversal redirect to be rejected: {raw}"
+            );
+        }
+
+        for bad_raw in [
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1/../tag/v0.8.1",
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1/..?sp=r",
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1/./manifest.json",
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1/.",
+            "https://github.com/xxxxzb/meowoo/releases/download/v0.8.1\\evil",
+        ] {
+            assert!(
+                validate_update_url(bad_raw, UrlPolicy::ProductionGithubOnly).is_err(),
+                "expected traversal URL to be rejected: {bad_raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_manifest_and_download_follow_redirects_with_encoded_query_and_report_policy_denial()
+     {
+        let (mut manifest, good_pk) = sample_signed_manifest();
+        let archive_bytes = b"PK\x03\x04redirected-archive-payload".repeat(32);
+        let archive_sha = hex::encode(Sha256::digest(&archive_bytes));
+        let seed = [17u8; 32];
+        let sig = sign_canonical_payload(
+            &seed,
+            "0.3.0",
+            "arm64",
+            "Meowoo-0.3.0-macos-arm64.zip",
+            archive_bytes.len() as u64,
+            &archive_sha,
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        manifest.release_url = format!("http://127.0.0.1:{port}/releases/tag/v0.3.0");
+        {
+            let asset = manifest.platforms.get_mut("macos-arm64").unwrap();
+            asset.url = format!(
+                "http://127.0.0.1:{port}/releases/download/v0.3.0/Meowoo-0.3.0-macos-arm64.zip"
+            );
+            asset.size = archive_bytes.len() as u64;
+            asset.sha256 = archive_sha.clone();
+            asset.signature = sig;
+        }
+        let manifest_json = serde_json::to_vec(&manifest).unwrap();
+        let archive_for_server = archive_bytes.clone();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let manifest_json = manifest_json.clone();
+                let archive_bytes = archive_for_server.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let target = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (header, body): (String, &[u8]) = match target {
+                        "/releases/latest/download/meowoo-update-manifest.json" => (
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/releases/download/v0.3.0/meowoo-update-manifest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ),
+                            &[],
+                        ),
+                        "/releases/download/v0.3.0/meowoo-update-manifest.json" => (
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/asset/manifest?rsct=application%2Foctet-stream&sig=7DLqaS1%2FzhhtpR8%3D&response-content-type=application%2Foctet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ),
+                            &[],
+                        ),
+                        t if t.starts_with("/asset/manifest?") => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                manifest_json.len()
+                            ),
+                            &manifest_json,
+                        ),
+                        "/releases/download/v0.3.0/Meowoo-0.3.0-macos-arm64.zip" => (
+                            format!(
+                                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/asset/archive?rsct=application%2Foctet-stream&sig=abc%2Fdef%3D\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ),
+                            &[],
+                        ),
+                        t if t.starts_with("/asset/archive?") => (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                archive_bytes.len()
+                            ),
+                            &archive_bytes,
+                        ),
+                        "/blocked-redirect" => (
+                            "HTTP/1.1 302 Found\r\nLocation: https://evil.example.com/manifest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string(),
+                            &[],
+                        ),
+                        _ => (
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string(),
+                            &[],
+                        ),
+                    };
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    if !body.is_empty() {
+                        let _ = stream.write_all(body).await;
+                    }
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let client =
+            AppUpdateClient::new(ProxyRoute::Direct, UrlPolicy::AllowLoopbackHttpForTesting)
+                .unwrap()
+                .with_verifying_key(&good_pk)
+                .unwrap();
+
+        let rel = client
+            .fetch_manifest(
+                &format!(
+                    "http://127.0.0.1:{port}/releases/latest/download/meowoo-update-manifest.json"
+                ),
+                "arm64",
+            )
+            .await
+            .expect("manifest fetch must follow redirects carrying %2F in query string");
+        assert_eq!(rel.version_str, "0.3.0");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("Meowoo-0.3.0-macos-arm64.zip");
+        let downloaded = client
+            .download_archive_to_file(&rel.asset.url, rel.asset.size, &dest, |_, _| {})
+            .await
+            .expect("archive download must follow redirects carrying %2F in query string");
+        assert_eq!(downloaded.sha256_hex, archive_sha);
+
+        let blocked_err = client
+            .fetch_manifest(
+                &format!("http://127.0.0.1:{port}/blocked-redirect"),
+                "arm64",
+            )
+            .await
+            .expect_err("redirect to untrusted host must be blocked");
+        assert!(
+            blocked_err
+                .to_string()
+                .contains("redirect target blocked by update URL policy"),
+            "diagnostic should include redirect policy source cause, got: {blocked_err}"
+        );
 
         server.abort();
     }
