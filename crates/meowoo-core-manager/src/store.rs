@@ -75,7 +75,7 @@ impl CoreStore {
     pub fn binary_path_for_version(&self, version: &str) -> PathBuf {
         self.dirs
             .cores_dir
-            .join(sanitize_ver(version))
+            .join(encode_version_dir(version))
             .join(platform_binary_name())
     }
 
@@ -89,6 +89,124 @@ impl CoreStore {
         Ok(self.dirs.cores_dir.join(ver_seg).join(file_seg))
     }
 
+    /// Resolves the existing regular core binary on disk for `version`, checking the
+    /// `@`-encoded directory first and falling back to an exact-case legacy directory.
+    pub fn resolve_binary_for_version(&self, version: &str) -> Result<Option<PathBuf>, StoreError> {
+        Ok(self
+            .resolve_existing_dir_and_binary(version)?
+            .map(|(_, bin)| bin))
+    }
+
+    fn resolve_existing_dir_and_binary(
+        &self,
+        version: &str,
+    ) -> io::Result<Option<(String, PathBuf)>> {
+        let encoded = encode_version_dir(version);
+        let legacy = legacy_sanitize_ver(version);
+        let check_legacy = legacy != encoded;
+        let entries = match fs::read_dir(&self.dirs.cores_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let mut legacy_match = None;
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let is_encoded = name == OsStr::new(&encoded);
+            let is_legacy = check_legacy && name == OsStr::new(&legacy);
+            if !is_encoded && !is_legacy {
+                continue;
+            }
+            let ft = entry.file_type()?;
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let bin = entry.path().join(platform_binary_name());
+            if let Ok(meta) = fs::symlink_metadata(&bin)
+                && !meta.file_type().is_symlink()
+                && meta.file_type().is_file()
+            {
+                if is_encoded {
+                    return Ok(Some((encoded, bin)));
+                }
+                legacy_match = Some(bin);
+            }
+        }
+        Ok(legacy_match.map(|bin| (legacy, bin)))
+    }
+
+    fn migrate_case_colliding_legacy_dirs(&self, target_dir_name: &str) -> Result<(), StoreError> {
+        let entries = match fs::read_dir(&self.dirs.cores_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(StoreError::Io(err)),
+        };
+
+        let mut all_names = Vec::new();
+        let mut colliding = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let raw_name = entry.file_name();
+            let Some(name) = raw_name.to_str() else {
+                continue;
+            };
+            let ft = entry.file_type()?;
+            if name == target_dir_name {
+                if ft.is_symlink() || !ft.is_dir() {
+                    return Err(StoreError::UnsafeArchiveEntry(format!(
+                        "target core version directory is not a regular directory: {}",
+                        entry.path().display()
+                    )));
+                }
+            } else if name.eq_ignore_ascii_case(target_dir_name) {
+                if ft.is_symlink() || !ft.is_dir() || !is_safe_release_tag(name) {
+                    return Err(StoreError::UnsafeArchiveEntry(format!(
+                        "refused case-colliding core entry: {}",
+                        entry.path().display()
+                    )));
+                }
+                colliding.push(name.to_owned());
+            }
+            all_names.push(name.to_owned());
+        }
+
+        for existing_name in colliding {
+            let migrated = encode_version_dir_segment(&existing_name);
+            if migrated == existing_name
+                || migrated.eq_ignore_ascii_case(target_dir_name)
+                || all_names
+                    .iter()
+                    .any(|other| other.eq_ignore_ascii_case(&migrated))
+            {
+                return Err(StoreError::Io(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "cannot migrate legacy core directory '{existing_name}' to '{migrated}': destination already exists"
+                    ),
+                )));
+            }
+            let src = self.dirs.cores_dir.join(&existing_name);
+            let dst = self.dirs.cores_dir.join(&migrated);
+            match fs::symlink_metadata(&dst) {
+                Ok(_) => {
+                    return Err(StoreError::Io(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "cannot migrate legacy core directory '{existing_name}' to '{migrated}': destination already exists"
+                        ),
+                    )));
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(StoreError::Io(err)),
+            }
+            fs::rename(&src, &dst)?;
+            all_names.push(migrated);
+        }
+
+        Ok(())
+    }
+
     /// Resolves the active core binary in priority order:
     /// `MEOWOO_CORE_BINARY` -> `MEOW_CORE_BINARY` (when unset/empty) -> `current.json` ->
     /// bundled binary -> `PATH` -> standard install paths.
@@ -99,11 +217,10 @@ impl CoreStore {
         ) {
             return Ok(env_bin);
         }
-        if let Some(ptr) = self.read_pointer()? {
-            let p = self.binary_path_for_version(&ptr.version);
-            if p.is_file() {
-                return Ok(p);
-            }
+        if let Some(ptr) = self.read_pointer()?
+            && let Some(p) = self.resolve_binary_for_version(&ptr.version)?
+        {
+            return Ok(p);
         }
         if let Some(bundled) = &self.bundled_binary
             && bundled.is_file()
@@ -157,13 +274,16 @@ impl CoreStore {
         let archive_dst = self.archive_path_for_version(&storage_version, archive_name)?;
         let bin_dst = self.binary_path_for_version(&storage_version);
         if let Some(current) = self.read_pointer()?
-            && self.binary_path_for_version(&current.version) == bin_dst
-            && bin_dst.is_file()
+            && let Some(current_bin) = self.resolve_binary_for_version(&current.version)?
+            && (current.version == storage_version || current_bin == bin_dst)
         {
             return Err(StoreError::AlreadyActive);
         }
-        let ver_dir = self.dirs.cores_dir.join(sanitize_ver(&storage_version));
-        fs::create_dir_all(&ver_dir)?;
+        let target_dir_name = encode_version_dir(&storage_version);
+        self.migrate_case_colliding_legacy_dirs(&target_dir_name)?;
+        if let Some(ver_dir) = bin_dst.parent() {
+            fs::create_dir_all(ver_dir)?;
+        }
 
         // Keep the original archive beside the unpacked binary for privileged helper verification.
         atomic_write_public(&archive_dst, archive_bytes)?;
@@ -183,7 +303,17 @@ impl CoreStore {
         let sha256 = sha256.trim().to_ascii_lowercase();
         let version = storage_version(&canonical_ver, &sha256);
 
-        let bin_path = self.binary_path_for_version(&version);
+        let dir_name = encode_version_dir(&version);
+        let dir_entry = exact_cores_entry(&self.dirs.cores_dir, &dir_name)?
+            .ok_or(StoreError::NoCoreBinaryFound)?;
+        let dir_ft = dir_entry.file_type()?;
+        if dir_ft.is_symlink() || !dir_ft.is_dir() {
+            return Err(StoreError::UnsafeArchiveEntry(format!(
+                "target core version directory is not a regular directory: {}",
+                dir_entry.path().display()
+            )));
+        }
+        let bin_path = dir_entry.path().join(platform_binary_name());
         match fs::symlink_metadata(&bin_path) {
             Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
             Ok(_) => {
@@ -219,7 +349,9 @@ impl CoreStore {
     pub fn rollback(&self) -> Result<PathBuf, StoreError> {
         let current = self.read_pointer()?.ok_or(StoreError::NoPreviousVersion)?;
         let prev = current.previous.ok_or(StoreError::NoPreviousVersion)?;
-        let prev_bin = self.binary_path_for_version(&prev);
+        let prev_bin = self
+            .resolve_binary_for_version(&prev)?
+            .ok_or(StoreError::NoPreviousVersion)?;
         let prev_sha = match compute_plain_file_sha256(&prev_bin) {
             Ok(digest) => digest,
             Err(StoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
@@ -245,22 +377,47 @@ impl CoreStore {
         if !self.dirs.cores_dir.exists() {
             return Ok(());
         }
-        let cur = sanitize_ver(keep_current);
-        let prev = keep_previous.map(sanitize_ver);
+        let cur = self
+            .resolve_existing_dir_and_binary(keep_current)?
+            .map(|(dir, _)| dir)
+            .unwrap_or_else(|| encode_version_dir(keep_current));
+        let prev = match keep_previous {
+            Some(v) => Some(
+                self.resolve_existing_dir_and_binary(v)?
+                    .map(|(dir, _)| dir)
+                    .unwrap_or_else(|| encode_version_dir(v)),
+            ),
+            None => None,
+        };
         for entry in fs::read_dir(&self.dirs.cores_dir)? {
             let entry = entry?;
             if !entry.file_type()?.is_dir() {
                 continue;
             }
             let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == cur || prev.as_deref() == Some(name_str.as_ref()) {
+            if name == OsStr::new(&cur) || prev.as_deref().is_some_and(|p| name == OsStr::new(p)) {
                 continue;
             }
             let _ = fs::remove_dir_all(entry.path());
         }
         Ok(())
     }
+}
+
+fn exact_cores_entry(cores_dir: &Path, dir_name: &str) -> io::Result<Option<fs::DirEntry>> {
+    let entries = match fs::read_dir(cores_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let target = OsStr::new(dir_name);
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name() == target {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }
 
 /// Computes lowercase hex SHA-256 over a byte slice.
@@ -316,7 +473,7 @@ fn validate_version_dir_segment(version: &str) -> Result<String, StoreError> {
     if !is_safe_release_tag(normalized) {
         return Err(StoreError::InvalidVersion(version.to_string()));
     }
-    Ok(normalized.to_owned())
+    Ok(encode_version_dir_segment(normalized))
 }
 
 fn validate_safe_archive_filename(archive_name: &str) -> Result<&str, StoreError> {
@@ -364,7 +521,31 @@ fn is_safe_release_tag(tag: &str) -> bool {
     }
 }
 
-fn sanitize_ver(version: &str) -> String {
+// Encodes uppercase ASCII as `@<lower>` so case-distinct SemVer identifiers never collide on
+// case-insensitive APFS while leaving plain lowercase directory names unchanged.
+fn encode_version_dir_segment(normalized: &str) -> String {
+    let mut out = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if c.is_ascii_uppercase() {
+            out.push('@');
+            out.push(c.to_ascii_lowercase());
+        } else if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '+')
+        {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn encode_version_dir(version: &str) -> String {
+    let trimmed = version.trim();
+    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    encode_version_dir_segment(normalized)
+}
+
+fn legacy_sanitize_ver(version: &str) -> String {
     let trimmed = version.trim();
     trimmed
         .strip_prefix('v')
@@ -847,14 +1028,11 @@ mod tests {
         let ptr_a = store.commit_version(ver_a, &sha_a).unwrap();
         assert_eq!(ptr_a.version, "0.31.2-alpha+e82adf4");
 
-        // Re-staging the identical +sha build must still report AlreadyActive.
         assert!(matches!(
             store.stage_verified_archive("0.31.2-alpha+e82adf4", "meow-a.tar.gz", &tar_a, &sha_a),
             Err(StoreError::AlreadyActive)
         ));
 
-        // Staging a different +sha build with identical major.minor.patch-pre must NOT collide
-        // on disk and must NOT falsely report AlreadyActive.
         let tar_b = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-b")]);
         let sha_b = compute_sha256_hex(&tar_b);
         let ver_b = "0.31.2-alpha+f93bcf5";
@@ -869,7 +1047,6 @@ mod tests {
         assert_eq!(ptr_b.version, "0.31.2-alpha+f93bcf5");
         assert_eq!(ptr_b.previous.as_deref(), Some("0.31.2-alpha+e82adf4"));
 
-        // Upgrading to a third +sha build prunes the oldest while preserving current + previous.
         let tar_c = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"build-c")]);
         let sha_c = compute_sha256_hex(&tar_c);
         let ver_c = "0.31.2-alpha+9999aaa";
@@ -890,5 +1067,462 @@ mod tests {
             store.read_pointer().unwrap().unwrap().version,
             "0.31.2-alpha+f93bcf5"
         );
+    }
+
+    #[test]
+    fn case_distinct_build_and_prerelease_versions_isolate_on_case_insensitive_fs_and_keep_legacy_dirs_readable()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs, None);
+
+        for spoofed in ["0.31.2-alpha+@a@b@c", "0.31.2-@alpha+1"] {
+            assert!(matches!(
+                store.archive_path_for_version(spoofed, "meow.tar.gz"),
+                Err(StoreError::InvalidVersion(_))
+            ));
+        }
+
+        let lower_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"lower-build")]);
+        let lower_sha = compute_sha256_hex(&lower_tar);
+        let lower_ver = "0.31.2-alpha+abc";
+        let lower_bin = store
+            .stage_verified_archive(lower_ver, "meow-lower.tar.gz", &lower_tar, &lower_sha)
+            .expect("stage lowercase +build");
+        assert_eq!(
+            lower_bin.parent().unwrap().file_name().unwrap(),
+            OsStr::new("0.31.2-alpha+abc")
+        );
+        let ptr_lower = store.commit_version(lower_ver, &lower_sha).unwrap();
+        assert_eq!(ptr_lower.version, lower_ver);
+
+        let upper_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"upper-build")]);
+        let upper_sha = compute_sha256_hex(&upper_tar);
+        let upper_ver = "0.31.2-alpha+ABC";
+        let upper_bin = store
+            .stage_verified_archive(upper_ver, "meow-upper.tar.gz", &upper_tar, &upper_sha)
+            .expect("stage uppercase +build without colliding with active lowercase build");
+        let upper_archive = store
+            .archive_path_for_version(upper_ver, "meow-upper.tar.gz")
+            .unwrap();
+        assert_eq!(upper_bin.parent(), upper_archive.parent());
+
+        let lower_dir_name = lower_bin
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        let upper_dir_name = upper_bin
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            !lower_dir_name.eq_ignore_ascii_case(&upper_dir_name),
+            "directories must remain distinct under APFS case-folding: {lower_dir_name} vs {upper_dir_name}"
+        );
+        assert_eq!(fs::read(&lower_bin).unwrap(), b"lower-build");
+        assert_eq!(fs::read(&upper_bin).unwrap(), b"upper-build");
+
+        let ptr_upper = store.commit_version(upper_ver, &upper_sha).unwrap();
+        assert_eq!(ptr_upper.version, upper_ver);
+        assert_eq!(ptr_upper.previous.as_deref(), Some(lower_ver));
+        assert!(matches!(
+            store.stage_verified_archive(upper_ver, "meow-upper.tar.gz", &upper_tar, &upper_sha),
+            Err(StoreError::AlreadyActive)
+        ));
+        assert_eq!(fs::read(&lower_bin).unwrap(), b"lower-build");
+        assert_eq!(fs::read(&upper_bin).unwrap(), b"upper-build");
+
+        let rolled_lower = store.rollback().unwrap();
+        assert_eq!(rolled_lower, lower_bin);
+        assert_eq!(fs::read(&rolled_lower).unwrap(), b"lower-build");
+        assert_eq!(store.read_pointer().unwrap().unwrap().version, lower_ver);
+
+        let pre_upper_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"upper-pre")]);
+        let pre_upper_sha = compute_sha256_hex(&pre_upper_tar);
+        let pre_upper_ver = "0.31.2-Alpha+1";
+        let pre_upper_bin = store
+            .stage_verified_archive(
+                pre_upper_ver,
+                "meow-pre-u.tar.gz",
+                &pre_upper_tar,
+                &pre_upper_sha,
+            )
+            .expect("stage uppercase prerelease");
+        store.commit_version(pre_upper_ver, &pre_upper_sha).unwrap();
+
+        let pre_lower_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"lower-pre")]);
+        let pre_lower_sha = compute_sha256_hex(&pre_lower_tar);
+        let pre_lower_ver = "0.31.2-alpha+1";
+        let pre_lower_bin = store
+            .stage_verified_archive(
+                pre_lower_ver,
+                "meow-pre-l.tar.gz",
+                &pre_lower_tar,
+                &pre_lower_sha,
+            )
+            .expect("stage lowercase prerelease");
+        assert!(
+            !pre_upper_bin
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(
+                    &pre_lower_bin
+                        .parent()
+                        .unwrap()
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                )
+        );
+        assert_eq!(fs::read(&pre_upper_bin).unwrap(), b"upper-pre");
+        assert_eq!(fs::read(&pre_lower_bin).unwrap(), b"lower-pre");
+        let ptr_pre_lower = store.commit_version(pre_lower_ver, &pre_lower_sha).unwrap();
+        assert_eq!(ptr_pre_lower.version, pre_lower_ver);
+        assert_eq!(ptr_pre_lower.previous.as_deref(), Some(pre_upper_ver));
+        let rolled_pre_upper = store.rollback().unwrap();
+        assert_eq!(rolled_pre_upper, pre_upper_bin);
+        assert_eq!(fs::read(&rolled_pre_upper).unwrap(), b"upper-pre");
+
+        let legacy_tmp = tempfile::tempdir().unwrap();
+        let legacy_dirs = AppDirs::from_root(legacy_tmp.path().to_path_buf());
+        legacy_dirs.ensure_layout().unwrap();
+        let legacy_store = CoreStore::new(legacy_dirs.clone(), None);
+
+        let legacy_lower_dir = legacy_dirs.cores_dir.join("0.31.2-alpha+e82adf4");
+        fs::create_dir_all(&legacy_lower_dir).unwrap();
+        let legacy_lower_bin = legacy_lower_dir.join(platform_binary_name());
+        fs::write(&legacy_lower_bin, b"legacy-lower").unwrap();
+
+        let legacy_rolling_ver = "Prerelease-Alpha-0123456789abcdef";
+        let legacy_rolling_dir = legacy_dirs.cores_dir.join(legacy_rolling_ver);
+        fs::create_dir_all(&legacy_rolling_dir).unwrap();
+        let legacy_rolling_bin = legacy_rolling_dir.join(platform_binary_name());
+        fs::write(&legacy_rolling_bin, b"legacy-rolling").unwrap();
+
+        let ptr_bytes = serde_json::to_vec_pretty(&CurrentCorePointer {
+            version: legacy_rolling_ver.to_string(),
+            sha256: "0123456789abcdef".to_string(),
+            previous: Some("0.31.2-alpha+e82adf4".to_string()),
+        })
+        .unwrap();
+        atomic_write_public(&legacy_dirs.current_json, &ptr_bytes).unwrap();
+
+        let next_tar = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"next-313")]);
+        let next_sha = compute_sha256_hex(&next_tar);
+        legacy_store
+            .stage_verified_archive("0.31.3", "meow-313.tar.gz", &next_tar, &next_sha)
+            .unwrap();
+        legacy_store.commit_version("0.31.3", &next_sha).unwrap();
+        assert!(
+            !legacy_lower_bin.exists(),
+            "oldest legacy dir must be pruned"
+        );
+        assert!(
+            legacy_rolling_bin.exists(),
+            "legacy uppercase previous dir must be preserved for rollback"
+        );
+        let rolled_legacy_rolling = legacy_store.rollback().unwrap();
+        assert_eq!(rolled_legacy_rolling, legacy_rolling_bin);
+        assert_eq!(fs::read(&rolled_legacy_rolling).unwrap(), b"legacy-rolling");
+
+        fs::create_dir_all(&legacy_lower_dir).unwrap();
+        fs::write(&legacy_lower_bin, b"legacy-lower").unwrap();
+        let ptr_lower_legacy = serde_json::to_vec_pretty(&CurrentCorePointer {
+            version: "0.31.2-alpha+e82adf4".to_string(),
+            sha256: compute_sha256_hex(b"legacy-lower"),
+            previous: None,
+        })
+        .unwrap();
+        atomic_write_public(&legacy_dirs.current_json, &ptr_lower_legacy).unwrap();
+        assert_eq!(
+            legacy_store.binary_path_for_version("0.31.2-alpha+e82adf4"),
+            legacy_lower_bin
+        );
+        assert!(
+            !legacy_store
+                .binary_path_for_version("0.31.2-alpha+E82ADF4")
+                .exists()
+        );
+        let upper_legacy_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"upper-legacy")]);
+        let upper_legacy_sha = compute_sha256_hex(&upper_legacy_tar);
+        let upper_legacy_bin = legacy_store
+            .stage_verified_archive(
+                "0.31.2-alpha+E82ADF4",
+                "meow-upper-legacy.tar.gz",
+                &upper_legacy_tar,
+                &upper_legacy_sha,
+            )
+            .expect("uppercase build must not collide with legacy lowercase dir");
+        assert_eq!(fs::read(&legacy_lower_bin).unwrap(), b"legacy-lower");
+        assert_eq!(fs::read(&upper_legacy_bin).unwrap(), b"upper-legacy");
+        legacy_store
+            .commit_version("0.31.2-alpha+E82ADF4", &upper_legacy_sha)
+            .unwrap();
+        let rolled_legacy = legacy_store.rollback().unwrap();
+        assert_eq!(rolled_legacy, legacy_lower_bin);
+        assert_eq!(fs::read(&rolled_legacy).unwrap(), b"legacy-lower");
+    }
+
+    #[test]
+    fn reverse_apfs_legacy_uppercase_active_not_overwritten_by_staging_lowercase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+
+        let upper_ver = "0.31.2-alpha+ABC";
+        let lower_ver = "0.31.2-alpha+abc";
+        let legacy_dir = dirs.cores_dir.join(upper_ver);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join(platform_binary_name()),
+            b"legacy-upper-binary",
+        )
+        .unwrap();
+        let ptr_bytes = serde_json::to_vec_pretty(&CurrentCorePointer {
+            version: upper_ver.to_string(),
+            sha256: compute_sha256_hex(b"legacy-upper-binary"),
+            previous: None,
+        })
+        .unwrap();
+        atomic_write_public(&dirs.current_json, &ptr_bytes).unwrap();
+
+        let lower_tar = build_tar_gz(&[(
+            platform_binary_name(),
+            EntryType::Regular,
+            b"new-lower-binary",
+        )]);
+        let lower_sha = compute_sha256_hex(&lower_tar);
+        let staged_bin = store
+            .stage_verified_archive(lower_ver, "meow-lower.tar.gz", &lower_tar, &lower_sha)
+            .expect("staging lowercase variant alongside legacy uppercase dir must succeed");
+
+        let active_bin = store
+            .resolve_binary_for_version(upper_ver)
+            .unwrap()
+            .expect("active legacy uppercase binary must still resolve after staging lowercase");
+        assert_eq!(
+            fs::read(&active_bin).unwrap(),
+            b"legacy-upper-binary",
+            "staging lowercase must not overwrite active legacy uppercase binary"
+        );
+        assert_eq!(
+            store.resolve_binary_for_version(lower_ver).unwrap(),
+            Some(staged_bin.clone())
+        );
+        assert_eq!(fs::read(&staged_bin).unwrap(), b"new-lower-binary");
+        assert_ne!(active_bin, staged_bin);
+        assert_eq!(store.read_pointer().unwrap().unwrap().version, upper_ver);
+    }
+
+    #[test]
+    fn reverse_apfs_legacy_uppercase_previous_survives_commit_prune_for_lowercase() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+
+        let v311_dir = dirs.cores_dir.join("0.31.1");
+        fs::create_dir_all(&v311_dir).unwrap();
+        fs::write(v311_dir.join(platform_binary_name()), b"v311-binary").unwrap();
+
+        let upper_ver = "0.31.2-alpha+ABC";
+        let lower_ver = "0.31.2-alpha+abc";
+        let legacy_dir = dirs.cores_dir.join(upper_ver);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join(platform_binary_name()),
+            b"legacy-upper-binary",
+        )
+        .unwrap();
+
+        let ptr_bytes = serde_json::to_vec_pretty(&CurrentCorePointer {
+            version: "0.31.1".to_string(),
+            sha256: compute_sha256_hex(b"v311-binary"),
+            previous: Some(upper_ver.to_string()),
+        })
+        .unwrap();
+        atomic_write_public(&dirs.current_json, &ptr_bytes).unwrap();
+
+        let lower_tar = build_tar_gz(&[(
+            platform_binary_name(),
+            EntryType::Regular,
+            b"new-lower-binary",
+        )]);
+        let lower_sha = compute_sha256_hex(&lower_tar);
+        store
+            .stage_verified_archive(lower_ver, "meow-lower.tar.gz", &lower_tar, &lower_sha)
+            .unwrap();
+        let committed = store.commit_version(lower_ver, &lower_sha).unwrap();
+        assert_eq!(committed.version, lower_ver);
+        assert_eq!(committed.previous.as_deref(), Some("0.31.1"));
+
+        let active_bin = store
+            .resolve_binary_for_version(lower_ver)
+            .unwrap()
+            .expect("newly committed lowercase binary must not be deleted by prune");
+        assert_eq!(fs::read(&active_bin).unwrap(), b"new-lower-binary");
+        let prev_bin = store
+            .resolve_binary_for_version("0.31.1")
+            .unwrap()
+            .expect("previous 0.31.1 must remain for rollback");
+        assert_eq!(fs::read(&prev_bin).unwrap(), b"v311-binary");
+        assert!(
+            store
+                .resolve_binary_for_version(upper_ver)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reverse_apfs_legacy_uppercase_active_commit_lowercase_then_next_and_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+
+        let upper_ver = "0.31.2-alpha+ABC";
+        let lower_ver = "0.31.2-alpha+abc";
+        let legacy_dir = dirs.cores_dir.join(upper_ver);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join(platform_binary_name()),
+            b"legacy-upper-binary",
+        )
+        .unwrap();
+        let ptr_bytes = serde_json::to_vec_pretty(&CurrentCorePointer {
+            version: upper_ver.to_string(),
+            sha256: compute_sha256_hex(b"legacy-upper-binary"),
+            previous: None,
+        })
+        .unwrap();
+        atomic_write_public(&dirs.current_json, &ptr_bytes).unwrap();
+
+        let lower_tar = build_tar_gz(&[(
+            platform_binary_name(),
+            EntryType::Regular,
+            b"new-lower-binary",
+        )]);
+        let lower_sha = compute_sha256_hex(&lower_tar);
+        store
+            .stage_verified_archive(lower_ver, "meow-lower.tar.gz", &lower_tar, &lower_sha)
+            .unwrap();
+        store.commit_version(lower_ver, &lower_sha).unwrap();
+        assert_eq!(
+            fs::read(
+                store
+                    .resolve_binary_for_version(upper_ver)
+                    .unwrap()
+                    .expect("migrated legacy uppercase dir must stay available as previous")
+            )
+            .unwrap(),
+            b"legacy-upper-binary"
+        );
+
+        let next_tar =
+            build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"v313-binary")]);
+        let next_sha = compute_sha256_hex(&next_tar);
+        store
+            .stage_verified_archive("0.31.3", "meow-313.tar.gz", &next_tar, &next_sha)
+            .unwrap();
+        store.commit_version("0.31.3", &next_sha).unwrap();
+
+        let rolled = store
+            .rollback()
+            .expect("rollback to 0.31.2-alpha+abc must succeed");
+        assert_eq!(store.read_pointer().unwrap().unwrap().version, lower_ver);
+        assert_eq!(fs::read(&rolled).unwrap(), b"new-lower-binary");
+        assert_eq!(
+            store.resolve_binary_for_version(lower_ver).unwrap(),
+            Some(rolled)
+        );
+    }
+
+    #[test]
+    fn commit_lowercase_fails_when_only_legacy_uppercase_dir_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+
+        let legacy_dir = dirs.cores_dir.join("0.31.2-alpha+ABC");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join(platform_binary_name()),
+            b"legacy-upper-binary",
+        )
+        .unwrap();
+
+        let err = store
+            .commit_version(
+                "0.31.2-alpha+abc",
+                &compute_sha256_hex(b"legacy-upper-binary"),
+            )
+            .expect_err("unstaged lowercase version must not commit via legacy uppercase dir");
+        assert!(matches!(err, StoreError::NoCoreBinaryFound));
+        assert!(
+            store
+                .resolve_binary_for_version("0.31.2-alpha+abc")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .resolve_binary_for_version("0.31.2-alpha+ABC")
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn migration_refuses_to_clobber_existing_encoded_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+        dirs.ensure_layout().unwrap();
+        let store = CoreStore::new(dirs.clone(), None);
+
+        let legacy_dir = dirs.cores_dir.join("0.31.2-alpha+ABC");
+        let encoded_dir = dirs.cores_dir.join("0.31.2-alpha+@a@b@c");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::create_dir_all(&encoded_dir).unwrap();
+        let legacy_bin = legacy_dir.join(platform_binary_name());
+        let encoded_bin = encoded_dir.join(platform_binary_name());
+        fs::write(&legacy_bin, b"legacy-upper").unwrap();
+        fs::write(&encoded_bin, b"encoded-upper").unwrap();
+
+        let lower_tar = build_tar_gz(&[(
+            platform_binary_name(),
+            EntryType::Regular,
+            b"new-lower-binary",
+        )]);
+        let lower_sha = compute_sha256_hex(&lower_tar);
+        let err = store
+            .stage_verified_archive(
+                "0.31.2-alpha+abc",
+                "meow-lower.tar.gz",
+                &lower_tar,
+                &lower_sha,
+            )
+            .expect_err("staging must fail instead of clobbering existing encoded directory");
+        assert!(
+            matches!(err, StoreError::Io(ref io_err) if io_err.kind() == io::ErrorKind::AlreadyExists),
+            "expected AlreadyExists error, got {err:?}"
+        );
+        assert_eq!(fs::read(&encoded_bin).unwrap(), b"encoded-upper");
+        assert_eq!(fs::read(&legacy_bin).unwrap(), b"legacy-upper");
     }
 }

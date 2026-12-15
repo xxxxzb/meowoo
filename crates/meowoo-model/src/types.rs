@@ -657,13 +657,11 @@ mod tests {
         assert_eq!(stable_cli.build.as_deref(), Some("e82adf4"));
         assert_eq!(stable_cli.to_string(), "0.31.2+e82adf4");
 
-        // Hyphen inside +build must not be mistaken for a prerelease separator.
         let hyphen_build = CoreVersion::parse_api_version("v0.30.5+git-2026.001").unwrap();
         assert_eq!(hyphen_build.pre, None);
         assert_eq!(hyphen_build.build.as_deref(), Some("git-2026.001"));
         assert_eq!(hyphen_build.compatibility(), CompatibilityStatus::Supported);
 
-        // Precedence ignores +build, while exact equality and Hash preserve distinct builds.
         let build_a: CoreVersion = "0.31.2-alpha+e82adf4".parse().unwrap();
         let build_b: CoreVersion = "0.31.2-alpha+f93bcf5".parse().unwrap();
         let plain: CoreVersion = "0.31.2-alpha".parse().unwrap();
@@ -676,7 +674,6 @@ mod tests {
         assert!(set.insert(build_b));
         assert!(set.insert(plain));
 
-        // Compatibility floor/ceiling ignore +build.
         assert_eq!(
             "0.30.0+e82adf4"
                 .parse::<CoreVersion>()
@@ -699,7 +696,6 @@ mod tests {
             CompatibilityStatus::BelowMinimum
         );
 
-        // Release tag matching allows unpinned tags to accept +build binaries while enforcing pinned builds.
         let tag_plain: CoreVersion = "0.31.2".parse().unwrap();
         let bin_with_build: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
         let tag_pinned: CoreVersion = "0.31.2+e82adf4".parse().unwrap();
@@ -738,8 +734,6 @@ mod tests {
             );
         }
 
-        // SemVer 2.0.0 §9: single "0" and alphanumeric identifiers with leading zeros remain valid,
-        // and outer whitespace around a whole version string is still trimmed.
         for valid in [
             "0.31.2-0+e82adf4",
             "0.31.2-01a+e82adf4",

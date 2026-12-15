@@ -286,14 +286,16 @@ impl HelperDaemon {
     /// helper root, or the explicit non-symlink `--core` binary installed by root). Never reads
     /// untrusted environment variables, `PATH`, symlinks, or user-writable Homebrew directories.
     fn resolve_trusted_core(&self) -> Result<PathBuf, String> {
-        if let Some(ptr) = self.store.read_pointer().map_err(|e| e.to_string())? {
-            let p = self.store.binary_path_for_version(&ptr.version);
-            if let Ok(meta) = fs::symlink_metadata(&p)
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_file()
-            {
-                return Ok(p);
-            }
+        if let Some(ptr) = self.store.read_pointer().map_err(|e| e.to_string())?
+            && let Some(p) = self
+                .store
+                .resolve_binary_for_version(&ptr.version)
+                .map_err(|e| e.to_string())?
+            && let Ok(meta) = fs::symlink_metadata(&p)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            return Ok(p);
         }
         if let Some(bundled) = &self.bundled_core
             && let Ok(meta) = fs::symlink_metadata(bundled)
@@ -1987,5 +1989,55 @@ mod tests {
         );
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    #[tokio::test]
+    async fn rollback_to_legacy_uppercase_core_is_resolved_by_resolve_trusted_core() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut daemon = HelperDaemon::new(tmp.path().join("root"), None);
+        daemon.ensure_helper_runtime_layout().unwrap();
+
+        let legacy_ver = "Prerelease-Alpha-0123456789abcdef";
+        let legacy_dir = daemon.dirs.cores_dir.join(legacy_ver);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_bin = legacy_dir.join("meow");
+        fs::write(&legacy_bin, b"legacy-helper-core").unwrap();
+
+        let current_dir = daemon.dirs.cores_dir.join("0.31.3");
+        fs::create_dir_all(&current_dir).unwrap();
+        let current_bin = current_dir.join("meow");
+        fs::write(&current_bin, b"current-313").unwrap();
+
+        let ptr_bytes = serde_json::to_vec_pretty(&meowoo_core_manager::CurrentCorePointer {
+            version: "0.31.3".to_string(),
+            sha256: meowoo_core_manager::compute_sha256_hex(b"current-313"),
+            previous: Some(legacy_ver.to_string()),
+        })
+        .unwrap();
+        meowoo_core_manager::atomic_write_public(&daemon.dirs.current_json, &ptr_bytes).unwrap();
+
+        let cancel = CancellationToken::new();
+        let resp = daemon.handle(HelperRequest::RollbackCore, &cancel).await;
+        assert!(
+            matches!(
+                resp,
+                HelperResponse::Ok { ref status } if status.core_version.as_deref() == Some(legacy_ver)
+            ),
+            "expected Ok rollback to {legacy_ver}, got {resp:?}"
+        );
+
+        let resolved = daemon
+            .resolve_trusted_core()
+            .expect("resolve_trusted_core must find rolled-back legacy uppercase core");
+        assert_eq!(resolved, legacy_bin);
+        assert_eq!(fs::read(&resolved).unwrap(), b"legacy-helper-core");
+
+        let bundled = tmp.path().join("bundled-meow");
+        fs::write(&bundled, b"bundled-core").unwrap();
+        let daemon_with_bundled = HelperDaemon::new(tmp.path().join("root"), Some(bundled));
+        assert_eq!(
+            daemon_with_bundled.resolve_trusted_core().unwrap(),
+            legacy_bin
+        );
     }
 }

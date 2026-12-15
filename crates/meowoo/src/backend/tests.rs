@@ -2607,8 +2607,6 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
             Arc::new(Mutex::new(None)),
         ));
 
-        // Single drain loop: accumulate port / proxy / TUN / mode / running so early events are
-        // never discarded, and flip switches once the core is up (first session only).
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let mut port = None;
         let mut proxy = SystemProxyState::Off;
@@ -2687,7 +2685,6 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         .expect("parse settings.json")
     }
 
-    // 1. Cold open: turn TUN + system proxy on and switch to Global, then quit.
     let initial = AppSettings {
         mixed_port: saved_port,
         ..AppSettings::default()
@@ -2719,8 +2716,6 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         "saved port must never be rewritten"
     );
 
-    // 2. App restart: teardown disabled the OS proxy; the new session must restore it
-    //    on the same port together with TUN and Global mode, purely from settings.json.
     assert!(
         is_loopback_port_free(saved_port.get()),
         "teardown must release the saved port before the next session starts"
@@ -2749,7 +2744,6 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         "app restart must not emit port-occupied toast: {toasts2:?}"
     );
 
-    // 3. App-update restart: same restore path across back-to-back helper restarts.
     let (port3, proxy3, tun3, mode3, toasts3) = run_session(
         &dirs,
         reload(&dirs),
@@ -2797,7 +2791,6 @@ fn settings_json_session_expectations_roundtrip_migrate_and_stay_omitted_by_defa
     );
     assert_eq!(reloaded.effective_outbound_mode(), OutboundMode::Global);
 
-    // Legacy settings.json (v0.8.0 and earlier) lacks session-fidelity fields -> clean defaults.
     std::fs::write(&dirs.settings_json, r#"{"theme":"dark","mixed_port":7890}"#)
         .expect("write legacy settings");
     let legacy = crate::load_settings_with_env(&dirs, false, None);
@@ -2807,7 +2800,6 @@ fn settings_json_session_expectations_roundtrip_migrate_and_stay_omitted_by_defa
     assert_eq!(legacy.last_session_outbound_mode, None);
     assert_eq!(legacy.effective_outbound_mode(), OutboundMode::Rule);
 
-    // Explicit null and unknown future values in real JSON must fall back to None without discarding settings.json.
     for raw_json in [
         r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":null}"#,
         r#"{"theme":"light","mixed_port":17890,"last_session_outbound_mode":"future-mode"}"#,
@@ -11170,7 +11162,6 @@ fn validate_core_binary_version_handles_build_metadata_across_channels() {
     let alpha_with_build: CoreVersion = "0.31.2-alpha+e82adf4".parse().unwrap();
     let below_min: CoreVersion = "0.29.9+e82adf4".parse().unwrap();
 
-    // Stable release tag without +build accepts a binary carrying +build metadata.
     assert!(
         core_update::validate_core_binary_version(
             UpdateChannel::Stable,
@@ -11179,7 +11170,6 @@ fn validate_core_binary_version_handles_build_metadata_across_channels() {
         )
         .is_ok()
     );
-    // Pinned +build tag requires matching +build.
     assert!(
         core_update::validate_core_binary_version(
             UpdateChannel::Stable,
@@ -11196,7 +11186,6 @@ fn validate_core_binary_version_handles_build_metadata_across_channels() {
         )
         .is_err()
     );
-    // Stable rejects alpha prerelease for stable tag.
     assert!(
         core_update::validate_core_binary_version(
             UpdateChannel::Stable,
@@ -11205,7 +11194,6 @@ fn validate_core_binary_version_handles_build_metadata_across_channels() {
         )
         .is_err()
     );
-    // Alpha rolling tag accepts +build prerelease, while SemVer alpha tag enforces matching +build.
     assert!(
         core_update::validate_core_binary_version(
             UpdateChannel::Alpha,
@@ -11230,7 +11218,6 @@ fn validate_core_binary_version_handles_build_metadata_across_channels() {
         )
         .is_err()
     );
-    // Both channels reject binaries below the minimum supported floor.
     assert!(
         core_update::validate_core_binary_version(
             UpdateChannel::Alpha,
@@ -11478,7 +11465,6 @@ impl RestartMockHelper {
         }));
         let cancel = CancellationToken::new();
 
-        // Mock control Unix API serving `/version`, `/configs`, `PATCH /configs`, `/proxies`, `/rules`.
         let api_listener = tokio::net::UnixListener::bind(&api_sock).expect("bind mock api sock");
         let api_state = Arc::clone(&state);
         let api_cancel = cancel.clone();
@@ -11740,8 +11726,6 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
         }
     );
 
-    // Prepare a real same-volume PreparedHandoff backed by a harmless marker script so
-    // `execute_apply_and_restart_handoff` exercises the genuine production handoff path.
     let apps_dir = tmp.path().join("apps");
     let target_app = apps_dir.join("Meowoo.app");
     let staged_app = tmp.path().join("staged/Meowoo.app");
@@ -11787,8 +11771,6 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
     )
     .expect("prepare same-volume handoff");
 
-    // Start old runtime with unsaved (`None`) last_session_* fields on disk so ApplyAndRestart
-    // MUST force-persist the true active sysproxy + TUN + Global mode before tearing down.
     let old_settings = AppSettings {
         mixed_port: saved_port,
         last_session_tun_enabled: None,
@@ -11874,7 +11856,6 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
     );
     assert_eq!(persisted.mixed_port, saved_port);
 
-    // Boot a brand-new backend instance from the persisted settings.json and assert full continuity.
     helper_srv.applied_calls.lock().unwrap().clear();
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx_new) = mpsc::sync_channel::<BackendEvent>(256);
@@ -11940,7 +11921,6 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
     assert_eq!(ui_mode, Some(OutboundMode::Global));
     assert_eq!(helper_srv.state.lock().await.mode, "global");
 
-    // Also verify switching to Direct persists and survives a subsequent restart.
     cmd_tx
         .send(UiCommand::SetMode(OutboundMode::Direct))
         .expect("set direct mode");
@@ -11963,7 +11943,6 @@ async fn apply_and_restart_handoff_persists_state_stops_helper_core_and_restores
         .expect("new actor shutdown timeout")
         .expect("new actor panic");
 
-    // Third launch restores Direct mode to both core and UI.
     let (cmd_tx3, cmd_rx3) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx3, ev_rx3) = mpsc::sync_channel::<BackendEvent>(256);
     let third_actor = tokio::spawn(run_backend_with_deps(
@@ -12031,8 +12010,6 @@ async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_o
     dirs.ensure_layout().expect("layout");
     let saved_port = pick_free_port();
 
-    // Spawn a genuine stale `meow` process matching `-d <dirs.home_dir> -f <dirs.config_yaml>`
-    // that holds `saved_port` on 127.0.0.1 and record its PID in `dirs.pid_file`.
     let fake_meow = tmp.path().join("meow");
     let current_exe = std::env::current_exe().expect("current test exe");
     std::fs::write(
@@ -12153,7 +12130,6 @@ async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_o
     assert_eq!(ui_mode, Some(OutboundMode::Global));
     assert_eq!(helper_srv.state.lock().await.mode, "global");
 
-    // Verify safety: an unrelated process whose PID is placed in meow.pid is NEVER killed.
     let mut unrelated = std::process::Command::new("/bin/sleep")
         .arg("30")
         .stdout(std::process::Stdio::null())
@@ -12187,7 +12163,6 @@ async fn cold_start_tun_recovery_uses_two_phase_hot_switch_and_retries_transient
     let saved_port = pick_free_port();
 
     let helper_srv = RestartMockHelper::start(tmp.path()).await;
-    // Simulate 2 transient macOS `SIGTERM -> utun` teardown race errors before TUN succeeds.
     helper_srv
         .fail_tun_apply_remaining
         .store(2, Ordering::Release);
@@ -12292,8 +12267,6 @@ async fn cold_start_tun_recovery_uses_two_phase_hot_switch_and_retries_transient
 #[tokio::test]
 async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_sysproxy_on_transient_failure()
  {
-    // 1. Legacy settings.json missing `last_session_outbound_mode` falls back to OutboundMode::Rule
-    //    synced to both core and UI, while startup-inherited active TUN + sysproxy are persisted.
     let tmp = tempfile::tempdir().expect("tempdir");
     let dirs = AppDirs::from_root(tmp.path().join("app"));
     dirs.ensure_layout().expect("layout");
@@ -12382,8 +12355,6 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         .expect("actor panic");
     helper_srv.shutdown().await;
 
-    // 2. Transient startup sysproxy auto-restore failure must NOT overwrite
-    //    `last_session_sysproxy_enabled = Some(true)` on disk.
     let fail_dirs = AppDirs::from_root(tmp.path().join("sysproxy-fail"));
     fail_dirs.ensure_layout().expect("layout");
     let mut fail_settings = AppSettings {
@@ -12457,7 +12428,6 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         "ApplyAndRestart persistence must still preserve true after transient startup failure"
     );
 
-    // Once the transient OS failure clears, explicit user toggles update settings.json normally.
     fail_writes.store(false, Ordering::Release);
     let intended = coord.toggle_for_core(true, saved_port.get(), &emit);
     persist_session_proxy_expectation_value(&mut fail_settings, intended, &fail_dirs, &emit);

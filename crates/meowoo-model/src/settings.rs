@@ -827,7 +827,6 @@ mod tests {
         assert_eq!(parsed.last_session_outbound_mode, None);
         assert_eq!(parsed.effective_outbound_mode(), OutboundMode::Rule);
 
-        // Explicit null deserializes to None without failing settings load.
         let null_mode = vec![("last_session_outbound_mode", ())];
         let parsed_null =
             AppSettings::deserialize(MapDeserializer::<_, DeError>::new(null_mode.into_iter()))
@@ -835,7 +834,6 @@ mod tests {
         assert_eq!(parsed_null.last_session_outbound_mode, None);
         assert_eq!(parsed_null.effective_outbound_mode(), OutboundMode::Rule);
 
-        // Known outbound modes round-trip; unknown strings fall back to None without losing other fields.
         for (raw, expected) in [
             ("rule", Some(OutboundMode::Rule)),
             ("global", Some(OutboundMode::Global)),
