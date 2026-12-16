@@ -811,16 +811,7 @@ async fn run_backend_with_deps_and_hosts<
                 }
             }
             Some(ev) = internal_rx.recv() => {
-                let fx = rt.machine.step(ev);
-                rt.emit
-                    .send(BackendEvent::CoreStatus(rt.machine.status.clone()));
-                rt.execute_effects(fx).await;
-                rt.streams.reconcile(
-                    rt.client.as_ref(),
-                    rt.machine.has_live_core(),
-                    rt.settings.log_level,
-                    &rt.emit,
-                );
+                rt.handle_core_event(ev).await;
                 if rt.streams.is_main_visible() {
                     sample_and_emit_memory(
                         rt.machine.has_live_core(),
@@ -950,6 +941,54 @@ impl<
         );
     }
 
+    pub(super) async fn handle_core_event(&mut self, ev: CoreEvent) {
+        let completed_upgrade = matches!(
+            (&self.machine.status, &ev),
+            (
+                CoreStatus::Upgrading { .. },
+                CoreEvent::UpgradeSucceeded { .. }
+            )
+        );
+        let clear_pending_upgrade = matches!(
+            ev,
+            CoreEvent::UpgradeSucceeded { .. }
+                | CoreEvent::UpgradeFailed { .. }
+                | CoreEvent::UpgradeAborted { .. }
+                | CoreEvent::UpgradeCanceled
+                | CoreEvent::StopRequested
+        );
+        let fx = self.machine.step(ev);
+        self.emit
+            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+        if clear_pending_upgrade {
+            let pending_channel = self.core_updates.pending_upgrade_channel.take();
+            if completed_upgrade
+                && let CoreStatus::Running { version, .. } = &self.machine.status
+                && let Some(upgrade_channel) = pending_channel
+                && upgrade_channel == self.settings.update_channel
+            {
+                let compatibility = CoreVersion::parse_api_version(version)
+                    .map_or(meowoo_model::CompatibilityStatus::UnverifiedHigher, |v| {
+                        v.compatibility()
+                    });
+                self.emit
+                    .send(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
+                        latest_version: version.clone(),
+                        channel: upgrade_channel,
+                        compatibility,
+                        is_newer: false,
+                    }));
+            }
+        }
+        self.execute_effects(fx).await;
+        self.streams.reconcile(
+            self.client.as_ref(),
+            self.machine.has_live_core(),
+            self.settings.log_level,
+            &self.emit,
+        );
+    }
+
     async fn handle_core_upgrade_download_result(
         &mut self,
         result: Result<Result<PreparedCore, String>, tokio::task::JoinError>,
@@ -965,6 +1004,7 @@ impl<
                 self.run_upgrade_flow(prepared).await;
             }
             result => {
+                self.core_updates.pending_upgrade_channel = None;
                 let reason = result
                     .err()
                     .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
@@ -1661,21 +1701,11 @@ impl<
                     })
                 {
                     self.core_updates.checks = tokio::task::JoinSet::new();
+                    self.core_updates.pending_upgrade_channel = None;
                     self.emit.send(BackendEvent::CoreUpdateChecking(false));
                     if !self.core_updates.downloads.is_empty() {
                         self.core_updates.downloads.shutdown().await;
-                        let fx = self.machine.step(CoreEvent::UpgradeCanceled);
-                        self.emit
-                            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                        if !fx.is_empty() {
-                            self.execute_effects(fx).await;
-                        }
-                        self.streams.reconcile(
-                            self.client.as_ref(),
-                            self.machine.has_live_core(),
-                            self.settings.log_level,
-                            &self.emit,
-                        );
+                        self.handle_core_event(CoreEvent::UpgradeCanceled).await;
                         self.emit
                             .toast(ToastLevel::Info, "更新通道已切换，已取消原通道升级", None);
                     }
@@ -1727,6 +1757,7 @@ impl<
                     format!("开始升级内核到 {version}"),
                     Some(UpgradeStage::Downloading.label().into()),
                 );
+                self.core_updates.pending_upgrade_channel = None;
                 self.core_updates.downloads.spawn(prepare_core_update(
                     self.store.clone(),
                     self.active_port.get(),

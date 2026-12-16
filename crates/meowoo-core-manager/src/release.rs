@@ -1524,4 +1524,93 @@ mod tests {
         assert!(fb_diff.is_newer);
         fb_server.abort();
     }
+
+    #[tokio::test]
+    async fn check_update_degrades_gracefully_when_rolling_alpha_sha256_fallback_fails_or_is_malformed()
+     {
+        let target = current_target_triple();
+        let alpha_archive = format!("meow-alpha-d0ab7e4-{target}.tar.gz");
+        let alpha_sha = "a".repeat(64);
+        let atom_body = br#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/></entry></feed>"#.to_vec();
+        let assets_html = format!(
+            r#"<ul>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}">bin</a></li>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256">sha</a></li>
+</ul>"#
+        )
+        .into_bytes();
+
+        for (label, sha_resp) in [
+            (
+                "http-500",
+                MockResponse {
+                    status: 500,
+                    content_type: "text/plain",
+                    body: b"internal server error".to_vec(),
+                },
+            ),
+            (
+                "malformed-non-hex",
+                MockResponse {
+                    status: 200,
+                    content_type: "text/plain",
+                    body: format!("not-a-valid-sha256-digest  {alpha_archive}\n").into_bytes(),
+                },
+            ),
+        ] {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/meow-rs/meow-rs/releases.atom".to_string(),
+                MockResponse {
+                    status: 200,
+                    content_type: "application/atom+xml",
+                    body: atom_body.clone(),
+                },
+            );
+            routes.insert(
+                "/meow-rs/meow-rs/releases/expanded_assets/Prerelease-Alpha".to_string(),
+                MockResponse {
+                    status: 200,
+                    content_type: "text/html",
+                    body: assets_html.clone(),
+                },
+            );
+            routes.insert(
+                format!(
+                    "/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256"
+                ),
+                sha_resp,
+            );
+
+            let (base_url, server) = spawn_mock_http_server(routes).await;
+            let client = ReleaseClient::with_endpoints(
+                format!("{base_url}/meow-rs/meow-rs"),
+                format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+            )
+            .expect("construct test client");
+
+            let info = client
+                .check_update(
+                    "0.31.3-alpha+d0ab7e4",
+                    Some(&alpha_sha),
+                    UpdateChannel::Alpha,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{label}: check_update must degrade gracefully, got {err:?}")
+                });
+            assert_eq!(info.latest_version, "Prerelease-Alpha", "{label}");
+            assert_eq!(info.channel, UpdateChannel::Alpha, "{label}");
+            assert_eq!(
+                info.compatibility,
+                meowoo_model::CompatibilityStatus::UnverifiedHigher,
+                "{label}"
+            );
+            assert!(
+                info.is_newer,
+                "{label}: unreadable .sha256 fallback must degrade to is_newer=true"
+            );
+            server.abort();
+        }
+    }
 }

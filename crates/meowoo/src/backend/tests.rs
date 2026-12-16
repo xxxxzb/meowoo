@@ -13581,6 +13581,16 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         emit,
     };
 
+    let mut app = meowoo_model::AppState::default();
+    app.apply_event(BackendEvent::Settings(Box::new(settings.clone())));
+    app.apply_event(BackendEvent::CoreStatus(rt.machine.status.clone()));
+    let _ = drain_events(&ev_rx);
+
+    rt.internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
+        .await
+        .expect("enqueue queued pre-swap stage before upgrade flow");
+
     rt.run_upgrade_flow(core_update::PreparedCore {
         channel: UpdateChannel::Alpha,
         version: "Prerelease-Alpha".into(),
@@ -13590,44 +13600,77 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     })
     .await;
 
-    let ev = internal_rx.recv().await.expect("user-mode upgrade event");
-    assert!(
-        matches!(
-            &ev,
+    let mut saw_validating = false;
+    let mut saw_succeeded = false;
+    while let Ok(ev) = internal_rx.try_recv() {
+        match &ev {
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Validating) => saw_validating = true,
             CoreEvent::UpgradeSucceeded {
                 version,
                 under_helper: false,
                 ..
-            } if version == alpha_full
-        ),
-        "expected reconciled UpgradeSucceeded, got {ev:?}"
-    );
-    let _ = rt.machine.step(ev);
+            } if version == alpha_full => saw_succeeded = true,
+            _ => {}
+        }
+        rt.handle_core_event(ev).await;
+    }
+    assert!(saw_validating, "expected queued Validating stage event");
+    assert!(saw_succeeded, "expected reconciled UpgradeSucceeded event");
 
     let ui_events = drain_events(&ev_rx);
+    let mut saw_success_toast = false;
+    for ev in ui_events {
+        if let BackendEvent::Toast(t) = &ev
+            && t.level == ToastLevel::Success
+            && t.title.contains(alpha_full)
+        {
+            saw_success_toast = true;
+        }
+        app.apply_event(ev);
+    }
     assert!(
-        ui_events.iter().any(|e| matches!(
-            e,
-            BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
-                latest_version,
-                channel: UpdateChannel::Alpha,
-                compatibility: CompatibilityStatus::UnverifiedHigher,
-                is_newer: false,
-            }) if latest_version == alpha_full
-        )),
-        "user-mode upgrade must emit up-to-date CoreUpdateChecked: {ui_events:?}"
+        saw_success_toast,
+        "success toast must include reconciled version"
     );
-    assert!(
-        ui_events.iter().any(|e| matches!(
-            e,
-            BackendEvent::Toast(t)
-                if t.level == ToastLevel::Success && t.title.contains(alpha_full)
-        )),
-        "success toast must include reconciled version: {ui_events:?}"
+    assert_eq!(app.core_version_display(), alpha_full);
+    assert_eq!(
+        app.core_update,
+        Some(CoreUpdateInfo {
+            latest_version: alpha_full.to_string(),
+            channel: UpdateChannel::Alpha,
+            compatibility: CompatibilityStatus::UnverifiedHigher,
+            is_newer: false,
+        }),
+        "queued UpgradeStageChanged(Validating) must not wipe post-upgrade CoreUpdateChecked in AppState"
     );
 
     assert_eq!(
         core_update::resolve_active_core_sha256(&store, alpha_full, true).await,
+        Some(alpha_sha.clone())
+    );
+    assert_eq!(
+        core_update::resolve_active_core_sha256_with_env_override(
+            &store,
+            alpha_full,
+            false,
+            Some(Path::new("/override/meow"))
+        )
+        .await,
+        None
+    );
+    assert_eq!(
+        core_update::resolve_active_core_sha256_with_env_override(&store, alpha_full, false, None)
+            .await,
+        Some(alpha_sha.clone())
+    );
+    assert_eq!(
+        core_update::resolve_active_core_sha256_with_env_override(
+            &store,
+            alpha_full,
+            true,
+            Some(Path::new("/override/meow"))
+        )
+        .await,
         Some(alpha_sha.clone())
     );
     assert_eq!(
@@ -13815,7 +13858,16 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     let _ = helper_rt.machine.step(CoreEvent::UpgradeRequested {
         target_version: "Prerelease-Alpha".into(),
     });
+    let mut helper_app = meowoo_model::AppState::default();
+    helper_app.apply_event(BackendEvent::Settings(Box::new(settings.clone())));
+    helper_app.apply_event(BackendEvent::CoreStatus(helper_rt.machine.status.clone()));
     let _ = drain_events(&ev_rx);
+
+    helper_rt
+        .internal_tx
+        .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
+        .await
+        .expect("enqueue queued pre-swap stage before helper sync");
 
     helper_rt
         .sync_verified_core_to_helper(
@@ -13833,31 +13885,44 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         )
         .await;
 
-    let helper_ev = internal_rx.recv().await.expect("helper upgrade event");
-    assert!(
-        matches!(
-            &helper_ev,
+    let mut saw_helper_validating = false;
+    let mut saw_helper_succeeded = false;
+    while let Ok(ev) = internal_rx.try_recv() {
+        match &ev {
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Validating) => {
+                saw_helper_validating = true
+            }
             CoreEvent::UpgradeSucceeded {
                 version,
                 pid: Some(5151),
                 under_helper: true,
                 ..
-            } if version == alpha_full
-        ),
-        "helper-mode upgrade must reconcile stripped v0.31.3 to {alpha_full}, got {helper_ev:?}"
-    );
-    let helper_ui_events = drain_events(&ev_rx);
+            } if version == alpha_full => saw_helper_succeeded = true,
+            _ => {}
+        }
+        helper_rt.handle_core_event(ev).await;
+    }
     assert!(
-        helper_ui_events.iter().any(|e| matches!(
-            e,
-            BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
-                latest_version,
-                channel: UpdateChannel::Alpha,
-                compatibility: CompatibilityStatus::UnverifiedHigher,
-                is_newer: false,
-            }) if latest_version == alpha_full
-        )),
-        "helper-mode upgrade must emit up-to-date CoreUpdateChecked: {helper_ui_events:?}"
+        saw_helper_validating,
+        "expected queued Validating stage event for helper upgrade"
+    );
+    assert!(
+        saw_helper_succeeded,
+        "helper-mode upgrade must reconcile stripped v0.31.3 to {alpha_full}"
+    );
+    for ev in drain_events(&ev_rx) {
+        helper_app.apply_event(ev);
+    }
+    assert_eq!(helper_app.core_version_display(), alpha_full);
+    assert_eq!(
+        helper_app.core_update,
+        Some(CoreUpdateInfo {
+            latest_version: alpha_full.to_string(),
+            channel: UpdateChannel::Alpha,
+            compatibility: CompatibilityStatus::UnverifiedHigher,
+            is_newer: false,
+        }),
+        "queued UpgradeStageChanged(Validating) must not wipe helper post-upgrade CoreUpdateChecked in AppState"
     );
 
     helper_rt
@@ -13879,6 +13944,35 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         "rollback must reconcile stripped v0.31.3 to {alpha_full}, got {rb_ev:?}"
     );
 
+    let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "Prerelease-Alpha".into(),
+    });
+    rt.core_updates.pending_upgrade_channel = Some(UpdateChannel::Alpha);
+    rt.settings.update_channel = UpdateChannel::Stable;
+    let _ = drain_events(&ev_rx);
+    rt.handle_core_event(CoreEvent::UpgradeSucceeded {
+        version: alpha_full.into(),
+        pid: Some(6161),
+        started_at_unix: unix_now(),
+        under_helper: false,
+    })
+    .await;
+    let switched_events = drain_events(&ev_rx);
+    assert!(
+        !switched_events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::CoreUpdateChecked(_))),
+        "switching update channel before UpgradeSucceeded must not emit stale Alpha CoreUpdateChecked: {switched_events:?}"
+    );
+    assert_eq!(rt.core_updates.pending_upgrade_channel, None);
+
+    rt.core_updates.pending_upgrade_channel = Some(UpdateChannel::Stable);
+    rt.handle_command(UiCommand::SetUpdateChannel(UpdateChannel::Alpha))
+        .await;
+    assert_eq!(rt.core_updates.pending_upgrade_channel, None);
+
+    rt.shutdown.cancel();
+    helper_rt.shutdown.cancel();
     if let Some(mut core) = rt.managed_core.take() {
         core.stop_gracefully().await;
     }

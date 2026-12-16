@@ -6,6 +6,7 @@ pub(super) struct CoreUpdateJobs {
         Result<meowoo_model::CoreUpdateInfo, meowoo_core_manager::ReleaseError>,
     >,
     pub(super) downloads: tokio::task::JoinSet<Result<PreparedCore, String>>,
+    pub(super) pending_upgrade_channel: Option<UpdateChannel>,
 }
 
 pub(super) struct PreparedCore {
@@ -32,7 +33,22 @@ pub(super) async fn resolve_active_core_sha256(
     running_version: &str,
     under_helper: bool,
 ) -> Option<String> {
-    if !under_helper && CoreStore::env_override_binary().is_some() {
+    resolve_active_core_sha256_with_env_override(
+        store,
+        running_version,
+        under_helper,
+        CoreStore::env_override_binary().as_deref(),
+    )
+    .await
+}
+
+pub(super) async fn resolve_active_core_sha256_with_env_override(
+    store: &CoreStore,
+    running_version: &str,
+    under_helper: bool,
+    env_override: Option<&Path>,
+) -> Option<String> {
+    if !under_helper && env_override.is_some() {
         return None;
     }
     let running = CoreVersion::parse_api_version(running_version)?;
@@ -320,7 +336,7 @@ impl<
                         .await;
                     return;
                 }
-                emit_post_upgrade_up_to_date(&self.emit, &ver, channel, &actual_version);
+                self.core_updates.pending_upgrade_channel = Some(channel);
                 self.emit
                     .toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
                 let _ = self
@@ -538,7 +554,7 @@ impl<
                     .unwrap_or_else(|| req.actual_version.to_string());
                 self.emit
                     .send(BackendEvent::Tun(self.helper.tun_status.clone()));
-                emit_post_upgrade_up_to_date(&self.emit, &ver, req.channel, &req.actual_version);
+                self.core_updates.pending_upgrade_channel = Some(req.channel);
                 match self.store.commit_version(&req.version, &req.expected_sha) {
                     Ok(_) => self.emit.toast(
                         ToastLevel::Success,
@@ -573,20 +589,4 @@ impl<
             }
         }
     }
-}
-
-fn emit_post_upgrade_up_to_date(
-    emit: &Emitter,
-    version: &str,
-    channel: UpdateChannel,
-    actual_version: &CoreVersion,
-) {
-    let compatibility = CoreVersion::parse_api_version(version)
-        .map_or_else(|| actual_version.compatibility(), |v| v.compatibility());
-    emit.send(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
-        latest_version: version.to_string(),
-        channel,
-        compatibility,
-        is_newer: false,
-    }));
 }
