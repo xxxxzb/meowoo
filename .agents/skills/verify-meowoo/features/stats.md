@@ -24,6 +24,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Modal save & inline calibration:**
   - On `--scene stats-usage-estimate`, tap `stats-usage-settings-btn` -> `stats-quota-preset-500` -> `stats-modal-auto-mult` -> `stats-modal-save` (`mark:end`).
   - On `--scene stats-usage-estimate`, tap `stats-calibrate-in`, paste `184`, tap `stats-calibrate-btn` (`mark:end`); assert `toast-card` shows the 90% alert and `stats-usage-alert-badge` updates.
+- **Cycle and retry boundaries:** check that the last cycle day precedes the reset date, and pending accounting shows no projection. Retry a failed sync and submit a manual calibration while waiting. Confirm the retry button returns and clearing local settings removes the manual baseline, including after restoring a quota. At 960×640 check long subscription names leave the settings button reachable.
 - **Idle zero-redraw:** run `motion-audit --scene stats --frames 150` over switching `stats-tab-usage`, opening/closing `stats-usage-modal` with `Escape`, and resting; confirm zero idle draws.
 
 ## Gotchas

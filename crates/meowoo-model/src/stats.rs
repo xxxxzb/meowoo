@@ -1109,10 +1109,10 @@ pub fn resolve_usage_view_with_node_bytes(
     ) = if use_cfg_cal && let Some(cal) = active_cfg_cal {
         let post_cal_delta = weighted_proxy_bytes.saturating_sub(cal.baseline_weighted_bytes);
         let used = cal.calibrated_used_bytes.saturating_add(post_cal_delta);
-        let time_lbl = if !cal.updated_label.trim().is_empty() {
-            Some(cal.updated_label.clone())
-        } else if as_of_unix > 0 && cal.anchored_at_unix > 0 {
+        let time_lbl = if as_of_unix > 0 && cal.anchored_at_unix > 0 {
             format_relative_unix_opt(cal.anchored_at_unix, as_of_unix)
+        } else if !cal.updated_label.trim().is_empty() {
+            Some(cal.updated_label.clone())
         } else {
             None
         };
@@ -1512,44 +1512,42 @@ fn build_usage_cumulative_curve(
             .map(|cycle| format_civil_mm_dd(cycle.start.add_days(anchor_day_idx as i64)));
 
         let mut points = vec![None; len];
-        let post_daily = using_ledger_anchor
-            .then_some(ledger_sub)
-            .flatten()
-            .map(|ls| &ls.calibration.post_calibration_daily_weighted)
-            .filter(|m| !m.is_empty());
-
-        if let (Some(cycle), Some(post_daily)) = (cycle_window.cycle, post_daily) {
+        // Legacy ledgers can contain only a suffix of post-calibration days.
+        // Whole days after the anchor are recoverable from the hourly ledger.
+        let post_daily = ledger_sub
+            .filter(|_| using_ledger_anchor)
+            .map(|ls| ls.calibration.post_calibration_daily_weighted.as_slice())
+            .filter(|days| {
+                days.iter()
+                    .fold(0u64, |sum, day| sum.saturating_add(day.weighted_bytes))
+                    == used_bytes.saturating_sub(base)
+            });
+        let cycle_daily = ledger_sub.map_or(&[][..], |ls| ls.cycle_daily_weighted_bytes.as_slice());
+        let daily = post_daily.unwrap_or(cycle_daily);
+        let mut cumulative = base;
+        if let Some(cycle) = cycle_window.cycle {
             let start_day = cycle.start.to_unix_days();
-            let mut cum = base;
+            if post_daily.is_none() {
+                let anchor_day = (start_day + anchor_day_idx as i64).max(0) as u64;
+                let later_bytes = daily
+                    .iter()
+                    .filter(|day| day.day_epoch > anchor_day)
+                    .fold(0u64, |sum, day| sum.saturating_add(day.weighted_bytes));
+                let same_day = used_bytes.saturating_sub(base).saturating_sub(later_bytes);
+                cumulative = base.saturating_add(
+                    same_day.min(lookup_daily_weighted(daily, anchor_day).unwrap_or(0)),
+                );
+            }
             for (idx, slot) in points.iter_mut().enumerate().skip(anchor_day_idx) {
-                let day_epoch = (start_day + idx as i64).max(0) as u64;
-                if let Some(day_delta) = lookup_daily_weighted(post_daily, day_epoch) {
-                    cum = cum.saturating_add(day_delta);
+                if idx > anchor_day_idx || post_daily.is_some() {
+                    let day_epoch = (start_day + idx as i64).max(0) as u64;
+                    cumulative = cumulative
+                        .saturating_add(lookup_daily_weighted(daily, day_epoch).unwrap_or(0));
                 }
-                *slot = Some(cum.min(used_bytes));
+                *slot = Some(cumulative.min(used_bytes));
             }
-            points[today_idx] = Some(used_bytes);
-        } else if anchor_day_idx == today_idx {
-            points[today_idx] = Some(used_bytes);
-        } else {
-            let cycle_daily = using_ledger_anchor
-                .then_some(ledger_sub)
-                .flatten()
-                .map(|ls| &ls.cycle_daily_weighted_bytes)
-                .filter(|m| !m.is_empty());
-            points[anchor_day_idx] = Some(base.min(used_bytes));
-            let mut cum = base;
-            for (idx, slot) in points.iter_mut().enumerate().skip(anchor_day_idx + 1) {
-                if let (Some(cycle), Some(daily_map)) = (cycle_window.cycle, cycle_daily) {
-                    let day_epoch = (cycle.start.to_unix_days() + idx as i64).max(0) as u64;
-                    if let Some(day_delta) = lookup_daily_weighted(daily_map, day_epoch) {
-                        cum = cum.saturating_add(day_delta);
-                    }
-                }
-                *slot = Some(cum.min(used_bytes));
-            }
-            points[today_idx] = Some(used_bytes);
         }
+        points[today_idx] = Some(used_bytes);
 
         return UsageCurveSeries {
             points,

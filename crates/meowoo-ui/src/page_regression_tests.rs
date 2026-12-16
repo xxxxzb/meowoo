@@ -6748,6 +6748,20 @@ fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
     );
     runtime.frame(0.0);
     assert_eq!(texts_under_key(&runtime, "stats-usage-used-val"), ["0"]);
+    ledger.calibrate_subscription("active", 900 * 1024 * 1024, 1_796_390_401);
+    runtime.update(|s, _| {
+        s.app.traffic_accounting = ledger.summarize_with_settings(1_796_390_401, &s.app.settings);
+        s.evaluate_live_usage_alerts();
+    });
+    assert!(
+        runtime
+            .state
+            .app
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.title.contains("80%"))
+    );
+    assert_eq!(runtime.state.app.resolved_stats_usage().used_bytes, 0);
 }
 
 #[test]
@@ -7475,6 +7489,8 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
             if subscription_id == "nebula" && used_bytes == 105 * GIB
     ));
     assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 105 * GIB);
+    assert!(rt.state.stats_syncing_sub_id.is_none());
+    assert!(rt.find("stats-sync-shimmer").is_none());
 
     // 5. Verify degraded Stats & Overview cards fit cleanly at 960x640 in Dark & Light themes.
     for is_dark in [true, false] {
@@ -10236,6 +10252,67 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
 }
 
 #[test]
+fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.stats.usage_telemetry_by_sub.clear();
+    app.traffic_accounting = Default::default();
+    let mut sub = app.settings.subscriptions[0].clone();
+    sub.name = "超长订阅名称测试 · 2026 Enterprise Global BGP IPLC Premium Edition v2".into();
+    sub.used_bytes = Some(185 * 1_073_741_824u64);
+    sub.total_bytes = Some(200 * 1_073_741_824u64);
+    sub.userinfo_synced_at_unix = None;
+    sub.expire_date = Some("2027-03-18".into());
+    sub.usage_sync_error = Some("HTTP 403".into());
+    app.settings.usage_estimate_mut(Some(&sub.id)).reset_day = 1;
+    app.settings.active_subscription_id = Some(sub.id.clone());
+    app.stats.selected_subscription_id = Some(sub.id.clone());
+    app.settings.subscriptions = vec![sub.clone(), sub.clone(), sub];
+    app.settings.subscriptions[1].id = "second".into();
+    app.settings.subscriptions[2].id = "third".into();
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(texts_under_key(&rt, "stats-usage-used-val"), vec!["185.00"]);
+    assert!(rt.find("stats-usage-projection-badge").is_none());
+    assert!(
+        texts_under_key(&rt, "stats-cycle-meta")
+            .join("")
+            .contains("等待周期数据")
+    );
+    rt.update(|s, _| s.app.traffic_accounting.as_of_unix = 1_798_718_400);
+    rt.frame(0.2);
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-today-axis"),
+        vec!["今天 12/31 · 第 31 天"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-range-axis")[1],
+        "下次重置 01/01"
+    );
+    for key in [
+        "stats-sub-second",
+        "stats-sub-third",
+        "stats-usage-settings-btn",
+        "stats-usage-alert-badge",
+        "stats-cycle-meta",
+    ] {
+        let ([x, _, width, _], _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            width > 24.0 && x + width <= 936.5,
+            "{key} at {x} width {width}"
+        );
+    }
+    click_key(&mut rt, "stats-usage-settings-btn", 0.4);
+    assert!(rt.state.stats_config_modal_open);
+}
+
+#[test]
 fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_and_four_surfaces() {
     let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
     let scene_fn = crate::SCENES
@@ -10252,7 +10329,10 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
     assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["手动校准"]);
     let cal_status = texts_under_key(&rt, "stats-calibrate-status").join(" ");
     assert!(
-        cal_status.contains("手动校准已生效") && cal_status.contains("78.80 GB"),
+        cal_status.contains("手动校准已生效")
+            && cal_status.contains("78.80 GB")
+            && cal_status.contains("本地估算")
+            && cal_status.contains("988 KB"),
         "expected manual calibration active status, got: {cal_status}"
     );
     assert_eq!(texts_under_key(&rt, "stats-usage-used-val"), vec!["78.80"]);

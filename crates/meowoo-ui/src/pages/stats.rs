@@ -86,25 +86,34 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                 .child(range_seg)
         }
         StatsTab::Usage => {
-            let mut right = row().flex_wrap().justify_end().items_center().gap(8.0);
+            let mut right = row()
+                .key("stats-usage-actions")
+                .shrink()
+                .flex_wrap()
+                .justify_end()
+                .items_center()
+                .gap(8.0);
             if s.app.settings.subscriptions.len() > 1 {
                 let target_id = s.app.stats_target_subscription().map(|sub| sub.id.clone());
                 for sub in &s.app.settings.subscriptions {
                     let active = target_id.as_deref() == Some(sub.id.as_str());
                     let id_clone = sub.id.clone();
-                    right = right.child(chip(
-                        format!("stats-sub-{}", sub.id),
-                        &sub.name,
-                        None,
-                        active,
-                        p,
-                        move |st| {
-                            st.app.stats.selected_subscription_id = Some(id_clone.clone());
-                            st.stats_calibrate_error = None;
-                            st.stats_calibrate_edit.clear();
-                            st.stats_usage_details_expanded = false;
-                        },
-                    ));
+                    right = right.child(
+                        chip(
+                            format!("stats-sub-{}", sub.id),
+                            &sub.name,
+                            None,
+                            active,
+                            p,
+                            move |st| {
+                                st.app.stats.selected_subscription_id = Some(id_clone.clone());
+                                st.stats_calibrate_error = None;
+                                st.stats_calibrate_edit.clear();
+                                st.stats_usage_details_expanded = false;
+                            },
+                        )
+                        .max_w(200.0),
+                    );
                 }
             }
             right.child(button_tonal(
@@ -667,14 +676,17 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
     };
 
     let mut top_left = row()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
         .items_center()
         .gap(8.0)
         .child(
             text(&resolved.subscription_name)
                 .font(sans(14.0, 600.0))
                 .color(p.ink)
-                .truncate()
-                .min_w(0.0),
+                .shrink()
+                .truncate(),
         )
         .child(el().key("stats-source-badge").child(pill(
             resolved.source_badge_label(),
@@ -703,7 +715,9 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
         UsageAlertLevel::None => {}
     }
 
-    let cycle_meta = if let Some(exp) = &resolved.expire_date {
+    let cycle_meta = if resolved.elapsed_days == 0 {
+        format!("每月 {} 日重置 · 等待周期数据", resolved.reset_day)
+    } else if let Some(exp) = &resolved.expire_date {
         format!(
             "每月 {} 日重置 · 第 {}/{} 天（余 {} 天）· 到期 {exp}",
             resolved.reset_day, resolved.elapsed_days, resolved.cycle_days, resolved.days_remaining
@@ -738,6 +752,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
     let is_syncing = s.stats_syncing_sub_id.as_deref() == Some(resolved.subscription_id.as_str())
         && !resolved.subscription_id.is_empty();
     let cal_status = match (&resolved.calibration_label, resolved.source_state) {
+        (Some(lbl), _) if resolved.is_manual_calibrated() => format!("{lbl} · 本地估算"),
         (Some(lbl), _) => lbl.clone(),
         (None, UsageSourceState::ProviderData) => "基于上次机场同步快照，点击可拉取最新用量".into(),
         (None, _) => "未校准 · 按本周期本地代理流量与节点倍率估算".into(),
@@ -983,6 +998,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
             .child(top_left)
             .child(
                 text(cycle_meta)
+                    .key("stats-cycle-meta")
                     .font(sans(11.5, 400.0))
                     .color(p.ink3)
                     .truncate()
@@ -1036,6 +1052,19 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
 }
 
 fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
+    if resolved.elapsed_days == 0 {
+        return card(p)
+            .key("stats-usage-curve-card")
+            .w_full()
+            .padding(14.0)
+            .child(
+                text("收到计费周期数据后，将显示累计曲线和期末预测")
+                    .key("stats-usage-projection-basis")
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3),
+            )
+            .into_el();
+    }
     let proj_near_limit = resolved
         .quota_bytes
         .is_some_and(|q| q > 0 && (resolved.projected_end_bytes as f64 / q as f64) >= 0.85);
@@ -1129,7 +1158,7 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
                 .child(text("套餐上限").font(sans(11.0, 400.0)).color(p.ink3)),
         );
 
-    let projection_basis = if resolved.used_bytes == 0 || resolved.elapsed_days == 0 {
+    let projection_basis = if resolved.used_bytes == 0 {
         "本周期暂无已用流量，产生代理流量后将按本周期日均用量预测期末趋势".into()
     } else if resolved.curve.has_pre_anchor_gap() {
         let anchor_ref = match (
@@ -1192,12 +1221,9 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
         format!("{} · 第 1 天", resolved.curve.cycle_start_label)
     };
     let end_axis_label = if resolved.curve.cycle_end_label.is_empty() {
-        format!("重置日 · 第 {} 天", resolved.cycle_days)
+        format!("第 {} 天 · 期末", resolved.cycle_days)
     } else {
-        format!(
-            "{} 重置 · 第 {} 天",
-            resolved.curve.cycle_end_label, resolved.cycle_days
-        )
+        format!("下次重置 {}", resolved.curve.cycle_end_label)
     };
 
     card(p)

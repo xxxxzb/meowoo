@@ -509,15 +509,13 @@ pub fn chip(
     p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
-    let mut content =
-        row()
-            .items_center()
-            .gap(6.0)
-            .child(
-                text(label)
-                    .font(sans(12.0, 500.0))
-                    .color(if active { p.ink } else { p.ink2 }),
-            );
+    let mut content = row().items_center().gap(6.0).shrink().child(
+        text(label)
+            .shrink()
+            .truncate()
+            .font(sans(12.0, 500.0))
+            .color(if active { p.ink } else { p.ink2 }),
+    );
     if let Some(c) = count {
         content = content.child(text(c.to_string()).font(mono(11.0, 400.0)).color(p.ink3));
     }

@@ -469,7 +469,7 @@ impl TrafficLedger {
         removed
     }
 
-    /// Updates usage estimation config for `subscription_id` while preserving any existing calibration anchor.
+    /// Updates usage estimation config for `subscription_id` and clears manual calibration when disabled.
     pub fn configure_subscription(
         &mut self,
         subscription_id: &str,
@@ -481,7 +481,9 @@ impl TrafficLedger {
             .entry(subscription_id.to_string())
             .or_default();
         record.config = config.normalized();
-        if record.calibration.calibrated_at_unix > 0 {
+        if !record.config.enabled && record.calibration.source == LedgerCalibrationSource::Manual {
+            record.calibration = SubscriptionUsageCalibration::default();
+        } else if record.calibration.calibrated_at_unix > 0 {
             let reset_day = record.config.reset_day.unwrap_or(1);
             record.calibration.cycle_key = Some(billing_cycle_key_utc(
                 record.calibration.calibrated_at_unix,
@@ -1728,5 +1730,20 @@ mod tests {
         assert_eq!(rec.config.reset_day, None);
         assert_eq!(rec.calibration.baseline_used_bytes, 12_345);
         assert_eq!(rec.calibration.calibrated_at_unix, 1_800_000_000);
+
+        let now = 1_800_000_120;
+        ledger.configure_subscription("sub-1", SubscriptionUsageConfig::default(), now);
+        assert_eq!(
+            ledger.subscription_usage["sub-1"].calibration,
+            SubscriptionUsageCalibration::default()
+        );
+        ledger.anchor_provider_subscription("sub-1", 42, 1, now);
+        ledger.configure_subscription("sub-1", SubscriptionUsageConfig::default(), now);
+        assert_eq!(
+            ledger.subscription_usage["sub-1"]
+                .calibration
+                .baseline_used_bytes,
+            42
+        );
     }
 }

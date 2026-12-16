@@ -1177,6 +1177,74 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
 }
 
 #[test]
+fn partial_and_settings_only_calibrations_recover_weighted_days_without_rebilling() {
+    use meowoo_model::{TrafficSplitBytes, UsageCalibration};
+
+    let start = d(2026, 12, 14).start_local_secs() as u64;
+    let scope = AppSettings::rule_scope_key(None);
+    let mut ledger = TrafficLedger::default();
+    let mut settings = AppSettings::default();
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.quota_bytes = Some(150 * GIB);
+    cfg.reset_day = 1;
+    let record = |ledger: &mut TrafficLedger, day: u64, weighted| {
+        ledger.record_delta_weighted(
+            start + day * 86_400,
+            TrafficSplitBytes {
+                proxy_down: GIB,
+                ..Default::default()
+            },
+            weighted,
+            Some(scope),
+            1,
+        );
+    };
+    record(&mut ledger, 0, 7 * GIB);
+    ledger.calibrate_subscription(scope, 40 * GIB, start);
+    record(&mut ledger, 0, GIB);
+    record(&mut ledger, 1, 3 * GIB);
+    record(&mut ledger, 2, 2 * GIB);
+    ledger
+        .subscription_usage
+        .get_mut(scope)
+        .expect("scope")
+        .calibration
+        .post_calibration_daily_weighted
+        .clear();
+    record(&mut ledger, 3, GIB);
+    let now = start + 3 * 86_400;
+    let expected = [41, 44, 46, 47].map(|gb| Some(gb * GIB));
+    let summary = ledger.summarize_with_settings(now, &settings);
+    let view = resolve_usage_view(
+        None,
+        &settings.usage_estimate_for(None),
+        None,
+        Some(&summary),
+        None,
+    );
+    assert_eq!(&view.curve.points[13..], &expected);
+
+    ledger.reset_subscription_calibration(scope, now);
+    settings.usage_estimate_mut(None).calibration = Some(UsageCalibration {
+        cycle_key: "2026-12-01".into(),
+        calibrated_used_bytes: 40 * GIB,
+        baseline_weighted_bytes: 7 * GIB,
+        updated_label: "刚刚".into(),
+        anchored_at_unix: start,
+    });
+    let summary = ledger.summarize_with_settings(now, &settings);
+    let view = resolve_usage_view(
+        None,
+        &settings.usage_estimate_for(None),
+        None,
+        Some(&summary),
+        None,
+    );
+    assert_eq!(&view.curve.points[13..], &expected);
+    assert_ne!(view.anchor_updated_label.as_deref(), Some("刚刚"));
+}
+
+#[test]
 fn unanchored_local_estimate_and_zero_traffic_curves_never_fabricate_history() {
     use meowoo_model::UsageAnchorSource;
 

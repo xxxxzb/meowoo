@@ -861,10 +861,7 @@ fn load_stats_usage_scene(
 }
 
 fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference) {
-    use meowoo_model::{
-        DailyWeightedBytes, LedgerCalibrationSource, SubscriptionUsageCalibration,
-        SubscriptionUsageConfig, SubscriptionUsageSummary, TrafficAccountingSummary,
-    };
+    use meowoo_model::{TrafficLedger, TrafficSplitBytes};
 
     const GIB: u64 = 1_073_741_824;
     const MIB: u64 = 1_048_576;
@@ -876,7 +873,6 @@ fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference
 
     let synced_at = 1_796_304_000u64; // 2026-12-03T12:00:00Z
     let now_unix = 1_796_390_400u64; // 2026-12-04T12:00:00Z
-    let now_day = now_unix / 86_400;
     let baseline = 88 * GIB;
     let delta = 2_560 * MIB; // +2.5 GiB local weighted proxy delta since anchor
     let quota = 200 * GIB;
@@ -893,56 +889,33 @@ fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference
         sub.userinfo_synced_at_unix = Some(synced_at);
         sub.usage_sync_error = Some("订阅链接返回 HTTP 404".into());
     }
-    let sub_summary = SubscriptionUsageSummary {
-        subscription_id: "nebula".into(),
-        config: SubscriptionUsageConfig {
-            enabled: true,
-            quota_bytes: Some(quota),
-            reset_day: Some(1),
+    s.app.stats.usage_telemetry_by_sub.clear();
+    let cfg = s.app.settings.usage_estimate_mut(Some("nebula"));
+    cfg.reset_day = 1;
+    cfg.quota_bytes = Some(quota);
+    let mut ledger = TrafficLedger::default();
+    ledger.record_delta(
+        synced_at - 3600,
+        TrafficSplitBytes {
+            proxy_down: 12 * GIB - delta,
+            ..Default::default()
         },
-        calibration: SubscriptionUsageCalibration {
-            baseline_used_bytes: baseline,
-            calibrated_at_unix: synced_at,
-            delta_since_calibration_bytes: delta,
-            cycle_key: Some("2026-12-01".into()),
-            source: LedgerCalibrationSource::ProviderHeader,
-            post_calibration_daily_weighted: vec![DailyWeightedBytes {
-                day_epoch: now_day,
-                weighted_bytes: delta,
-            }],
+        Some("nebula"),
+    );
+    ledger.anchor_provider_subscription("nebula", baseline, 1, synced_at);
+    ledger.record_delta(
+        now_unix,
+        TrafficSplitBytes {
+            proxy_down: delta,
+            ..Default::default()
         },
-        effective_quota_bytes: Some(quota),
-        estimated_used_bytes: baseline + delta,
-        remaining_bytes: Some(quota.saturating_sub(baseline + delta)),
-        usage_ratio: Some((baseline + delta) as f64 / quota as f64),
-        avg_daily_proxy_bytes: 5 * GIB,
-        estimated_days_remaining: Some(21),
-        current_cycle_key: Some("2026-12-01".into()),
-        cycle_weighted_proxy_bytes: 12 * GIB,
-        cycle_daily_weighted_bytes: vec![DailyWeightedBytes {
-            day_epoch: now_day,
-            weighted_bytes: delta,
-        }],
-        calibration_in_current_cycle: true,
-    };
-    let mut subscription_usages = std::collections::BTreeMap::new();
-    subscription_usages.insert("nebula".into(), sub_summary.clone());
-    s.app.traffic_accounting = TrafficAccountingSummary {
-        as_of_unix: now_unix,
-        active_subscription_usage: Some(sub_summary),
-        subscription_usages,
-        ..TrafficAccountingSummary::default()
-    };
+        Some("nebula"),
+    );
+    s.app.traffic_accounting = ledger.summarize_with_settings(now_unix, &s.app.settings);
 }
 
 fn load_calibrated_usage_scene(s: &mut UiState, theme: ThemePreference) {
-    use std::collections::BTreeMap;
-
-    use meowoo_model::{
-        ConnectionEntry, ConnectionsSnapshot, DailyTrafficBucket, DailyWeightedBytes,
-        LedgerCalibrationSource, SubscriptionUsageCalibration, SubscriptionUsageConfig,
-        SubscriptionUsageSummary, TrafficAccountingSummary, TrafficSplitBytes,
-    };
+    use meowoo_model::{ConnectionEntry, ConnectionsSnapshot, TrafficLedger, TrafficSplitBytes};
 
     const GIB: u64 = 1_073_741_824;
     const MIB: u64 = 1_048_576;
@@ -956,7 +929,6 @@ fn load_calibrated_usage_scene(s: &mut UiState, theme: ThemePreference) {
 
     let now_unix = 1_797_508_800u64;
     let calibrated_at = now_unix - 120;
-    let today_day = now_unix / 86_400;
     let quota = 150 * GIB;
     let baseline = (78.8 * GIB as f64).round() as u64;
     let post_delta = 988 * KIB;
@@ -980,87 +952,31 @@ fn load_calibrated_usage_scene(s: &mut UiState, theme: ThemePreference) {
     cfg.reset_day = 1;
     cfg.calibration = None;
 
-    let sub_summary = SubscriptionUsageSummary {
-        subscription_id: "nebula".into(),
-        config: SubscriptionUsageConfig {
-            enabled: true,
-            quota_bytes: Some(quota),
-            reset_day: Some(1),
-        },
-        calibration: SubscriptionUsageCalibration {
-            baseline_used_bytes: baseline,
-            calibrated_at_unix: calibrated_at,
-            delta_since_calibration_bytes: post_delta,
-            cycle_key: Some("2026-12-01".into()),
-            source: LedgerCalibrationSource::Manual,
-            post_calibration_daily_weighted: vec![DailyWeightedBytes {
-                day_epoch: today_day,
-                weighted_bytes: post_delta,
-            }],
-        },
-        effective_quota_bytes: Some(quota),
-        estimated_used_bytes: baseline + post_delta,
-        remaining_bytes: Some(quota.saturating_sub(baseline + post_delta)),
-        usage_ratio: Some((baseline + post_delta) as f64 / quota as f64),
-        avg_daily_proxy_bytes: local_cycle_bytes / 17,
-        estimated_days_remaining: Some(14),
-        current_cycle_key: Some("2026-12-01".into()),
-        cycle_weighted_proxy_bytes: local_cycle_bytes,
-        cycle_daily_weighted_bytes: vec![
-            DailyWeightedBytes {
-                day_epoch: today_day - 2,
-                weighted_bytes: 2 * GIB,
-            },
-            DailyWeightedBytes {
-                day_epoch: today_day - 1,
-                weighted_bytes: 3 * GIB,
-            },
-            DailyWeightedBytes {
-                day_epoch: today_day,
-                weighted_bytes: local_cycle_bytes.saturating_sub(5 * GIB),
-            },
-        ],
-        calibration_in_current_cycle: true,
-    };
-
-    let daily_buckets = vec![
-        DailyTrafficBucket {
-            day_epoch: today_day - 2,
-            date: "2026-12-15".into(),
-            split: TrafficSplitBytes {
-                proxy_up: 256 * MIB,
-                proxy_down: 2 * GIB - 256 * MIB,
+    let mut ledger = TrafficLedger::default();
+    for (when, bytes) in [
+        (now_unix - 2 * 86_400, 2 * GIB),
+        (now_unix - 86_400, 3 * GIB),
+        (calibrated_at - 60, local_cycle_bytes - 5 * GIB - post_delta),
+    ] {
+        ledger.record_delta(
+            when,
+            TrafficSplitBytes {
+                proxy_down: bytes,
                 ..Default::default()
             },
+            Some("nebula"),
+        );
+    }
+    ledger.calibrate_subscription("nebula", baseline, calibrated_at);
+    ledger.record_delta(
+        now_unix,
+        TrafficSplitBytes {
+            proxy_down: post_delta,
+            ..Default::default()
         },
-        DailyTrafficBucket {
-            day_epoch: today_day - 1,
-            date: "2026-12-16".into(),
-            split: TrafficSplitBytes {
-                proxy_up: 384 * MIB,
-                proxy_down: 3 * GIB - 384 * MIB,
-                ..Default::default()
-            },
-        },
-        DailyTrafficBucket {
-            day_epoch: today_day,
-            date: "2026-12-17".into(),
-            split: TrafficSplitBytes {
-                proxy_up: 200 * MIB,
-                proxy_down: local_cycle_bytes.saturating_sub(5 * GIB + 200 * MIB),
-                ..Default::default()
-            },
-        },
-    ];
-
-    s.app.traffic_accounting = TrafficAccountingSummary {
-        as_of_unix: now_unix,
-        daily_history: daily_buckets.clone(),
-        subscription_daily_history: BTreeMap::from([("nebula".into(), daily_buckets)]),
-        active_subscription_usage: Some(sub_summary.clone()),
-        subscription_usages: BTreeMap::from([("nebula".into(), sub_summary)]),
-        ..TrafficAccountingSummary::default()
-    };
+        Some("nebula"),
+    );
+    s.app.traffic_accounting = ledger.summarize_with_settings(now_unix, &s.app.settings);
 
     if let Some(tokyo) = s.app.proxies.proxies.get("东京 03").cloned() {
         let mut tokyo_mult = tokyo;

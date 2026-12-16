@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView, SubscriptionKind,
-    SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample,
-    TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsageSourceState,
-    evaluate_usage_alert, format_system_proxy_bypass_for_editor,
+    AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
+    SubscriptionKind, SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice,
+    TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration,
+    UsageSourceState, evaluate_usage_alert, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -546,7 +546,8 @@ impl UiState {
             if self.app.settings.active_subscription_id.as_ref() != Some(id))
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
                 if self.app.settings.active_subscription_id.as_ref() == Some(id));
-        let deleted_syncing = matches!(&cmd, UiCommand::DeleteSubscription(id)
+        let cancels_sync = matches!(&cmd, UiCommand::DeleteSubscription(id)
+            | UiCommand::CalibrateSubscriptionUsage { subscription_id: id, .. }
             if self.stats_syncing_sub_id.as_deref() == Some(id.as_str()));
 
         let has_bridge = self.bridge.is_some();
@@ -563,7 +564,7 @@ impl UiState {
         if should_reset_exit {
             self.exit_stability.reset(unix_now(), has_bridge);
         }
-        if deleted_syncing {
+        if cancels_sync {
             self.stats_syncing_sub_id = None;
         }
         apply_optimistic_command(&mut self.app, &optimistic);
@@ -986,7 +987,15 @@ impl UiState {
     /// Evaluates quota threshold alerts on live `BackendEvent::TrafficAccounting` / `Subscriptions`
     /// updates and persists `fired_alerts_by_cycle` whenever a new threshold fires.
     pub fn evaluate_live_usage_alerts(&mut self) {
-        let resolved = self.app.resolved_stats_usage();
+        let active = self.app.resolved_active_subscription_usage();
+        let selected = self.app.stats.selected_subscription_id.as_deref();
+        let check_selected = selected.is_some_and(|id| id != active.subscription_id);
+        if !self.show_new_usage_alert(&active) && check_selected {
+            self.show_new_usage_alert(&self.app.resolved_stats_usage());
+        }
+    }
+
+    fn show_new_usage_alert(&mut self, resolved: &ResolvedUsageView) -> bool {
         let target_id = if resolved.subscription_id.is_empty() {
             None
         } else {
@@ -1007,10 +1016,12 @@ impl UiState {
             let settings = self.app.settings.clone();
             if self.dispatch(UiCommand::SaveSettings(settings)) {
                 self.show_toast(toast.level, toast.title, toast.summary);
+                return true;
             } else {
                 self.app.settings = prev_settings;
             }
         }
+        false
     }
 
     /// Opens the usage estimation configuration modal prefilled with the active subscription's config.
@@ -1170,7 +1181,9 @@ impl UiState {
             self.app.settings = prev_settings;
             return;
         }
-
+        if !self.configure_usage_ledger(sub_id) {
+            return;
+        }
         self.stats_config_modal_open = false;
         self.stats_modal_target_sub_id = None;
         self.stats_modal_error = None;
@@ -1190,18 +1203,22 @@ impl UiState {
                 )),
             );
         }
+    }
 
-        if let Some(sub_id) = target_id {
-            let ledger_cfg = self
-                .app
-                .settings
-                .usage_estimate_for(Some(sub_id.as_str()))
-                .to_ledger_config();
-            self.dispatch(UiCommand::ConfigureSubscriptionUsage {
-                subscription_id: sub_id,
-                config: ledger_cfg,
-            });
+    fn configure_usage_ledger(&mut self, target_id: Option<&str>) -> bool {
+        let config = self
+            .app
+            .settings
+            .usage_estimate_for(target_id)
+            .to_ledger_config();
+        let sent = self.dispatch(UiCommand::ConfigureSubscriptionUsage {
+            subscription_id: AppSettings::rule_scope_key(target_id).into(),
+            config,
+        });
+        if !sent {
+            self.stats_modal_error = Some("账本设置未能提交，请重试".into());
         }
+        sent
     }
 
     pub fn clear_stats_usage_config(&mut self) {
@@ -1216,7 +1233,9 @@ impl UiState {
             cfg.calibration = None;
         }
         next_settings.prune_default_usage_estimate(sub_id);
-        if !self.dispatch(UiCommand::SaveSettings(next_settings)) {
+        if !self.dispatch(UiCommand::SaveSettings(next_settings))
+            || !self.configure_usage_ledger(sub_id)
+        {
             return;
         }
         self.stats_config_modal_open = false;
@@ -1229,17 +1248,6 @@ impl UiState {
             "已清除本地用量预估配置",
             Some("无机场流量头时将回到未设置状态".into()),
         );
-        if let Some(sub_id) = target_id {
-            let ledger_cfg = self
-                .app
-                .settings
-                .usage_estimate_for(Some(sub_id.as_str()))
-                .to_ledger_config();
-            self.dispatch(UiCommand::ConfigureSubscriptionUsage {
-                subscription_id: sub_id,
-                config: ledger_cfg,
-            });
-        }
     }
 
     /// Commits a one-click calibration:
@@ -1274,8 +1282,12 @@ impl UiState {
             return;
         }
         let calibrated_bytes = (gb * 1_073_741_824.0).round() as u64;
-        let ledger_ts = sub_id
-            .and_then(|id| self.app.traffic_accounting.subscription_usages.get(id))
+        let scope = AppSettings::rule_scope_key(sub_id);
+        let ledger_ts = self
+            .app
+            .traffic_accounting
+            .subscription_usages
+            .get(scope)
             .map_or(0, |s| s.calibration.calibrated_at_unix);
         let anchored_at_unix = self
             .app
@@ -1314,6 +1326,13 @@ impl UiState {
             return;
         }
 
+        if !self.dispatch(UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: scope.into(),
+            used_bytes: calibrated_bytes,
+        }) {
+            self.stats_calibrate_error = Some("校准未能提交，请重试".into());
+            return;
+        }
         self.stats_calibrate_error = None;
         self.stats_calibrate_edit.clear();
 
@@ -1329,13 +1348,6 @@ impl UiState {
                     format_bytes(calibrated_bytes)
                 )),
             );
-        }
-
-        if let Some(sub_id) = target_id {
-            self.dispatch(UiCommand::CalibrateSubscriptionUsage {
-                subscription_id: sub_id,
-                used_bytes: calibrated_bytes,
-            });
         }
     }
 

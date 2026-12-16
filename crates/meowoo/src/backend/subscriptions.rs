@@ -1462,12 +1462,12 @@ fn apply_local_usage(
     let mut ledger_cfg = settings
         .usage_estimate_for(Some(subscription_id))
         .to_ledger_config();
+    let has_anchor = accounting.has_current_cycle_anchor(subscription_id, reset_day, now_unix);
+    ledger_cfg.enabled |= has_anchor;
     ledger_cfg.reset_day = Some(reset_day);
     accounting.configure_subscription(subscription_id, ledger_cfg, now_unix);
 
-    if !accounting.has_current_cycle_anchor(subscription_id, reset_day, now_unix)
-        && let Some(used) = sub.used_bytes
-    {
+    if !has_anchor && let Some(used) = sub.used_bytes {
         let current_cycle = meowoo_model::billing_cycle_key_utc(now_unix, reset_day);
         let in_current_cycle = sub
             .userinfo_synced_at_unix
