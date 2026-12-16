@@ -48,6 +48,57 @@ pub(super) struct PortChangeOutcome {
     pub(super) tun_degraded: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SpawnedCoreMeta {
+    pub(super) under_helper: bool,
+    pub(super) binary_version: Option<CoreVersion>,
+}
+
+async fn probe_committed_store_version(store: &CoreStore) -> Option<CoreVersion> {
+    let ptr = store.read_pointer().ok().flatten()?;
+    let bin = store
+        .resolve_binary_for_version(&ptr.version)
+        .ok()
+        .flatten()?;
+    validate_version(&bin).await.ok()
+}
+
+pub(super) async fn resolve_helper_binary_version(
+    store: &CoreStore,
+    reported_version: Option<&str>,
+) -> Option<CoreVersion> {
+    if let Some(ver) = reported_version.and_then(CoreVersion::parse_api_version) {
+        if ver.pre.is_none() && ver.build.is_none() {
+            if let Some(committed) = probe_committed_store_version(store).await
+                && (committed.major, committed.minor, committed.patch)
+                    == (ver.major, ver.minor, ver.patch)
+            {
+                return Some(committed);
+            }
+        } else if ver.build.is_none()
+            && let Some(committed) = probe_committed_store_version(store).await
+            && (committed.major, committed.minor, committed.patch)
+                == (ver.major, ver.minor, ver.patch)
+            && committed.pre == ver.pre
+            && committed.build.is_some()
+        {
+            return Some(committed);
+        }
+        return Some(ver);
+    }
+    probe_committed_store_version(store).await
+}
+
+pub(super) async fn reconcile_helper_status_version(
+    store: &CoreStore,
+    reported_version: Option<&str>,
+    fallback: &str,
+) -> String {
+    let raw = reported_version.unwrap_or(fallback);
+    let binary_version = resolve_helper_binary_version(store, reported_version).await;
+    CoreVersion::reconcile_live_version(raw, binary_version.as_ref())
+}
+
 impl<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
@@ -165,6 +216,7 @@ impl<
             self.helper.core_pid = None;
             self.helper.tun_status = TunStatus::Off;
             self.pending_under_helper = false;
+            self.pending_core_version = None;
         }
         let _ = self.machine.step(CoreEvent::StopRequested);
     }
@@ -179,11 +231,13 @@ impl<
                     }
                 }
                 CoreEffect::SpawnCore => match self.prepare_and_spawn_core(&eff).await {
-                    Ok(under_helper) => {
-                        self.pending_under_helper = under_helper;
+                    Ok(meta) => {
+                        self.pending_under_helper = meta.under_helper;
+                        self.pending_core_version = meta.binary_version;
                     }
                     Err(err) => {
                         self.pending_under_helper = false;
+                        self.pending_core_version = None;
                         self.client = None;
                         let _ = self
                             .internal_tx
@@ -195,6 +249,7 @@ impl<
                     if let Some(c) = self.client.clone() {
                         let port = eff.mixed_port.get();
                         let under_helper = self.pending_under_helper;
+                        let pending_version = self.pending_core_version.clone();
                         let pid = active_core_pid(self.managed_core.as_ref(), &self.helper);
                         let tx = self.internal_tx.clone();
                         let shutdown = self.shutdown.clone();
@@ -205,7 +260,11 @@ impl<
                                 res = health_check(&c, port, Duration::from_secs(5)) => res,
                             };
                             match res {
-                                Ok(version) => {
+                                Ok(api_version) => {
+                                    let version = CoreVersion::reconcile_live_version(
+                                        &api_version,
+                                        pending_version.as_ref(),
+                                    );
                                     let started = SystemTime::now()
                                         .duration_since(UNIX_EPOCH)
                                         .map(|d| d.as_secs())
@@ -254,6 +313,7 @@ impl<
                         let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
                         self.helper.core_pid = None;
                         self.pending_under_helper = false;
+                        self.pending_core_version = None;
                         if self.helper.tun_status.is_active() {
                             self.helper.tun_status = TunStatus::Off;
                             self.emit.send(BackendEvent::Tun(TunStatus::Off));
@@ -335,13 +395,18 @@ impl<
                         candidate.stop_gracefully().await;
                     }
                     match self.prepare_and_spawn_core(&eff).await {
-                        Ok(under_helper) => {
-                            self.pending_under_helper = under_helper;
+                        Ok(meta) => {
+                            self.pending_under_helper = meta.under_helper;
+                            self.pending_core_version = meta.binary_version.clone();
                             if let Some(c) = self.client.as_ref() {
                                 match health_check(c, eff.mixed_port.get(), Duration::from_secs(5))
                                     .await
                                 {
-                                    Ok(ver) => {
+                                    Ok(api_ver) => {
+                                        let ver = CoreVersion::reconcile_live_version(
+                                            &api_ver,
+                                            meta.binary_version.as_ref(),
+                                        );
                                         let pid = active_core_pid(
                                             self.managed_core.as_ref(),
                                             &self.helper,
@@ -352,7 +417,7 @@ impl<
                                                 version: ver,
                                                 pid,
                                                 started_at_unix: unix_now(),
-                                                under_helper,
+                                                under_helper: meta.under_helper,
                                             })
                                             .await;
                                     }
@@ -391,7 +456,7 @@ impl<
     pub(super) async fn prepare_and_spawn_core(
         &mut self,
         eff: &AppSettings,
-    ) -> Result<bool, String> {
+    ) -> Result<SpawnedCoreMeta, String> {
         self.dirs.ensure_layout().map_err(|e| e.to_string())?;
         let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
         let active_sub_yaml = load_active_profile_yaml(&self.dirs, eff)?;
@@ -469,7 +534,13 @@ impl<
                         self.emit.send(BackendEvent::Tun(next_tun));
                     }
                     self.client = Some(make_helper_core_client(&status)?);
-                    return Ok(true);
+                    let binary_version =
+                        resolve_helper_binary_version(&self.store, status.core_version.as_deref())
+                            .await;
+                    return Ok(SpawnedCoreMeta {
+                        under_helper: true,
+                        binary_version,
+                    });
                 }
                 Err(HelperClientError::VersionMismatch {
                     installed,
@@ -518,7 +589,13 @@ impl<
                     let _ = atomic_write_private(&self.dirs.config_yaml, yaml_tun_off.as_bytes());
                     self.helper.core_pid = st.core_pid;
                     self.client = Some(make_helper_core_client(&st)?);
-                    return Ok(true);
+                    let binary_version =
+                        resolve_helper_binary_version(&self.store, st.core_version.as_deref())
+                            .await;
+                    return Ok(SpawnedCoreMeta {
+                        under_helper: true,
+                        binary_version,
+                    });
                 }
                 Err(err) if err.is_unavailable() && self.helper.is_permanently_absent_on_host() => {
                     warn!(error = %err, "helper removed externally; falling back to user-mode core");
@@ -537,9 +614,13 @@ impl<
             }
         }
 
-        self.spawn_user_mode_core(eff, active_sub_yaml.as_deref(), secret)
+        let binary_version = self
+            .spawn_user_mode_core(eff, active_sub_yaml.as_deref(), secret)
             .await?;
-        Ok(false)
+        Ok(SpawnedCoreMeta {
+            under_helper: false,
+            binary_version,
+        })
     }
 
     pub(super) async fn spawn_user_mode_core(
@@ -547,7 +628,7 @@ impl<
         eff: &AppSettings,
         active_sub_yaml: Option<&str>,
         secret: String,
-    ) -> Result<(), String> {
+    ) -> Result<Option<CoreVersion>, String> {
         let binary = self.store.resolve_binary().map_err(|e| e.to_string())?;
         let yaml = build_runtime_config_with_system_hosts(
             eff,
@@ -562,11 +643,12 @@ impl<
         validate_config(&binary, &self.dirs.home_dir, &self.dirs.config_yaml)
             .await
             .map_err(|e| e.to_string())?;
+        let binary_version = validate_version(&binary).await.ok();
 
         let core = ManagedCore::spawn(&binary, &self.dirs).map_err(|e| e.to_string())?;
         self.managed_core = Some(core);
         self.client = Some(make_core_client(&self.dirs, secret));
-        Ok(())
+        Ok(binary_version)
     }
 
     async fn restore_helper_session(
@@ -585,13 +667,15 @@ impl<
             );
         }
         self.helper.core_pid = status.core_pid;
-        let version = status.core_version.unwrap_or_else(|| {
-            self.machine
-                .status
-                .running_version()
-                .unwrap_or_default()
-                .to_owned()
-        });
+        let fallback = self
+            .machine
+            .status
+            .running_version()
+            .unwrap_or_default()
+            .to_owned();
+        let version =
+            reconcile_helper_status_version(&self.store, status.core_version.as_deref(), &fallback)
+                .await;
         step_supervision_running(&mut self.machine, version, status.core_pid, true);
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
@@ -714,7 +798,12 @@ impl<
                 if let Ok(new_client) = make_helper_core_client(&status) {
                     self.client = Some(new_client);
                 }
-                let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
+                let ver = reconcile_helper_status_version(
+                    &self.store,
+                    status.core_version.as_deref(),
+                    "0.30.0",
+                )
+                .await;
                 let _ = step_supervision_running(&mut self.machine, ver, status.core_pid, true);
                 self.emit
                     .send(BackendEvent::CoreStatus(self.machine.status.clone()));
@@ -811,7 +900,12 @@ impl<
                             &self.system_hosts,
                         )
                         .await;
-                        let ver = status.core_version.unwrap_or_else(|| "0.30.0".to_string());
+                        let ver = reconcile_helper_status_version(
+                            &self.store,
+                            status.core_version.as_deref(),
+                            "0.30.0",
+                        )
+                        .await;
                         let _ =
                             step_supervision_running(&mut self.machine, ver, status.core_pid, true);
                         self.emit
@@ -983,9 +1077,13 @@ async fn start_checked(
     control: &CoreClient,
     port: Port,
 ) -> Result<(ManagedCore, String), String> {
+    let binary_version = validate_version(binary).await.ok();
     let mut core = ManagedCore::spawn(binary, dirs).map_err(|err| err.to_string())?;
     match health_check(control, port.get(), Duration::from_secs(5)).await {
-        Ok(version) => Ok((core, version)),
+        Ok(api_version) => Ok((
+            core,
+            CoreVersion::reconcile_live_version(&api_version, binary_version.as_ref()),
+        )),
         Err(err) => {
             core.stop_gracefully().await;
             Err(err.to_string())

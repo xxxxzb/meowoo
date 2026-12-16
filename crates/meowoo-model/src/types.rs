@@ -81,6 +81,25 @@ impl CoreVersion {
         raw.trim().parse().ok()
     }
 
+    /// Reconciles a `/version` API string against the `meow -v` binary version when the API
+    /// response omits prerelease or build metadata for the same `(major, minor, patch)`.
+    #[must_use]
+    pub fn reconcile_live_version(api_version: &str, binary_version: Option<&Self>) -> String {
+        if let (Some(api), Some(bin)) = (Self::parse_api_version(api_version), binary_version)
+            && (api.major, api.minor, api.patch) == (bin.major, bin.minor, bin.patch)
+        {
+            let missing_pre_and_build = api.pre.is_none()
+                && api.build.is_none()
+                && (bin.pre.is_some() || bin.build.is_some());
+            let missing_build_only =
+                api.pre == bin.pre && api.build.is_none() && bin.build.is_some();
+            if missing_pre_and_build || missing_build_only {
+                return bin.to_string();
+            }
+        }
+        api_version.to_string()
+    }
+
     /// Compares SemVer 2.0.0 precedence (`major.minor.patch[-pre]`), ignoring `+build` metadata.
     #[must_use]
     pub fn cmp_precedence(&self, other: &Self) -> Ordering {
@@ -771,5 +790,50 @@ mod tests {
             );
         }
         assert_eq!(Page::from_scene_name("nonexistent"), None);
+    }
+
+    #[test]
+    fn reconcile_live_version_restores_missing_prerelease_and_build_metadata() {
+        let stable: CoreVersion = "0.31.3".parse().unwrap();
+        let alpha_build: CoreVersion = "0.31.3-alpha+d0ab7e4".parse().unwrap();
+        let stable_build: CoreVersion = "0.31.3+d0ab7e4".parse().unwrap();
+        let other_patch: CoreVersion = "0.31.4-alpha+d0ab7e4".parse().unwrap();
+
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", Some(&stable)),
+            "v0.31.3"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", Some(&alpha_build)),
+            "0.31.3-alpha+d0ab7e4"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", Some(&stable_build)),
+            "0.31.3+d0ab7e4"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3-alpha", Some(&alpha_build)),
+            "0.31.3-alpha+d0ab7e4"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3-rc.1", Some(&alpha_build)),
+            "v0.31.3-rc.1"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("0.31.3-alpha+9999999", Some(&alpha_build)),
+            "0.31.3-alpha+9999999"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", Some(&other_patch)),
+            "v0.31.3"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", None),
+            "v0.31.3"
+        );
+        assert_eq!(
+            CoreVersion::reconcile_live_version("Prerelease-Alpha", Some(&alpha_build)),
+            "Prerelease-Alpha"
+        );
     }
 }

@@ -11,17 +11,38 @@ pub(super) struct CoreUpdateJobs {
 pub(super) struct PreparedCore {
     pub(super) channel: UpdateChannel,
     pub(super) version: String,
+    pub(super) actual_version: CoreVersion,
     pub(super) sha: String,
     pub(super) binary: PathBuf,
 }
 
 pub(super) struct HelperCoreSyncRequest {
+    pub(super) channel: UpdateChannel,
     pub(super) version: String,
+    pub(super) actual_version: CoreVersion,
     pub(super) expected_sha: String,
     pub(super) staged_bin: PathBuf,
     pub(super) source_helper_binary: PathBuf,
     pub(super) socket_path: PathBuf,
     pub(super) allow_uid: u32,
+}
+
+pub(super) async fn resolve_active_core_sha256(
+    store: &CoreStore,
+    running_version: &str,
+    under_helper: bool,
+) -> Option<String> {
+    if !under_helper && CoreStore::env_override_binary().is_some() {
+        return None;
+    }
+    let running = CoreVersion::parse_api_version(running_version)?;
+    let ptr = store.read_pointer().ok().flatten()?;
+    let bin = store
+        .resolve_binary_for_version(&ptr.version)
+        .ok()
+        .flatten()?;
+    let committed = validate_version(&bin).await.ok()?;
+    (committed == running).then_some(ptr.sha256)
 }
 
 pub(super) async fn prepare_core_update(
@@ -61,16 +82,11 @@ pub(super) async fn prepare_core_update(
         .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting))
         .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
-    let prepared = tokio::task::spawn_blocking(move || {
+    let (version, sha, binary) = tokio::task::spawn_blocking(move || {
         let binary = store
             .stage_verified_archive(&version, &asset.archive_name, &bytes, &sha)
             .map_err(|err| err.to_string())?;
-        Ok::<_, String>(PreparedCore {
-            channel,
-            version,
-            sha,
-            binary,
-        })
+        Ok::<_, String>((version, sha, binary))
     })
     .await
     .map_err(|err| err.to_string())??;
@@ -78,13 +94,19 @@ pub(super) async fn prepare_core_update(
         .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
         .await;
     emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
-    let actual = tokio::select! {
+    let actual_version = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Err("升级任务已取消".into()),
-        res = validate_version(&prepared.binary) => res.map_err(|err| err.to_string())?,
+        res = validate_version(&binary) => res.map_err(|err| err.to_string())?,
     };
-    validate_core_binary_version(channel, &prepared.version, &actual)?;
-    Ok(prepared)
+    validate_core_binary_version(channel, &version, &actual_version)?;
+    Ok(PreparedCore {
+        channel,
+        version,
+        actual_version,
+        sha,
+        binary,
+    })
 }
 
 pub(super) fn validate_core_binary_version(
@@ -178,10 +200,11 @@ impl<
         };
 
         let PreparedCore {
+            channel,
             version,
+            actual_version,
             sha: expected_sha,
             binary: staged_bin,
-            ..
         } = prepared;
         let prepare = async {
             let profile = load_active_profile_yaml(&self.dirs, &eff)?;
@@ -210,7 +233,9 @@ impl<
             self.sync_verified_core_to_helper(
                 &eff,
                 HelperCoreSyncRequest {
+                    channel,
                     version,
+                    actual_version,
                     expected_sha,
                     staged_bin,
                     source_helper_binary,
@@ -268,7 +293,8 @@ impl<
         };
 
         match health_check(c, eff.mixed_port.get(), Duration::from_secs(5)).await {
-            Ok(ver) => {
+            Ok(api_ver) => {
+                let ver = CoreVersion::reconcile_live_version(&api_ver, Some(&actual_version));
                 let config = c.configs().await;
                 if !config.is_ok_and(|cfg| {
                     cfg.mode.eq_ignore_ascii_case(self.mode.as_api_str())
@@ -294,6 +320,7 @@ impl<
                         .await;
                     return;
                 }
+                emit_post_upgrade_up_to_date(&self.emit, &ver, channel, &actual_version);
                 self.emit
                     .toast(ToastLevel::Success, format!("内核已升级至 {ver}"), None);
                 let _ = self
@@ -502,9 +529,16 @@ impl<
                 if let Ok(hc_client) = make_helper_core_client(&status) {
                     self.client = Some(hc_client);
                 }
-                let ver = status.core_version.unwrap_or_else(|| req.version.clone());
+                let ver = status
+                    .core_version
+                    .as_deref()
+                    .map(|live| {
+                        CoreVersion::reconcile_live_version(live, Some(&req.actual_version))
+                    })
+                    .unwrap_or_else(|| req.actual_version.to_string());
                 self.emit
                     .send(BackendEvent::Tun(self.helper.tun_status.clone()));
+                emit_post_upgrade_up_to_date(&self.emit, &ver, req.channel, &req.actual_version);
                 match self.store.commit_version(&req.version, &req.expected_sha) {
                     Ok(_) => self.emit.toast(
                         ToastLevel::Success,
@@ -539,4 +573,20 @@ impl<
             }
         }
     }
+}
+
+fn emit_post_upgrade_up_to_date(
+    emit: &Emitter,
+    version: &str,
+    channel: UpdateChannel,
+    actual_version: &CoreVersion,
+) {
+    let compatibility = CoreVersion::parse_api_version(version)
+        .map_or_else(|| actual_version.compatibility(), |v| v.compatibility());
+    emit.send(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
+        latest_version: version.to_string(),
+        channel,
+        compatibility,
+        is_newer: false,
+    }));
 }

@@ -609,7 +609,12 @@ impl<
                         warn!(error = %msg, "helper did not provide readable control endpoint");
                     }
                 }
-                let ver = status.core_version.unwrap_or_else(|| "0.30.0".into());
+                let ver = reconcile_helper_status_version(
+                    &self.store,
+                    status.core_version.as_deref(),
+                    "0.30.0",
+                )
+                .await;
                 let fx = step_supervision_running(&mut self.machine, ver, status.core_pid, true);
                 self.emit
                     .send(BackendEvent::CoreStatus(self.machine.status.clone()));
@@ -658,7 +663,12 @@ impl<
                     if let Ok(hc_client) = make_helper_core_client(&st) {
                         self.client = Some(hc_client);
                     }
-                    let ver = st.core_version.unwrap_or_else(|| "0.30.0".into());
+                    let ver = reconcile_helper_status_version(
+                        &self.store,
+                        st.core_version.as_deref(),
+                        "0.30.0",
+                    )
+                    .await;
                     let fx = step_supervision_running(&mut self.machine, ver, st.core_pid, true);
                     self.emit
                         .send(BackendEvent::CoreStatus(self.machine.status.clone()));
@@ -682,14 +692,15 @@ impl<
                     format_helper_error(&err),
                 );
                 // Restore user-mode core immediately so user never loses connectivity.
-                if self
+                if let Ok(binary_version) = self
                     .spawn_user_mode_core(&eff, active_sub_yaml.as_deref(), secret)
                     .await
-                    .is_ok()
                     && let Some(c) = self.client.as_ref()
-                    && let Ok(ver) =
+                    && let Ok(api_ver) =
                         health_check(c, self.active_port.get(), Duration::from_secs(5)).await
                 {
+                    let ver =
+                        CoreVersion::reconcile_live_version(&api_ver, binary_version.as_ref());
                     let pid = self.managed_core.as_ref().and_then(ManagedCore::pid);
                     let fx = step_supervision_running(&mut self.machine, ver, pid, false);
                     self.emit
@@ -733,10 +744,14 @@ impl<
             .spawn_user_mode_core(&eff, active_sub_yaml.as_deref(), secret)
             .await
         {
-            Ok(()) => {
+            Ok(binary_version) => {
                 if let Some(c) = self.client.as_ref() {
                     match health_check(c, self.active_port.get(), Duration::from_secs(5)).await {
-                        Ok(ver) => {
+                        Ok(api_ver) => {
+                            let ver = CoreVersion::reconcile_live_version(
+                                &api_ver,
+                                binary_version.as_ref(),
+                            );
                             let pid = self.managed_core.as_ref().and_then(ManagedCore::pid);
                             let fx = step_supervision_running(&mut self.machine, ver, pid, false);
                             self.emit

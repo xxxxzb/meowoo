@@ -30,11 +30,12 @@ use meowoo_core_manager::{
 use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
-    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, HelperServiceState,
-    LiveRuleSlot, LogEntry, OutboundMode, Port, ProcessMemorySnapshot, RuleOverlay, RulePlacement,
-    SubscriptionKind, SubscriptionMeta, SubscriptionSourceInputKind, SystemHostsSnapshot,
-    SystemProxyState, SystemProxyTakeoverPrompt, ToastLevel, ToastNotice, TunStatus, UiCommand,
-    UpdateChannel, UpgradeStage, classify_subscription_source, merge_effective_system_proxy_bypass,
+    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, CoreUpdateInfo,
+    CoreVersion, HelperServiceState, LiveRuleSlot, LogEntry, OutboundMode, Port,
+    ProcessMemorySnapshot, RuleOverlay, RulePlacement, SubscriptionKind, SubscriptionMeta,
+    SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
+    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
+    classify_subscription_source, merge_effective_system_proxy_bypass,
     validate_system_proxy_bypass_entries,
 };
 use meowoo_platform::app_update::{
@@ -168,6 +169,7 @@ struct BackendRuntime<
     machine: CoreMachine,
     managed_core: Option<ManagedCore>,
     pending_under_helper: bool,
+    pending_core_version: Option<CoreVersion>,
     helper: HelperBridge<H>,
     client: Option<CoreClient>,
     streams: StreamSupervisor,
@@ -513,6 +515,7 @@ async fn run_backend_with_deps_and_hosts<
         machine: CoreMachine::new(),
         managed_core: None,
         pending_under_helper: false,
+        pending_core_version: None,
         helper,
         client: None,
         streams,
@@ -1690,9 +1693,14 @@ impl<
                     .to_string();
                 let ch = self.settings.update_channel;
                 let port = self.active_port.get();
+                let store = self.store.clone();
+                let under_helper = self.machine.status.is_under_helper();
                 self.emit.send(BackendEvent::CoreUpdateChecking(true));
                 self.core_updates.checks.spawn(async move {
-                    ReleaseClient::new(Some(port))?.check_update(&cur, ch).await
+                    let active_sha = resolve_active_core_sha256(&store, &cur, under_helper).await;
+                    ReleaseClient::new(Some(port))?
+                        .check_update(&cur, active_sha.as_deref(), ch)
+                        .await
                 });
             }
             UiCommand::StartCoreUpgrade { version, channel } => {
