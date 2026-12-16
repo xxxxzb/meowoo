@@ -207,14 +207,20 @@ impl CoreStore {
         Ok(())
     }
 
+    /// Returns the explicit core binary override from `MEOWOO_CORE_BINARY` / `MEOW_CORE_BINARY`, if any.
+    #[must_use]
+    pub fn env_override_binary() -> Option<PathBuf> {
+        select_env_core_binary(
+            std::env::var_os("MEOWOO_CORE_BINARY").as_deref(),
+            std::env::var_os("MEOW_CORE_BINARY").as_deref(),
+        )
+    }
+
     /// Resolves the active core binary in priority order:
     /// `MEOWOO_CORE_BINARY` -> `MEOW_CORE_BINARY` (when unset/empty) -> `current.json` ->
     /// bundled binary -> `PATH` -> standard install paths.
     pub fn resolve_binary(&self) -> Result<PathBuf, StoreError> {
-        if let Some(env_bin) = select_env_core_binary(
-            std::env::var_os("MEOWOO_CORE_BINARY").as_deref(),
-            std::env::var_os("MEOW_CORE_BINARY").as_deref(),
-        ) {
+        if let Some(env_bin) = Self::env_override_binary() {
             return Ok(env_bin);
         }
         if let Some(ptr) = self.read_pointer()?

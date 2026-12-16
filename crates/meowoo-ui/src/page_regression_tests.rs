@@ -1484,7 +1484,7 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
         assert!(
             texts_under_key(&rt, "core-update-row")
                 .iter()
-                .any(|t| t.contains("当前已是最新版本")),
+                .any(|t| t.contains("当前已是最新正式版")),
             "{label}: up-to-date subtitle"
         );
 
@@ -8574,21 +8574,24 @@ fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
         (ThemePreference::Light, false),
     ] {
         let pal = Palette::for_mode(dark);
-        for (compat, expected_color, expected_substr) in [
+        for (compat, expected_color, expected_substr, expect_unverified_pill) in [
             (
                 CompatibilityStatus::Supported,
                 pal.good_ink,
-                "当前已是最新版本",
+                "当前已是最新正式版",
+                false,
             ),
             (
                 CompatibilityStatus::UnverifiedHigher,
-                pal.warn_ink,
-                "未验证版本",
+                pal.good_ink,
+                "当前已是最新正式版",
+                true,
             ),
             (
                 CompatibilityStatus::BelowMinimum,
                 pal.bad_ink,
                 "低于最低支持版本",
+                false,
             ),
         ] {
             let mut app = AppState::demo_fixture(theme, false);
@@ -8613,9 +8616,9 @@ fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
                 .elements()
                 .into_iter()
                 .find(|el| {
-                    el.text.as_deref().is_some_and(|t| {
-                        t.contains("当前已是最新版本") && t.contains(expected_substr)
-                    })
+                    el.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains(expected_substr))
                 })
                 .unwrap_or_else(|| {
                     panic!(
@@ -8627,6 +8630,21 @@ fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
                 Some(expected_color),
                 "{theme:?} {compat:?}: core subtitle must use semantic color"
             );
+            let unverified_pill = crt
+                .elements()
+                .into_iter()
+                .find(|el| el.text.as_deref() == Some("未验证版本"));
+            if expect_unverified_pill {
+                let pill_el = unverified_pill.unwrap_or_else(|| {
+                    panic!("{theme:?} {compat:?}: expected amber 未验证版本 title pill")
+                });
+                assert_eq!(pill_el.text_color, Some(pal.warn_ink));
+            } else {
+                assert!(
+                    unverified_pill.is_none(),
+                    "{theme:?} {compat:?}: unexpected 未验证版本 pill"
+                );
+            }
         }
     }
 }
@@ -10033,4 +10051,178 @@ fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
         cmd_rx.try_recv().expect("managed rule toggles"),
         UiCommand::ToggleRule { index: 2, .. }
     ));
+}
+
+#[test]
+fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags() {
+    use crate::SCENES;
+    use meowoo_model::CompatibilityStatus;
+
+    for (scene_name, dark) in [
+        ("settings-core-alpha-uptodate", true),
+        ("settings-core-alpha-uptodate-light", false),
+    ] {
+        let pal = Palette::for_mode(dark);
+        let init = SCENES
+            .iter()
+            .find(|(name, _)| *name == scene_name)
+            .map(|(_, f)| *f)
+            .unwrap_or_else(|| panic!("missing scene {scene_name}"));
+        for size in [(960.0, 640.0), (1280.0, 820.0)] {
+            let mut rt = Runtime::new(
+                UiState::new(AppState::default(), None),
+                shell::view,
+                size,
+                Env::new(dark, 2.0),
+            );
+            rt.update(|s, _| init(s));
+            rt.frame(0.0);
+            rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
+            rt.frame(0.05);
+
+            let ([rx, ry, rw, rh], _) = rt
+                .presented("core-update-row")
+                .unwrap_or_else(|| panic!("{scene_name} {size:?}: core-update-row missing"));
+            let texts = texts_under_key(&rt, "core-update-row");
+            assert!(
+                texts.iter().any(|t| t == "v0.31.3-alpha+d0ab7e4"),
+                "{scene_name} {size:?}: expected version badge, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "未验证版本"),
+                "{scene_name} {size:?}: expected 未验证版本 pill, got {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|t| t == "当前已是最新 Alpha 版"),
+                "{scene_name} {size:?}: expected Alpha up-to-date copy, got {texts:?}"
+            );
+
+            let sub_el = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.text.as_deref() == Some("当前已是最新 Alpha 版"))
+                .expect("alpha up-to-date subtitle");
+            assert_eq!(sub_el.text_color, Some(pal.good_ink));
+
+            let pill_el = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.text.as_deref() == Some("未验证版本"))
+                .expect("unverified pill");
+            assert_eq!(pill_el.text_color, Some(pal.warn_ink));
+
+            for el in rt.elements() {
+                if let Some(txt) = el.text.as_deref()
+                    && matches!(
+                        txt,
+                        "meow-rs"
+                            | "v0.31.3-alpha+d0ab7e4"
+                            | "未验证版本"
+                            | "当前已是最新 Alpha 版"
+                    )
+                {
+                    assert!(
+                        el.rect[0] >= rx - 0.5 && el.rect[0] + el.rect[2] <= rx + rw + 0.5,
+                        "{scene_name} {size:?}: '{txt}' overflows row: el={:?} row=({rx},{ry},{rw},{rh})",
+                        el.rect
+                    );
+                }
+            }
+        }
+    }
+
+    let (mut rt, _) = make_runtime(Page::Settings);
+    rt.update(|s, _| {
+        s.app.select_update_channel(UpdateChannel::Alpha);
+        s.app
+            .apply_event(BackendEvent::CoreStatus(CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "Prerelease-Alpha".into(),
+                stage: UpgradeStage::Downloading,
+            }));
+    });
+    rt.wheel(640.0, 400.0, -720.0);
+    rt.frame(0.05);
+    let dl_texts = texts_under_key(&rt, "core-update-row");
+    assert!(
+        dl_texts
+            .iter()
+            .any(|t| t.contains("Prerelease-Alpha") && !t.contains("vPrerelease-Alpha")),
+        "downloading non-SemVer tag must omit bogus v prefix: {dl_texts:?}"
+    );
+
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
+                latest_version: "0.31.3-alpha+d0ab7e4".into(),
+                channel: UpdateChannel::Alpha,
+                compatibility: CompatibilityStatus::UnverifiedHigher,
+                is_newer: false,
+            }));
+        s.app
+            .apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
+                version: "0.31.3-alpha+d0ab7e4".into(),
+                pid: Some(777),
+                started_at_unix: 100,
+                under_helper: true,
+            }));
+    });
+    rt.frame(0.10);
+    let done_texts = texts_under_key(&rt, "core-update-row");
+    assert!(done_texts.iter().any(|t| t == "v0.31.3-alpha+d0ab7e4"));
+    assert!(done_texts.iter().any(|t| t == "当前已是最新 Alpha 版"));
+    assert!(done_texts.iter().any(|t| t == "未验证版本"));
+
+    rt.update(|s, _| {
+        s.app.core_update = Some(CoreUpdateInfo {
+            latest_version: "Prerelease-Alpha".into(),
+            channel: UpdateChannel::Alpha,
+            compatibility: CompatibilityStatus::UnverifiedHigher,
+            is_newer: true,
+        });
+    });
+    rt.frame(0.15);
+    let offer_texts = texts_under_key(&rt, "core-update-row");
+    assert!(
+        offer_texts.iter().any(|t| t == "发现 Prerelease-Alpha"),
+        "non-SemVer pill must not prepend v: {offer_texts:?}"
+    );
+    assert!(
+        offer_texts.iter().all(|t| !t.contains("vPrerelease-Alpha")),
+        "must never render vPrerelease-Alpha: {offer_texts:?}"
+    );
+    assert!(
+        offer_texts.iter().all(|t| t != "未验证版本"),
+        "未验证版本 pill yields to 发现 pill when newer version is offered: {offer_texts:?}"
+    );
+
+    rt.update(|s, _| {
+        s.app.core_update = None;
+    });
+    rt.frame(0.20);
+    rt.frame(1.20);
+    let idle_texts = texts_under_key(&rt, "core-update-row");
+    assert!(idle_texts.iter().any(|t| t == "独立版本化内核"));
+    assert!(idle_texts.iter().any(|t| t == "未验证版本"));
+    let idle_sub = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.text.as_deref() == Some("独立版本化内核"))
+        .expect("idle subtitle");
+    assert_eq!(idle_sub.text_color, Some(Palette::dark().ink3));
+
+    rt.update(|s, _| {
+        s.app.core_status = CoreStatus::RollingBack {
+            to_version: "Prerelease-Alpha".into(),
+            reason: "健康检查超时".into(),
+        };
+    });
+    rt.frame(1.30);
+    let rb_texts = texts_under_key(&rt, "core-update-row");
+    assert!(
+        rb_texts
+            .iter()
+            .any(|t| t.contains("回滚至 Prerelease-Alpha") && !t.contains("vPrerelease-Alpha")),
+        "rollback text must omit bogus v prefix on non-SemVer tags: {rb_texts:?}"
+    );
 }

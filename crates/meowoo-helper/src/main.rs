@@ -51,6 +51,7 @@ const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CONCURRENT_CONTROL_CONNS: usize = 32;
 const CONTROL_SOCKET_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_VALIDATE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -532,6 +533,11 @@ impl HelperDaemon {
 
         // Spawn / restart path: stop any prior core gracefully (SIGTERM -> wait so `meow` cleans
         // up TUN routes & restores macOS DNS), then spawn and verify readiness.
+        let binary_version = probe_version_privileged(&binary, cancel).await;
+        if cancel.is_cancelled() {
+            return err("shutting_down", "helper daemon is shutting down".into());
+        }
+
         if self.core.is_some() {
             self.stop_core().await;
             self.restart_count = self.restart_count.saturating_add(1);
@@ -622,7 +628,10 @@ impl HelperDaemon {
 
         self.core = Some(child);
         self.running_meta = Some(desired_meta);
-        self.core_version = Some(live_version);
+        self.core_version = Some(CoreVersion::reconcile_live_version(
+            &live_version,
+            binary_version.as_ref(),
+        ));
         self.tun_enabled = effective_tun;
         *self.api_target.write().await = Some(InternalApiTarget {
             socket_path: control_socket_path,
@@ -667,6 +676,41 @@ fn classify_tun_apply_error(tun_enabled: bool, msg: &str) -> &'static str {
     } else {
         "tun_apply_failed"
     }
+}
+
+async fn probe_version_privileged(
+    binary: &Path,
+    cancel: &CancellationToken,
+) -> Option<CoreVersion> {
+    probe_version_privileged_with_timeout(binary, VERSION_PROBE_TIMEOUT, cancel).await
+}
+
+async fn probe_version_privileged_with_timeout(
+    binary: &Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+) -> Option<CoreVersion> {
+    let child = AsyncCommand::new(binary)
+        .arg("-v")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+
+    let out = tokio::select! {
+        _ = cancel.cancelled() => return None,
+        res = tokio::time::timeout(timeout, child.wait_with_output()) => match res {
+            Ok(Ok(o)) => o,
+            Ok(Err(_)) | Err(_) => return None,
+        },
+    };
+    if !out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    CoreVersion::parse_cli_output(&stdout)
 }
 
 async fn validate_config_privileged(
@@ -2039,5 +2083,53 @@ mod tests {
             daemon_with_bundled.resolve_trusted_core().unwrap(),
             legacy_bin
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probe_version_privileged_parses_alpha_build_and_honors_timeout_and_cancel() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let alpha_script = tmp.path().join("fake-meow-alpha");
+        fs::write(
+            &alpha_script,
+            "#!/bin/sh\nif [ \"$1\" = \"-v\" ]; then echo 'Meow Meta 0.31.3-alpha+d0ab7e4 darwin arm64'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&alpha_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cancel = CancellationToken::new();
+        let parsed = probe_version_privileged(&alpha_script, &cancel)
+            .await
+            .expect("parse alpha -v");
+        assert_eq!(parsed.to_string(), "0.31.3-alpha+d0ab7e4");
+        assert_eq!(
+            CoreVersion::reconcile_live_version("v0.31.3", Some(&parsed)),
+            "0.31.3-alpha+d0ab7e4"
+        );
+
+        let hang_script = tmp.path().join("fake-meow-hang");
+        fs::write(&hang_script, "#!/bin/sh\nexec /bin/sleep 30\n").unwrap();
+        fs::set_permissions(&hang_script, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            probe_version_privileged_with_timeout(&hang_script, Duration::from_millis(80), &cancel)
+                .await,
+            None
+        );
+
+        let cancel2 = CancellationToken::new();
+        let trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        assert_eq!(
+            probe_version_privileged_with_timeout(&hang_script, Duration::from_secs(10), &cancel2)
+                .await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

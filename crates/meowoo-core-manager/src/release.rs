@@ -265,23 +265,50 @@ impl ReleaseClient {
         select_release_asset(&rel.tag_name, &rel.assets, target)
     }
 
+    async fn fetch_sha256_file(&self, url: &str) -> Result<Option<String>, ReleaseError> {
+        let text = self
+            .client
+            .get(url)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        Ok(text.split_whitespace().next().map(str::to_ascii_lowercase))
+    }
+
     pub async fn check_update(
         &self,
         current_version: &str,
+        active_sha256: Option<&str>,
         channel: UpdateChannel,
     ) -> Result<CoreUpdateInfo, ReleaseError> {
         let asset = self.fetch_latest_asset(channel).await?;
         let current = CoreVersion::parse_api_version(current_version)
             .unwrap_or_else(|| CoreVersion::new(0, 0, 0));
+        let active_sha = active_sha256
+            .map(str::trim)
+            .filter(|s| is_valid_sha256_hex(s));
         match asset.version.parse::<CoreVersion>() {
             Ok(latest) => {
-                let is_newer = match latest.cmp_precedence(&current) {
-                    Ordering::Greater => true,
-                    Ordering::Less => false,
-                    Ordering::Equal => {
-                        channel == UpdateChannel::Alpha
-                            && latest.build.is_some()
-                            && latest.build != current.build
+                let same_archive = active_sha.is_some_and(|sha| {
+                    asset
+                        .github_digest
+                        .as_deref()
+                        .filter(|d| is_valid_sha256_hex(d))
+                        .is_some_and(|remote| remote.eq_ignore_ascii_case(sha))
+                });
+                let is_newer = if same_archive {
+                    false
+                } else {
+                    match latest.cmp_precedence(&current) {
+                        Ordering::Greater => true,
+                        Ordering::Less => false,
+                        Ordering::Equal => {
+                            channel == UpdateChannel::Alpha
+                                && latest.build.is_some()
+                                && latest.build != current.build
+                        }
                     }
                 };
                 Ok(CoreUpdateInfo {
@@ -291,12 +318,41 @@ impl ReleaseClient {
                     is_newer,
                 })
             }
-            Err(_) if channel == UpdateChannel::Alpha => Ok(CoreUpdateInfo {
-                is_newer: !current_version.eq_ignore_ascii_case(&asset.version),
-                latest_version: asset.version,
-                channel,
-                compatibility: meowoo_model::CompatibilityStatus::UnverifiedHigher,
-            }),
+            Err(_) if channel == UpdateChannel::Alpha => {
+                let remote_sha = if let Some(gh) = asset
+                    .github_digest
+                    .as_deref()
+                    .filter(|d| is_valid_sha256_hex(d))
+                {
+                    Some(gh.to_ascii_lowercase())
+                } else if active_sha.is_some()
+                    && let Some(url) = asset.sha256_url.as_deref()
+                {
+                    match self.fetch_sha256_file(url).await {
+                        Ok(sha) => sha.filter(|d| is_valid_sha256_hex(d)),
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                version = %asset.version,
+                                "failed to fetch .sha256 digest while checking rolling alpha release"
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let same_archive = active_sha
+                    .zip(remote_sha.as_deref())
+                    .is_some_and(|(active, remote)| active.eq_ignore_ascii_case(remote));
+                Ok(CoreUpdateInfo {
+                    is_newer: !same_archive
+                        && !current_version.eq_ignore_ascii_case(&asset.version),
+                    latest_version: asset.version,
+                    channel,
+                    compatibility: meowoo_model::CompatibilityStatus::UnverifiedHigher,
+                })
+            }
             Err(_) => Err(ReleaseError::InvalidTag(asset.version)),
         }
     }
@@ -323,17 +379,7 @@ impl ReleaseClient {
         F: FnMut(u64, u64),
     {
         let expected_from_file = match &asset.sha256_url {
-            Some(url) => {
-                let text = self
-                    .client
-                    .get(url)
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .text()
-                    .await?;
-                text.split_whitespace().next().map(str::to_ascii_lowercase)
-            }
+            Some(url) => self.fetch_sha256_file(url).await?,
             None => None,
         };
 
@@ -1225,33 +1271,33 @@ mod tests {
         .expect("construct test client");
 
         let same_stable = client
-            .check_update("0.31.2+e82adf4", UpdateChannel::Stable)
+            .check_update("0.31.2+e82adf4", None, UpdateChannel::Stable)
             .await
             .expect("stable check for same version with +build");
         assert_eq!(same_stable.latest_version, "0.31.2");
         assert!(!same_stable.is_newer);
 
         let alpha_to_stable = client
-            .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Stable)
+            .check_update("0.31.2-alpha+e82adf4", None, UpdateChannel::Stable)
             .await
             .expect("stable check from alpha +build");
         assert!(alpha_to_stable.is_newer);
 
         let alpha_new_build = client
-            .check_update("0.31.2-alpha+e82adf4", UpdateChannel::Alpha)
+            .check_update("0.31.2-alpha+e82adf4", None, UpdateChannel::Alpha)
             .await
             .expect("alpha check with different +build");
         assert_eq!(alpha_new_build.latest_version, "0.31.2-alpha+f93bcf5");
         assert!(alpha_new_build.is_newer);
 
         let alpha_same_build = client
-            .check_update("0.31.2-alpha+f93bcf5", UpdateChannel::Alpha)
+            .check_update("0.31.2-alpha+f93bcf5", None, UpdateChannel::Alpha)
             .await
             .expect("alpha check with identical +build");
         assert!(!alpha_same_build.is_newer);
 
         let stable_vs_alpha = client
-            .check_update("0.31.2+e82adf4", UpdateChannel::Alpha)
+            .check_update("0.31.2+e82adf4", None, UpdateChannel::Alpha)
             .await
             .expect("alpha check from newer stable +build");
         assert!(!stable_vs_alpha.is_newer);
@@ -1327,5 +1373,244 @@ mod tests {
             parse_atom_latest_tag(atom_lower).as_deref(),
             Some("v0.31.2-alpha+e82adf4")
         );
+    }
+
+    #[tokio::test]
+    async fn check_update_recognizes_rolling_alpha_by_sha256_and_detects_stable_switch() {
+        let target = current_target_triple();
+        let alpha_archive = format!("meow-alpha-d0ab7e4-{target}.tar.gz");
+        let alpha_sha = "a".repeat(64);
+        let other_sha = "b".repeat(64);
+        let stable_archive = format!("meow-v0.31.3-{target}.tar.gz");
+        let stable_sha = "c".repeat(64);
+
+        let mut routes = HashMap::new();
+        routes.insert(
+            "/meow-rs/meow-rs/releases.atom".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/atom+xml",
+                body: br#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/></entry></feed>"#.to_vec(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/Prerelease-Alpha".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}">bin</a> sha256:{alpha_sha}"#
+                )
+                .into_bytes(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/latest".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/json",
+                body: br#"{"tag_name":"v0.31.3"}"#.to_vec(),
+            },
+        );
+        routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/v0.31.3".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<a href="/meow-rs/meow-rs/releases/download/v0.31.3/{stable_archive}">bin</a> sha256:{stable_sha}"#
+                )
+                .into_bytes(),
+            },
+        );
+
+        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let client = ReleaseClient::with_endpoints(
+            format!("{base_url}/meow-rs/meow-rs"),
+            format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("construct test client");
+
+        let same_alpha = client
+            .check_update(
+                "0.31.3-alpha+d0ab7e4",
+                Some(&alpha_sha.to_ascii_uppercase()),
+                UpdateChannel::Alpha,
+            )
+            .await
+            .expect("alpha check with matching sha256");
+        assert_eq!(same_alpha.latest_version, "Prerelease-Alpha");
+        assert!(!same_alpha.is_newer);
+
+        let newer_alpha = client
+            .check_update(
+                "0.31.3-alpha+d0ab7e4",
+                Some(&other_sha),
+                UpdateChannel::Alpha,
+            )
+            .await
+            .expect("alpha check with different sha256");
+        assert_eq!(newer_alpha.latest_version, "Prerelease-Alpha");
+        assert!(newer_alpha.is_newer);
+
+        let switch_to_stable = client
+            .check_update(
+                "0.31.3-alpha+d0ab7e4",
+                Some(&alpha_sha),
+                UpdateChannel::Stable,
+            )
+            .await
+            .expect("stable check from alpha");
+        assert_eq!(switch_to_stable.latest_version, "0.31.3");
+        assert!(switch_to_stable.is_newer);
+        server.abort();
+
+        let mut fallback_routes = HashMap::new();
+        fallback_routes.insert(
+            "/meow-rs/meow-rs/releases.atom".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "application/atom+xml",
+                body: br#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/></entry></feed>"#.to_vec(),
+            },
+        );
+        fallback_routes.insert(
+            "/meow-rs/meow-rs/releases/expanded_assets/Prerelease-Alpha".to_string(),
+            MockResponse {
+                status: 200,
+                content_type: "text/html",
+                body: format!(
+                    r#"<ul>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}">bin</a></li>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256">sha</a></li>
+</ul>"#
+                )
+                .into_bytes(),
+            },
+        );
+        fallback_routes.insert(
+            format!("/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256"),
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: format!("{alpha_sha}  {alpha_archive}\n").into_bytes(),
+            },
+        );
+        let (fb_url, fb_server) = spawn_mock_http_server(fallback_routes).await;
+        let fb_client = ReleaseClient::with_endpoints(
+            format!("{fb_url}/meow-rs/meow-rs"),
+            format!("{fb_url}/repos/meow-rs/meow-rs/releases"),
+        )
+        .expect("construct fallback test client");
+
+        let fb_same = fb_client
+            .check_update(
+                "0.31.3-alpha+d0ab7e4",
+                Some(&alpha_sha),
+                UpdateChannel::Alpha,
+            )
+            .await
+            .expect("alpha fallback check matching .sha256");
+        assert!(!fb_same.is_newer);
+
+        let fb_diff = fb_client
+            .check_update(
+                "0.31.3-alpha+d0ab7e4",
+                Some(&other_sha),
+                UpdateChannel::Alpha,
+            )
+            .await
+            .expect("alpha fallback check mismatching .sha256");
+        assert!(fb_diff.is_newer);
+        fb_server.abort();
+    }
+
+    #[tokio::test]
+    async fn check_update_degrades_gracefully_when_rolling_alpha_sha256_fallback_fails_or_is_malformed()
+     {
+        let target = current_target_triple();
+        let alpha_archive = format!("meow-alpha-d0ab7e4-{target}.tar.gz");
+        let alpha_sha = "a".repeat(64);
+        let atom_body = br#"<feed><entry><link href="https://github.com/meow-rs/meow-rs/releases/tag/Prerelease-Alpha"/></entry></feed>"#.to_vec();
+        let assets_html = format!(
+            r#"<ul>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}">bin</a></li>
+  <li><a href="/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256">sha</a></li>
+</ul>"#
+        )
+        .into_bytes();
+
+        for (label, sha_resp) in [
+            (
+                "http-500",
+                MockResponse {
+                    status: 500,
+                    content_type: "text/plain",
+                    body: b"internal server error".to_vec(),
+                },
+            ),
+            (
+                "malformed-non-hex",
+                MockResponse {
+                    status: 200,
+                    content_type: "text/plain",
+                    body: format!("not-a-valid-sha256-digest  {alpha_archive}\n").into_bytes(),
+                },
+            ),
+        ] {
+            let mut routes = HashMap::new();
+            routes.insert(
+                "/meow-rs/meow-rs/releases.atom".to_string(),
+                MockResponse {
+                    status: 200,
+                    content_type: "application/atom+xml",
+                    body: atom_body.clone(),
+                },
+            );
+            routes.insert(
+                "/meow-rs/meow-rs/releases/expanded_assets/Prerelease-Alpha".to_string(),
+                MockResponse {
+                    status: 200,
+                    content_type: "text/html",
+                    body: assets_html.clone(),
+                },
+            );
+            routes.insert(
+                format!(
+                    "/meow-rs/meow-rs/releases/download/Prerelease-Alpha/{alpha_archive}.sha256"
+                ),
+                sha_resp,
+            );
+
+            let (base_url, server) = spawn_mock_http_server(routes).await;
+            let client = ReleaseClient::with_endpoints(
+                format!("{base_url}/meow-rs/meow-rs"),
+                format!("{base_url}/repos/meow-rs/meow-rs/releases"),
+            )
+            .expect("construct test client");
+
+            let info = client
+                .check_update(
+                    "0.31.3-alpha+d0ab7e4",
+                    Some(&alpha_sha),
+                    UpdateChannel::Alpha,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{label}: check_update must degrade gracefully, got {err:?}")
+                });
+            assert_eq!(info.latest_version, "Prerelease-Alpha", "{label}");
+            assert_eq!(info.channel, UpdateChannel::Alpha, "{label}");
+            assert_eq!(
+                info.compatibility,
+                meowoo_model::CompatibilityStatus::UnverifiedHigher,
+                "{label}"
+            );
+            assert!(
+                info.is_newer,
+                "{label}: unreadable .sha256 fallback must degrade to is_newer=true"
+            );
+            server.abort();
+        }
     }
 }

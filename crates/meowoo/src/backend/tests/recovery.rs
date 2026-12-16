@@ -373,6 +373,7 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
         machine: CoreMachine::new(),
         managed_core: None,
         pending_under_helper: false,
+        pending_core_version: None,
         helper: isolated_helper(),
         client: None,
         streams,
@@ -410,9 +411,11 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
     let staged_binary = store.binary_path_for_version(version.trim_start_matches(['v', 'V']));
     std::fs::create_dir_all(staged_binary.parent().unwrap()).unwrap();
     std::fs::copy(&binary, &staged_binary).unwrap();
+    let actual_version = validate_version(&staged_binary).await.unwrap();
     let candidate = PreparedCore {
         channel: UpdateChannel::Stable,
         version,
+        actual_version,
         sha: "fixture".into(),
         binary: staged_binary,
     };

@@ -1812,9 +1812,21 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
     (update_row, auto_row)
 }
 
+fn format_core_version_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "—" {
+        return "—".to_string();
+    }
+    let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if body.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        format!("v{body}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
-    let ver = s.app.core_version_display();
-    let ver_label = if ver == "—" { ver } else { format!("v{ver}") };
+    let ver_label = format_core_version_label(&s.app.core_version_display());
     let compat_tag = match s.app.core_compatibility {
         CompatibilityStatus::Supported => "",
         CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
@@ -1825,18 +1837,31 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
     let rolling_back = matches!(s.app.core_status, CoreStatus::RollingBack { .. });
     let checking = s.app.core_update_checking;
     let busy = upgrading || rolling_back;
+    let has_newer_offer =
+        !busy && !checking && s.app.core_update.as_ref().is_some_and(|info| info.is_newer);
 
     let mut title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
         .items_center()
         .gap(8.0)
         .child(text("meow-rs").font(sans(13.0, 500.0)).color(p.ink))
         .child(tag(ver_label, p));
+
+    if s.app.core_compatibility == CompatibilityStatus::UnverifiedHigher
+        && !rolling_back
+        && !has_newer_offer
+    {
+        title_row = title_row.child(pill("未验证版本", p.warn_ink, p.warn_soft, false));
+    }
 
     let mut progress_el: Option<El> = None;
     let (subtitle_text, subtitle_color) = if let CoreStatus::Upgrading {
         to_version, stage, ..
     } = &s.app.core_status
     {
+        let target_label = format_core_version_label(to_version);
         if matches!(stage, UpgradeStage::Downloading) {
             if let Some((received, total)) = s.app.core_upgrade_progress {
                 let ratio = if total > 0 {
@@ -1858,7 +1883,7 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                 };
                 (
                     format!(
-                        "正在下载新内核 v{to_version}（{} / {total_label}）",
+                        "正在下载新内核 {target_label}（{} / {total_label}）",
                         format_bytes(received)
                     ),
                     p.ink2,
@@ -1870,7 +1895,7 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                         .pt(4.0)
                         .child(shimmer_bar("core-upgrade-shimmer", p)),
                 );
-                (format!("正在下载新内核 v{to_version}…"), p.ink2)
+                (format!("正在下载新内核 {target_label}…"), p.ink2)
             }
         } else {
             progress_el = Some(
@@ -1879,9 +1904,10 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                     .pt(4.0)
                     .child(shimmer_bar("core-upgrade-shimmer", p)),
             );
-            (format!("{} v{to_version}…", stage.label()), p.ink2)
+            (format!("{} {target_label}…", stage.label()), p.ink2)
         }
     } else if let CoreStatus::RollingBack { to_version, reason } = &s.app.core_status {
+        let target_label = format_core_version_label(to_version);
         title_row = title_row.child(pill("正在回滚", p.warn_ink, p.warn_soft, false));
         progress_el = Some(
             el().key("core-upgrade-progress")
@@ -1890,7 +1916,7 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                 .child(shimmer_bar("core-upgrade-shimmer", p)),
         );
         (
-            format!("升级失败，正在回滚至 v{to_version}：{reason}"),
+            format!("升级失败，正在回滚至 {target_label}：{reason}"),
             p.warn_ink,
         )
     } else if checking {
@@ -1902,29 +1928,42 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
         );
         ("正在检查 meow-rs 新版本…".to_string(), p.ink2)
     } else {
-        let compat_color = |supported_color| match s.app.core_compatibility {
-            CompatibilityStatus::BelowMinimum => p.bad_ink,
-            CompatibilityStatus::UnverifiedHigher => p.warn_ink,
-            CompatibilityStatus::Supported => supported_color,
-        };
         match &s.app.core_update {
             Some(info) if info.is_newer => {
+                let latest_label = format_core_version_label(&info.latest_version);
                 title_row = title_row.child(pill(
-                    format!("发现 v{}", info.latest_version),
+                    format!("发现 {latest_label}"),
                     p.good_ink,
                     p.good_soft,
                     false,
                 ));
-                (
-                    format!("发现新版本 v{}{compat_tag}", info.latest_version),
-                    p.ink2,
-                )
+                let color = if s.app.core_compatibility == CompatibilityStatus::BelowMinimum {
+                    p.bad_ink
+                } else {
+                    p.ink2
+                };
+                (format!("发现新版本 {latest_label}{compat_tag}"), color)
             }
-            Some(_) => (
-                format!("当前已是最新版本{compat_tag}"),
-                compat_color(p.good_ink),
-            ),
-            None => (format!("独立版本化内核{compat_tag}"), compat_color(p.ink3)),
+            Some(info) => match s.app.core_compatibility {
+                CompatibilityStatus::BelowMinimum => {
+                    ("当前已是最新版本 · 低于最低支持版本".to_string(), p.bad_ink)
+                }
+                CompatibilityStatus::Supported | CompatibilityStatus::UnverifiedHigher => {
+                    let label = match info.channel {
+                        UpdateChannel::Stable => "当前已是最新正式版",
+                        UpdateChannel::Alpha => "当前已是最新 Alpha 版",
+                    };
+                    (label.to_string(), p.good_ink)
+                }
+            },
+            None => match s.app.core_compatibility {
+                CompatibilityStatus::BelowMinimum => {
+                    ("独立版本化内核 · 低于最低支持版本".to_string(), p.bad_ink)
+                }
+                CompatibilityStatus::Supported | CompatibilityStatus::UnverifiedHigher => {
+                    ("独立版本化内核".to_string(), p.ink3)
+                }
+            },
         }
     };
 

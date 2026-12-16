@@ -365,6 +365,12 @@ static SCENES: &[SceneSpec] = &[
         };
         s.app.core_update_checking = true;
     }),
+    ("settings-core-alpha-uptodate", |s| {
+        load_core_alpha_uptodate_scene(s, ThemePreference::Dark);
+    }),
+    ("settings-core-alpha-uptodate-light", |s| {
+        load_core_alpha_uptodate_scene(s, ThemePreference::Light);
+    }),
     ("settings-core-upgrade-downloading", |s| {
         load_core_upgrade_scene(
             s,
@@ -698,6 +704,27 @@ fn load_core_upgrade_scene(
     load_scene(s, Page::Settings, theme, false);
     s.app.core_status = status;
     s.app.core_upgrade_progress = progress;
+}
+
+fn load_core_alpha_uptodate_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Settings, theme, false);
+    s.app.app_update = AppUpdateStatus::UpToDate {
+        checked_at_unix: 1_776_000_000,
+    };
+    s.app.settings.update_channel = meowoo_model::UpdateChannel::Alpha;
+    s.app.core_status = CoreStatus::Running {
+        version: "0.31.3-alpha+d0ab7e4".into(),
+        pid: Some(4242),
+        started_at_unix: 1_776_000_000,
+        under_helper: true,
+    };
+    s.app.core_compatibility = meowoo_model::CompatibilityStatus::UnverifiedHigher;
+    s.app.core_update = Some(meowoo_model::CoreUpdateInfo {
+        latest_version: "0.31.3-alpha+d0ab7e4".into(),
+        channel: meowoo_model::UpdateChannel::Alpha,
+        compatibility: meowoo_model::CompatibilityStatus::UnverifiedHigher,
+        is_newer: false,
+    });
 }
 
 fn load_app_update_scene(

@@ -105,16 +105,26 @@ mod unix_integration {
     }
 
     fn write_stub_core_wrapper(dir: &Path, marker_file: &Path) -> PathBuf {
+        write_stub_core_wrapper_with_versions(dir, marker_file, "Meow Meta 0.30.0", "0.30.0")
+    }
+
+    fn write_stub_core_wrapper_with_versions(
+        dir: &Path,
+        marker_file: &Path,
+        cli_version_line: &str,
+        api_version: &str,
+    ) -> PathBuf {
         let current_exe = std::env::current_exe().expect("current test exe");
         let wrapper = dir.join("stub-meow");
         let script = format!(
             "#!/bin/sh\n\
 if [ \"$1\" = \"-v\" ]; then\n\
-  echo 'Meow Meta 0.30.0'\n\
+  echo '{cli_version_line}'\n\
   exit 0\n\
 fi\n\
 export MEOWOO_STUB_CORE_MODE=1\n\
 export MEOWOO_STUB_MARKER='{}'\n\
+export MEOWOO_STUB_API_VERSION='{api_version}'\n\
 i=0\n\
 for a in \"$@\"; do\n\
   eval \"export MEOWOO_STUB_ARG_$i=\\$a\"\n\
@@ -196,6 +206,8 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         let sock_path = ctl_sock.expect("stub core requires --ext-ctl-unix");
         let marker_file =
             PathBuf::from(std::env::var("MEOWOO_STUB_MARKER").expect("MEOWOO_STUB_MARKER env"));
+        let api_version =
+            std::env::var("MEOWOO_STUB_API_VERSION").unwrap_or_else(|_| "0.30.0".to_string());
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -231,6 +243,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                             continue;
                         };
                         let tun_flag = std::sync::Arc::clone(&tun_enabled);
+                        let api_version = api_version.clone();
                         tokio::spawn(async move {
                             let mut buf = vec![0u8; 64 * 1024];
                             let Ok(n) = stream.read(&mut buf).await else {
@@ -244,7 +257,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                             let (status, body) = if first_line.starts_with("GET /version ") {
                                 (
                                     "200 OK",
-                                    r#"{"version":"0.30.0","meta":true}"#.to_string(),
+                                    format!(r#"{{"version":"{api_version}","meta":true}}"#),
                                 )
                             } else if first_line.starts_with("GET /configs ") {
                                 let tun_on = tun_flag.load(std::sync::atomic::Ordering::Acquire);
@@ -1193,5 +1206,50 @@ rules:
             sigterm_at.elapsed()
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), apply_task).await;
+    }
+
+    #[tokio::test]
+    async fn helper_reconciles_alpha_cli_version_when_api_omits_prerelease_and_build() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_dir = tmp.path().join("helper-root");
+        let sock = tmp.path().join("helper.sock");
+        let marker = tmp.path().join("sigterm.marker");
+        let stub = write_stub_core_wrapper_with_versions(
+            tmp.path(),
+            &marker,
+            "Meow Meta 0.31.3-alpha+d0ab7e4",
+            "v0.31.3",
+        );
+
+        let my_uid = current_effective_uid().expect("uid");
+        let mut guard = HelperProcessGuard::spawn(sock.clone(), &root_dir, Some(&stub), my_uid);
+        guard.wait_socket_ready().await;
+
+        let client = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
+        let port = pick_free_port();
+        let settings = AppSettings {
+            mixed_port: port,
+            ..AppSettings::default()
+        };
+        let yaml = build_runtime_config(&settings, OutboundMode::Rule, false, None)
+            .expect("build runtime yaml");
+
+        let applied = client
+            .apply_core(yaml, false)
+            .await
+            .expect("apply_core with alpha stub");
+        assert!(applied.core_running);
+        assert_eq!(
+            applied.core_version.as_deref(),
+            Some("0.31.3-alpha+d0ab7e4"),
+            "helper must reconcile stripped GET /version against meow -v"
+        );
+
+        let status = client.status().await.expect("status");
+        assert_eq!(status.core_version.as_deref(), Some("0.31.3-alpha+d0ab7e4"));
+
+        let _ = client.stop_core().await;
+        guard.send_sigterm();
+        let _ = guard.wait_exit_within(Duration::from_secs(4));
     }
 }
