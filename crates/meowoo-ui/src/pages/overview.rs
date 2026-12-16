@@ -50,7 +50,7 @@ use crate::state::UiState;
 use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_tonal, card, country_badge_box, pill, progress_bar_fluid_colored,
-    seg_container, seg_item, tag,
+    seg_container, seg_item, tag, usage_source_badge_colors,
 };
 
 /// Stable horizontal slot width for the Overview proxy rate column so digit-count shifts across
@@ -845,15 +845,7 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
     let usage = s.app.resolved_active_subscription_usage();
     let active_sub_id = s.app.active_subscription().map(|sub| sub.id.clone());
 
-    let (source_fg, source_bg) = if usage.is_sync_degraded() {
-        (p.warn_ink, p.warn_soft)
-    } else {
-        match usage.source_state {
-            UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
-            UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
-            UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
-        }
-    };
+    let (source_fg, source_bg) = usage_source_badge_colors(&usage, p);
 
     let ring_color = match usage.alert_level {
         UsageAlertLevel::Critical { .. } => p.bad,
@@ -865,10 +857,16 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
         .usage_pct
         .map(|pct| format!("{pct:.0}%"))
         .unwrap_or_else(|| "—".into());
-    let ring_sub = match usage.source_state {
-        UsageSourceState::ProviderData => "已用",
-        UsageSourceState::LocalEstimate => "估算",
-        UsageSourceState::Unconfigured => "未设置",
+    let ring_sub = if usage.source_state == UsageSourceState::Unconfigured {
+        "未设置"
+    } else if usage.is_manual_calibrated() {
+        "校准"
+    } else {
+        match usage.source_state {
+            UsageSourceState::ProviderData => "已用",
+            UsageSourceState::LocalEstimate => "估算",
+            UsageSourceState::Unconfigured => "未设置",
+        }
     };
 
     let nav_id_header = active_sub_id.clone();
@@ -953,42 +951,56 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
                 usage.days_remaining
             )
         };
-        let footnote = match usage.source_state {
-            UsageSourceState::LocalEstimate => {
-                if usage.is_sync_degraded() {
-                    match (usage.anchor_baseline_bytes, usage.post_anchor_delta_bytes) {
-                        (Some(base), delta) if delta > 0 => format!(
-                            "基准 {} + 本地增量 {}",
+        let footnote = if usage.is_manual_calibrated() {
+            match (usage.anchor_baseline_bytes, usage.post_anchor_delta_bytes) {
+                (Some(base), delta) if delta > 0 => format!(
+                    "手动校准已生效 · 基准 {} + 新增 {}",
+                    format_bytes(base),
+                    format_bytes(delta)
+                ),
+                (Some(base), _) => format!("手动校准已生效 · 基准 {}", format_bytes(base)),
+                (None, _) => "手动校准已生效".into(),
+            }
+        } else {
+            match usage.source_state {
+                UsageSourceState::LocalEstimate => {
+                    if usage.is_sync_degraded() {
+                        match (usage.anchor_baseline_bytes, usage.post_anchor_delta_bytes) {
+                            (Some(base), delta) if delta > 0 => format!(
+                                "同步失败 · 沿用基准 {} + 新增 {}",
+                                format_bytes(base),
+                                format_bytes(delta)
+                            ),
+                            (Some(base), _) => {
+                                format!("同步失败 · 沿用基准 {}", format_bytes(base))
+                            }
+                            (None, _) => "同步失败 · 按本周期本地代理流量估算".into(),
+                        }
+                    } else {
+                        usage
+                            .calibration_label
+                            .clone()
+                            .unwrap_or_else(|| "按本周期本地代理流量与节点倍率估算".into())
+                    }
+                }
+                UsageSourceState::ProviderData => {
+                    if usage.post_anchor_delta_bytes > 0
+                        && let Some(base) = usage.anchor_baseline_bytes
+                    {
+                        format!(
+                            "机场基准 {} + 同步后新增 {}",
                             format_bytes(base),
-                            format_bytes(delta)
-                        ),
-                        (Some(base), _) => format!("保留基准 {} · 本地估算", format_bytes(base)),
-                        (None, _) => "同步失败 · 按本地代理流量估算".into(),
-                    }
-                } else {
-                    usage
-                        .calibration_label
-                        .clone()
-                        .unwrap_or_else(|| "基于本地代理流量与节点倍率估算".into())
-                }
-            }
-            UsageSourceState::ProviderData => {
-                if usage.post_anchor_delta_bytes > 0
-                    && let Some(base) = usage.anchor_baseline_bytes
-                {
-                    format!(
-                        "机场基准 {} + 本地增量 {}",
-                        format_bytes(base),
-                        format_bytes(usage.post_anchor_delta_bytes)
-                    )
-                } else {
-                    match &usage.expire_date {
-                        Some(exp) => format!("到期 {exp} · 每月 {} 日重置", usage.reset_day),
-                        None => format!("每月 {} 日重置", usage.reset_day),
+                            format_bytes(usage.post_anchor_delta_bytes)
+                        )
+                    } else {
+                        match &usage.expire_date {
+                            Some(exp) => format!("到期 {exp} · 每月 {} 日重置", usage.reset_day),
+                            None => format!("每月 {} 日重置", usage.reset_day),
+                        }
                     }
                 }
+                UsageSourceState::Unconfigured => String::new(),
             }
-            UsageSourceState::Unconfigured => String::new(),
         };
 
         col()

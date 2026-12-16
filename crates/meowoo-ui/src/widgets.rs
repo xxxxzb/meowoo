@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use meowoo_model::ToastLevel;
+use meowoo_model::{ResolvedUsageView, ToastLevel, UsageSourceState};
 use rune::{
     Color, Cursor, Easing, El, Icon, ImageCache, LoopSpec, Pixels, Shadow, Span, TextEdit,
     TextStyle, Transition, col, el, icon, row, text, text_input,
@@ -279,6 +279,23 @@ pub fn pill(label: impl Into<String>, fg: Color, bg: Color, is_mono: bool) -> El
         .fill(bg)
         .center()
         .child(text(label).font(font).color(fg))
+}
+
+#[must_use]
+pub fn usage_source_badge_colors(usage: &ResolvedUsageView, p: &Palette) -> (Color, Color) {
+    if usage.source_state == UsageSourceState::Unconfigured {
+        (p.ink2, p.tag_bg)
+    } else if usage.is_manual_calibrated() {
+        (p.accent_text, p.accent_soft)
+    } else if usage.is_sync_degraded() {
+        (p.warn_ink, p.warn_soft)
+    } else {
+        match usage.source_state {
+            UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+            UsageSourceState::LocalEstimate => (p.info_ink, p.info_soft),
+            UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+        }
+    }
 }
 
 pub fn tag(label: impl Into<String>, p: &Palette) -> El {

@@ -1473,7 +1473,8 @@ fn apply_local_usage(
             .userinfo_synced_at_unix
             .is_none_or(|ts| meowoo_model::billing_cycle_key_utc(ts, reset_day) == current_cycle);
         if in_current_cycle {
-            accounting.calibrate_subscription(subscription_id, used, now_unix);
+            let anchor_ts = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
+            accounting.anchor_provider_subscription(subscription_id, used, reset_day, anchor_ts);
         }
     }
 }

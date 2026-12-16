@@ -7254,7 +7254,7 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
 fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_four_surfaces() {
     use meowoo_model::format::format_bytes;
     use meowoo_model::{
-        BackendEvent, LedgerCalibrationSource, SubscriptionUsageCalibration,
+        BackendEvent, DailyWeightedBytes, LedgerCalibrationSource, SubscriptionUsageCalibration,
         SubscriptionUsageConfig, SubscriptionUsageSummary, TrafficAccountingSummary,
     };
 
@@ -7296,6 +7296,10 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
             delta_since_calibration_bytes: delta,
             cycle_key: Some("2026-12-01".into()),
             source: LedgerCalibrationSource::ProviderHeader,
+            post_calibration_daily_weighted: vec![DailyWeightedBytes {
+                day_epoch: now_unix / 86_400,
+                weighted_bytes: delta,
+            }],
         },
         effective_quota_bytes: Some(quota),
         estimated_used_bytes: baseline + delta,
@@ -7305,6 +7309,10 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
         estimated_days_remaining: Some(21),
         current_cycle_key: Some("2026-12-01".into()),
         cycle_weighted_proxy_bytes: 12 * GIB,
+        cycle_daily_weighted_bytes: vec![DailyWeightedBytes {
+            day_epoch: now_unix / 86_400,
+            weighted_bytes: delta,
+        }],
         calibration_in_current_cycle: true,
     };
     let mut subscription_usages = std::collections::BTreeMap::new();
@@ -10225,4 +10233,217 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
             .any(|t| t.contains("回滚至 Prerelease-Alpha") && !t.contains("vPrerelease-Alpha")),
         "rollback text must omit bogus v prefix on non-SemVer tags: {rb_texts:?}"
     );
+}
+
+#[test]
+fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_and_four_surfaces() {
+    let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+    let scene_fn = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == "stats-usage-calibrated")
+        .map(|(_, f)| *f)
+        .expect("stats-usage-calibrated scene registered");
+    scene_fn(&mut state);
+
+    let app_calibrated = state.app.clone();
+    let mut rt = Runtime::new(state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["手动校准"]);
+    let cal_status = texts_under_key(&rt, "stats-calibrate-status").join(" ");
+    assert!(
+        cal_status.contains("手动校准已生效") && cal_status.contains("78.80 GB"),
+        "expected manual calibration active status, got: {cal_status}"
+    );
+    assert_eq!(texts_under_key(&rt, "stats-usage-used-val"), vec!["78.80"]);
+    assert_eq!(
+        texts_under_key(&rt, "stats-usage-quota-val"),
+        vec!["/ 150.00 GB"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-usage-remaining"),
+        vec!["剩余 71.20 GB"]
+    );
+    assert_eq!(texts_under_key(&rt, "stats-usage-pct"), vec!["52.5%"]);
+    let sync_err_text = texts_under_key(&rt, "stats-sync-err").join(" ");
+    assert!(
+        sync_err_text.contains("HTTP 403") && sync_err_text.contains("不影响当前手动校准"),
+        "expected independent sync-failure notice, got: {sync_err_text}"
+    );
+    assert!(rt.find("stats-resync-btn").is_some());
+
+    let proj_badge = texts_under_key(&rt, "stats-usage-projection-badge").join(" ");
+    assert!(
+        proj_badge.contains("143.70 GB"),
+        "expected ~143.70 GB end projection, got: {proj_badge}"
+    );
+    let proj_basis = texts_under_key(&rt, "stats-usage-projection-basis").join(" ");
+    assert!(
+        proj_basis.contains("按本周期日均用量预测") && proj_basis.contains("校准起点"),
+        "expected clear projection basis & pre-anchor note, got: {proj_basis}"
+    );
+
+    let all_usage_texts = texts_under_key(&rt, "stats-usage-view").join(" ");
+    assert!(
+        !all_usage_texts.contains("校准偏移量") && !all_usage_texts.contains("+71.82"),
+        "internal calibration offset must never appear in user-facing UI: {all_usage_texts}"
+    );
+    assert!(
+        texts_under_key(&rt, "stats-metric-baseline")
+            .join(" ")
+            .contains("78.80 GB")
+    );
+    assert!(
+        texts_under_key(&rt, "stats-metric-post-delta")
+            .join(" ")
+            .contains("988 KB")
+    );
+    assert!(
+        texts_under_key(&rt, "stats-metric-current-used")
+            .join(" ")
+            .contains("78.80 GB")
+    );
+
+    assert!(rt.find("stats-usage-details-panel").is_none());
+    click_key(&mut rt, "stats-usage-details-toggle", 0.10);
+    assert!(rt.find("stats-usage-details-panel").is_some());
+    assert!(
+        texts_under_key(&rt, "stats-ref-cycle-raw")
+            .join(" ")
+            .contains("6.98 GB")
+    );
+    assert!(
+        texts_under_key(&rt, "stats-ref-cycle-weighted")
+            .join(" ")
+            .contains("6.98 GB")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-node-scope-title"),
+        vec!["当前活跃连接节点流量"]
+    );
+    assert!(
+        texts_under_key(&rt, "stats-node-scope-note")
+            .join(" ")
+            .contains("仅统计当前活跃连接")
+    );
+    assert!(
+        texts_under_key(&rt, "stats-node-mult-row-0")
+            .join(" ")
+            .contains("东京 03 · 1.5x")
+    );
+    assert!(
+        texts_under_key(&rt, "stats-node-mult-row-1")
+            .join(" ")
+            .contains("洛杉矶 01")
+    );
+
+    let mut est_state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+    let est_scene = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == "stats-usage-estimate")
+        .map(|(_, f)| *f)
+        .expect("stats-usage-estimate scene");
+    est_scene(&mut est_state);
+    let mut est_rt = Runtime::new(est_state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
+    est_rt.frame(0.0);
+    assert!(est_rt.find("stats-metric-baseline").is_none());
+    assert!(est_rt.find("stats-metric-post-delta").is_none());
+    assert!(est_rt.find("stats-metric-cycle-raw").is_some());
+    assert!(est_rt.find("stats-metric-cycle-weighted").is_some());
+    assert!(
+        !texts_under_key(&est_rt, "stats-usage-view")
+            .join(" ")
+            .contains("校准偏移量")
+    );
+
+    let expected_pair = "78.80 GB / 150.00 GB";
+    let mut ov_app = app_calibrated.clone();
+    ov_app.page = Page::Overview;
+    let mut ov_rt = Runtime::new(
+        UiState::new(ov_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    ov_rt.frame(0.0);
+    assert_eq!(
+        texts_under_key(&ov_rt, "ov-usage-source-badge"),
+        vec!["手动校准"]
+    );
+    assert_eq!(
+        texts_under_key(&ov_rt, "ov-usage-amount"),
+        vec![expected_pair]
+    );
+
+    let mut set_app = app_calibrated.clone();
+    set_app.page = Page::Settings;
+    let mut set_rt = Runtime::new(
+        UiState::new(set_app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    set_rt.frame(0.0);
+    assert_eq!(texts_under_key(&set_rt, "sub-est-nebula"), vec!["手动校准"]);
+    assert_eq!(
+        texts_under_key(&set_rt, "sub-usage-nebula"),
+        vec![expected_pair]
+    );
+
+    let mut mb_state = UiState::new(app_calibrated.popover_snapshot(), None);
+    mb_state.menubar_only = true;
+    let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
+    mb_rt.frame(0.0);
+    assert_eq!(texts_under_key(&mb_rt, "mb-sub-est-badge"), vec!["校准"]);
+    assert_eq!(
+        texts_under_key(&mb_rt, "mb-sub-quota"),
+        vec!["78.8 / 150 GB"]
+    );
+
+    for is_dark in [true, false] {
+        let theme = if is_dark {
+            ThemePreference::Dark
+        } else {
+            ThemePreference::Light
+        };
+        let mut check_app = app_calibrated.clone();
+        check_app.settings.theme = theme;
+        let mut check_rt = Runtime::new(
+            UiState::new(check_app, None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(is_dark, 2.0),
+        );
+        check_rt.frame(0.0);
+        for key in [
+            "stats-usage-hero-card",
+            "stats-usage-curve-card",
+            "stats-usage-breakdown-card",
+        ] {
+            let _ = assert_card_bounds_invariant(
+                &check_rt,
+                key,
+                &format!("calibrated-collapsed-{theme:?}-960x640-{key}"),
+            );
+        }
+        check_rt.update(|s, _| {
+            s.stats_usage_details_expanded = true;
+        });
+        let mut settled = false;
+        for _ in 0..90 {
+            if !check_rt.frame(1.0 / 60.0) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "calibrated-expanded-{theme:?}-960x640 must settle to idle zero-redraw"
+        );
+        let _ = assert_card_bounds_invariant(
+            &check_rt,
+            "stats-usage-breakdown-card",
+            &format!("calibrated-expanded-{theme:?}-960x640"),
+        );
+    }
 }

@@ -22,8 +22,8 @@ use meowoo_model::{
     AppSettings, AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent,
     CompatibilityStatus, ConnectionEntry, ConnectionFilter, ConnectionMetadata,
     ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot, CoreStatus, CoreUpdateInfo,
-    DailyTrafficBucket, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy, DnsMode,
-    DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary,
+    DailyTrafficBucket, DailyWeightedBytes, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy,
+    DnsMode, DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary,
     LedgerCalibrationSource, LogEntry, LogLevel, ManualUpdateReason, OutboundMode, Page, Port,
     ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, ProxySort, ProxyTrafficTotals,
     QuickSwitchNode, RegionCode, RegionFilter, RuleEntry, RuleExtra, RuleHitSummary,
@@ -359,6 +359,10 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             delta_since_calibration_bytes: 2_345_678,
             cycle_key: Some("2025-12-01".into()),
             source: LedgerCalibrationSource::ProviderHeader,
+            post_calibration_daily_weighted: vec![DailyWeightedBytes {
+                day_epoch: 20_427,
+                weighted_bytes: 2_345_678,
+            }],
         },
         effective_quota_bytes: Some(100_000_000),
         estimated_used_bytes: 12_345_678,
@@ -368,6 +372,10 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         estimated_days_remaining: Some(58),
         current_cycle_key: Some("2025-12-01".into()),
         cycle_weighted_proxy_bytes: 2_345_678,
+        cycle_daily_weighted_bytes: vec![DailyWeightedBytes {
+            day_epoch: 20_427,
+            weighted_bytes: 2_345_678,
+        }],
         calibration_in_current_cycle: true,
     };
     let mut sub_usages = BTreeMap::new();

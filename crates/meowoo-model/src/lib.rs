@@ -49,9 +49,10 @@ pub use settings::{
 pub use stats::{
     MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,
     SplitRankItem, StatsRange, StatsRankDimension, StatsState, StatsTab, StatsUsageConfig,
-    USAGE_ALERT_THRESHOLDS, UsageAlertLevel, UsageCalibration, UsageCycleTelemetry,
-    UsageNodeBreakdownRow, UsageSourceState, build_split_period_from_accounting,
-    evaluate_usage_alert, resolve_node_multiplier, resolve_usage_view,
+    USAGE_ALERT_THRESHOLDS, UsageAlertLevel, UsageAnchorSource, UsageCalibration, UsageCurveSeries,
+    UsageCycleTelemetry, UsageNodeBreakdownRow, UsageNodeBreakdownScope, UsageSourceState,
+    build_split_period_from_accounting, evaluate_usage_alert, resolve_node_multiplier,
+    resolve_usage_view,
 };
 pub use subscription_usage::{BillingCycle, BillingCycleRule};
 pub use system_hosts::{
@@ -60,7 +61,7 @@ pub use system_hosts::{
     is_system_default_host, merge_effective_system_proxy_bypass, parse_system_hosts,
 };
 pub use traffic_ledger::{
-    ConnectionSampleOutcome, DailyTrafficBucket, LedgerCalibrationSource,
+    ConnectionSampleOutcome, DailyTrafficBucket, DailyWeightedBytes, LedgerCalibrationSource,
     PendingStatisticsFallback, SECS_PER_DAY, SECS_PER_HOUR, SampledTrafficDelta,
     SubscriptionUsageCalibration, SubscriptionUsageConfig, SubscriptionUsageRecord,
     SubscriptionUsageSummary, TRAFFIC_LEDGER_SCHEMA_VERSION, TRAFFIC_RETENTION_DAYS,

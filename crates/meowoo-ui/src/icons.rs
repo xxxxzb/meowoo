@@ -135,6 +135,11 @@ pub const CHEVRON_RIGHT: Icon = stroke(
     r#"<path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 
+pub const CHEVRON_DOWN: Icon = stroke(
+    "chevron-down",
+    r#"<path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+
 pub const WINDOW_ICON: Icon = stroke(
     "window",
     r#"<rect x="3.5" y="4.5" width="17" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M3.5 9h17" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,

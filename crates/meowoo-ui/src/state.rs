@@ -134,6 +134,7 @@ pub struct UiState {
     pub stats_calibrate_error: Option<String>,
     /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
     pub stats_syncing_sub_id: Option<String>,
+    pub stats_usage_details_expanded: bool,
 
     /// Proxies-page strategy group held by a press or being dragged into a new place.
     pub group_drag: Option<GroupDrag>,
@@ -425,6 +426,7 @@ impl UiState {
             stats_calibrate_edit: TextEdit::new(""),
             stats_calibrate_error: None,
             stats_syncing_sub_id: None,
+            stats_usage_details_expanded: false,
             group_drag: None,
             group_drop_swallows_press: false,
             traffic_wave_phase: 1.25,
