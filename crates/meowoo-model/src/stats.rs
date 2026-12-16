@@ -1328,7 +1328,7 @@ pub fn resolve_usage_view_with_node_bytes(
         .map(|q| projected_end_bytes.saturating_sub(q))
         .unwrap_or(0);
 
-    let alert_level = compute_alert_level(usage_pct, cfg);
+    let alert_level = compute_alert_level(used_bytes, quota_bytes, cfg);
 
     ResolvedUsageView {
         source_state,
@@ -1633,11 +1633,15 @@ fn build_trusted_unanchored_points(
     pts
 }
 
-fn compute_alert_level(usage_pct: Option<f64>, cfg: &StatsUsageConfig) -> UsageAlertLevel {
+fn reached_threshold(used: u64, quota: u64, threshold: u8) -> bool {
+    u128::from(used) * 100 >= u128::from(quota) * u128::from(threshold)
+}
+
+fn compute_alert_level(used: u64, quota: Option<u64>, cfg: &StatsUsageConfig) -> UsageAlertLevel {
     if !cfg.alerts_enabled {
         return UsageAlertLevel::None;
     }
-    let Some(pct) = usage_pct else {
+    let Some(quota) = quota.filter(|&q| q > 0) else {
         return UsageAlertLevel::None;
     };
     let mut crossed: Option<u8> = None;
@@ -1645,7 +1649,7 @@ fn compute_alert_level(usage_pct: Option<f64>, cfg: &StatsUsageConfig) -> UsageA
         if !(1..=100).contains(&threshold) {
             continue;
         }
-        if pct + 1e-6 >= f64::from(threshold) && crossed.is_none_or(|cur| threshold > cur) {
+        if reached_threshold(used, quota, threshold) && crossed.is_none_or(|cur| threshold > cur) {
             crossed = Some(threshold);
         }
     }
@@ -1693,7 +1697,7 @@ pub fn evaluate_usage_alert(
 
     let mut newly_crossed: Vec<u8> = Vec::new();
     for threshold in thresholds {
-        if pct + 1e-6 >= f64::from(threshold) && !existing_fired.contains(&threshold) {
+        if reached_threshold(used_bytes, quota, threshold) && !existing_fired.contains(&threshold) {
             newly_crossed.push(threshold);
         }
     }
@@ -1712,7 +1716,7 @@ pub fn evaluate_usage_alert(
     fired.dedup();
 
     let highest = *newly_crossed.last()?;
-    let (level, title) = if highest >= 100 {
+    let (level, title) = if highest >= 100 && used_bytes > quota {
         (
             ToastLevel::Error,
             format!("{subscription_name} 已超出本周期套餐上限"),
@@ -3068,6 +3072,33 @@ mod tests {
     }
 
     #[test]
+    fn quota_threshold_uses_exact_bytes_before_rounding_for_display() {
+        let mut cfg = StatsUsageConfig {
+            alert_thresholds_pct: vec![100],
+            ..Default::default()
+        };
+        let quota = 200 * GIB;
+        assert_eq!(
+            compute_alert_level(quota - 1, Some(quota), &cfg),
+            UsageAlertLevel::None
+        );
+        assert!(
+            evaluate_usage_alert("Backup", "2026-12-01", quota - 1, Some(quota), &mut cfg)
+                .is_none()
+        );
+        let full = evaluate_usage_alert("Backup", "2026-12-01", quota, Some(quota), &mut cfg)
+            .expect("quota reached");
+        assert_eq!(full.title, "Backup 本周期用量已达 100%");
+        assert!(
+            evaluate_usage_alert("Backup", "2026-12-01", quota + 1, Some(quota), &mut cfg)
+                .is_none()
+        );
+        let over = evaluate_usage_alert("Backup", "2027-01-01", quota + 1, Some(quota), &mut cfg)
+            .expect("quota exceeded");
+        assert!(over.title.contains("已超出"));
+    }
+
+    #[test]
     fn usage_alert_fires_at_most_once_per_threshold_per_billing_cycle() {
         let mut cfg = StatsUsageConfig {
             quota_bytes: Some(100 * GIB),
@@ -3142,7 +3173,10 @@ mod tests {
             alert_thresholds_pct: vec![0, 80, 90, 100, 101],
             ..StatsUsageConfig::default()
         };
-        assert_eq!(compute_alert_level(Some(0.0), &cfg), UsageAlertLevel::None);
+        assert_eq!(
+            compute_alert_level(0, cfg.quota_bytes, &cfg),
+            UsageAlertLevel::None
+        );
         assert!(
             evaluate_usage_alert("Main", "2026-12-01", 0, cfg.quota_bytes, &mut cfg).is_none(),
             "threshold 0 must never fire on 0 usage"

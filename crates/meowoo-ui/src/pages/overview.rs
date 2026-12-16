@@ -925,10 +925,16 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
                 )));
             }
             UsageAlertLevel::Critical { .. } => {
-                title_row = title_row.child(
-                    el().key("ov-usage-alert-badge")
-                        .child(pill("超额", p.bad_ink, p.bad_soft, false)),
-                );
+                title_row = title_row.child(el().key("ov-usage-alert-badge").child(pill(
+                    if usage.used_bytes > quota {
+                        "超额"
+                    } else {
+                        "已用满"
+                    },
+                    p.bad_ink,
+                    p.bad_soft,
+                    false,
+                )));
             }
             UsageAlertLevel::None => {}
         }

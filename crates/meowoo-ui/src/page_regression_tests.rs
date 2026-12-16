@@ -10252,6 +10252,57 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
 }
 
 #[test]
+fn stats_today_marker_centers_the_label_and_clamps_at_cycle_edges() {
+    for width in [960.0, 1280.0] {
+        for day in [1, 4, 17, 31] {
+            let mut state =
+                UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+            let (_, load) = crate::SCENES
+                .iter()
+                .find(|(name, _)| *name == "stats-usage-degraded")
+                .expect("degraded scene");
+            load(&mut state);
+            state.app.traffic_accounting.as_of_unix = 1_796_131_200 + (day - 1) * 86_400;
+            let mut rt = Runtime::new(state, shell::view, (width, 640.0), Env::new(true, 2.0));
+            rt.frame(0.0);
+            let ([left, _, chart_width, _], _) =
+                rt.presented("stats-usage-projection-chart").expect("chart");
+            let ([x, _, label_width, _], _) =
+                rt.presented("stats-curve-today-label").expect("today");
+            let plot_width = chart_width - 54.0;
+            let marker = plot_width * (day - 1) as f32 / 30.0;
+            let expected = left + (marker - label_width / 2.0).clamp(0.0, plot_width - label_width);
+            assert!(
+                (x - expected).abs() < 1.0,
+                "day {day} at {width}: x={x}, expected={expected}, label={label_width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn stats_usage_distinguishes_full_quota_from_overage() {
+    let (mut rt, _commands) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    click_key(&mut rt, "stats-sub-backup-local", 0.15);
+    rt.update(|s, _| s.stats_calibrate_edit.replace_text("200"));
+    rt.frame(0.20);
+    click_key(&mut rt, "stats-calibrate-btn", 0.25);
+    assert_eq!(
+        texts_under_key(&rt, "stats-usage-alert-badge"),
+        ["已达套餐上限"]
+    );
+    assert_eq!(texts_under_key(&rt, "stats-usage-remaining"), ["剩余 0 B"]);
+    assert!(
+        rt.state
+            .app
+            .toast
+            .as_ref()
+            .is_some_and(|notice| notice.title.contains("已达 100%"))
+    );
+}
+
+#[test]
 fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Stats;

@@ -706,7 +706,11 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
         }
         UsageAlertLevel::Critical { .. } => {
             top_left = top_left.child(el().key("stats-usage-alert-badge").child(pill(
-                "已超套餐上限",
+                if over_quota {
+                    "已超套餐上限"
+                } else {
+                    "已达套餐上限"
+                },
                 p.bad_ink,
                 p.bad_soft,
                 false,
@@ -1198,22 +1202,24 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
             resolved.curve.today_date_label, resolved.elapsed_days
         )
     };
-    let mut today_axis = row()
+    // Center the label in the span symmetric about today. Only the spacer shrinks at the edges.
+    let spacer = el().w_frac((2.0 * today_frac - 1.0).abs()).shrink();
+    let label = row().grow(1.0).justify_center().child(
+        text(today_label)
+            .key("stats-curve-today-label")
+            .font(mono(10.5, 500.0))
+            .color(p.accent_text),
+    );
+    let today_axis = row()
         .key("stats-curve-today-axis")
         .w_full()
         .pr(54.0)
         .items_center();
-    if today_frac > 0.001 {
-        today_axis = today_axis.child(el().w(0.0).grow(today_frac));
-    }
-    today_axis = today_axis.child(
-        text(today_label)
-            .font(mono(10.5, 500.0))
-            .color(p.accent_text),
-    );
-    if 1.0 - today_frac > 0.001 {
-        today_axis = today_axis.child(el().w(0.0).grow(1.0 - today_frac));
-    }
+    let today_axis = if today_frac <= 0.5 {
+        today_axis.child(label).child(spacer)
+    } else {
+        today_axis.child(spacer).child(label)
+    };
 
     let start_axis_label = if resolved.curve.cycle_start_label.is_empty() {
         "第 1 天".into()
