@@ -743,21 +743,21 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
                 .items_center()
                 .gap(6.0)
                 .child(progress_bar(ratio, 44.0, false, p));
-            if usage.source_state == UsageSourceState::LocalEstimate {
+            if usage.is_manual_calibrated() || usage.source_state == UsageSourceState::LocalEstimate
+            {
+                let (badge_label, badge_color) = if usage.is_manual_calibrated() {
+                    ("校准", p.accent_text)
+                } else if usage.is_sync_degraded() {
+                    ("失败·估", p.warn_ink)
+                } else {
+                    ("估", p.info_ink)
+                };
                 r = r.child(
-                    text(if usage.is_sync_degraded() {
-                        "失败·估"
-                    } else {
-                        "估"
-                    })
-                    .key("mb-sub-est-badge")
-                    .font(sans(10.0, 500.0))
-                    .color(if usage.is_sync_degraded() {
-                        p.warn_ink
-                    } else {
-                        p.accent_text
-                    })
-                    .group_color(p.accent_ink),
+                    text(badge_label)
+                        .key("mb-sub-est-badge")
+                        .font(sans(10.0, 500.0))
+                        .color(badge_color)
+                        .group_color(p.accent_ink),
                 );
             }
             r.child(

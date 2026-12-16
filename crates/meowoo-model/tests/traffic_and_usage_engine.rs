@@ -771,3 +771,547 @@ fn unified_routing_classification_excludes_dns_global_empty_and_never_double_cou
         period.proxy_share_pct() + period.direct_share_pct() + period.unclassified_share_pct();
     assert!((share_sum - 100.0).abs() < 1e-6);
 }
+
+#[test]
+fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_takeover() {
+    use meowoo_model::format::format_bytes;
+    use meowoo_model::{UsageAnchorSource, UsageNodeBreakdownScope};
+
+    const MIB: u64 = 1_048_576;
+    const KIB: u64 = 1_024;
+
+    let ts_dec15 = local_ts(d(2026, 12, 15), 10, 0, 0) as u64;
+    let ts_dec16 = local_ts(d(2026, 12, 16), 14, 0, 0) as u64;
+    let ts_dec17_pre = local_ts(d(2026, 12, 17), 9, 0, 0) as u64;
+    let ts_dec17_cal = local_ts(d(2026, 12, 17), 12, 0, 0) as u64;
+    let ts_dec17_post = local_ts(d(2026, 12, 17), 12, 15, 0) as u64;
+    let ts_dec18 = local_ts(d(2026, 12, 18), 11, 0, 0) as u64;
+    let ts_dec19 = local_ts(d(2026, 12, 19), 11, 0, 0) as u64;
+    let ts_dec20 = local_ts(d(2026, 12, 20), 11, 0, 0) as u64;
+    let ts_dec21 = local_ts(d(2026, 12, 21), 11, 0, 0) as u64;
+    let ts_jan02 = local_ts(d(2027, 1, 2), 11, 0, 0) as u64;
+
+    let quota_150g = 150 * GIB;
+    let cal_78_8g = (78.8 * GIB as f64).round() as u64;
+    let local_6_98g = (6.98 * GIB as f64).round() as u64;
+
+    let mut settings = AppSettings {
+        active_subscription_id: Some("sub-a".into()),
+        subscriptions: vec![
+            SubscriptionMeta {
+                id: "sub-a".into(),
+                name: "主力订阅".into(),
+                kind: SubscriptionKind::Remote,
+                used_bytes: None,
+                total_bytes: Some(quota_150g),
+                usage_sync_error: Some("订阅链接返回 HTTP 403".into()),
+                ..SubscriptionMeta::default()
+            },
+            SubscriptionMeta {
+                id: "sub-b".into(),
+                name: "备用订阅".into(),
+                kind: SubscriptionKind::LocalFile,
+                ..SubscriptionMeta::default()
+            },
+        ],
+        ..AppSettings::default()
+    };
+    settings.usage_estimates.insert(
+        "sub-a".into(),
+        StatsUsageConfig {
+            quota_bytes: Some(quota_150g),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        },
+    );
+    settings.usage_estimates.insert(
+        "sub-b".into(),
+        StatsUsageConfig {
+            quota_bytes: Some(100 * GIB),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        },
+    );
+
+    let cfg_a = settings.usage_estimate_for(Some("sub-a"));
+    let mut sampler = TrafficSampler::new();
+    let mut ledger = TrafficLedger::default();
+
+    let part1 = 2 * GIB;
+    let part2 = 3 * GIB;
+    let part3 = local_6_98g - part1 - part2;
+    for (ts, bytes) in [(ts_dec15, part1), (ts_dec16, part2), (ts_dec17_pre, part3)] {
+        ledger.record_delta_weighted(
+            ts,
+            meowoo_model::TrafficSplitBytes {
+                proxy_down: bytes,
+                ..Default::default()
+            },
+            bytes,
+            Some("sub-a"),
+            1,
+        );
+    }
+
+    ledger.calibrate_subscription("sub-a", cal_78_8g, ts_dec17_cal);
+    let active_conns_182m = ConnectionsSnapshot {
+        upload_total: 22 * MIB,
+        download_total: 160 * MIB,
+        memory: 0,
+        connections: vec![conn(
+            "act-1",
+            22 * MIB,
+            160 * MIB,
+            &["洛杉矶 01", "节点选择"],
+        )],
+    };
+
+    let sum_a = ledger.summarize_with_settings(ts_dec17_cal, &settings);
+    let view_a = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_a),
+        Some(&active_conns_182m),
+    );
+    assert_eq!(view_a.used_bytes, cal_78_8g);
+    assert_eq!(format_bytes(view_a.used_bytes), "78.80 GB");
+    assert_eq!(
+        format_bytes(view_a.remaining_bytes.expect("remaining")),
+        "71.20 GB"
+    );
+    assert_eq!(format!("{:.1}%", view_a.usage_pct.expect("pct")), "52.5%");
+    assert_eq!(view_a.post_anchor_delta_bytes, 0);
+    assert_eq!(view_a.anchor_baseline_bytes, Some(cal_78_8g));
+    assert_eq!(view_a.anchor_source, UsageAnchorSource::ManualCalibration);
+    assert!(view_a.is_manual_calibrated());
+    assert!(!view_a.is_sync_degraded());
+    assert_eq!(view_a.source_badge_label(), "手动校准");
+    assert_eq!(view_a.sync_error.as_deref(), Some("订阅链接返回 HTTP 403"));
+    assert!(
+        view_a
+            .calibration_label
+            .as_deref()
+            .is_some_and(|l| l.contains("手动校准已生效")),
+        "unexpected label: {:?}",
+        view_a.calibration_label
+    );
+    assert_eq!(view_a.raw_proxy_bytes, local_6_98g);
+    assert_eq!(view_a.weighted_proxy_bytes, local_6_98g);
+    assert_eq!(
+        view_a.node_breakdown_scope,
+        UsageNodeBreakdownScope::ActiveConnections
+    );
+    assert_eq!(view_a.node_breakdown.len(), 1);
+    assert_eq!(view_a.node_breakdown[0].raw_bytes, 182 * MIB);
+
+    let delta_988k = 988 * KIB;
+    ledger.record_delta_weighted(
+        ts_dec17_post,
+        meowoo_model::TrafficSplitBytes {
+            proxy_down: delta_988k,
+            ..Default::default()
+        },
+        delta_988k,
+        Some("sub-a"),
+        1,
+    );
+    let sum_d = ledger.summarize_with_settings(ts_dec17_post, &settings);
+    let view_d = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_d),
+        Some(&active_conns_182m),
+    );
+    assert_eq!(view_d.cycle_days, 31);
+    assert_eq!(view_d.elapsed_days, 17);
+    assert_eq!(view_d.post_anchor_delta_bytes, delta_988k);
+    assert_eq!(format_bytes(view_d.projected_end_bytes), "143.70 GB");
+    assert_eq!(view_d.curve.points.len(), 17);
+    assert!(
+        view_d.curve.points[..16].iter().all(Option::is_none),
+        "pre-anchor days must stay blank instead of scaling 6.98 GB up to 78.8 GB: {:?}",
+        view_d.curve.points
+    );
+    assert_eq!(view_d.curve.anchor_day_index, Some(16));
+    assert_eq!(view_d.curve.anchor_baseline_bytes, Some(cal_78_8g));
+    assert_eq!(view_d.curve.points[16], Some(cal_78_8g + delta_988k));
+    assert!(view_d.curve.has_pre_anchor_gap());
+
+    ledger.calibrate_subscription("sub-a", cal_78_8g, ts_dec17_post);
+    fn feed_snap(
+        sampler: &mut TrafficSampler,
+        ledger: &mut TrafficLedger,
+        cfg: &StatsUsageConfig,
+        ts: u64,
+        snap: ConnectionsSnapshot,
+    ) {
+        let WeightedConnectionSampleOutcome::Complete(sampled) =
+            sampler.sample_connections_weighted(&snap, OutboundMode::Rule, Some(cfg))
+        else {
+            panic!("expected Complete weighted sample");
+        };
+        ledger.record_delta_weighted(
+            ts,
+            sampled.split,
+            sampled.proxy_weighted_bytes,
+            Some("sub-a"),
+            1,
+        );
+    }
+
+    feed_snap(
+        &mut sampler,
+        &mut ledger,
+        &cfg_a,
+        ts_dec18,
+        ConnectionsSnapshot {
+            upload_total: 0,
+            download_total: GIB,
+            memory: 0,
+            connections: vec![conn("c1", 0, GIB, &["美国 01", "节点选择"])],
+        },
+    );
+    let view_b1 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&ledger.summarize_with_settings(ts_dec18, &settings)),
+        None,
+    );
+    assert_eq!(view_b1.used_bytes, cal_78_8g + GIB);
+    assert_eq!(format_bytes(view_b1.used_bytes), "79.80 GB");
+
+    feed_snap(
+        &mut sampler,
+        &mut ledger,
+        &cfg_a,
+        ts_dec19,
+        ConnectionsSnapshot {
+            upload_total: 0,
+            download_total: 2 * GIB,
+            memory: 0,
+            connections: vec![
+                conn("c1", 0, GIB, &["美国 01", "节点选择"]),
+                conn("c2", 0, GIB, &["香港 01 · 2x", "节点选择"]),
+            ],
+        },
+    );
+    let view_b2 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&ledger.summarize_with_settings(ts_dec19, &settings)),
+        None,
+    );
+    assert_eq!(view_b2.used_bytes, cal_78_8g + 3 * GIB);
+    assert_eq!(format_bytes(view_b2.used_bytes), "81.80 GB");
+
+    feed_snap(
+        &mut sampler,
+        &mut ledger,
+        &cfg_a,
+        ts_dec20,
+        ConnectionsSnapshot {
+            upload_total: 0,
+            download_total: 3 * GIB,
+            memory: 0,
+            connections: vec![
+                conn("c1", 0, GIB, &["美国 01", "节点选择"]),
+                conn("c2", 0, GIB, &["香港 01 · 2x", "节点选择"]),
+                conn("c3", 0, GIB, &["新加坡 01 · 0.5x", "节点选择"]),
+            ],
+        },
+    );
+    feed_snap(
+        &mut sampler,
+        &mut ledger,
+        &cfg_a,
+        ts_dec20 + 60,
+        ConnectionsSnapshot {
+            upload_total: 0,
+            download_total: 8 * GIB,
+            memory: 0,
+            connections: vec![
+                conn("c1", 0, GIB, &["美国 01", "节点选择"]),
+                conn("c2", 0, GIB, &["香港 01 · 2x", "节点选择"]),
+                conn("c3", 0, GIB, &["新加坡 01 · 0.5x", "节点选择"]),
+                conn("d1", 0, 5 * GIB, &["DIRECT", "国内直连"]),
+            ],
+        },
+    );
+    let view_b4 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&ledger.summarize_with_settings(ts_dec20 + 60, &settings)),
+        None,
+    );
+    let delta_3_5g = 3 * GIB + 512 * MIB;
+    assert_eq!(view_b4.post_anchor_delta_bytes, delta_3_5g);
+    assert_eq!(format_bytes(view_b4.post_anchor_delta_bytes), "3.50 GB");
+    assert_eq!(view_b4.used_bytes, cal_78_8g + delta_3_5g);
+    assert_eq!(format_bytes(view_b4.used_bytes), "82.30 GB");
+    assert!(view_b4.curve.points[..16].iter().all(Option::is_none));
+    assert_eq!(view_b4.curve.points[16], Some(cal_78_8g));
+    assert_eq!(view_b4.curve.points[17], Some(cal_78_8g + GIB));
+    assert_eq!(view_b4.curve.points[18], Some(cal_78_8g + 3 * GIB));
+    assert_eq!(view_b4.curve.points[19], Some(cal_78_8g + delta_3_5g));
+
+    ledger.calibrate_subscription("sub-a", 90 * GIB, ts_dec21);
+    let sum_c1 = ledger.summarize_with_settings(ts_dec21, &settings);
+    let view_c1 = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_c1),
+        None,
+    );
+    assert_eq!(view_c1.used_bytes, 90 * GIB);
+    assert_eq!(view_c1.post_anchor_delta_bytes, 0);
+    assert!(view_c1.raw_proxy_bytes > local_6_98g);
+
+    let mut restored_ledger = ledger.clone();
+    sampler.reset_for_core_restart();
+
+    restored_ledger.record_delta_weighted(
+        ts_dec21 + 60,
+        meowoo_model::TrafficSplitBytes {
+            proxy_down: 2 * GIB,
+            ..Default::default()
+        },
+        2 * GIB,
+        Some("sub-b"),
+        1,
+    );
+    let WeightedConnectionSampleOutcome::Complete(post_restart) = sampler
+        .sample_connections_weighted(
+            &ConnectionsSnapshot {
+                upload_total: 0,
+                download_total: GIB,
+                memory: 0,
+                connections: vec![conn("after-restart", 0, GIB, &["日本 01", "节点选择"])],
+            },
+            OutboundMode::Rule,
+            Some(&cfg_a),
+        )
+    else {
+        panic!("expected Complete after core restart");
+    };
+    restored_ledger.record_delta_weighted(
+        ts_dec21 + 120,
+        post_restart.split,
+        post_restart.proxy_weighted_bytes,
+        Some("sub-a"),
+        1,
+    );
+    let sum_c2 = restored_ledger.summarize_with_settings(ts_dec21 + 120, &settings);
+    let view_c_a = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_c2),
+        None,
+    );
+    let cfg_b = settings.usage_estimate_for(Some("sub-b"));
+    let view_c_b = resolve_usage_view(
+        settings.subscriptions.get(1),
+        &cfg_b,
+        None,
+        Some(&sum_c2),
+        None,
+    );
+    assert_eq!(view_c_a.used_bytes, 91 * GIB);
+    assert_eq!(view_c_a.post_anchor_delta_bytes, GIB);
+    assert_eq!(view_c_b.used_bytes, 2 * GIB);
+    assert_eq!(view_c_b.anchor_baseline_bytes, None);
+
+    restored_ledger.record_delta_weighted(
+        ts_jan02,
+        meowoo_model::TrafficSplitBytes {
+            proxy_down: 4 * GIB,
+            ..Default::default()
+        },
+        4 * GIB,
+        Some("sub-a"),
+        1,
+    );
+    let sum_next_cycle = restored_ledger.summarize_with_settings(ts_jan02, &settings);
+    let view_next_cycle = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_next_cycle),
+        None,
+    );
+    assert_eq!(view_next_cycle.cycle_key, "2027-01-01");
+    assert_eq!(view_next_cycle.anchor_source, UsageAnchorSource::None);
+    assert_eq!(view_next_cycle.anchor_baseline_bytes, None);
+    assert_eq!(view_next_cycle.post_anchor_delta_bytes, 0);
+    assert_eq!(view_next_cycle.used_bytes, 4 * GIB);
+
+    let ts_sync = ts_jan02 + 300;
+    settings.subscriptions[0].usage_sync_error = None;
+    settings.subscriptions[0].used_bytes = Some(12 * GIB);
+    settings.subscriptions[0].userinfo_synced_at_unix = Some(ts_sync);
+    restored_ledger.anchor_provider_subscription("sub-a", 12 * GIB, 1, ts_sync);
+    let sum_recovered = restored_ledger.summarize_with_settings(ts_sync, &settings);
+    let view_recovered = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg_a,
+        None,
+        Some(&sum_recovered),
+        None,
+    );
+    assert_eq!(view_recovered.source_state, UsageSourceState::ProviderData);
+    assert_eq!(
+        view_recovered.anchor_source,
+        UsageAnchorSource::ProviderSync
+    );
+    assert_eq!(view_recovered.source_badge_label(), "机场数据");
+    assert_eq!(view_recovered.used_bytes, 12 * GIB);
+    assert_eq!(view_recovered.post_anchor_delta_bytes, 0);
+}
+
+#[test]
+fn partial_and_settings_only_calibrations_recover_weighted_days_without_rebilling() {
+    use meowoo_model::{TrafficSplitBytes, UsageCalibration};
+
+    let start = d(2026, 12, 14).start_local_secs() as u64;
+    let scope = AppSettings::rule_scope_key(None);
+    let mut ledger = TrafficLedger::default();
+    let mut settings = AppSettings::default();
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.quota_bytes = Some(150 * GIB);
+    cfg.reset_day = 1;
+    let record = |ledger: &mut TrafficLedger, day: u64, weighted| {
+        ledger.record_delta_weighted(
+            start + day * 86_400,
+            TrafficSplitBytes {
+                proxy_down: GIB,
+                ..Default::default()
+            },
+            weighted,
+            Some(scope),
+            1,
+        );
+    };
+    record(&mut ledger, 0, 7 * GIB);
+    ledger.calibrate_subscription(scope, 40 * GIB, start);
+    record(&mut ledger, 0, GIB);
+    record(&mut ledger, 1, 3 * GIB);
+    record(&mut ledger, 2, 2 * GIB);
+    ledger
+        .subscription_usage
+        .get_mut(scope)
+        .expect("scope")
+        .calibration
+        .post_calibration_daily_weighted
+        .clear();
+    record(&mut ledger, 3, GIB);
+    let now = start + 3 * 86_400;
+    let expected = [41, 44, 46, 47].map(|gb| Some(gb * GIB));
+    let summary = ledger.summarize_with_settings(now, &settings);
+    let view = resolve_usage_view(
+        None,
+        &settings.usage_estimate_for(None),
+        None,
+        Some(&summary),
+        None,
+    );
+    assert_eq!(&view.curve.points[13..], &expected);
+
+    ledger.reset_subscription_calibration(scope, now);
+    settings.usage_estimate_mut(None).calibration = Some(UsageCalibration {
+        cycle_key: "2026-12-01".into(),
+        calibrated_used_bytes: 40 * GIB,
+        baseline_weighted_bytes: 7 * GIB,
+        updated_label: "刚刚".into(),
+        anchored_at_unix: start,
+    });
+    let summary = ledger.summarize_with_settings(now, &settings);
+    let view = resolve_usage_view(
+        None,
+        &settings.usage_estimate_for(None),
+        None,
+        Some(&summary),
+        None,
+    );
+    assert_eq!(&view.curve.points[13..], &expected);
+    assert_ne!(view.anchor_updated_label.as_deref(), Some("刚刚"));
+}
+
+#[test]
+fn unanchored_local_estimate_and_zero_traffic_curves_never_fabricate_history() {
+    use meowoo_model::UsageAnchorSource;
+
+    let ts_dec16 = local_ts(d(2026, 12, 16), 12, 0, 0) as u64;
+    let ts_dec17 = local_ts(d(2026, 12, 17), 12, 0, 0) as u64;
+
+    let settings = AppSettings {
+        active_subscription_id: Some("local-only".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "local-only".into(),
+            name: "Local Only".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let cfg = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..Default::default()
+    };
+
+    let empty_ledger = TrafficLedger::default();
+    let zero_sum = empty_ledger.summarize_with_settings(ts_dec17, &settings);
+    let zero_view = resolve_usage_view(
+        settings.subscriptions.first(),
+        &cfg,
+        None,
+        Some(&zero_sum),
+        None,
+    );
+    assert_eq!(zero_view.anchor_source, UsageAnchorSource::None);
+    assert_eq!(zero_view.anchor_baseline_bytes, None);
+    assert_eq!(zero_view.post_anchor_delta_bytes, 0);
+    assert_eq!(zero_view.projected_end_bytes, 0);
+    assert_eq!(zero_view.curve.points, vec![Some(0); 17]);
+
+    let mut ledger = TrafficLedger::default();
+    ledger.record_delta_weighted(
+        ts_dec16,
+        meowoo_model::TrafficSplitBytes {
+            proxy_down: GIB,
+            ..Default::default()
+        },
+        2 * GIB,
+        Some("local-only"),
+        1,
+    );
+    ledger.record_delta_weighted(
+        ts_dec17,
+        meowoo_model::TrafficSplitBytes {
+            proxy_down: 2 * GIB,
+            ..Default::default()
+        },
+        3 * GIB,
+        Some("local-only"),
+        1,
+    );
+    let sum = ledger.summarize_with_settings(ts_dec17, &settings);
+    let view = resolve_usage_view(settings.subscriptions.first(), &cfg, None, Some(&sum), None);
+    assert_eq!(view.raw_proxy_bytes, 3 * GIB);
+    assert_eq!(view.weighted_proxy_bytes, 5 * GIB);
+    assert_eq!(view.used_bytes, 5 * GIB);
+    assert_eq!(view.anchor_baseline_bytes, None);
+    assert_eq!(view.post_anchor_delta_bytes, 0);
+    assert!(view.curve.points[..15].iter().all(|&p| p == Some(0)));
+    assert_eq!(view.curve.points[15], Some(2 * GIB));
+    assert_eq!(view.curve.points[16], Some(5 * GIB));
+}

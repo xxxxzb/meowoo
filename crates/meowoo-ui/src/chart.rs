@@ -3,8 +3,8 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use meowoo_model::SplitBucket;
 use meowoo_model::format::{format_bytes_parts, format_rate};
+use meowoo_model::{SplitBucket, UsageCurveSeries};
 use rune::{Color, El, LineCap, MotionIntent, Shape, Transition, canvas, col, el, row, text};
 
 use crate::theme::{Palette, mono, motion, sans};
@@ -107,7 +107,7 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) 
     let top = (nice_step * 3.0).max(3.0);
 
     let vb_w = 640.0_f32;
-    let vb_h = 176.0_f32;
+    let vb_h = 148.0_f32;
     let pad_top = 12.0_f32;
     let pad_bot = 8.0_f32;
     let plot_h = vb_h - pad_top - pad_bot;
@@ -1241,21 +1241,27 @@ fn annular_arc_poly(
     pts
 }
 
-/// Rune native vector cumulative subscription usage curve with dashed cycle extrapolation and quota cap line.
 pub fn usage_projection_chart(
-    actual_curve: &[u64],
+    curve: &UsageCurveSeries,
     cycle_days: u16,
     projected_end: u64,
     quota_bytes: Option<u64>,
     p: &Palette,
 ) -> El {
     let cycle_days = cycle_days.max(2);
-    let actual_max = actual_curve.iter().copied().max().unwrap_or(0);
+    let actual_max = curve
+        .points
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .max(curve.anchor_baseline_bytes.unwrap_or(0));
     let max_val = actual_max.max(projected_end).max(quota_bytes.unwrap_or(0));
     let (nice_step, top) = nice_three_step_top(max_val, 10_737_418_240);
 
     let vb_w = 640.0_f32;
-    let vb_h = 176.0_f32;
+    let vb_h = 148.0_f32;
     let pad_top = 12.0_f32;
     let pad_bot = 8.0_f32;
     let plot_h = vb_h - pad_top - pad_bot;
@@ -1279,7 +1285,6 @@ pub fn usage_projection_chart(
         shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
     }
 
-    // Quota cap line (dashed red/amber reference line)
     if let Some(q) = quota_bytes.filter(|&q| q > 0) {
         let y_cap = py(q);
         shape = draw_dashed_line(
@@ -1296,32 +1301,35 @@ pub fn usage_projection_chart(
         );
     }
 
-    // Actual cumulative curve (days 1..=elapsed_days)
-    let pts: Vec<[f32; 2]> = if actual_curve.is_empty() {
-        vec![[0.0, baseline]]
-    } else if actual_curve.len() == 1 {
-        vec![[0.0, py(actual_curve[0])]]
-    } else {
-        actual_curve
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| [px_day(i), py(v)])
-            .collect()
+    let known_pts: Vec<(usize, [f32; 2])> = curve
+        .points
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| v.map(|bytes| (i, [px_day(i), py(bytes)])))
+        .collect();
+
+    let stroke_pts: Vec<[f32; 2]> = known_pts.iter().map(|(_, pt)| *pt).collect();
+    if stroke_pts.len() >= 2 {
+        let y_min = stroke_pts.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+        let slices = 14usize;
+        let slice_alpha = if p.dark { 0.010 } else { 0.016 };
+        for s in 1..=slices {
+            let t = s as f32 / slices as f32;
+            let y_cut = y_min + t * (baseline - y_min);
+            shape =
+                push_fade_band_fills(shape, &stroke_pts, y_cut, p.accent_fill.alpha(slice_alpha));
+        }
+        shape = shape.stroke(stroke_pts, 2.0, p.accent_fill);
+    }
+
+    let last_known = known_pts.last().copied();
+    let anchor_marker = match (curve.anchor_day_index, curve.anchor_baseline_bytes) {
+        (Some(a_idx), Some(base)) => Some((a_idx, [px_day(a_idx), py(base)])),
+        _ => None,
     };
 
-    let dense = sample_clamped_smooth_pts(&pts, 4, pad_top, baseline);
-    let y_min = dense.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-    let slices = 14usize;
-    let slice_alpha = if p.dark { 0.010 } else { 0.016 };
-    for s in 1..=slices {
-        let t = s as f32 / slices as f32;
-        let y_cut = y_min + t * (baseline - y_min);
-        shape = push_fade_band_fills(shape, &dense, y_cut, p.accent_fill.alpha(slice_alpha));
-    }
-    shape = shape.stroke(dense, 2.0, p.accent_fill);
-
     // Dashed extrapolation from today through end of billing cycle
-    if let Some(&last_actual) = pts.last() {
+    if let Some((_, last_actual)) = last_known {
         let end_pt = [vb_w, py(projected_end)];
         if end_pt[0] - last_actual[0] > 4.0 {
             let proj_color = match quota_bytes {
@@ -1347,7 +1355,6 @@ pub fn usage_projection_chart(
             );
         }
 
-        // Today marker + vertical hairline
         shape = shape.line(
             last_actual,
             [last_actual[0], baseline],
@@ -1355,9 +1362,34 @@ pub fn usage_projection_chart(
             LineCap::Butt,
             p.accent.alpha(0.32),
         );
+    }
+
+    if let Some((a_idx, anchor_pt)) = anchor_marker {
+        let same_day_as_today = last_known.is_some_and(|(t_idx, _)| t_idx == a_idx);
+        if !same_day_as_today {
+            shape = draw_dashed_line(
+                shape,
+                anchor_pt,
+                [anchor_pt[0], baseline],
+                DashStyle {
+                    dash: 3.0,
+                    gap: 3.0,
+                    width: 1.0,
+                    cap: LineCap::Butt,
+                    color: p.good.alpha(0.50),
+                },
+            );
+        }
         shape = shape
-            .fill(circle_poly(last_actual, 6.0, 16), p.accent.alpha(0.20))
-            .fill(circle_poly(last_actual, 3.2, 16), p.accent_2);
+            .fill(circle_poly(anchor_pt, 6.8, 16), p.good.alpha(0.24))
+            .fill(circle_poly(anchor_pt, 4.0, 16), p.good)
+            .fill(circle_poly(anchor_pt, 1.8, 12), p.card_top);
+    }
+
+    if let Some((_, last_actual)) = last_known {
+        shape = shape
+            .fill(circle_poly(last_actual, 5.4, 16), p.accent.alpha(0.20))
+            .fill(circle_poly(last_actual, 3.0, 16), p.accent_2);
     }
 
     let axis_labels: Vec<El> = (0..=3)
@@ -1371,7 +1403,7 @@ pub fn usage_projection_chart(
     row()
         .key("stats-usage-projection-chart")
         .w_full()
-        .h(176.0)
+        .h(148.0)
         .gap(8.0)
         .items_stretch()
         .child(
@@ -1589,8 +1621,17 @@ mod tests {
 
         let dark = Palette::dark();
         let _spark = mini_sparkline(&[0, 0, 10_000_000, 10_000_000, 0, 0], &[0; 6], &dark);
+        let sample_curve = UsageCurveSeries {
+            points: vec![
+                Some(0),
+                Some(0),
+                Some(200_000_000_000),
+                Some(200_000_000_000),
+            ],
+            ..UsageCurveSeries::default()
+        };
         let _proj = usage_projection_chart(
-            &[0, 0, 200_000_000_000, 200_000_000_000],
+            &sample_curve,
             30,
             250_000_000_000,
             Some(200_000_000_000),

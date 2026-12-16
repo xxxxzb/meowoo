@@ -447,3 +447,55 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
     assert!(is_loopback_port_free(target.get()));
     rt.managed_core.unwrap().stop_gracefully().await;
 }
+
+#[test]
+fn degrade_subscription_usage_preserves_provider_source_instead_of_manual() {
+    use meowoo_model::{LedgerCalibrationSource, SubscriptionKind, SubscriptionMeta};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
+    dirs.ensure_layout().unwrap();
+    let (emit, _events) = test_emitter();
+
+    let synced_at = 1_796_304_000u64;
+    let now_unix = 1_796_390_400u64;
+    let mut settings = AppSettings {
+        active_subscription_id: Some("sub-remote".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "sub-remote".into(),
+            name: "Remote".into(),
+            kind: SubscriptionKind::Remote,
+            used_bytes: Some(50 * 1_073_741_824),
+            total_bytes: Some(200 * 1_073_741_824),
+            userinfo_synced_at_unix: Some(synced_at),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now_unix);
+
+    assert!(super::subscriptions::degrade_subscription_usage_to_local(
+        "sub-remote",
+        "订阅链接返回 HTTP 403",
+        &mut settings,
+        &mut accounting,
+        now_unix,
+        &dirs,
+        &emit,
+    ));
+
+    let summary = accounting
+        .next_summary_to_emit(true, true, now_unix, &settings)
+        .expect("summary emitted");
+    let sub_sum = &summary.subscription_usages["sub-remote"];
+    assert_eq!(
+        sub_sum.calibration.source,
+        LedgerCalibrationSource::ProviderHeader,
+        "fallback preserving cached provider usage must remain ProviderHeader, not Manual"
+    );
+    assert_eq!(sub_sum.calibration.calibrated_at_unix, synced_at);
+    assert_eq!(
+        settings.subscriptions[0].usage_sync_error.as_deref(),
+        Some("订阅链接返回 HTTP 403")
+    );
+}

@@ -182,6 +182,36 @@ pub fn billing_cycle_key_utc(unix_secs: u64, reset_day: u8) -> String {
     )
 }
 
+/// Per-UTC-day multiplier-weighted proxy byte total (sorted ascending by `day_epoch`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DailyWeightedBytes {
+    /// UTC day epoch (`unix_secs / 86_400`).
+    pub day_epoch: u64,
+    /// Multiplier-weighted proxy bytes recorded on `day_epoch`.
+    pub weighted_bytes: u64,
+}
+
+fn add_daily_weighted(series: &mut Vec<DailyWeightedBytes>, day_epoch: u64, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    match series.binary_search_by_key(&day_epoch, |entry| entry.day_epoch) {
+        Ok(idx) => {
+            series[idx].weighted_bytes = series[idx].weighted_bytes.saturating_add(bytes);
+        }
+        Err(idx) => {
+            series.insert(
+                idx,
+                DailyWeightedBytes {
+                    day_epoch,
+                    weighted_bytes: bytes,
+                },
+            );
+        }
+    }
+}
+
 /// Persisted calibration baseline and local post-calibration proxy delta for a subscription.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -199,6 +229,10 @@ pub struct SubscriptionUsageCalibration {
     /// Origin of this calibration baseline (`ProviderHeader` vs `Manual`).
     #[serde(default)]
     pub source: LedgerCalibrationSource,
+    /// Per-UTC-day multiplier-weighted proxy bytes accumulated strictly after
+    /// `calibrated_at_unix` within the anchored billing cycle (sorted by `day_epoch`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub post_calibration_daily_weighted: Vec<DailyWeightedBytes>,
 }
 
 /// Combined per-subscription estimation config and calibration state stored in [`TrafficLedger`].
@@ -248,6 +282,9 @@ pub struct SubscriptionUsageSummary {
     /// Multiplier-weighted proxy bytes accumulated in the current billing cycle.
     #[serde(default)]
     pub cycle_weighted_proxy_bytes: u64,
+    /// Per-UTC-day multiplier-weighted proxy bytes in the current cycle (sorted by `day_epoch`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cycle_daily_weighted_bytes: Vec<DailyWeightedBytes>,
     /// `true` iff `calibration` has a non-zero timestamp belonging to `current_cycle_key`.
     #[serde(default)]
     pub calibration_in_current_cycle: bool,
@@ -393,9 +430,17 @@ impl TrafficLedger {
                         .calibration
                         .delta_since_calibration_bytes
                         .saturating_add(proxy_weighted_bytes);
+                    if proxy_weighted_bytes > 0 {
+                        add_daily_weighted(
+                            &mut record.calibration.post_calibration_daily_weighted,
+                            now_unix / SECS_PER_DAY,
+                            proxy_weighted_bytes,
+                        );
+                    }
                 }
             } else {
                 record.calibration.delta_since_calibration_bytes = 0;
+                record.calibration.post_calibration_daily_weighted.clear();
             }
         }
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
@@ -424,7 +469,7 @@ impl TrafficLedger {
         removed
     }
 
-    /// Updates usage estimation config for `subscription_id` while preserving any existing calibration anchor.
+    /// Updates usage estimation config for `subscription_id` and clears manual calibration when disabled.
     pub fn configure_subscription(
         &mut self,
         subscription_id: &str,
@@ -436,7 +481,9 @@ impl TrafficLedger {
             .entry(subscription_id.to_string())
             .or_default();
         record.config = config.normalized();
-        if record.calibration.calibrated_at_unix > 0 {
+        if !record.config.enabled && record.calibration.source == LedgerCalibrationSource::Manual {
+            record.calibration = SubscriptionUsageCalibration::default();
+        } else if record.calibration.calibrated_at_unix > 0 {
             let reset_day = record.config.reset_day.unwrap_or(1);
             record.calibration.cycle_key = Some(billing_cycle_key_utc(
                 record.calibration.calibrated_at_unix,
@@ -468,6 +515,7 @@ impl TrafficLedger {
             delta_since_calibration_bytes: 0,
             cycle_key: Some(billing_cycle_key_utc(now_unix, reset_day)),
             source: LedgerCalibrationSource::Manual,
+            post_calibration_daily_weighted: Vec::new(),
         };
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
@@ -497,6 +545,7 @@ impl TrafficLedger {
             delta_since_calibration_bytes: 0,
             cycle_key: Some(billing_cycle_key_utc(now_unix, effective_reset)),
             source: LedgerCalibrationSource::ProviderHeader,
+            post_calibration_daily_weighted: Vec::new(),
         };
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
@@ -576,12 +625,12 @@ impl TrafficLedger {
         )
     }
 
-    fn cycle_weighted_proxy_bytes(
+    fn cycle_weighted_proxy_breakdown(
         record: &SubscriptionUsageRecord,
         now_unix: u64,
         cutoff_hour: u64,
         reset_day: u8,
-    ) -> u64 {
+    ) -> CycleWeightedBreakdown {
         let current_hour = now_unix / SECS_PER_HOUR;
         let today = utc_date_from_unix_u64(now_unix);
         let cycle = BillingCycleRule::Monthly {
@@ -592,12 +641,29 @@ impl TrafficLedger {
         let end_hour_excl =
             (cycle.end_local_hour().max(0) as u64).min(current_hour.saturating_add(1));
         if start_hour >= end_hour_excl {
-            return 0;
+            return CycleWeightedBreakdown::default();
         }
-        record
-            .hourly
-            .range(start_hour..end_hour_excl)
-            .fold(0u64, |sum, (_, bucket)| sum.saturating_add(bucket.weighted))
+        let mut total_bytes = 0u64;
+        let mut daily_bytes = BTreeMap::new();
+        for (&hour, bucket) in record.hourly.range(start_hour..end_hour_excl) {
+            if bucket.weighted == 0 {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(bucket.weighted);
+            let entry = daily_bytes.entry(hour / 24).or_insert(0u64);
+            *entry = entry.saturating_add(bucket.weighted);
+        }
+        let daily_bytes = daily_bytes
+            .into_iter()
+            .map(|(day_epoch, weighted_bytes)| DailyWeightedBytes {
+                day_epoch,
+                weighted_bytes,
+            })
+            .collect();
+        CycleWeightedBreakdown {
+            total_bytes,
+            daily_bytes,
+        }
     }
 
     fn summarize_inner(
@@ -682,7 +748,7 @@ impl TrafficLedger {
             let meta = meta_by_id.get(sub_id).copied();
             let reset_day = resolve_reset_day(sub_id, record);
             let cycle_weighted =
-                Self::cycle_weighted_proxy_bytes(record, now_unix, cutoff_hour, reset_day);
+                Self::cycle_weighted_proxy_breakdown(record, now_unix, cutoff_hour, reset_day);
             let mut days = BTreeMap::<u64, TrafficSplitBytes>::new();
             let mut first_day = today_day;
             let mut weekly = 0u64;
@@ -739,6 +805,12 @@ impl TrafficLedger {
     }
 }
 
+#[derive(Default)]
+struct CycleWeightedBreakdown {
+    total_bytes: u64,
+    daily_bytes: Vec<DailyWeightedBytes>,
+}
+
 fn build_subscription_usage_summary(
     subscription_id: &str,
     record: &SubscriptionUsageRecord,
@@ -746,8 +818,12 @@ fn build_subscription_usage_summary(
     avg_daily_proxy_bytes: u64,
     now_unix: u64,
     reset_day: u8,
-    cycle_weighted_proxy_bytes: u64,
+    cycle_weighted: CycleWeightedBreakdown,
 ) -> SubscriptionUsageSummary {
+    let CycleWeightedBreakdown {
+        total_bytes: cycle_weighted_proxy_bytes,
+        daily_bytes: cycle_daily_weighted_bytes,
+    } = cycle_weighted;
     let config = record.config.clone().normalized();
     let current_cycle_key = billing_cycle_key_utc(now_unix, reset_day);
     let mut calibration = record.calibration.clone();
@@ -755,9 +831,13 @@ fn build_subscription_usage_summary(
         let anchor_cycle_key = billing_cycle_key_utc(calibration.calibrated_at_unix, reset_day);
         let in_cycle = anchor_cycle_key == current_cycle_key;
         calibration.cycle_key = Some(anchor_cycle_key);
+        if !in_cycle {
+            calibration.post_calibration_daily_weighted.clear();
+        }
         in_cycle
     } else {
         calibration.delta_since_calibration_bytes = 0;
+        calibration.post_calibration_daily_weighted.clear();
         false
     };
 
@@ -804,6 +884,7 @@ fn build_subscription_usage_summary(
         estimated_days_remaining,
         current_cycle_key: Some(current_cycle_key),
         cycle_weighted_proxy_bytes,
+        cycle_daily_weighted_bytes,
         calibration_in_current_cycle,
     }
 }
@@ -1649,5 +1730,20 @@ mod tests {
         assert_eq!(rec.config.reset_day, None);
         assert_eq!(rec.calibration.baseline_used_bytes, 12_345);
         assert_eq!(rec.calibration.calibrated_at_unix, 1_800_000_000);
+
+        let now = 1_800_000_120;
+        ledger.configure_subscription("sub-1", SubscriptionUsageConfig::default(), now);
+        assert_eq!(
+            ledger.subscription_usage["sub-1"].calibration,
+            SubscriptionUsageCalibration::default()
+        );
+        ledger.anchor_provider_subscription("sub-1", 42, 1, now);
+        ledger.configure_subscription("sub-1", SubscriptionUsageConfig::default(), now);
+        assert_eq!(
+            ledger.subscription_usage["sub-1"]
+                .calibration
+                .baseline_used_bytes,
+            42
+        );
     }
 }

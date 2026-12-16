@@ -467,4 +467,92 @@ mod tests {
                 .is_some()
         );
     }
+
+    #[test]
+    fn calibrated_daily_deltas_persist_across_reload_and_legacy_ledger_loads_cleanly() {
+        use meowoo_model::{
+            StatsUsageConfig, SubscriptionKind, SubscriptionMeta, resolve_usage_view,
+        };
+
+        const GIB: u64 = 1_073_741_824;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("traffic_ledger.json");
+        let ts_dec14 = 1_797_249_600u64;
+        let ts_dec15 = ts_dec14 + 86_400;
+        let ts_dec17 = ts_dec14 + 3 * 86_400;
+
+        let sub = SubscriptionMeta {
+            id: "sub-cal".into(),
+            name: "Sub Cal".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        };
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(150 * GIB),
+            reset_day: 1,
+            ..Default::default()
+        };
+        let mut settings = AppSettings {
+            active_subscription_id: Some("sub-cal".into()),
+            subscriptions: vec![sub.clone()],
+            ..Default::default()
+        };
+        settings
+            .usage_estimates
+            .insert("sub-cal".into(), cfg.clone());
+
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), ts_dec14);
+        rt.calibrate_subscription("sub-cal", 90 * GIB, ts_dec14);
+        rt.dirty = rt.ledger.record_delta_weighted(
+            ts_dec15,
+            TrafficSplitBytes {
+                proxy_down: GIB,
+                ..Default::default()
+            },
+            2 * GIB,
+            Some("sub-cal"),
+            1,
+        );
+        assert!(rt.flush_if_dirty(ts_dec15));
+
+        let reloaded = TrafficAccountingRuntime::load(path, ts_dec17);
+        let summary = reloaded.ledger.summarize_with_settings(ts_dec17, &settings);
+        let view = resolve_usage_view(Some(&sub), &cfg, None, Some(&summary), None);
+        assert_eq!(view.used_bytes, 92 * GIB);
+        assert_eq!(view.post_anchor_delta_bytes, 2 * GIB);
+        assert!(view.curve.points[..13].iter().all(Option::is_none));
+        assert_eq!(view.curve.points[13], Some(90 * GIB));
+        assert_eq!(view.curve.points[14], Some(92 * GIB));
+        assert_eq!(view.curve.points[16], Some(92 * GIB));
+
+        let legacy_path = tmp.path().join("legacy_ledger.json");
+        let legacy_json = serde_json::json!({
+            "schema_version": 1,
+            "hourly_buckets": {},
+            "subscription_usage": {
+                "sub-cal": {
+                    "config": { "enabled": true, "quota_bytes": 150 * GIB, "reset_day": 1 },
+                    "calibration": {
+                        "baseline_used_bytes": 40 * GIB,
+                        "calibrated_at_unix": ts_dec14,
+                        "delta_since_calibration_bytes": 3 * GIB,
+                        "cycle_key": "2026-12-01",
+                        "source": "manual"
+                    }
+                }
+            },
+            "updated_at_unix": ts_dec17
+        });
+        atomic_write_private(&legacy_path, legacy_json.to_string().as_bytes())
+            .expect("write legacy ledger");
+        let legacy_rt = TrafficAccountingRuntime::load(legacy_path, ts_dec17);
+        let legacy_sum = legacy_rt
+            .ledger
+            .summarize_with_settings(ts_dec17, &settings);
+        let legacy_view = resolve_usage_view(Some(&sub), &cfg, None, Some(&legacy_sum), None);
+        assert_eq!(legacy_view.used_bytes, 43 * GIB);
+        assert!(legacy_view.curve.points[..13].iter().all(Option::is_none));
+        assert_eq!(legacy_view.curve.points[13], Some(40 * GIB));
+        assert_eq!(legacy_view.curve.points[16], Some(43 * GIB));
+    }
 }

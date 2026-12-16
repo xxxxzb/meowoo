@@ -17,7 +17,7 @@ use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_primary, button_primary_busy, button_tonal, card, pill, progress_bar,
     progress_bar_fluid, seg_container, seg_item, shimmer_bar, switch_control, tag,
-    themed_text_input,
+    themed_text_input, usage_source_badge_colors,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -536,15 +536,7 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
 
             let usage = s.app.resolve_subscription_usage_view(Some(sub));
             if usage.source_state != UsageSourceState::Unconfigured {
-                let (src_fg, src_bg) = if usage.is_sync_degraded() {
-                    (p.warn_ink, p.warn_soft)
-                } else {
-                    match usage.source_state {
-                        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
-                        UsageSourceState::LocalEstimate => (p.accent_text, p.accent_soft),
-                        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
-                    }
-                };
+                let (src_fg, src_bg) = usage_source_badge_colors(&usage, p);
                 let badge_key = if usage.source_state == UsageSourceState::LocalEstimate {
                     format!("sub-est-{}", sub.id)
                 } else {

@@ -192,6 +192,12 @@ static SCENES: &[SceneSpec] = &[
     ("stats-usage-degraded-light", |s| {
         load_degraded_usage_scene(s, Page::Stats, ThemePreference::Light)
     }),
+    ("stats-usage-calibrated", |s| {
+        load_calibrated_usage_scene(s, ThemePreference::Dark)
+    }),
+    ("stats-usage-calibrated-light", |s| {
+        load_calibrated_usage_scene(s, ThemePreference::Light)
+    }),
     ("rules", |s| {
         load_scene(s, Page::Rules, ThemePreference::Dark, false)
     }),
@@ -855,10 +861,7 @@ fn load_stats_usage_scene(
 }
 
 fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference) {
-    use meowoo_model::{
-        LedgerCalibrationSource, SubscriptionUsageCalibration, SubscriptionUsageConfig,
-        SubscriptionUsageSummary, TrafficAccountingSummary,
-    };
+    use meowoo_model::{TrafficLedger, TrafficSplitBytes};
 
     const GIB: u64 = 1_073_741_824;
     const MIB: u64 = 1_048_576;
@@ -886,37 +889,123 @@ fn load_degraded_usage_scene(s: &mut UiState, page: Page, theme: ThemePreference
         sub.userinfo_synced_at_unix = Some(synced_at);
         sub.usage_sync_error = Some("订阅链接返回 HTTP 404".into());
     }
-    let sub_summary = SubscriptionUsageSummary {
-        subscription_id: "nebula".into(),
-        config: SubscriptionUsageConfig {
-            enabled: true,
-            quota_bytes: Some(quota),
-            reset_day: Some(1),
+    s.app.stats.usage_telemetry_by_sub.clear();
+    let cfg = s.app.settings.usage_estimate_mut(Some("nebula"));
+    cfg.reset_day = 1;
+    cfg.quota_bytes = Some(quota);
+    let mut ledger = TrafficLedger::default();
+    ledger.record_delta(
+        synced_at - 3600,
+        TrafficSplitBytes {
+            proxy_down: 12 * GIB - delta,
+            ..Default::default()
         },
-        calibration: SubscriptionUsageCalibration {
-            baseline_used_bytes: baseline,
-            calibrated_at_unix: synced_at,
-            delta_since_calibration_bytes: delta,
-            cycle_key: Some("2026-12-01".into()),
-            source: LedgerCalibrationSource::ProviderHeader,
+        Some("nebula"),
+    );
+    ledger.anchor_provider_subscription("nebula", baseline, 1, synced_at);
+    ledger.record_delta(
+        now_unix,
+        TrafficSplitBytes {
+            proxy_down: delta,
+            ..Default::default()
         },
-        effective_quota_bytes: Some(quota),
-        estimated_used_bytes: baseline + delta,
-        remaining_bytes: Some(quota.saturating_sub(baseline + delta)),
-        usage_ratio: Some((baseline + delta) as f64 / quota as f64),
-        avg_daily_proxy_bytes: 5 * GIB,
-        estimated_days_remaining: Some(21),
-        current_cycle_key: Some("2026-12-01".into()),
-        cycle_weighted_proxy_bytes: 12 * GIB,
-        calibration_in_current_cycle: true,
-    };
-    let mut subscription_usages = std::collections::BTreeMap::new();
-    subscription_usages.insert("nebula".into(), sub_summary.clone());
-    s.app.traffic_accounting = TrafficAccountingSummary {
-        as_of_unix: now_unix,
-        active_subscription_usage: Some(sub_summary),
-        subscription_usages,
-        ..TrafficAccountingSummary::default()
+        Some("nebula"),
+    );
+    s.app.traffic_accounting = ledger.summarize_with_settings(now_unix, &s.app.settings);
+}
+
+fn load_calibrated_usage_scene(s: &mut UiState, theme: ThemePreference) {
+    use meowoo_model::{ConnectionEntry, ConnectionsSnapshot, TrafficLedger, TrafficSplitBytes};
+
+    const GIB: u64 = 1_073_741_824;
+    const MIB: u64 = 1_048_576;
+    const KIB: u64 = 1_024;
+
+    load_scene(s, Page::Stats, theme, false);
+    s.app.settings.active_subscription_id = Some("nebula".into());
+    s.app.stats.tab = StatsTab::Usage;
+    s.app.stats.selected_subscription_id = Some("nebula".into());
+    s.app.stats.usage_telemetry_by_sub.clear();
+
+    let now_unix = 1_797_508_800u64;
+    let calibrated_at = now_unix - 120;
+    let quota = 150 * GIB;
+    let baseline = (78.8 * GIB as f64).round() as u64;
+    let post_delta = 988 * KIB;
+    let local_cycle_bytes = (6.98 * GIB as f64).round() as u64;
+
+    if let Some(sub) = s
+        .app
+        .settings
+        .subscriptions
+        .iter_mut()
+        .find(|sub| sub.id == "nebula")
+    {
+        sub.used_bytes = None;
+        sub.total_bytes = Some(quota);
+        sub.expire_date = None;
+        sub.userinfo_synced_at_unix = None;
+        sub.usage_sync_error = Some("订阅链接返回 HTTP 403".into());
+    }
+    let cfg = s.app.settings.usage_estimate_mut(Some("nebula"));
+    cfg.quota_bytes = Some(quota);
+    cfg.reset_day = 1;
+    cfg.calibration = None;
+
+    let mut ledger = TrafficLedger::default();
+    for (when, bytes) in [
+        (now_unix - 2 * 86_400, 2 * GIB),
+        (now_unix - 86_400, 3 * GIB),
+        (calibrated_at - 60, local_cycle_bytes - 5 * GIB - post_delta),
+    ] {
+        ledger.record_delta(
+            when,
+            TrafficSplitBytes {
+                proxy_down: bytes,
+                ..Default::default()
+            },
+            Some("nebula"),
+        );
+    }
+    ledger.calibrate_subscription("nebula", baseline, calibrated_at);
+    ledger.record_delta(
+        now_unix,
+        TrafficSplitBytes {
+            proxy_down: post_delta,
+            ..Default::default()
+        },
+        Some("nebula"),
+    );
+    s.app.traffic_accounting = ledger.summarize_with_settings(now_unix, &s.app.settings);
+
+    if let Some(tokyo) = s.app.proxies.proxies.get("东京 03").cloned() {
+        let mut tokyo_mult = tokyo;
+        tokyo_mult.name = "东京 03 · 1.5x".into();
+        s.app
+            .proxies
+            .proxies
+            .insert("东京 03 · 1.5x".into(), tokyo_mult);
+    }
+    s.app.connections = ConnectionsSnapshot {
+        upload_total: 22 * MIB,
+        download_total: 160 * MIB,
+        memory: 0,
+        connections: vec![
+            ConnectionEntry {
+                id: "active-1".into(),
+                upload: 12 * MIB,
+                download: 110 * MIB,
+                chains: vec!["东京 03 · 1.5x".into(), "节点选择".into()],
+                ..ConnectionEntry::default()
+            },
+            ConnectionEntry {
+                id: "active-2".into(),
+                upload: 10 * MIB,
+                download: 50 * MIB,
+                chains: vec!["洛杉矶 01".into(), "节点选择".into()],
+                ..ConnectionEntry::default()
+            },
+        ],
     };
 }
 
