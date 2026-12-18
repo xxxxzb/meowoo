@@ -64,6 +64,8 @@ pub enum ConfigGenError {
     YamlSerialize(String),
     #[error("subscription root must be a YAML mapping")]
     NotAMapping,
+    #[error("subscription notices leave no usable proxies in the profile or a group")]
+    NoticesOnly,
     #[error("subscription download from {host} failed ({kind:?}): {reason}")]
     DownloadFailed {
         host: String,
@@ -77,6 +79,7 @@ impl ConfigGenError {
     #[must_use]
     pub fn user_summary_zh(&self) -> String {
         match self {
+            Self::NoticesOnly => "过滤流量或到期提示后，订阅或策略组没有可用节点。".into(),
             Self::YamlParse(_) => "订阅配置 YAML 格式有误，请检查订阅内容是否正确。".into(),
             Self::YamlSerialize(_) => "生成运行配置时发生序列化错误，请稍后重试。".into(),
             Self::NotAMapping => {
@@ -94,7 +97,7 @@ impl ConfigGenError {
                 "target: {host}\nkind: {kind:?}\nerror: {}",
                 redact_urls_in_text(reason)
             ),
-            Self::YamlParse(_) | Self::YamlSerialize(_) | Self::NotAMapping => {
+            Self::YamlParse(_) | Self::YamlSerialize(_) | Self::NotAMapping | Self::NoticesOnly => {
                 redact_urls_in_text(&self.to_string())
             }
         }
@@ -742,15 +745,34 @@ fn sanitize_subscription_providers(
     (clean, removed)
 }
 
+pub(crate) fn is_subscription_notice(name: &str) -> bool {
+    static NOTICE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?ix)^\s*(?:📊|📅|⏳|流量提示)?\s*(?:",
+                r"(?:当前|剩余|已用|可用|总)流量\s*[:：]\s*[0-9]+(?:\.[0-9]+)?\s*[kmgt]i?b?",
+                r"(?:\s*/\s*[0-9]+(?:\.[0-9]+)?\s*[kmgt]i?b?)?",
+                r"|(?:套餐到期|订阅到期|到期时间|到期日期)\s*[:：]\s*",
+                r"(?:永久|长期有效|[0-9]{4}[-/][0-9]{1,2}[-/][0-9]{1,2}(?:\s+[0-9]{1,2}:[0-9]{2}(?::[0-9]{2})?)?)",
+                // Older URI imports disambiguated duplicate names before saving YAML.
+                r")(?:\s+\([0-9]{1,4}\)|-dup)?\s*$"
+            ))
+        });
+    NOTICE.as_ref().is_ok_and(|pattern| pattern.is_match(name))
+}
+
+fn is_notice_entry(entry: &Value) -> bool {
+    entry
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(is_subscription_notice)
+}
+
 fn sanitize_subscription_proxy_groups(
-    groups_val: &Value,
+    items: &[Value],
     removed_proxies: &HashSet<String>,
     removed_proxy_providers: &HashSet<String>,
-) -> Option<Vec<Value>> {
-    let items = groups_val.as_array()?;
-    if items.is_empty() {
-        return None;
-    }
+) -> Result<Vec<Value>, ConfigGenError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let Some(obj) = item.as_object() else {
@@ -787,11 +809,30 @@ fn sanitize_subscription_proxy_groups(
             && let Some(Value::Array(proxies_list)) = clean.get_mut("proxies")
         {
             let had_proxies = !proxies_list.is_empty();
+            let mut removed_notice = false;
             proxies_list.retain(|v| {
-                !v.as_str()
-                    .is_some_and(|name| removed_proxies.contains(name))
+                let Some(name) = v.as_str() else { return true };
+                if !removed_proxies.contains(name) {
+                    return true;
+                }
+                removed_notice |= is_subscription_notice(name);
+                false
             });
             if proxies_list.is_empty() && had_proxies {
+                if removed_notice && !has_use {
+                    if [
+                        "include-all",
+                        "include-all-proxies",
+                        "include-all-providers",
+                    ]
+                    .iter()
+                    .any(|key| clean.get(*key) == Some(&Value::Bool(true)))
+                    {
+                        out.push(Value::Object(clean));
+                        continue;
+                    }
+                    return Err(ConfigGenError::NoticesOnly);
+                }
                 dropped_all_proxies = true;
             }
         }
@@ -804,7 +845,7 @@ fn sanitize_subscription_proxy_groups(
         }
         out.push(Value::Object(clean));
     }
-    (!out.is_empty()).then_some(out)
+    Ok(out)
 }
 
 fn rule_references_dropped_provider(rule: &str, removed_rule_providers: &HashSet<String>) -> bool {
@@ -915,21 +956,6 @@ pub fn build_runtime_config_with_overlay_and_system_hosts(
     if let Some(map) = sub_map.as_ref() {
         base_rules = extract_base_rules_from_map(map);
 
-        let mut removed_proxies = HashSet::new();
-        if let Some(proxies_val) = map.get("proxies") {
-            let mut kept_proxies = Vec::new();
-            if let Some(items) = proxies_val.as_array() {
-                for (idx, entry) in items.iter().enumerate() {
-                    if validate_proxy_entry(entry, idx).is_ok() {
-                        kept_proxies.push(entry.clone());
-                    } else if let Some(name) = entry.get("name").and_then(Value::as_str) {
-                        removed_proxies.insert(name.to_string());
-                    }
-                }
-            }
-            out.insert("proxies".into(), Value::Array(kept_proxies));
-        }
-
         let mut removed_proxy_providers = HashSet::new();
         if let Some(pp_val) = map.get("proxy-providers") {
             let (clean, removed) = sanitize_subscription_providers(pp_val, "proxy-providers");
@@ -937,6 +963,29 @@ pub fn build_runtime_config_with_overlay_and_system_hosts(
             if let Some(clean_map) = clean {
                 out.insert("proxy-providers".into(), Value::Object(clean_map));
             }
+        }
+
+        let mut removed_proxies = HashSet::new();
+        if let Some(proxies_val) = map.get("proxies") {
+            let mut kept_proxies = Vec::new();
+            if let Some(items) = proxies_val.as_array() {
+                for (idx, entry) in items.iter().enumerate() {
+                    if !is_notice_entry(entry) && validate_proxy_entry(entry, idx).is_ok() {
+                        kept_proxies.push(entry.clone());
+                    } else if let Some(name) = entry.get("name").and_then(Value::as_str) {
+                        removed_proxies.insert(name.to_string());
+                    }
+                }
+            }
+            if kept_proxies.is_empty()
+                && removed_proxies
+                    .iter()
+                    .any(|name| is_subscription_notice(name))
+                && !out.contains_key("proxy-providers")
+            {
+                return Err(ConfigGenError::NoticesOnly);
+            }
+            out.insert("proxies".into(), Value::Array(kept_proxies));
         }
 
         let mut removed_rule_providers = HashSet::new();
@@ -958,15 +1007,14 @@ pub fn build_runtime_config_with_overlay_and_system_hosts(
             match groups_val {
                 Value::Null => {}
                 Value::Array(items) if items.is_empty() => {}
-                Value::Array(_) => {
-                    if let Some(clean_groups) = sanitize_subscription_proxy_groups(
-                        groups_val,
+                Value::Array(items) => {
+                    let clean_groups = sanitize_subscription_proxy_groups(
+                        items,
                         &removed_proxies,
                         &removed_proxy_providers,
-                    ) {
-                        has_groups = true;
-                        out.insert("proxy-groups".into(), Value::Array(clean_groups));
-                    }
+                    )?;
+                    has_groups = true;
+                    out.insert("proxy-groups".into(), Value::Array(clean_groups));
                 }
                 other => {
                     // Preserve malformed non-null/non-sequence values so `meow -t` rejects them.
@@ -1232,7 +1280,9 @@ pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGen
             let count = map
                 .get("proxies")
                 .and_then(Value::as_array)
-                .map_or(0, Vec::len);
+                .map_or(0, |items| {
+                    items.iter().filter(|entry| !is_notice_entry(entry)).count()
+                });
             return Ok((clean.to_string(), count));
         }
     }
@@ -1245,6 +1295,48 @@ pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_notices_are_not_exits_even_in_cached_yaml() {
+        let source = r#"
+proxies:
+  - {name: '当前流量：31.77G / 150.00G', type: direct}
+  - {name: '当前流量：31.77G / 150.00G (2)', type: direct}
+  - {name: '📅 到期时间: 2027-01-01', type: direct}
+  - {name: '香港 流量 2x', type: direct}
+proxy-groups:
+  - name: Proxies
+    type: select
+    proxies: ['当前流量：31.77G / 150.00G', '当前流量：31.77G / 150.00G (2)', '📅 到期时间: 2027-01-01', '香港 流量 2x']
+rules: ['MATCH,Proxies']
+"#;
+        assert_eq!(normalize_profile_content(source).unwrap().1, 1);
+        let build = |raw: &str| {
+            build_runtime_config(
+                &AppSettings::default(),
+                OutboundMode::Rule,
+                false,
+                Some(raw),
+            )
+        };
+        let config: Value = serde_saphyr::from_str(&build(source).unwrap()).unwrap();
+        assert_eq!(config["proxies"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            config["proxy-groups"][0]["proxies"],
+            json!(["香港 流量 2x"])
+        );
+        let empty = source.replace(", '香港 流量 2x']", "]");
+        assert!(matches!(build(&empty), Err(ConfigGenError::NoticesOnly)));
+        let only = "proxies: [{name: '剩余流量: 61.80 GB', type: direct}]";
+        assert!(matches!(build(only), Err(ConfigGenError::NoticesOnly)));
+        let invalid_provider =
+            format!("{only}\nproxy-providers: {{bad: {{type: file, path: ../bad}}}}");
+        assert!(matches!(
+            build(&invalid_provider),
+            Err(ConfigGenError::NoticesOnly)
+        ));
+        assert!(!is_subscription_notice("剩余流量: 61.80 GB 香港"));
+    }
 
     #[test]
     fn whitelist_strips_foreign_controller_dns_and_tun_keys() {
