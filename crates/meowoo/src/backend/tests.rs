@@ -2311,7 +2311,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     cmd_tx
         .send(UiCommand::AddProxyLinks {
             name: "My Node".into(),
-            content: "trojan://pw@example.com:443?sni=example.com#JP%20Test".into(),
+            content: "trojan://pw@example.com:443#当前流量：31.77G%20/%20150.00G\ntrojan://pw@example.com:443?sni=example.com#JP%20Test".into(),
         })
         .expect("send valid uri");
 
@@ -2333,6 +2333,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
                     }
                 }
                 BackendEvent::Proxies(p) if p.proxies.contains_key("JP Test") => {
+                    assert!(!p.proxies.keys().any(|name| name.contains("当前流量")));
                     saw_node = true;
                 }
                 _ => {}

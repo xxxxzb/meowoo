@@ -76,6 +76,9 @@ pub fn convert_uri_subscription_to_yaml(raw: &str) -> Option<(String, usize)> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("Node")
                 .to_string();
+            if crate::config_gen::is_subscription_notice(&base_name) {
+                continue;
+            }
             let unique_name = deduplicate_name(&base_name, &mut used_names);
             if let Some(obj) = node.as_object_mut() {
                 obj.insert("name".into(), Value::String(unique_name));

@@ -2091,6 +2091,7 @@ dependencies = [
  "meowoo-core-client",
  "meowoo-helper-proto",
  "meowoo-model",
+ "regex",
  "reqwest",
  "serde",
  "serde-saphyr",
