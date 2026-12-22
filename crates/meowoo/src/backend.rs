@@ -1156,6 +1156,7 @@ impl<
             }
             UiCommand::SelectProxy { group, node } => {
                 if let Some(c) = self.client.as_ref() {
+                    ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
                     if let Err(e) = c.select_proxy(&group, &node).await {
                         self.emit
                             .toast_formatted_error("切换节点失败", format_client_error(&e));

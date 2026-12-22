@@ -199,10 +199,25 @@ impl SubscriptionJobs {
 
 pub(super) struct ActiveDelayTest {
     group: String,
+    origin: DelayTestOrigin,
     token: CancellationToken,
 }
 
 impl ActiveDelayTest {
+    pub(super) fn cancel_chain(active: &mut Option<Self>, emit: &Emitter) {
+        if active
+            .as_ref()
+            .is_some_and(|test| test.origin == DelayTestOrigin::Chain)
+            && let Some(test) = active.take()
+        {
+            test.token.cancel();
+            emit.send(BackendEvent::GroupDelayTesting {
+                group: test.group,
+                testing: false,
+            });
+        }
+    }
+
     pub(super) fn cancel(self) {
         self.token.cancel();
     }
@@ -1308,15 +1323,16 @@ pub(super) fn spawn_group_delay_test(
     };
     let token = shutdown.child_token();
     *active_delay_test = Some(ActiveDelayTest {
+        origin,
         group: group.clone(),
         token: token.clone(),
     });
     let emit_c = Arc::clone(emit);
+    emit_c.send(BackendEvent::GroupDelayTesting {
+        group: group.clone(),
+        testing: true,
+    });
     tokio::spawn(async move {
-        emit_c.send(BackendEvent::GroupDelayTesting {
-            group: group.clone(),
-            testing: true,
-        });
         // Never emit `testing: false` on cancellation: if superseded by a newer test for the same
         // group, clearing here would race and wipe out the newer test's spinner.
         let delay_res = tokio::select! {
@@ -1400,25 +1416,39 @@ pub(super) async fn validate_candidate_profile(
 ) -> Result<(), String> {
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
     let mut eff = effective_settings(settings, active_port);
-    let yaml = if let Some(id) = subscription_id {
+    let validate = async |yaml: String| {
+        let path = dirs.root.join("config.candidate.yaml");
+        atomic_write_private(&path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        let check = validate_config(&binary, &dirs.home_dir, &path).await;
+        let _ = std::fs::remove_file(&path);
+        check.map_err(|e| e.to_string())
+    };
+    // The source must remain usable after restoring the subscription's own dialer.
+    let base = build_runtime_config_with_overlay_and_system_hosts(
+        &eff,
+        mode,
+        false,
+        Some(profile_yaml),
+        subscription_id.and_then(|id| eff.rule_overlay_for(Some(id))),
+        system_hosts,
+    )
+    .map_err(|e| e.to_string())?;
+    validate(base).await?;
+    if let Some(id) = subscription_id
+        && eff.dialer_overrides.contains_key(id)
+    {
         eff.active_subscription_id = Some(id.to_owned());
-        build_runtime_config_with_system_hosts(&eff, mode, false, Some(profile_yaml), system_hosts)
-    } else {
-        build_runtime_config_with_overlay_and_system_hosts(
+        let with_dialers = build_runtime_config_with_system_hosts(
             &eff,
             mode,
             false,
             Some(profile_yaml),
-            None,
             system_hosts,
         )
+        .map_err(|e| e.to_string())?;
+        validate(with_dialers).await?;
     }
-    .map_err(|e| e.to_string())?;
-    let candidate_path = dirs.root.join("config.candidate.yaml");
-    atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
-    let check = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
-    let _ = std::fs::remove_file(&candidate_path);
-    check.map_err(|e| e.to_string())
+    Ok(())
 }
 
 pub(super) fn degrade_subscription_usage_to_local(

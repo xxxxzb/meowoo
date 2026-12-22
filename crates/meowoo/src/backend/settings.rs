@@ -169,6 +169,7 @@ impl<
     }
 
     async fn apply_live_yaml(&mut self, yaml: &str) -> Result<(), String> {
+        ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
         if core_is_under_helper(&self.machine) {
             let hc = self.helper.client().ok_or("特权助手客户端不可用")?;
             let status = hc

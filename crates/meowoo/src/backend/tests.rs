@@ -326,25 +326,30 @@ rules: ['MATCH,Exit']
     let path = dirs.profile_path("local");
     std::fs::write(&path, original).unwrap();
     let source = dirs.root.join("updated.yaml");
-    std::fs::write(&source, original.replace("Front", "Replacement")).unwrap();
-    write_local_profile_source(&dirs, "local", &source).unwrap();
-    let (emit, events) = test_emitter();
-    dispatch_isolated(
-        UiCommand::RefreshSubscription("local".into()),
-        &dirs,
-        &mut settings,
-        &Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
-        &mut CoreUpdateJobs::default(),
-        &emit,
-    )
-    .await;
-    assert!(
-        drain_events(&events)
-            .iter()
-            .any(|event| matches!(event, BackendEvent::Toast(t) if t.title.contains("校验失败")))
-    );
-    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
-    assert_eq!(settings.active_subscription_id.as_deref(), Some("other"));
+    for update in [
+        original.replace("Front", "Replacement"),
+        original.replace("port: 8080", "port: 8080, dialer-proxy: Missing"),
+    ] {
+        std::fs::write(&source, update).unwrap();
+        write_local_profile_source(&dirs, "local", &source).unwrap();
+        let (emit, events) = test_emitter();
+        dispatch_isolated(
+            UiCommand::RefreshSubscription("local".into()),
+            &dirs,
+            &mut settings,
+            &Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            &mut CoreUpdateJobs::default(),
+            &emit,
+        )
+        .await;
+        assert!(
+            drain_events(&events).iter().any(
+                |event| matches!(event, BackendEvent::Toast(t) if t.title.contains("校验失败"))
+            )
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(settings.active_subscription_id.as_deref(), Some("other"));
+    }
 }
 
 #[tokio::test]
@@ -14149,7 +14154,7 @@ rules:
     })
     .unwrap();
     // Terminate both HTTP proxy handshakes locally. No external destination is contacted.
-    tokio::time::timeout(Duration::from_secs(6), async {
+    let pending = tokio::time::timeout(Duration::from_secs(6), async {
         let (socket, _) = front.accept().await.unwrap();
         let mut stream = BufReader::new(socket);
         for expected in ["CONNECT 192.0.2.40:8123 ", "CONNECT www.gstatic.com:443 "] {
@@ -14168,11 +14173,38 @@ rules:
                 .await
                 .unwrap();
         }
+        stream
     })
     .await
     .expect("chain probe must pass through both proxies");
     tx.send(update(None)).unwrap();
-    wait_for_front(&rx, "Original").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut cleared = false;
+        loop {
+            for ev in drain_events(&rx) {
+                match ev {
+                    BackendEvent::GroupDelayTesting {
+                        group,
+                        testing: false,
+                    } if group == "Exit" => cleared = true,
+                    BackendEvent::ProxyDialers(map)
+                        if map.get("Exit").is_some_and(|n| n == "Original") =>
+                    {
+                        assert!(
+                            cleared,
+                            "restoring the profile must cancel the pending probe"
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending);
     assert!(saved().dialer_overrides.is_empty());
     tx.send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(6), actor)

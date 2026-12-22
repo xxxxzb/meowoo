@@ -321,6 +321,7 @@ impl<
                     }
                 }
                 CoreEffect::DisconnectStreams => {
+                    ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
                     self.streams.disconnect();
                 }
                 CoreEffect::ConnectStreams => {
