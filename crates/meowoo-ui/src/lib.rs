@@ -46,6 +46,12 @@ static SCENES: &[SceneSpec] = &[
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
     }),
+    ("overview-chain", |s| {
+        load_chain_scene(s, ThemePreference::Dark)
+    }),
+    ("overview-chain-light", |s| {
+        load_chain_scene(s, ThemePreference::Light)
+    }),
     ("overview-exit-flow", |s| {
         load_exit_stability_scene(s, ThemePreference::Dark, false)
     }),
@@ -761,6 +767,27 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.bump_overview_rev();
 }
 
+fn load_chain_scene(s: &mut UiState, theme: ThemePreference) {
+    load_scene(s, Page::Overview, theme, false);
+    let nodes = &mut s.app.proxies.proxies;
+    nodes.insert(
+        "亚洲中转".into(),
+        ProxyNode {
+            name: "亚洲中转".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["香港 01".into(), "东京 03".into()]),
+            now: Some("香港 01".into()),
+            ..Default::default()
+        },
+    );
+    if let Some(exit) = nodes.get_mut("洛杉矶 01") {
+        exit.proxy_type = "Socks5".into();
+    }
+    s.app
+        .proxy_dialers
+        .insert("洛杉矶 01".into(), "亚洲中转".into());
+}
+
 fn load_toast_detail_scene(s: &mut UiState, theme: ThemePreference, material: WindowMaterial) {
     load_scene(s, Page::Overview, theme, false);
     s.app.settings.window_material = material;
@@ -1327,6 +1354,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Key::Command('f') => {
             let target = match s.app.page {
+                Page::Proxies if s.chain_editor.is_some() => Some("chain-search"),
                 Page::Proxies if s.app.proxies.leaf_node_count() > 0 => Some("px-search"),
                 Page::Proxies => None,
                 Page::Connections => Some("cx-search"),
@@ -1352,6 +1380,9 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     if matches!(ev.key, Key::Escape) {
+        if s.chain_editor.take().is_some() {
+            return true;
+        }
         if s.stats_config_modal_open {
             s.close_stats_usage_modal();
             return true;

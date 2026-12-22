@@ -57,6 +57,16 @@ Meowoo uses a unified dual-mode palette: **Obsidian Slate** in dark mode and **C
   </tr>
 </table>
 
+### See proxy chains in Overview
+
+![Configured route from this Mac through Hong Kong and Los Angeles to a destination](docs/screenshots/chain-dark.png)
+
+![Expanded path with protocols and the upstream policy group](docs/screenshots/chain-light.png)
+
+In **Proxies → Proxy chain**, pick an exit, then an upstream node or group from the same subscription. The change applies to every rule that uses the exit. Restore the subscription configuration to remove the local override. The source file stays intact.
+
+Overview also recognizes `dialer-proxy` on inline YAML proxies and `relay` groups reported by the core. It builds the path from the configuration and current group selections. Destinations and counts come from connections using the exit. Dynamic groups can choose a different upstream for each connection. The delay test measures the full route to the test URL.
+
 ### Native macOS menu bar (pure native `NSMenu`)
 
 The resident `meowoo` daemon stays tucked into your macOS menu bar as an `Accessory` AppKit process (`NSStatusItem`: monochrome cat-ear `M` icon with stacked two-line live up/down speed when active; dimmed `M` without rates when off) with **zero Rune / Metal / GPU linkage**. Left-clicking or right-clicking the icon opens the unified native macOS `NSMenu` directly so you can:

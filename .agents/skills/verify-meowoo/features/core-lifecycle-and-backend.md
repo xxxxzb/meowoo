@@ -20,6 +20,8 @@ Core lifecycle and backend supervise a real `meow` proxy core in an isolated dat
 Preconditions: `doctor` reports `READY` and a real `meow` binary (`>= 0.30`) is discoverable by `CoreStore::resolve_binary()` (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
 - **Isolated live-backend suite:** run `"$V" live-backend --run-id "$RUN_ID"` (runs `meowoo-core-client` contract, `meowoo-core-manager` lifecycle, `meowoo-platform` helper/sysproxy, `meowoo-helper` integration, `meowoo` live-backend + port-strategy/foreign-holder + `ipc_runtime`, `meowoo-window`, and `meowoo-ui` tests into `target/verify-proof/$RUN_ID/live-backend/transcript.log`). Confirm exit code `0` and zero skipped-test warnings.
+- Run `cargo test -p meowoo --bin meowoo live_backend_chain_ -- --nocapture`. The isolated core must reject stale nodes, tunnel both HTTP CONNECT requests through the local listener, preserve the original subscription and restore its front. An inactive subscription refresh must retain the previous profile if its upstream would disappear.
+
 - **Zero host LaunchDaemon side effects:** confirm `/Library/LaunchDaemons/app.meowoo.helper.plist` and `/var/run/meowoo-helper.sock` were not created or modified.
 - **Resident lightweight baseline:** run `"$V" resident-audit --run-id "$RUN_ID"` (add `--release` for release audit) and confirm exit code `0` in `resident-audit/resident-audit.log`.
 - **Full-stack dual-binary E2E:** run `"$V" live-e2e --run-id "$RUN_ID"` and visually inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` (`内核运行中` + isolated config path).

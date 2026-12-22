@@ -324,6 +324,10 @@ impl<
                     self.streams.disconnect();
                 }
                 CoreEffect::ConnectStreams => {
+                    let dialers = std::fs::read_to_string(&self.dirs.config_yaml)
+                        .map(|yaml| meowoo_core_manager::config_gen::runtime_dialers(&yaml))
+                        .unwrap_or_default();
+                    self.emit.send(BackendEvent::ProxyDialers(dialers));
                     if let Some(c) = self.client.clone() {
                         replay_active_disabled_rules(&c, &self.dirs, &eff, &self.system_hosts)
                             .await;

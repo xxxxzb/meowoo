@@ -386,7 +386,7 @@ impl<
                                 self.active_port,
                                 self.mode,
                                 &res.body,
-                                self.settings.rule_overlay_for(Some(&id)),
+                                Some(&id),
                                 &self.system_hosts,
                             ),
                         )
@@ -515,7 +515,7 @@ impl<
                         self.active_port,
                         self.mode,
                         &res.body,
-                        self.settings.rule_overlay_for(Some(&id)),
+                        Some(&id),
                         &self.system_hosts,
                     ),
                 )
@@ -904,7 +904,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            self.settings.rule_overlay_for(Some(id)),
+            Some(id),
             &self.system_hosts,
         )
         .await
@@ -945,7 +945,7 @@ impl<
     pub(super) async fn read_and_validate_local_profile(
         &self,
         raw_path: &str,
-        overlay: Option<&RuleOverlay>,
+        subscription_id: Option<&str>,
         validation_fail_title: &str,
     ) -> Result<(PathBuf, String, String, usize), String> {
         let src = resolve_local_source_path(raw_path);
@@ -1000,7 +1000,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            overlay,
+            subscription_id,
             &self.system_hosts,
         )
         .await
@@ -1021,7 +1021,7 @@ impl<
     pub(super) async fn parse_and_validate_proxy_links(
         &self,
         content: &str,
-        overlay: Option<&RuleOverlay>,
+        subscription_id: Option<&str>,
         validation_fail_title: &str,
     ) -> Result<(String, usize), String> {
         let (normalized, node_count) = normalize_profile_content(content).map_err(|e| {
@@ -1040,7 +1040,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            overlay,
+            subscription_id,
             &self.system_hosts,
         )
         .await
@@ -1276,6 +1276,7 @@ pub(super) enum LocalSyncTrigger {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DelayTestOrigin {
+    Chain,
     Manual,
     Auto,
 }
@@ -1321,15 +1322,24 @@ pub(super) fn spawn_group_delay_test(
         let delay_res = tokio::select! {
             biased;
             _ = token.cancelled() => return,
-            res = c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS) => res,
+            res = async {
+                if origin == DelayTestOrigin::Chain {
+                    c.proxy_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(Some)
+                } else {
+                    c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(|_| None)
+                }
+            } => res,
         };
         if token.is_cancelled() {
             return;
         }
-        if let Err(e) = delay_res
-            && origin == DelayTestOrigin::Manual
-        {
-            emit_c.toast_formatted_error("测速失败", format_client_error(&e));
+        match delay_res {
+            Ok(Some(0)) => emit_c.toast(ToastLevel::Warning, "链路测速未收到响应", None),
+            Ok(Some(ms)) => emit_c.toast(ToastLevel::Success, format!("链路延迟 {ms} ms"), None),
+            Err(e) if origin != DelayTestOrigin::Auto => {
+                emit_c.toast_formatted_error("测速失败", format_client_error(&e))
+            }
+            _ => {}
         }
         let proxies_res = tokio::select! {
             biased;
@@ -1385,19 +1395,24 @@ pub(super) async fn validate_candidate_profile(
     active_port: Port,
     mode: OutboundMode,
     profile_yaml: &str,
-    candidate_overlay: Option<&RuleOverlay>,
+    subscription_id: Option<&str>,
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<(), String> {
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
-    let eff = effective_settings(settings, active_port);
-    let yaml = build_runtime_config_with_overlay_and_system_hosts(
-        &eff,
-        mode,
-        false,
-        Some(profile_yaml),
-        candidate_overlay,
-        system_hosts,
-    )
+    let mut eff = effective_settings(settings, active_port);
+    let yaml = if let Some(id) = subscription_id {
+        eff.active_subscription_id = Some(id.to_owned());
+        build_runtime_config_with_system_hosts(&eff, mode, false, Some(profile_yaml), system_hosts)
+    } else {
+        build_runtime_config_with_overlay_and_system_hosts(
+            &eff,
+            mode,
+            false,
+            Some(profile_yaml),
+            None,
+            system_hosts,
+        )
+    }
     .map_err(|e| e.to_string())?;
     let candidate_path = dirs.root.join("config.candidate.yaml");
     atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;

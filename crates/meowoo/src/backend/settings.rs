@@ -92,6 +92,9 @@ impl<
         }
         self.emit
             .send(BackendEvent::Settings(Box::new(candidate.clone())));
+        self.emit.send(BackendEvent::ProxyDialers(
+            meowoo_core_manager::config_gen::runtime_dialers(&yaml),
+        ));
         let proxies = if let Some(c) = self.client.as_ref() {
             replay_active_disabled_rules(c, &self.dirs, candidate, &self.system_hosts).await;
             let visibility = if record_subscription_transition {
@@ -123,6 +126,19 @@ impl<
         )
         .map_err(|e| e.to_string())?;
 
+        if let Some(id) = &eff.active_subscription_id
+            && let Some(requested) = eff.dialer_overrides.get(id)
+            && self.settings.dialer_overrides.get(id) != Some(requested)
+        {
+            let previous = self.settings.dialer_overrides.get(id);
+            let rendered = meowoo_core_manager::config_gen::runtime_dialers(&yaml);
+            if requested.iter().any(|(exit, front)| {
+                previous.and_then(|map| map.get(exit)) != Some(front)
+                    && rendered.get(exit) != Some(front)
+            }) {
+                return Err("出口已变更，请重新选择节点".into());
+            }
+        }
         if !under_helper {
             let binary = self.store.resolve_binary().map_err(|e| e.to_string())?;
             let candidate_path = self.dirs.root.join("config.candidate.yaml");

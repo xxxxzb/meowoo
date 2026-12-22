@@ -87,6 +87,10 @@ pub struct UiState {
     pub(crate) backend_disconnected: bool,
     visibility_sync: VisibilitySync,
     pub(crate) overview_data_rev: u64,
+    pub(crate) chain_target: Option<String>,
+    pub(crate) chain_expanded: bool,
+    pub(crate) chain_editor: Option<crate::pages::chains::ChainEditor>,
+    pub(crate) chain_search: TextEdit,
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
@@ -261,9 +265,11 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::TrafficAccounting(_)
         | BackendEvent::ProcessMemory(_)
         | BackendEvent::Statistics(_)
+        | BackendEvent::ProxyDialers(_)
         | BackendEvent::Proxies(_)
         | BackendEvent::Connections(_)
         | BackendEvent::Rules(_)
+        | BackendEvent::GroupDelayTesting { .. }
         | BackendEvent::LogsBatch(_)
         | BackendEvent::Config(_)
         | BackendEvent::Settings(_)
@@ -271,7 +277,6 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::Subscriptions(..) => true,
         BackendEvent::Capabilities { .. }
         | BackendEvent::Traffic(_)
-        | BackendEvent::GroupDelayTesting { .. }
         | BackendEvent::RuleProviders(_)
         | BackendEvent::DnsResults(_)
         | BackendEvent::DnsQueryAnswer(_)
@@ -388,6 +393,10 @@ impl UiState {
             backend_disconnected: false,
             visibility_sync: VisibilitySync::Idle,
             overview_data_rev: 0,
+            chain_target: None,
+            chain_expanded: false,
+            chain_editor: None,
+            chain_search: TextEdit::new(""),
             proxy_search_edit: TextEdit::new(""),
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
@@ -917,6 +926,7 @@ impl UiState {
 
     pub fn go(&mut self, page: Page) {
         self.app.page = page;
+        self.chain_editor = None;
         if page == Page::Overview {
             self.bump_overview_rev();
         }
