@@ -305,7 +305,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 52, "expected all 52 UiCommand variants");
+    assert_eq!(seen_tags.len(), 54, "expected all 54 UiCommand variants");
 }
 
 #[test]
@@ -652,7 +652,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 35, "expected all 35 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 36, "expected all 36 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
