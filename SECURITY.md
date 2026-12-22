@@ -2,13 +2,14 @@
 
 ## 支持的版本
 
-目前项目处于 `0.5.x` 阶段，仅对最新发布的版本及 `main` 分支提供安全修复。
+仅对最新发布的版本及 `main` 分支提供安全修复。
 
 ## 安全边界设计
 
 Meowoo 在架构上对敏感数据与高权限操作设置了明确边界：
 
-- **本地内核控制通道**：默认使用 Unix Domain Socket（`controller.sock`）配合 `0600` 权限生成的 Bearer Secret 与 `meow` 内核通信；敏感配置、订阅文件、流量台账与本地源文件映射均采用 `0600` 原子写入，订阅链接存放在 macOS 钥匙串（`app.meowoo`）。
+- **本地内核控制通道**使用 Unix Domain Socket（`controller.sock`）和 `0600` 权限的 Bearer Secret。复用密钥时会校验文件类型、所有者和权限，拒绝链接，并在发现权限异常时轮换密钥。敏感配置、订阅文件、流量台账与本地源文件映射均采用 `0600` 原子写入。
+- **订阅链接**存放在 macOS 钥匙串（`app.meowoo`）。下载订阅和查询用量时禁用 `Referer`，拒绝 HTTPS 降级重定向。读取旧凭据失败时停止编辑，保存失败时尝试恢复原凭据并报告恢复错误。
 - **双二进制 UI IPC 通道（`ui.sock`）与单实例锁（`meowoo.lock`）**：
   - 常驻守护进程 `meowoo` 与按需窗口进程 `meowoo-window` 通过本地 Unix Domain Socket（`<data_dir>/ui.sock`，路径过长时自动回退至受限于 macOS `sun_path` 长度的短哈希路径）通信。
   - `ui.sock` 绑定后强制收紧为 `0600` 文件权限，并在绑定、连接与清理前拒绝符号链接或非套接字路径。
@@ -17,7 +18,7 @@ Meowoo 在架构上对敏感数据与高权限操作设置了明确边界：
   - 单实例锁文件 `meowoo.lock` 以 `0600` + `O_NOFOLLOW` 方式打开并持有独占 `flock`，拒绝符号链接竞态。
 - **离线订阅转换**：节点分享链接（`ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://`）及 Base64 订阅全部在本地离线解析，不会向任何第三方转换服务发送节点凭据。
 - **应用自更新离线验签**：应用自更新强制校验内嵌 Ed25519 公钥签名与归档 SHA-256，并在替换 `.app` 包前通过 `ui.sock` 广播 `Shutdown` 安全终止全部活跃 `meowoo-window` 进程，失败时自动回滚旧版本。
-- **特权 TUN 守护进程（`meowoo-helper`）**：客户端不向 Helper 传递任意可执行文件路径；Helper 仅接受 `.tar.gz` 发布归档，执行无符号链接检查、独立校验 SHA-256 与版本下限，并对 `allow-lan` 允许网段与 `listeners` 配置执行白名单约束。
+- **特权 TUN 守护进程（`meowoo-helper`）**拒绝客户端提交的内核归档，仅使用受信任的已安装内核，并对 `allow-lan` 允许网段与 `listeners` 配置执行白名单约束。密钥变化后，下一次成功应用配置会重新启动内核。
 - **全工作区零 `unsafe`**：Workspace 启用 `unsafe_code = "forbid"`。
 
 ## 报告安全漏洞

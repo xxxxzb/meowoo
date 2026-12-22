@@ -58,8 +58,8 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "3993b5cf54a9f8143adf3
 tray-icon = { version = "0.27", default-features = false }
 
 # Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
 
 # Async & networking
@@ -76,12 +76,12 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 url = "2"
 
 # Archive & hashing
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
 flate2 = "1"
 tar = "0.4"
 base64 = "0.22"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["zeroize"] }
 
 # Errors & logging
 thiserror = "2"

@@ -10655,13 +10655,107 @@ rules:
 
 #[tokio::test]
 async fn live_backend_edit_remote_rollback_clears_new_keychain_when_prev_missing() {
+    let keychain = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
+    if failed_remote_edit(Arc::clone(&keychain)).await.is_none() {
+        return;
+    }
+    assert_eq!(
+        keychain.load("subscription:sub-1").unwrap(),
+        None,
+        "failed edit rollback must remove newly stored URL when no prior credential existed"
+    );
+}
+
+struct EditCredentials {
+    inner: meowoo_platform::InMemoryCredentialStore,
+    fail_read: bool,
+    fail_restore: bool,
+    writes: AtomicUsize,
+}
+
+impl CredentialStore for EditCredentials {
+    fn load(&self, account: &str) -> Result<Option<String>, meowoo_platform::KeychainError> {
+        if self.fail_read {
+            return Err(meowoo_platform::KeychainError::Backend("locked".into()));
+        }
+        self.inner.load(account)
+    }
+
+    fn store(&self, account: &str, value: &str) -> Result<(), meowoo_platform::KeychainError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_restore && value == "old" {
+            return Err(meowoo_platform::KeychainError::Backend("denied".into()));
+        }
+        self.inner.store(account, value)
+    }
+
+    fn delete(&self, account: &str) -> Result<(), meowoo_platform::KeychainError> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_restore {
+            return Err(meowoo_platform::KeychainError::Backend("denied".into()));
+        }
+        self.inner.delete(account)
+    }
+}
+
+#[tokio::test]
+async fn live_backend_edit_remote_preserves_credentials_and_reports_keychain_failures() {
+    for (previous, fail_read, fail_restore, expected_error) in [
+        (Some("old"), true, false, "读取系统钥匙串失败"),
+        (Some("old"), false, true, "恢复原订阅链接失败"),
+        (None, false, true, "恢复原订阅链接失败"),
+        (Some("old"), false, false, "保存设置失败"),
+    ] {
+        let keychain = Arc::new(EditCredentials {
+            inner: Default::default(),
+            fail_read,
+            fail_restore,
+            writes: AtomicUsize::new(0),
+        });
+        if let Some(url) = previous {
+            keychain.inner.store("subscription:sub-1", url).unwrap();
+        }
+        let Some(events) = failed_remote_edit(Arc::clone(&keychain)).await else {
+            return;
+        };
+        assert_eq!(
+            keychain.writes.load(Ordering::SeqCst),
+            if fail_read { 0 } else { 2 }
+        );
+        if fail_restore {
+            assert!(events.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::SubscriptionEditFinished { id, ok: false, error: Some(message) }
+                    if id == "sub-1" && message.contains("重新填写原订阅链接")
+            )));
+        } else {
+            assert_eq!(
+                keychain
+                    .inner
+                    .load("subscription:sub-1")
+                    .unwrap()
+                    .as_deref(),
+                previous
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Toast(notice)
+            if notice.level == ToastLevel::Error && notice.title.contains(expected_error))),
+            "missing {expected_error}: {events:?}"
+        );
+    }
+}
+
+async fn failed_remote_edit<K: CredentialStore + 'static>(
+    keychain: Arc<K>,
+) -> Option<Vec<BackendEvent>> {
     let tmp = tempfile::tempdir().expect("tempdir");
     let dirs = AppDirs::from_root(tmp.path().to_path_buf());
     if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
-        eprintln!(
-            "skipping live_backend_edit_remote_rollback_clears_new_keychain_when_prev_missing: meow binary missing"
-        );
-        return;
+        eprintln!("skipping remote edit rollback: no meow binary installed");
+        return None;
     }
     dirs.ensure_layout().expect("layout");
     let yaml_v1 = "\
@@ -10721,7 +10815,6 @@ rules:
         Arc::new(MacHelperInstaller),
         false,
     );
-    let keychain = Arc::new(meowoo_platform::InMemoryCredentialStore::default());
     let seed_settings = AppSettings {
         mixed_port,
         active_subscription_id: None,
@@ -10741,7 +10834,7 @@ rules:
             allow_auto_app_update: false,
             sysproxy,
             helper,
-            keychain: Arc::clone(&keychain),
+            keychain,
             intervals: BackendIntervals::PRODUCTION,
             on_before_app_update_handoff: None,
             shutdown: CancellationToken::new(),
@@ -10770,14 +10863,16 @@ rules:
         })
         .expect("send edit");
     let mut finished = None;
+    let mut events = Vec::new();
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(8);
     while tokio::time::Instant::now() < dl2 && finished.is_none() {
         for ev in drain_events(&ev_rx) {
-            if let BackendEvent::SubscriptionEditFinished { id, ok, .. } = ev
+            if let BackendEvent::SubscriptionEditFinished { id, ok, .. } = &ev
                 && id == "sub-1"
             {
-                finished = Some(ok);
+                finished = Some(*ok);
             }
+            events.push(ev);
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
@@ -10787,10 +10882,10 @@ rules:
     cmd_tx.send(UiCommand::Quit).expect("quit");
     let _ = actor.await;
     assert_eq!(
-        keychain.load("subscription:sub-1").unwrap(),
-        None,
-        "failed edit rollback must remove newly stored URL when no prior credential existed"
+        std::fs::read_to_string(dirs.profile_path("sub-1")).unwrap(),
+        yaml_v1
     );
+    Some(events)
 }
 
 #[tokio::test]

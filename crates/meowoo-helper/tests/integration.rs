@@ -957,6 +957,15 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "unprivileged TUN failure must not kill or restart the running meow process"
         );
 
+        let secret_path = helper_root.join("priv/secret");
+        let previous_secret = fs::read(&secret_path).unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let yaml = build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap();
+        let rotated = helper.apply_core(yaml, false).await.unwrap();
+        assert_ne!(rotated.core_pid.unwrap(), pid1);
+        assert!(fs::read(&secret_path).unwrap() != previous_secret);
+        assert_eq!(core_client.configs().await.unwrap().mixed_port, port.get());
+
         // StopCore gracefully terminates real meow and cleans internal ctl.sock; api.sock
         // returns 503 until helper exits on SIGTERM.
         let stopped = helper.stop_core().await.expect("StopCore");

@@ -9,6 +9,18 @@ use tokio::task::{AbortHandle, Id, JoinSet};
 
 pub(super) const MAX_LOCAL_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
 
+impl Emitter {
+    fn subscription_edit_error(&self, id: String, title: &str, error: FormattedError) {
+        let summary = error.summary.clone();
+        self.toast_formatted_error(title, error);
+        self.send(BackendEvent::SubscriptionEditFinished {
+            id,
+            ok: false,
+            error: Some(summary),
+        });
+    }
+}
+
 pub(super) enum Download {
     Import {
         name: String,
@@ -494,14 +506,11 @@ impl<
                 let res = match result {
                     Ok(r) => r,
                     Err(e) => {
-                        let formatted = format_config_gen_error(&e);
-                        let inline_err = formatted.summary.clone();
-                        self.emit.toast_formatted_error("下载订阅失败", formatted);
-                        self.emit.send(BackendEvent::SubscriptionEditFinished {
+                        self.emit.subscription_edit_error(
                             id,
-                            ok: false,
-                            error: Some(inline_err),
-                        });
+                            "下载订阅失败",
+                            format_config_gen_error(&e),
+                        );
                         return;
                     }
                 };
@@ -529,14 +538,11 @@ impl<
                         "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
                         &sanitized,
                     );
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("订阅配置校验失败（已保留原订阅）", formatted);
-                    self.emit.send(BackendEvent::SubscriptionEditFinished {
+                    self.emit.subscription_edit_error(
                         id,
-                        ok: false,
-                        error: Some(inline_err),
-                    });
+                        "订阅配置校验失败（已保留原订阅）",
+                        formatted,
+                    );
                     return;
                 }
                 if !self.settings.subscriptions.iter().any(|s| s.id == id) {
@@ -562,33 +568,40 @@ impl<
                         .await;
                 }
                 let prev_was_remote = existing.kind == SubscriptionKind::Remote;
+                let account = format!("subscription:{id}");
                 let prev_keychain = if prev_was_remote {
-                    meowoo_platform::keychain::load_async(
+                    match meowoo_platform::keychain::load_async(
                         Arc::clone(&self.keychain),
-                        format!("subscription:{id}"),
+                        account.clone(),
                     )
                     .await
-                    .ok()
-                    .flatten()
+                    {
+                        Ok(previous) => previous,
+                        Err(err) => {
+                            self.emit.subscription_edit_error(
+                                id,
+                                "读取系统钥匙串失败",
+                                format_keychain_error(&err),
+                            );
+                            return;
+                        }
+                    }
                 } else {
                     None
                 };
+                let source_label = redact_subscription_url(&url);
                 if let Err(e) = meowoo_platform::keychain::store_async(
                     Arc::clone(&self.keychain),
-                    format!("subscription:{id}"),
-                    url.clone(),
+                    account.clone(),
+                    url,
                 )
                 .await
                 {
-                    let formatted = format_keychain_error(&e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("写入系统钥匙串失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionEditFinished {
+                    self.emit.subscription_edit_error(
                         id,
-                        ok: false,
-                        error: Some(inline_err),
-                    });
+                        "写入系统钥匙串失败",
+                        format_keychain_error(&e),
+                    );
                     return;
                 }
                 let now = unix_now();
@@ -598,7 +611,7 @@ impl<
                 };
                 sub.name = name;
                 sub.kind = SubscriptionKind::Remote;
-                sub.source_label = redact_subscription_url(&url);
+                sub.source_label = source_label;
                 sub.has_local_source = false;
                 sub.node_count = res.node_count;
                 sub.mark_updated("刚刚更新", now);
@@ -618,16 +631,33 @@ impl<
                     cfg.calibration = None;
                 }
                 if !self.commit_profile_refresh(&id, &res.body, next).await {
-                    match prev_keychain {
+                    let rollback = match prev_keychain {
                         Some(old_url) => {
-                            let _ = meowoo_platform::keychain::store_async(
+                            meowoo_platform::keychain::store_async(
                                 Arc::clone(&self.keychain),
-                                format!("subscription:{id}"),
+                                account,
                                 old_url,
                             )
-                            .await;
+                            .await
                         }
-                        None => remove_import_credential(&self.keychain, &id, &self.emit).await,
+                        None => {
+                            meowoo_platform::keychain::delete_async(
+                                Arc::clone(&self.keychain),
+                                account,
+                            )
+                            .await
+                        }
+                    };
+                    if let Err(err) = rollback {
+                        self.emit.subscription_edit_error(
+                            id,
+                            "恢复原订阅链接失败",
+                            FormattedError::with_detail(
+                                "订阅未保存，钥匙串中的链接可能已变更。请重新填写原订阅链接。",
+                                err.to_string(),
+                            ),
+                        );
+                        return;
                     }
                     self.emit.send(BackendEvent::SubscriptionEditFinished {
                         id,

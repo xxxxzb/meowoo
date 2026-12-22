@@ -20,6 +20,8 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const CONFIG_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(unix)]
+const SECRET_BYTES: usize = 32;
+#[cfg(unix)]
 const STALE_REAP_GRACE: Duration = Duration::from_millis(1000);
 #[cfg(unix)]
 const STALE_REAP_KILL_WAIT: Duration = Duration::from_millis(500);
@@ -118,17 +120,61 @@ async fn validate_config_with_timeout(
 }
 
 /// Ensures a `0600` secret file exists and returns its secret token.
+///
+/// # Errors
+/// Rejects links, non-regular files, foreign owners and I/O failures.
 pub fn ensure_secret_file(dirs: &AppDirs) -> Result<String, ProcessError> {
-    if dirs.secret_file.is_file() {
-        let existing = fs::read_to_string(&dirs.secret_file)?;
-        let trimmed = existing.trim().to_string();
-        if !trimmed.is_empty() {
-            return Ok(trimmed);
-        }
+    #[cfg(unix)]
+    if let Some(secret) = read_private_secret(&dirs.secret_file)? {
+        return Ok(secret);
     }
     let secret = generate_secret()?;
     atomic_write_private(&dirs.secret_file, secret.as_bytes())?;
     Ok(secret)
+}
+
+#[cfg(unix)]
+fn read_private_secret(path: &Path) -> std::io::Result<Option<String>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use rustix::io::Errno;
+    use std::io::{Error, ErrorKind, Read as _};
+    use std::os::unix::fs::MetadataExt as _;
+
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP) => {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "refused non-regular secret file",
+            ));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "refused non-regular or multiply linked secret file",
+        ));
+    }
+    if meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "unexpected secret file owner",
+        ));
+    }
+    if meta.mode() & 0o7777 != 0o600 {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take((SECRET_BYTES * 2 + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .filter(|s| s.len() == SECRET_BYTES * 2 && s.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
 fn generate_secret() -> Result<String, ProcessError> {
@@ -149,7 +195,7 @@ fn generate_secret() -> Result<String, ProcessError> {
 fn generate_secret_from_path(urandom_path: &Path) -> Result<String, ProcessError> {
     use std::io::Read as _;
     let mut file = fs::File::open(urandom_path)?;
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; SECRET_BYTES];
     file.read_exact(&mut buf)?;
     Ok(hex::encode(buf))
 }
@@ -458,6 +504,59 @@ mod tests {
             Ok(Err(ProcessError::HealthCheck(_)))
         ));
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_reuses_private_tokens_and_rotates_exposed_ones() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let first = ensure_secret_file(&dirs).unwrap();
+        assert!(ensure_secret_file(&dirs).unwrap() == first);
+        fs::set_permissions(&dirs.secret_file, fs::Permissions::from_mode(0o644)).unwrap();
+        let rotated = ensure_secret_file(&dirs).unwrap();
+        assert!(rotated != first);
+        assert_eq!(rotated.len(), 64);
+        assert!(fs::read_to_string(&dirs.secret_file).unwrap() == rotated);
+        assert_eq!(
+            fs::metadata(&dirs.secret_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
+        );
+        assert!(ensure_secret_file(&dirs).unwrap() == rotated);
+        for invalid in [vec![], vec![b'x'; 64], vec![b'a'; 65]] {
+            fs::write(&dirs.secret_file, &invalid).unwrap();
+            let token = ensure_secret_file(&dirs).unwrap();
+            assert_eq!(token.len(), 64);
+            assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+            assert!(token.as_bytes() != invalid);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_file_rejects_links_and_non_regular_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let other = tmp.path().join("other");
+        let original = ensure_secret_file(&dirs).unwrap();
+        fs::rename(&dirs.secret_file, &other).unwrap();
+        symlink(&other, &dirs.secret_file).unwrap();
+        assert!(ensure_secret_file(&dirs).is_err());
+        fs::remove_file(&dirs.secret_file).unwrap();
+        fs::hard_link(&other, &dirs.secret_file).unwrap();
+        assert!(ensure_secret_file(&dirs).is_err());
+        assert!(fs::read_to_string(&other).unwrap() == original);
+        fs::remove_file(&dirs.secret_file).unwrap();
+        fs::create_dir(&dirs.secret_file).unwrap();
+        assert!(ensure_secret_file(&dirs).is_err());
     }
 
     #[cfg(unix)]
