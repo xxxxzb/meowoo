@@ -32,7 +32,7 @@ use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
     AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, CoreUpdateInfo,
     CoreVersion, HelperServiceState, LiveRuleSlot, LogEntry, OutboundMode, Port,
-    ProcessMemorySnapshot, RuleOverlay, RulePlacement, SubscriptionKind, SubscriptionMeta,
+    ProcessMemorySnapshot, RulePlacement, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
     classify_subscription_source, merge_effective_system_proxy_bypass,
@@ -1156,6 +1156,7 @@ impl<
             }
             UiCommand::SelectProxy { group, node } => {
                 if let Some(c) = self.client.as_ref() {
+                    ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
                     if let Err(e) = c.select_proxy(&group, &node).await {
                         self.emit
                             .toast_formatted_error("切换节点失败", format_client_error(&e));
@@ -1173,6 +1174,74 @@ impl<
                         );
                     }
                 }
+            }
+            UiCommand::SetDialerProxy {
+                subscription_id,
+                exit,
+                front,
+            } => {
+                if self.settings.active_subscription_id.as_ref() != Some(&subscription_id) {
+                    self.emit
+                        .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+                    return;
+                }
+                let mut candidate = self.settings.clone();
+                if let Some(front) = front {
+                    let current = match &self.client {
+                        Some(core) => core.proxies().await.ok(),
+                        None => None,
+                    };
+                    let valid = current.as_ref().is_some_and(|snapshot| {
+                        snapshot
+                            .proxies
+                            .get(&exit)
+                            .is_some_and(|n| n.is_chain_candidate(false))
+                            && snapshot
+                                .proxies
+                                .get(&front)
+                                .is_some_and(|n| n.is_chain_candidate(true))
+                    });
+                    if !valid {
+                        self.emit
+                            .toast(ToastLevel::Warning, "节点不可用，请刷新后重新选择", None);
+                        return;
+                    }
+                    if exit == front || front.trim().is_empty() {
+                        self.emit.toast(
+                            ToastLevel::Warning,
+                            "请选择不同的前置代理和出口节点",
+                            None,
+                        );
+                        return;
+                    }
+                    candidate
+                        .dialer_overrides
+                        .entry(subscription_id)
+                        .or_default()
+                        .insert(exit, front);
+                } else if let Some(map) = candidate.dialer_overrides.get_mut(&subscription_id) {
+                    map.remove(&exit);
+                    if map.is_empty() {
+                        candidate.dialer_overrides.remove(&subscription_id);
+                    }
+                }
+                if self
+                    .apply_settings_change(&candidate, self.streams.visibility())
+                    .await
+                {
+                    self.settings = candidate;
+                    self.emit.toast(ToastLevel::Success, "链式代理已更新", None);
+                }
+            }
+            UiCommand::TestChainDelay { exit } => {
+                spawn_group_delay_test(
+                    self.client.as_ref(),
+                    &mut self.delay_test,
+                    &self.shutdown,
+                    &self.emit,
+                    exit,
+                    DelayTestOrigin::Chain,
+                );
             }
             UiCommand::TestGroupDelay { group } => {
                 spawn_group_delay_test(
@@ -1968,7 +2037,7 @@ impl<
                             self.active_port,
                             self.mode,
                             &yaml,
-                            self.settings.rule_overlay_for(Some(&id)),
+                            Some(&id),
                             &self.system_hosts,
                         )
                         .await
@@ -2169,7 +2238,6 @@ impl<
                 self.subscriptions.cancel_usage(&id);
 
                 let prev_was_remote = existing.kind == SubscriptionKind::Remote;
-                let overlay = self.settings.rule_overlay_for(Some(&id)).cloned();
                 match classify_subscription_source(&src) {
                     SubscriptionSourceInputKind::RemoteUrl => {
                         let fetcher = match SubscriptionFetcher::new() {
@@ -2204,7 +2272,7 @@ impl<
                         let (normalized, node_count) = match self
                             .parse_and_validate_proxy_links(
                                 &src,
-                                overlay.as_ref(),
+                                Some(&id),
                                 "节点配置校验失败（已保留原订阅）",
                             )
                             .await
@@ -2283,7 +2351,7 @@ impl<
                         let (src_path, file_name, normalized, node_count) = match self
                             .read_and_validate_local_profile(
                                 &src,
-                                overlay.as_ref(),
+                                Some(&id),
                                 "本地配置校验失败（已保留原订阅）",
                             )
                             .await

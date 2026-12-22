@@ -1,3 +1,4 @@
+pub mod chains;
 pub mod connections;
 pub mod dns;
 pub mod logs;

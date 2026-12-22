@@ -7,6 +7,7 @@ pub mod app_state;
 pub mod app_update_machine;
 pub mod core_machine;
 pub mod format;
+pub mod proxy_chain;
 pub mod rule_overlay;
 pub mod settings;
 pub mod stats;
