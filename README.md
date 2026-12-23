@@ -14,7 +14,7 @@
 
 ![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0c0e15?style=flat-square&logo=apple&logoColor=8d92ff)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
-![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
+[![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-5b5fe0?style=flat-square)](LICENSE)
 
 **[下载最新版 ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [流量预测](#流量统计与用量预测) · [安装与配置](#下载与安装) · [界面预览](#界面预览) · [更新说明](#应用更新与内核更新) · [从源码构建](#从源码构建)
 
@@ -294,6 +294,8 @@ cargo build --release -p meowoo -p meowoo-window
 
 ---
 
-## 开源许可
+## 许可证
 
-本项目采用 **MIT License** 开源，详见 [LICENSE](LICENSE)。
+Meowoo 当前源码采用 [MIT + NO CLAUDE License（MITNC-1.0）](LICENSE)。符合许可条件的个人和组织可以使用、修改、分发和商用。第 2 条排除 Anthropic 及条款中定义的相关方。再分发时请保留版权和许可声明，并遵守第 2 条的限制。
+
+这是一份源码可用许可，不符合 [OSI 开源定义](https://opensource.org/osd) 第 5 条。已发布的 [v0.10.1](https://github.com/xxxxzb/meowoo/blob/v0.10.1/LICENSE) 及更早版本仍适用各自发布时的许可。随应用分发的 meow-rs 内核和其他第三方组件遵循各自的许可证。

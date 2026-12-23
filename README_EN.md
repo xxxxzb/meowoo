@@ -14,7 +14,7 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 
 ![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0c0e15?style=flat-square&logo=apple&logoColor=8d92ff)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
-![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
+[![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-5b5fe0?style=flat-square)](LICENSE)
 
 **[Download ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [Usage forecasts](#traffic-tracking-and-usage-forecasts) · [Get started](#download-and-install) · [Screenshots](#screenshots) · [Updates](#app-and-core-updates) · [Build](#build-from-source)
 
@@ -293,4 +293,6 @@ cargo build --release -p meowoo -p meowoo-window
 
 ## License
 
-Licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
+The current Meowoo source uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Eligible users may use, modify, distribute and sell the work. Section 2 excludes Anthropic and the other parties it defines. Redistributions must retain the copyright and permission notices and carry forward the Section 2 restrictions.
+
+This is a source-available license. Its exclusions conflict with section 5 of the [Open Source Definition](https://opensource.org/osd). [v0.10.1](https://github.com/xxxxzb/meowoo/blob/v0.10.1/LICENSE) and earlier releases retain their original licenses. The bundled meow-rs core and other third-party components remain under their own licenses.
