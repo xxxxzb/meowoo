@@ -21,7 +21,9 @@ case "$*" in
   'rev-parse HEAD'|"rev-parse refs/tags/$TAG^{commit}") echo "$SOURCE_SHA" ;;
   'rev-parse HEAD^{tree}') echo "$TREE" ;;
   'remote get-url --push --all origin') echo "https://github.com/$GITHUB_REPOSITORY" ;;
-  'status --porcelain'|"show-ref --verify --quiet refs/tags/$TAG"|"push origin refs/tags/$TAG") ;;
+  "show-ref --verify --quiet refs/tags/$TAG") test -e "$FIXTURE/tag-created" ;;
+  "tag -a $TAG "*) touch "$FIXTURE/tag-created" ;;
+  "ls-remote --tags origin refs/tags/$TAG"|'status --porcelain'|"push origin refs/tags/$TAG") ;;
   *) echo "Unexpected git $*" >&2; exit 2 ;;
 esac
 MOCK
@@ -37,7 +39,8 @@ case "$1 $2" in
   "api repos/$GITHUB_REPOSITORY/commits/refs/heads/main") echo "${MAIN_SHA:-$SOURCE_SHA}" ;;
   "api repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG") echo "${TAG_SHA:-$SOURCE_SHA}" ;;
   "api repos/$GITHUB_REPOSITORY/releases/latest") echo "${LATEST:-v1.2.2}" ;;
-  'api --paginate') echo "$TAG" ;;
+  'api --paginate') if [[ -e "$FIXTURE/draft-created" ]]; then echo "$TAG"; fi ;;
+  'release create') [[ "$*" == *--draft* && "$*" == *--verify-tag* ]] || exit 2; touch "$FIXTURE/draft-created" ;;
   'release view')
     for file in "$remote"/*; do
       [[ -f "$file" ]] || continue
@@ -82,11 +85,31 @@ jq '[.]' <<<"$good" >statuses
 reject "different tree" ./scripts/check-local-ci.sh "$SOURCE_SHA" "$SOURCE_SHA"
 "${gate[@]}"
 
-mkdir -p "dist/$TAG"
-echo "$SOURCE_SHA" >"dist/$TAG/source-sha"
+cat >scripts/package-macos.sh <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+mkdir dist
+cd dist
 for file in "$ZIP" "$DMG"; do
-  (cd "dist/$TAG" && echo "$file" >"$file" && shasum -a 256 "$file" >"$file.sha256")
+  echo "$file" >"$file"
+  shasum -a 256 "$file" >"$file.sha256"
 done
+MOCK
+cat >scripts/ci.sh <<'MOCK'
+#!/usr/bin/env bash
+[[ "$1" == --report ]] || exit 2
+touch "$FIXTURE/ci-verified"
+MOCK
+for name in scripts/verified-core.sh bin/uv bin/hdiutil bin/unzip; do
+  printf '#!/bin/bash\nexit 0\n' >"$name"
+done
+echo test >scripts/app-update.pub
+chmod +x scripts/*.sh bin/*
+echo "Testing release with a simulated GitHub repository."
+./scripts/release-macos.sh --publish >mock-output
+[[ -s dispatch && -f tag-created && -f draft-created && -f ci-verified ]] || exit 1
+reject "already exists" ./scripts/release-macos.sh --publish
+rm dispatch "remote/$DMG"
 ZIP_SHA256=$(cut -d' ' -f1 "dist/$TAG/$ZIP.sha256")
 DMG_SHA256=$(cut -d' ' -f1 "dist/$TAG/$DMG.sha256")
 export ZIP_SHA256 DMG_SHA256
@@ -94,11 +117,11 @@ resume=(./scripts/release-macos.sh --resume)
 assets=./scripts/release-assets.sh
 MAIN_SHA=stale reject "main has moved" "${resume[@]}"
 LATEST="$TAG" reject "must advance" "${resume[@]}"
+chmod u+w "dist/$TAG/$ZIP"
 echo changed >"dist/$TAG/$ZIP"
 reject "FAILED" "${resume[@]}"
 echo "$ZIP" >"dist/$TAG/$ZIP"
-cp "dist/$TAG/$ZIP" remote/
-"${resume[@]}"
+"${resume[@]}" >mock-output
 grep -q "dmg_sha256=$DMG_SHA256" dispatch || exit 1
 TAG_SHA=stale reject "Wrong tag commit" "$assets" download
 DRAFT=false reject "Unexpected release" "$assets" download
