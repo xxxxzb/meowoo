@@ -50,7 +50,9 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
     } else {
         p.ink3
     });
-    let status_text = if taking_over {
+    let status_text = if let Some(message) = app.update_restore_message() {
+        message
+    } else if taking_over {
         format!("正在接管流量 · {}模式", app.mode.label())
     } else if other_ep.is_some() {
         "系统代理由其他应用控制".into()

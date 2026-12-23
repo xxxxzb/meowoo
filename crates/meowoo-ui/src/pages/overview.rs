@@ -13,8 +13,8 @@ use std::collections::VecDeque;
 
 use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_rate};
 use meowoo_model::{
-    CoreStatus, Page, SplitPeriodData, SplitRankItem, StatsTab, TrafficRoute, TrafficWindow,
-    UsageAlertLevel, UsageSourceState,
+    Page, SplitPeriodData, SplitRankItem, StatsTab, TrafficRoute, TrafficWindow, UsageAlertLevel,
+    UsageSourceState,
 };
 use rune::{Cursor, El, MotionIntent, Transition, col, el, icon, memo, row, text};
 
@@ -85,7 +85,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
     let ov_base = (s.overview_data_rev, palette_key);
 
     let chart_el = if s.app.traffic_window == TrafficWindow::Wave {
-        let wave_active = matches!(s.app.core_status, CoreStatus::Running { .. });
+        let wave_active = s.app.core_is_serving();
         let proxy_amp = if s.bridge.is_some() && wave_active {
             s.traffic_wave_proxy_amp
         } else {

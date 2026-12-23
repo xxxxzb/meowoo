@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use meowoo_core_manager::CoreStore;
 use meowoo_core_manager::paths::AppDirs;
@@ -268,25 +268,17 @@ pub(crate) async fn wait_for_helper_ready(
     {
         client = client.with_expected_peer_uid(uid);
     }
-    let deadline = Instant::now() + timeout;
-    let mut last_err = "等待特权助手就绪超时".to_string();
-    while Instant::now() < deadline {
-        match client.ping().await {
-            Ok(status) => return Ok(status),
-            Err(HelperClientError::VersionMismatch {
+    client
+        .wait_for_ready(timeout)
+        .await
+        .map_err(|err| match err {
+            HelperClientError::VersionMismatch {
                 installed,
                 expected,
-            }) => {
-                return Err(HelperOpError::VersionMismatch {
-                    installed,
-                    expected,
-                });
-            }
-            Err(e) => {
-                last_err = e.to_string();
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-    Err(HelperOpError::Failed(last_err))
+            } => HelperOpError::VersionMismatch {
+                installed,
+                expected,
+            },
+            other => HelperOpError::Failed(format!("{other}")),
+        })
 }

@@ -25,7 +25,8 @@ use meowoo_ipc::{
 };
 use meowoo_model::{
     AppState, BackendEvent, CoreStatus, LogEntry, OutboundMode, Page, Port, ProxiesSnapshot,
-    ProxyNode, SystemProxyState, ToastLevel, ToastNotice, TrafficSample, UiCommand,
+    ProxyNode, SystemProxyState, ToastLevel, ToastNotice, TrafficSample, TunStatus, UiCommand,
+    UpdateRestore,
 };
 use meowoo_platform::helper::current_effective_uid;
 
@@ -832,6 +833,66 @@ async fn event_flood_during_disconnect_never_swallows_visibility_downgrade() {
         "concurrent publish_event flood must never swallow disconnect visibility downgrade"
     );
     server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn update_window_opens_with_restored_switches_and_tracks_only_its_own_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("ui.sock");
+    let (commands, _rx) = mpsc::sync_channel(32);
+    let mut state = AppState::default();
+    state.focus_app_update = true;
+    state.update_restore = UpdateRestore::Restoring;
+    let server = Arc::new(
+        spawn_ipc_server(
+            IpcServerConfig::new(sock.clone()),
+            state,
+            commands,
+            Some(Arc::new(|_| {})),
+        )
+        .unwrap(),
+    );
+    server.confirm_app_update();
+    assert_eq!(server.update_window_page(), None);
+    server.request_open_main_window(Some(Page::Settings));
+    let publisher = Arc::clone(&server);
+    let restore = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        publisher.publish_event(BackendEvent::SystemProxy(SystemProxyState::Ours {
+            port: 7890,
+        }));
+        publisher.publish_event(BackendEvent::Tun(TunStatus::Running));
+        publisher.publish_event(BackendEvent::UpdateRestore(UpdateRestore::Idle));
+    });
+    let window = connect_ui_session(&sock).unwrap();
+    restore.await.unwrap();
+    assert!(window.initial_state.system_proxy.is_ours());
+    assert!(window.initial_state.tun_status.is_active());
+    assert_eq!(window.initial_state.update_restore, UpdateRestore::Idle);
+    assert_eq!(window.initial_state.page, Page::Settings);
+    assert!(window.initial_state.focus_app_update);
+    assert!(window.initial_state.app_update_confirmed);
+    assert_eq!(server.update_window_page(), Some(Page::Settings));
+    window
+        .command_tx
+        .send(UiCommand::WindowPage(Page::Logs))
+        .unwrap();
+    assert!(wait_until(Duration::from_secs(2), || server
+        .update_window_page()
+        == Some(Page::Logs)));
+    window.disconnect_and_join();
+    assert!(wait_until(Duration::from_secs(2), || server
+        .update_window_page()
+        .is_none()));
+
+    server.publish_event(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
+    let next = connect_ui_session_with_timeout(&sock, Duration::from_secs(2)).unwrap();
+    assert_eq!(next.initial_state.update_restore, UpdateRestore::Restoring);
+    assert!(!next.initial_state.focus_app_update);
+    assert!(!next.initial_state.app_update_confirmed);
+    assert_eq!(next.initial_state.page, Page::Overview);
+    next.disconnect_and_join();
+    Arc::try_unwrap(server).ok().unwrap().shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

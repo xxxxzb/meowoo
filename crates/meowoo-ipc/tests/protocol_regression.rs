@@ -32,7 +32,7 @@ use meowoo_model::{
     SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
     ThemePreference, ToastLevel, ToastNotice, TodayHostItem, TodayRuleHitItem,
     TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes, TrafficWindow,
-    TunStatus, UiCommand, UpdateChannel, UpgradeStage,
+    TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
 };
 
 /// Exhaustive compile-time witness ensuring every `UiCommand` variant has a regression sample.
@@ -90,6 +90,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::OpenLogFolder => "OpenLogFolder",
         UiCommand::RevealConfigFile => "RevealConfigFile",
         UiCommand::SaveSettings(_) => "SaveSettings",
+        UiCommand::WindowPage(_) => "WindowPage",
         UiCommand::SetUiVisibility { .. } => "SetUiVisibility",
         UiCommand::Quit => "Quit",
     }
@@ -99,6 +100,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
 fn backend_event_tag(ev: &BackendEvent) -> &'static str {
     match ev {
         BackendEvent::CoreStatus(_) => "CoreStatus",
+        BackendEvent::UpdateRestore(_) => "UpdateRestore",
         BackendEvent::Capabilities { .. } => "Capabilities",
         BackendEvent::Traffic(_) => "Traffic",
         BackendEvent::TrafficAccounting(_) => "TrafficAccounting",
@@ -287,6 +289,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::OpenLogFolder,
         UiCommand::RevealConfigFile,
         UiCommand::SaveSettings(custom_settings),
+        UiCommand::WindowPage(Page::Settings),
         UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
@@ -305,7 +308,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 54, "expected all 54 UiCommand variants");
+    assert_eq!(seen_tags.len(), 55, "expected all 55 UiCommand variants");
 }
 
 #[test]
@@ -438,6 +441,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
     };
 
     let primary_samples = vec![
+        BackendEvent::UpdateRestore(UpdateRestore::Restoring),
         BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
             pid: Some(12345),
@@ -652,10 +656,13 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 36, "expected all 36 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 37, "expected all 37 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
+        BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort),
+        BackendEvent::UpdateRestore(UpdateRestore::Reconnecting),
+        BackendEvent::UpdateRestore(UpdateRestore::Idle),
         BackendEvent::CoreUpdateChecking(false),
         BackendEvent::CoreStatus(CoreStatus::Stopped),
         BackendEvent::CoreStatus(CoreStatus::Starting { attempt: 2 }),
@@ -668,6 +675,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             reason: "5 consecutive crashes".into(),
         }),
         BackendEvent::CoreStatus(CoreStatus::Upgrading {
+            previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
             from_version: "0.30.0".into(),
             to_version: "0.31.0".into(),
             stage: UpgradeStage::HealthChecking,
@@ -906,7 +914,7 @@ fn all_ipc_message_variants_and_handshake_validation_work_and_reject_mismatches(
     assert_eq!(into_welcome_state(welcome).unwrap(), AppState::default());
 
     // Version mismatch rejection (both lower and higher versions)
-    for bad_ver in [0, PROTOCOL_VERSION + 1, u32::MAX] {
+    for bad_ver in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1, u32::MAX] {
         let bad_hello = IpcMessage::Hello {
             protocol_version: bad_ver,
             role: ClientRole::UiWindow,

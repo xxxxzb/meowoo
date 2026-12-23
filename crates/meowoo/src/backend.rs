@@ -34,7 +34,7 @@ use meowoo_model::{
     CoreVersion, HelperServiceState, LiveRuleSlot, LogEntry, OutboundMode, Port,
     ProcessMemorySnapshot, RulePlacement, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
-    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpgradeStage,
+    ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
     classify_subscription_source, merge_effective_system_proxy_bypass,
     validate_system_proxy_bypass_entries,
 };
@@ -111,10 +111,13 @@ impl BackendIntervals {
     };
 }
 
-/// Async hook invoked right before `RestartToApplyAppUpdate` tears down and spawns the detached
+/// Async hook invoked right before `RestartToApplyAppUpdate` spawns the detached
 /// `--apply-app-update` helper, allowing the resident daemon to broadcast `IpcMessage::Shutdown`
 /// over `ui.sock` and wait for active `meowoo-window` processes to exit cleanly.
-pub type ResumeWindows = Box<dyn FnOnce() + Send>;
+pub struct ResumeWindows {
+    pub page: Option<meowoo_model::Page>,
+    pub on_failure: Box<dyn FnOnce() + Send>,
+}
 pub type BeforeAppUpdateHandoff = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ResumeWindows> + Send>>
         + Send
@@ -123,8 +126,13 @@ pub type BeforeAppUpdateHandoff = Arc<
 
 pub type SharedWaker = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
 
+pub(crate) fn has_pending_app_handoff(dirs: &AppDirs) -> bool {
+    UpdateSession::pending(dirs)
+}
+
 /// Production launch configuration for [`run_backend_with_launch`].
 pub struct BackendLaunch {
+    pub after_app_update: bool,
     pub dirs: AppDirs,
     pub settings: AppSettings,
     pub allow_auto_app_update: bool,
@@ -253,6 +261,7 @@ pub async fn run_backend_with_launch(
             shutdown: launch.shutdown,
         },
         launch.system_hosts_path,
+        launch.after_app_update,
         cmd_rx,
         ev_tx,
         waker,
@@ -272,7 +281,7 @@ async fn run_backend_with_deps<
     waker: SharedWaker,
 ) {
     let isolated_hosts = deps.dirs.root.join("system-hosts.isolated");
-    run_backend_with_deps_and_hosts(deps, isolated_hosts, cmd_rx, ev_tx, waker).await;
+    run_backend_with_deps_and_hosts(deps, isolated_hosts, false, cmd_rx, ev_tx, waker).await;
 }
 
 async fn run_backend_with_deps_and_hosts<
@@ -282,6 +291,7 @@ async fn run_backend_with_deps_and_hosts<
 >(
     deps: BackendDeps<B, H, K>,
     system_hosts_path: PathBuf,
+    after_app_update: bool,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
@@ -322,8 +332,17 @@ async fn run_backend_with_deps_and_hosts<
     }
 
     let mut helper_already_owns_saved_port = false;
+    let mut checkpoint = after_app_update
+        .then(|| UpdateSession::take(&dirs))
+        .flatten();
+    let resumed = if after_app_update {
+        find_update_core(&dirs, &mut helper, &emit).await
+    } else {
+        None
+    };
     let mut inherited_helper_mode = None;
-    if helper.should_supervise_under_helper()
+    if !after_app_update
+        && helper.should_supervise_under_helper()
         && helper.core_pid.is_some()
         && let Some(hc) = helper.client()
         && let Ok(st) = hc
@@ -375,13 +394,17 @@ async fn run_backend_with_deps_and_hosts<
         }
     }
 
-    if !helper_already_owns_saved_port {
+    if !after_app_update && !helper_already_owns_saved_port {
         reap_stale_pid(&dirs).await;
     }
 
     // Never collide with another proxy already holding the saved mixed port on startup,
     // and never overwrite `settings.mixed_port` with a temporary fallback port.
-    let active_port = if helper_already_owns_saved_port {
+    let active_port = if let Some(session) = &resumed {
+        session.port
+    } else if let Some(previous) = checkpoint.as_ref().filter(|s| s.process_exists()) {
+        previous.port
+    } else if after_app_update || helper_already_owns_saved_port {
         settings.mixed_port
     } else {
         pick_startup_port_with_grace(
@@ -394,8 +417,10 @@ async fn run_backend_with_deps_and_hosts<
     };
     emit.send(BackendEvent::ActivePort(active_port));
 
-    let initial_mode = settings
-        .last_session_outbound_mode
+    let initial_mode = resumed
+        .as_ref()
+        .map(|session| session.mode)
+        .or(settings.last_session_outbound_mode)
         .or(inherited_helper_mode)
         .unwrap_or(OutboundMode::Rule);
     if settings.last_session_outbound_mode.is_none()
@@ -418,6 +443,9 @@ async fn run_backend_with_deps_and_hosts<
         settings.auto_check_app_update,
         &emit,
     );
+    if after_app_update {
+        app_updater.set_auto_check(settings.auto_check_app_update);
+    }
     app_updater.on_before_handoff = on_before_app_update_handoff;
 
     let (system_hosts, system_hosts_fingerprint) =
@@ -430,13 +458,20 @@ async fn run_backend_with_deps_and_hosts<
         &system_hosts.routing_domains,
     );
 
-    let initial_sysproxy = inspect_sysproxy(&sysproxy, active_port.get()).await;
-    let initial_sysproxy_state = match initial_sysproxy {
-        Ok(sp_state) => {
-            emit.send(BackendEvent::SystemProxy(sp_state.clone()));
-            sp_state
-        }
-        Err(_) => SystemProxyState::Off,
+    let awaiting_core = checkpoint
+        .as_ref()
+        .is_some_and(UpdateSession::process_exists);
+    let mut waiting_for_port = after_app_update
+        && resumed.is_none()
+        && (awaiting_core
+            || !update_port_available(active_port, helper.should_supervise_under_helper()).await);
+    let initial_sysproxy_state = if !waiting_for_port
+        && let Ok(state) = inspect_sysproxy(&sysproxy, active_port.get()).await
+    {
+        emit.send(BackendEvent::SystemProxy(state.clone()));
+        state
+    } else {
+        SystemProxyState::Off
     };
     let mut sysproxy_coord = SysproxyCoordinator::new(sysproxy, initial_sysproxy_state)
         .with_effective_bypass(initial_effective_bypass);
@@ -447,7 +482,9 @@ async fn run_backend_with_deps_and_hosts<
         if settings.last_session_sysproxy_enabled != Some(true) {
             persist_session_proxy_expectation_value(&mut settings, true, &dirs, &emit);
         }
-        sysproxy_coord.sync_effective_bypass_if_ours(active_port.get());
+        if !after_app_update {
+            sysproxy_coord.sync_effective_bypass_if_ours(active_port.get());
+        }
     }
 
     let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
@@ -532,13 +569,19 @@ async fn run_backend_with_deps_and_hosts<
     };
 
     let mut last_emitted_memory: Option<ProcessMemorySnapshot> = None;
-    let mut already_torn_down = false;
-
-    // Kick off initial core start (unified model: under helper when installed, else user-mode).
-    let start_fx = rt.machine.step(CoreEvent::StartRequested);
-    rt.emit
-        .send(BackendEvent::CoreStatus(rt.machine.status.clone()));
-    rt.execute_effects(start_fx).await;
+    let mut handed_off = false;
+    let mut restoring = after_app_update;
+    if let Some(session) = resumed {
+        rt.attach_update_core(session, checkpoint.take()).await;
+    } else if waiting_for_port {
+        rt.emit.send(BackendEvent::UpdateRestore(if awaiting_core {
+            UpdateRestore::Reconnecting
+        } else {
+            UpdateRestore::WaitingForPort
+        }));
+    } else {
+        rt.handle_core_event(CoreEvent::StartRequested).await;
+    }
     if rt.streams.is_main_visible() {
         emit_traffic_accounting(&mut rt.accounting, true, false, &rt.settings, &rt.emit);
         sample_and_emit_memory(
@@ -556,6 +599,7 @@ async fn run_backend_with_deps_and_hosts<
     let mut system_hosts_ticker = delayed_interval(intervals.system_hosts_poll);
     let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
     let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
+    let mut port_retry = delayed_interval(Duration::from_secs(1));
     let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
     let mut accounting_flush_ticker = delayed_interval(intervals.accounting_flush);
 
@@ -566,6 +610,16 @@ async fn run_backend_with_deps_and_hosts<
         rt.sysproxy_coord
             .reconcile_core(&rt.machine.status, rt.active_port.get(), &rt.emit)
             .await;
+        if restoring
+            && (matches!(rt.machine.status, CoreStatus::GaveUp { .. })
+                || (rt.machine.status.is_running()
+                    && (rt.sysproxy_coord.known_state().is_ours() || !rt.sysproxy_coord.is_busy())))
+            && rt
+                .emit
+                .try_send(BackendEvent::UpdateRestore(UpdateRestore::Idle))
+        {
+            restoring = false;
+        }
         tokio::select! {
             _ = rt.shutdown.cancelled() => {
                 break;
@@ -588,12 +642,35 @@ async fn run_backend_with_deps_and_hosts<
                         should_quit = true;
                         break;
                     }
+                    if matches!(cmd, UiCommand::InstallHelper | UiCommand::UninstallHelper)
+                        && matches!(rt.machine.status, CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }) {
+                        rt.emit.toast(ToastLevel::Info, "请等待内核更新完成后再管理特权助手", None);
+                        continue;
+                    }
+                    if waiting_for_port && let UiCommand::SetMixedPort(port) = cmd {
+                        if checkpoint.as_ref().is_some_and(UpdateSession::process_exists) {
+                            rt.emit.toast(ToastLevel::Info, "正在连接原内核，请稍后再修改端口", None);
+                        } else if !is_loopback_port_free(port.get()) {
+                            rt.emit.toast(ToastLevel::Warning, format!("端口 {port} 仍被占用"), None);
+                        } else if edit_settings(&rt.dirs, &mut rt.settings, &rt.emit, |s| s.mixed_port = port) {
+                            rt.active_port = port;
+                            rt.emit.send(BackendEvent::ActivePort(port));
+                            port_retry.reset_immediately();
+                        }
+                        continue;
+                    }
+                    if restoring && matches!(cmd, UiCommand::ToggleTun | UiCommand::ToggleSystemProxy
+                        | UiCommand::InstallHelper | UiCommand::UninstallHelper
+                        | UiCommand::StartCoreUpgrade { .. } | UiCommand::RestartToApplyAppUpdate) {
+                        rt.emit.toast(ToastLevel::Info, "正在恢复代理，请稍后再试", None);
+                        continue;
+                    }
                     if matches!(cmd, UiCommand::RestartToApplyAppUpdate) {
                         if rt
                             .step_app_update(AppUpdateEvent::RestartToUpdateRequested)
                             .await
                         {
-                            already_torn_down = true;
+                            handed_off = true;
                             should_quit = true;
                             break;
                         }
@@ -721,17 +798,24 @@ async fn run_backend_with_deps_and_hosts<
                     );
                 }
             }
+            _ = port_retry.tick(), if waiting_for_port => {
+                if let Some(session) = find_update_core(&rt.dirs, &mut rt.helper, &rt.emit).await {
+                    waiting_for_port = false;
+                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
+                    rt.attach_update_core(session, checkpoint.take()).await;
+                } else if checkpoint.as_ref().is_some_and(UpdateSession::process_exists) {
+                    continue;
+                } else if update_port_available(rt.active_port, rt.helper.should_supervise_under_helper()).await {
+                    waiting_for_port = false;
+                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
+                    rt.handle_core_event(CoreEvent::StartRequested).await;
+                } else if checkpoint.take().is_some() {
+                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort));
+                }
+            }
             _ = helper_supervise_ticker.tick(), if (rt.machine.status.is_under_helper() || rt.machine.is_pre_swap_under_helper()) && !rt.helper.op_in_flight => {
                 if let Some(exit_reason) = supervise_helper_core(&mut rt.helper, &rt.emit).await {
-                    let _ = rt.accounting.flush_if_dirty(unix_now());
-                    rt.accounting.reset_core_cursor();
-                    let fx = rt.machine.step(CoreEvent::ProcessExited {
-                        code: None,
-                        reason: exit_reason,
-                    });
-                    rt.emit
-                        .send(BackendEvent::CoreStatus(rt.machine.status.clone()));
-                    rt.execute_effects(fx).await;
+                    rt.handle_helper_core_exit(exit_reason).await;
                     if rt.streams.is_main_visible() {
                         sample_and_emit_memory(
                             rt.machine.has_live_core(),
@@ -839,7 +923,7 @@ async fn run_backend_with_deps_and_hosts<
             Some(msg) = rt.app_updater.rx.recv() => {
                 let quit_for_update = rt.handle_app_update_internal(msg).await;
                 if quit_for_update {
-                    already_torn_down = true;
+                    handed_off = true;
                     break;
                 }
             }
@@ -854,7 +938,9 @@ async fn run_backend_with_deps_and_hosts<
     rt.subscriptions.tasks.abort_all();
     rt.core_updates.checks.abort_all();
     rt.core_updates.downloads.abort_all();
-    if !already_torn_down {
+    if !handed_off
+        && (!waiting_for_port || rt.confirm_update_owner_for_quit(checkpoint.as_ref()).await)
+    {
         // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
         rt.teardown_core_and_proxy().await;
     }
@@ -942,6 +1028,10 @@ impl<
     }
 
     pub(super) async fn handle_core_event(&mut self, ev: CoreEvent) {
+        if let CoreEvent::UpgradeStageChanged(stage) = ev {
+            self.advance_upgrade_stage(stage);
+            return;
+        }
         let completed_upgrade = matches!(
             (&self.machine.status, &ev),
             (
@@ -1028,23 +1118,6 @@ impl<
                     &self.emit,
                 );
             }
-        }
-    }
-
-    pub(super) fn persist_session_continuity_before_restart(
-        &mut self,
-        sysproxy_enabled: bool,
-        tun_enabled: bool,
-        outbound_mode: OutboundMode,
-    ) {
-        self.settings.last_session_sysproxy_enabled = Some(sysproxy_enabled);
-        self.settings.last_session_tun_enabled = Some(tun_enabled);
-        self.settings.last_session_outbound_mode = Some(outbound_mode);
-        if let Err(err) = save_settings(&self.dirs, &self.settings) {
-            warn!(
-                error = %err,
-                "failed to force-persist session continuity state before restart"
-            );
         }
     }
 
@@ -1803,6 +1876,19 @@ impl<
                 });
             }
             UiCommand::StartCoreUpgrade { version, channel } => {
+                if self.helper.op_in_flight
+                    || matches!(
+                        self.app_updater.machine.status,
+                        meowoo_model::AppUpdateStatus::Installing { .. }
+                    )
+                {
+                    self.emit.toast(
+                        ToastLevel::Info,
+                        "请等待应用和特权助手就绪后再升级内核",
+                        None,
+                    );
+                    return;
+                }
                 if channel != self.settings.update_channel {
                     self.emit
                         .toast(ToastLevel::Warning, "更新通道已改变，请重新检查更新", None);
@@ -1821,11 +1907,6 @@ impl<
                 }
                 self.emit
                     .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                self.emit.toast(
-                    ToastLevel::Info,
-                    format!("开始升级内核到 {version}"),
-                    Some(UpgradeStage::Downloading.label().into()),
-                );
                 self.core_updates.pending_upgrade_channel = None;
                 self.core_updates.downloads.spawn(prepare_core_update(
                     self.store.clone(),
@@ -2805,7 +2886,7 @@ impl<
                     });
                 }
             }
-            UiCommand::Quit => {}
+            UiCommand::WindowPage(_) | UiCommand::Quit => {}
         }
     }
 }

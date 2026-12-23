@@ -48,18 +48,20 @@ struct DaemonCli {
     page: Option<Page>,
 }
 
+fn launch_window(
+    background: bool,
+    requested: Option<Page>,
+    resume: Option<&str>,
+) -> (bool, Option<Page>) {
+    let hidden = background || (requested.is_none() && resume == Some("background"));
+    (
+        hidden,
+        requested.or_else(|| resume.and_then(Page::from_scene_name)),
+    )
+}
+
 fn parse_page(raw: &str) -> Option<Page> {
-    match raw.to_ascii_lowercase().as_str() {
-        "overview" => Some(Page::Overview),
-        "proxies" => Some(Page::Proxies),
-        "connections" => Some(Page::Connections),
-        "stats" => Some(Page::Stats),
-        "rules" => Some(Page::Rules),
-        "dns" => Some(Page::Dns),
-        "logs" => Some(Page::Logs),
-        "settings" => Some(Page::Settings),
-        _ => None,
-    }
+    Page::from_scene_name(raw)
 }
 
 fn parse_cli_args<I, S>(args: I) -> DaemonCli
@@ -184,6 +186,7 @@ fn load_settings_with_env(
 fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
     match event {
         BackendEvent::CoreStatus(_)
+        | BackendEvent::CoreUpgradeStage(_)
         | BackendEvent::ActivePort(_)
         | BackendEvent::SystemProxy(_)
         | BackendEvent::SystemProxyTakeoverRequired(_)
@@ -192,22 +195,10 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::Config(_)
         | BackendEvent::Proxies(_)
         | BackendEvent::AppUpdateStatus(_)
+        | BackendEvent::UpdateRestore(_)
         | BackendEvent::Settings(_) => true,
         BackendEvent::Traffic(_) => taking_over,
         _ => false,
-    }
-}
-
-fn page_cli_name(page: Page) -> &'static str {
-    match page {
-        Page::Overview => "overview",
-        Page::Proxies => "proxies",
-        Page::Connections => "connections",
-        Page::Stats => "stats",
-        Page::Rules => "rules",
-        Page::Dns => "dns",
-        Page::Logs => "logs",
-        Page::Settings => "settings",
     }
 }
 
@@ -237,15 +228,18 @@ impl WindowProcessManager {
         server: Arc<IpcServerHandle>,
     ) -> backend::ResumeWindows {
         self.disable_spawning();
-        let reopen = server.connected_ui_count() > 0;
+        let page = server.update_window_page();
         let manager = Arc::clone(self);
-        Box::new(move || {
-            manager.spawning_disabled.store(false, Ordering::Release);
-            server.cancel_pending_open();
-            if reopen {
-                let _ = server.request_open_main_window(Some(Page::Settings));
-            }
-        })
+        backend::ResumeWindows {
+            page,
+            on_failure: Box::new(move || {
+                manager.spawning_disabled.store(false, Ordering::Release);
+                server.cancel_pending_open();
+                if let Some(page) = page {
+                    let _ = server.request_open_main_window(Some(page));
+                }
+            }),
+        }
     }
 
     fn spawn_window(
@@ -269,7 +263,7 @@ impl WindowProcessManager {
         let mut cmd = tokio::process::Command::new(&window_bin);
         cmd.arg("--socket").arg(socket_path);
         if let Some(p) = page {
-            cmd.arg("--page").arg(page_cli_name(p));
+            cmd.arg("--page").arg(p.scene_name());
         }
         cmd.stdin(Stdio::null());
 
@@ -466,10 +460,26 @@ fn main() {
         dev_mode,
         std::env::var_os("MEOWOO_MIXED_PORT").as_deref(),
     );
+    let after_app_update = backend::has_pending_app_handoff(&dirs)
+        || [
+            meowoo_platform::app_update::ENV_UPDATE_READY_FILE,
+            meowoo_platform::app_update::ENV_UPDATE_ROLLED_BACK,
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let resume_window = after_app_update
+        .then(|| std::env::var(meowoo_platform::app_update::ENV_UPDATE_WINDOW).ok())
+        .flatten();
+    let (no_window, initial_page) = launch_window(no_window, cli.page, resume_window.as_deref());
     let mut initial_state = AppState::default();
+    initial_state.focus_app_update =
+        !no_window && cli.page.is_none() && initial_page == Some(Page::Settings);
     initial_state.mode = settings.effective_outbound_mode();
     initial_state.port_draft = settings.mixed_port.to_string();
     initial_state.settings = settings.clone();
+    if after_app_update {
+        initial_state.update_restore = meowoo_model::UpdateRestore::Restoring;
+    }
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
 
     let isolated_data_dir = env_data_dir.as_deref().is_some_and(|d| !d.is_empty());
@@ -492,7 +502,6 @@ fn main() {
     let cmd_tx_backend = cmd_tx.clone();
     let initial_for_server = initial_state;
     let allow_auto_app_update = !isolated_data_dir;
-    let initial_page = cli.page;
 
     let backend_thread = std::thread::Builder::new()
         .name("meowoo-backend-rt".into())
@@ -556,8 +565,10 @@ fn main() {
 
                 // Acknowledge self-update readiness only once the single-instance lock AND `ui.sock`
                 // server are live and ready to accept connections.
-                if let Err(err) = meowoo_platform::app_update::acknowledge_update_ready_from_env() {
-                    warn!(error = %err, "failed to acknowledge app update readiness");
+                match meowoo_platform::app_update::acknowledge_update_ready_from_env() {
+                    Ok(true) => ipc_server.confirm_app_update(),
+                    Ok(false) => {}
+                    Err(err) => warn!(error = %err, "failed to acknowledge app update readiness"),
                 }
 
                 let _ = ready_tx.send(Ok(Arc::clone(&ipc_server)));
@@ -684,6 +695,7 @@ fn main() {
                 let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
                 backend::run_backend_with_launch(
                     backend::BackendLaunch {
+                        after_app_update,
                         dirs,
                         settings,
                         allow_auto_app_update,
@@ -753,10 +765,9 @@ fn main() {
         let tray_server = Arc::clone(&ipc_server);
         let tray_cmd_tx = cmd_tx.clone();
         let tray_sync = Arc::clone(&tray_coalescer);
-        let initial_tray_state = ipc_server.state_snapshot();
 
         run_accessory_app_loop(move || {
-            meowoo_tray::install(&initial_tray_state, move |ev| match ev {
+            meowoo_tray::install(&tray_server.state_snapshot(), move |ev| match ev {
                 NativeTrayEvent::LeftClickDown(_) | NativeTrayEvent::RightClickDown => {}
                 NativeTrayEvent::ToggleSystemProxy => {
                     let _ = tray_cmd_tx.try_send(UiCommand::ToggleSystemProxy);
@@ -811,6 +822,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relaunch_restores_the_window_unless_overridden() {
+        assert_eq!(launch_window(false, None, None), (false, None));
+        assert_eq!(launch_window(false, None, Some("background")), (true, None));
+        assert_eq!(
+            launch_window(false, None, Some("logs")),
+            (false, Some(Page::Logs))
+        );
+        assert_eq!(
+            launch_window(false, Some(Page::Dns), Some("background")),
+            (false, Some(Page::Dns))
+        );
+        assert_eq!(
+            launch_window(true, None, Some("settings")),
+            (true, Some(Page::Settings))
+        );
+    }
+
+    #[test]
     fn rate_refresh_skips_menu_work_and_preserves_queued_checks() {
         let coalescer = TraySyncCoalescer::new(true);
         let rate = || TrayRefresh {
@@ -852,7 +881,8 @@ mod tests {
         let resume = manager.suspend_for_handoff(Arc::clone(&server));
         let _ = server.request_open_main_window(None);
         assert!(received.try_recv().is_err());
-        resume();
+        assert_eq!(resume.page, None);
+        (resume.on_failure)();
         let _ = server.request_open_main_window(Some(Page::Settings));
         assert_eq!(received.try_recv().unwrap(), Some(Page::Settings));
         server.shutdown().await;

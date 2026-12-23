@@ -896,9 +896,13 @@ fn system_proxy_row(s: &UiState, p: &Palette) -> El {
                 .child(title_row)
                 .child(subtitle_el),
         )
-        .child(switch_control("set-sysproxy", sys_on, false, p, |st| {
-            st.dispatch(UiCommand::ToggleSystemProxy);
-        }))
+        .child(if s.app.update_restore.is_active() {
+            tag("恢复中", p)
+        } else {
+            switch_control("set-sysproxy", sys_on, false, p, |st| {
+                st.dispatch(UiCommand::ToggleSystemProxy);
+            })
+        })
 }
 
 fn system_proxy_bypass_row(s: &UiState, p: &Palette) -> El {
@@ -1191,11 +1195,15 @@ fn tun_row(s: &UiState, p: &Palette) -> El {
             .wrap(),
     );
 
-    let control = switch_control("set-tun", tun_on, false, p, move |st| {
-        if !busy {
-            st.dispatch(UiCommand::ToggleTun);
-        }
-    });
+    let control = if s.app.update_restore.is_active() {
+        tag("恢复中", p)
+    } else {
+        switch_control("set-tun", tun_on, false, p, move |st| {
+            if !busy {
+                st.dispatch(UiCommand::ToggleTun);
+            }
+        })
+    };
 
     row()
         .key("set-tun-row")
@@ -1349,7 +1357,13 @@ fn helper_service_row(s: &UiState, p: &Palette) -> El {
                 .child(title_row)
                 .child(subtitle_el),
         )
-        .child(actions_el)
+        .child(
+            if s.app.update_restore.is_active() || s.app.core_update_in_progress() {
+                el().key("set-helper-busy").child(tag("请稍候", p))
+            } else {
+                actions_el
+            },
+        )
 }
 
 fn port_row(s: &UiState, p: &Palette) -> El {
@@ -1631,10 +1645,8 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
 
     let mut progress_el: Option<El> = None;
     let (subtitle_text, subtitle_color) = match &s.app.app_update {
-        AppUpdateStatus::Idle => (
-            "离线 Ed25519 验签的应用更新通道，与代理内核版本独立管理".to_string(),
-            p.ink3,
-        ),
+        AppUpdateStatus::Idle if s.app.app_update_confirmed => ("应用已更新".into(), p.good_ink),
+        AppUpdateStatus::Idle => ("更新应用时，代理内核会继续运行".into(), p.ink3),
         AppUpdateStatus::Checking { .. } => {
             progress_el = Some(
                 el().key("app-update-progress")
@@ -1697,8 +1709,8 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
             let summary = notes
                 .as_deref()
                 .and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty()))
-                .map(|first| format!("v{version} 已通过离线验签，重启即可完成替换 · {first}"))
-                .unwrap_or_else(|| format!("v{version} 已通过离线验签，重启应用后将自动原子替换"));
+                .map(|first| format!("仅重启应用，保留代理连接 · {first}"))
+                .unwrap_or_else(|| "仅重启应用，保留代理连接".into());
             (summary, p.ink2)
         }
         AppUpdateStatus::ManualDownloadRequired {
@@ -1722,7 +1734,10 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
                     .pt(4.0)
                     .child(shimmer_bar("app-update-shimmer", p)),
             );
-            (format!("正在退出并切换至 v{version}…"), p.ink2)
+            (
+                format!("正在更新 Meowoo 至 v{version}，代理内核继续运行…"),
+                p.ink2,
+            )
         }
         AppUpdateStatus::Failed { stage, reason, .. } => {
             title_row = title_row.child(pill("更新失败", p.bad_ink, p.bad_soft, false));
@@ -1748,8 +1763,14 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
         AppUpdateStatus::Installing { .. } => {
             el().key("app-update-busy").child(tag("正在安装…", p))
         }
+        AppUpdateStatus::ReadyToRestart { .. } if s.app.update_restore.is_active() => {
+            el().key("app-update-busy").child(tag("等待代理恢复", p))
+        }
+        AppUpdateStatus::ReadyToRestart { .. } if s.app.core_update_in_progress() => el()
+            .key("app-update-busy")
+            .child(tag("等待内核更新完成", p)),
         AppUpdateStatus::ReadyToRestart { .. } => {
-            button_primary("app-restart-update", None, "重启并更新", p, |st| {
+            button_primary("app-restart-update", None, "重启应用", p, |st| {
                 st.dispatch(UiCommand::RestartToApplyAppUpdate);
             })
         }
@@ -1896,7 +1917,11 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                     .pt(4.0)
                     .child(shimmer_bar("core-upgrade-shimmer", p)),
             );
-            (format!("{} {target_label}…", stage.label()), p.ink2)
+            if *stage == UpgradeStage::Authorizing {
+                ("等待管理员授权 · 取消后继续使用当前内核".into(), p.ink2)
+            } else {
+                (format!("{} {target_label}…", stage.label()), p.ink2)
+            }
         }
     } else if let CoreStatus::RollingBack { to_version, reason } = &s.app.core_status {
         let target_label = format_core_version_label(to_version);
@@ -1934,7 +1959,12 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                 } else {
                     p.ink2
                 };
-                (format!("发现新版本 {latest_label}{compat_tag}"), color)
+                (
+                    format!(
+                        "发现新版本 {latest_label}{compat_tag} · 切换内核时连接会短暂中断，端口保持不变"
+                    ),
+                    color,
+                )
             }
             Some(info) => match s.app.core_compatibility {
                 CompatibilityStatus::BelowMinimum => {
@@ -1953,7 +1983,7 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                     ("独立版本化内核 · 低于最低支持版本".to_string(), p.bad_ink)
                 }
                 CompatibilityStatus::Supported | CompatibilityStatus::UnverifiedHigher => {
-                    ("独立版本化内核".to_string(), p.ink3)
+                    ("升级内核时连接会短暂中断，应用保持打开".into(), p.ink3)
                 }
             },
         }
@@ -1987,7 +2017,12 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
     // 检查更新常驻，与升级按钮同排；通道分段在标题下方，动作区只留按钮。升级/回滚进行中
     // 以 busy 标签替代动作按钮。
     let mut core_actions = row().items_center().gap(8.0);
-    if busy {
+    if s.app.update_restore.is_active()
+        || matches!(s.app.app_update, AppUpdateStatus::Installing { .. })
+    {
+        core_actions =
+            core_actions.child(el().key("core-upgrade-busy").child(tag("等待应用就绪", p)));
+    } else if busy {
         core_actions = core_actions.child(el().key("core-upgrade-busy").child(tag(
             if rolling_back {
                 "回滚中…"

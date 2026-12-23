@@ -237,11 +237,28 @@ pub enum UiCommand {
     OpenLogFolder,
     RevealConfigFile,
     SaveSettings(AppSettings),
+    WindowPage(Page),
     SetUiVisibility {
         main_visible: bool,
         popover_visible: bool,
     },
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateRestore {
+    #[default]
+    Idle,
+    Restoring,
+    Reconnecting,
+    WaitingForPort,
+}
+
+impl UpdateRestore {
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        self != Self::Idle
+    }
 }
 
 /// Coalesced backend updates pushed from the Tokio runtime to the Rune UI thread.
@@ -293,6 +310,7 @@ pub enum BackendEvent {
     /// flow returns, so it cannot drive a live subtitle.)
     CoreUpgradeStage(UpgradeStage),
     AppUpdateStatus(AppUpdateStatus),
+    UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
     SubscriptionImportFinished {
@@ -321,6 +339,9 @@ pub struct AppState {
     pub settings: AppSettings,
     pub app_version: String,
     pub app_update: AppUpdateStatus,
+    pub update_restore: UpdateRestore,
+    pub focus_app_update: bool,
+    pub app_update_confirmed: bool,
     pub core_status: CoreStatus,
     pub core_compatibility: CompatibilityStatus,
     /// Latest streaming byte progress of an in-flight core upgrade download.
@@ -421,6 +442,9 @@ impl Default for AppState {
             settings: AppSettings::default(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             app_update: AppUpdateStatus::Idle,
+            update_restore: UpdateRestore::Idle,
+            focus_app_update: false,
+            app_update_confirmed: false,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             core_upgrade_progress: None,
@@ -507,46 +531,8 @@ impl AppState {
     /// Applies a backend event to UI state on the UI thread.
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
-            BackendEvent::CoreStatus(status) => {
-                let restarted = status.is_running()
-                    && (!self.core_status.is_running()
-                        || status.running_pid() != self.core_status.running_pid());
-                if restarted {
-                    self.session_down_bytes = 0;
-                    self.session_up_bytes = 0;
-                    self.connections = ConnectionsSnapshot::default();
-                    self.prev_conn_bytes.clear();
-                    self.selected_conn_id = None;
-                }
-                if let Some(v) = status
-                    .running_version()
-                    .and_then(CoreVersion::parse_api_version)
-                {
-                    self.core_compatibility = v.compatibility();
-                }
-                if !status.is_running() {
-                    self.core_memory_bytes = None;
-                    self.uptime_secs = 0;
-                    self.current_down_bps = 0;
-                    self.current_up_bps = 0;
-                    self.current_proxy_bps = 0;
-                    self.current_direct_bps = 0;
-                    if !matches!(status, CoreStatus::Upgrading { .. }) {
-                        self.session_down_bytes = 0;
-                        self.session_up_bytes = 0;
-                        self.connections = ConnectionsSnapshot::default();
-                        self.prev_conn_bytes.clear();
-                        self.selected_conn_id = None;
-                    }
-                }
-                if !matches!(status, CoreStatus::Upgrading { .. }) {
-                    self.core_upgrade_progress = None;
-                } else {
-                    self.core_update = None;
-                    self.core_update_checking = false;
-                }
-                self.core_status = status;
-            }
+            BackendEvent::UpdateRestore(state) => self.update_restore = state,
+            BackendEvent::CoreStatus(status) => self.apply_core_status(status),
             BackendEvent::Capabilities {
                 capabilities,
                 dns_stats,
@@ -590,7 +576,7 @@ impl AppState {
             }
             BackendEvent::ProcessMemory(mem) => {
                 self.client_memory_bytes = mem.client_bytes;
-                self.core_memory_bytes = if self.core_status.is_running() {
+                self.core_memory_bytes = if self.core_is_serving() {
                     mem.core_bytes
                 } else {
                     None
@@ -761,11 +747,16 @@ impl AppState {
                 self.core_upgrade_progress = Some((received_bytes, total_bytes));
             }
             BackendEvent::CoreUpgradeStage(stage) => {
-                if let CoreStatus::Upgrading { stage: current, .. } = &mut self.core_status {
+                let mut status = self.core_status.clone();
+                if let CoreStatus::Upgrading { stage: current, .. } = &mut status
+                    && stage > *current
+                {
                     *current = stage;
+                    self.apply_core_status(status);
                 }
             }
             BackendEvent::AppUpdateStatus(status) => {
+                self.app_update_confirmed = false;
                 self.app_update = status;
             }
             BackendEvent::RequestAppQuitForUpdate => {}
@@ -793,6 +784,41 @@ impl AppState {
                 self.toast = Some(toast);
                 self.toast_details_open = false;
             }
+        }
+    }
+
+    #[must_use]
+    pub fn core_update_in_progress(&self) -> bool {
+        matches!(
+            self.core_status,
+            CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
+        )
+    }
+
+    #[must_use]
+    pub fn core_status_label(&self) -> &'static str {
+        match self.update_restore {
+            UpdateRestore::Reconnecting => "正在重连内核",
+            UpdateRestore::WaitingForPort => "等待端口释放",
+            UpdateRestore::Restoring if !self.core_status.is_running() => "正在恢复代理",
+            _ => self.core_status.status_label(),
+        }
+    }
+
+    #[must_use]
+    pub fn update_restore_message(&self) -> Option<String> {
+        let port = self.active_mixed_port();
+        match self.update_restore {
+            UpdateRestore::Idle => None,
+            UpdateRestore::Reconnecting => Some(format!("正在重连内核 · 端口 {port}")),
+            UpdateRestore::WaitingForPort => Some(format!("等待端口 {port} 释放")),
+            UpdateRestore::Restoring => Some(match self.core_status {
+                CoreStatus::Backoff { wait_secs, .. } => {
+                    format!("{wait_secs} 秒后重试 · 端口 {port}")
+                }
+                CoreStatus::Running { .. } => format!("正在恢复系统代理 · {port}"),
+                _ => format!("正在恢复代理 · 端口 {port}"),
+            }),
         }
     }
 
@@ -946,15 +972,51 @@ impl AppState {
         self.resolve_subscription_usage_view(self.stats_target_subscription())
     }
 
-    /// Calibrates `uptime_secs` from `CoreStatus::Running { started_at_unix, .. }` against `now_unix`.
-    /// Returns `true` when `uptime_secs` changed.
+    fn apply_core_status(&mut self, status: CoreStatus) {
+        let previous = self.core_status.live_session();
+        self.core_status = status;
+        let live = self.core_status.live_session();
+        let upgrading = matches!(self.core_status, CoreStatus::Upgrading { .. });
+        if live.is_none() {
+            self.core_memory_bytes = None;
+            self.uptime_secs = 0;
+            self.current_down_bps = 0;
+            self.current_up_bps = 0;
+            self.current_proxy_bps = 0;
+            self.current_direct_bps = 0;
+        }
+        if live.is_none() || live != previous {
+            self.session_down_bytes = 0;
+            self.session_up_bytes = 0;
+            self.connections = ConnectionsSnapshot::default();
+            self.prev_conn_bytes.clear();
+            self.selected_conn_id = None;
+        }
+        if let Some(v) = self
+            .core_status
+            .running_version()
+            .and_then(CoreVersion::parse_api_version)
+        {
+            self.core_compatibility = v.compatibility();
+        }
+        if upgrading {
+            if live.is_none() {
+                self.core_update = None;
+            }
+            self.core_update_checking = false;
+        } else {
+            self.core_upgrade_progress = None;
+        }
+    }
+
     pub fn sync_uptime_at(&mut self, now_unix: u64) -> bool {
-        let next = match &self.core_status {
-            CoreStatus::Running {
-                started_at_unix, ..
-            } if *started_at_unix > 0 => now_unix.saturating_sub(*started_at_unix),
-            _ => 0,
-        };
+        let next = self
+            .core_status
+            .live_session()
+            .filter(|session| session.started_at_unix > 0)
+            .map_or(0, |session| {
+                now_unix.saturating_sub(session.started_at_unix)
+            });
         if self.uptime_secs == next {
             return false;
         }
@@ -998,7 +1060,9 @@ impl AppState {
             mode: self.mode,
             settings: self.settings.clone(),
             app_update: self.app_update.clone(),
+            update_restore: self.update_restore,
             core_status: self.core_status.clone(),
+            uptime_secs: self.uptime_secs,
             active_port: self.active_port,
             system_proxy: self.system_proxy.clone(),
             sysproxy_takeover: self.sysproxy_takeover.clone(),
@@ -1031,6 +1095,9 @@ impl AppState {
             settings: AppSettings::default(),
             app_version: String::new(),
             app_update: AppUpdateStatus::Idle,
+            update_restore: UpdateRestore::Idle,
+            focus_app_update: false,
+            app_update_confirmed: false,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             core_upgrade_progress: None,
@@ -1105,9 +1172,13 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn core_is_serving(&self) -> bool {
+        self.core_status.live_session().is_some()
+    }
+
+    #[must_use]
     pub fn is_taking_over_traffic(&self) -> bool {
-        self.core_status.is_running()
-            && (self.system_proxy.is_ours() || self.tun_status.is_active())
+        self.core_is_serving() && (self.system_proxy.is_ours() || self.tun_status.is_active())
     }
 
     /// Combined live memory usage in bytes (client + supervised core when running).
@@ -2919,6 +2990,93 @@ mod tests {
     }
 
     #[test]
+    fn old_core_exit_ends_live_readings_even_if_the_upgrade_continues() {
+        use crate::{CoreEvent, CoreMachine};
+
+        let mut machine = CoreMachine {
+            status: running_status(Some(123)),
+        };
+        let mut state = AppState::default();
+        state.apply_event(BackendEvent::CoreStatus(machine.status.clone()));
+        state.system_proxy = SystemProxyState::Ours { port: 7890 };
+        state.current_down_bps = 2000;
+        state.selected_conn_id = Some("old".into());
+        state.sync_uptime_at(1_764_640_100);
+        machine.step(CoreEvent::UpgradeRequested {
+            target_version: "0.31.0".into(),
+        });
+        state.apply_event(BackendEvent::CoreStatus(machine.status.clone()));
+        assert!(state.is_taking_over_traffic());
+        machine.step(CoreEvent::ProcessExited {
+            reason: "unexpected exit".into(),
+            code: Some(1),
+        });
+        state.apply_event(BackendEvent::CoreStatus(machine.status));
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
+        assert!(!state.is_taking_over_traffic());
+        assert_eq!(state.core_status_label(), "原内核已退出");
+        assert_eq!(state.uptime_secs, 0);
+        assert_eq!(state.current_down_bps, 0);
+        assert!(state.selected_conn_id.is_none());
+    }
+
+    #[test]
+    fn preflight_and_canceled_authorization_preserve_live_session_and_retry() {
+        let mut state = AppState::default();
+        let running = running_status(Some(4242));
+        state.apply_event(BackendEvent::CoreStatus(running.clone()));
+        state.current_proxy_bps = 123;
+        state.current_down_bps = 456;
+        state.session_down_bytes = 789;
+        state.core_memory_bytes = Some(1024);
+        state.selected_conn_id = Some("live".into());
+        state.sync_uptime_at(1_764_640_100);
+        let offer = CoreUpdateInfo {
+            latest_version: "0.31.0".into(),
+            channel: state.settings.update_channel,
+            compatibility: CompatibilityStatus::UnverifiedHigher,
+            is_newer: true,
+        };
+        state.apply_event(BackendEvent::CoreUpdateChecked(offer.clone()));
+        let upgrading = CoreStatus::Upgrading {
+            previous: crate::PreUpgradeCore::Alive(running.live_session().unwrap()),
+            from_version: "0.30.0".into(),
+            to_version: offer.latest_version.clone(),
+            stage: UpgradeStage::Downloading,
+        };
+        state.apply_event(BackendEvent::CoreStatus(upgrading.clone()));
+        assert_eq!(state.uptime_secs, 100);
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Authorizing));
+        assert!(state.sync_uptime_at(1_764_640_120));
+        assert_eq!(state.uptime_secs, 120);
+        assert!(state.core_is_serving());
+        assert_eq!(state.current_proxy_bps, 123);
+        assert_eq!(state.current_down_bps, 456);
+        assert_eq!(state.core_memory_bytes, Some(1024));
+        state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
+            client_bytes: Some(512),
+            core_bytes: Some(2048),
+        }));
+        assert_eq!(state.core_memory_bytes, Some(2048));
+        state.apply_event(BackendEvent::CoreStatus(running.clone()));
+        assert_eq!(state.core_update, Some(offer));
+        assert_eq!(state.selected_conn_id.as_deref(), Some("live"));
+        assert_eq!(state.session_down_bytes, 789);
+        assert_eq!(state.uptime_secs, 120);
+
+        state.apply_event(BackendEvent::CoreStatus(upgrading));
+        state.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+        assert!(!state.core_is_serving());
+        assert_eq!(state.current_down_bps, 0);
+        assert_eq!(state.uptime_secs, 0);
+        assert!(state.core_update.is_none());
+        state.apply_event(BackendEvent::CoreStatus(running));
+        assert_eq!(state.session_down_bytes, 0);
+        assert!(state.selected_conn_id.is_none());
+    }
+
+    #[test]
     fn core_upgrade_stage_event_advances_the_live_subtitle_only_while_upgrading() {
         let mut state = AppState::default();
 
@@ -2927,6 +3085,7 @@ mod tests {
         assert_eq!(state.core_status, CoreStatus::Stopped);
 
         state.core_status = CoreStatus::Upgrading {
+            previous: crate::PreUpgradeCore::Alive(Default::default()),
             from_version: "0.30.0".into(),
             to_version: "0.31.0".into(),
             stage: UpgradeStage::Downloading,
@@ -2935,6 +3094,7 @@ mod tests {
             UpgradeStage::Verifying,
             UpgradeStage::Extracting,
             UpgradeStage::Validating,
+            UpgradeStage::Authorizing,
             UpgradeStage::Restarting,
             UpgradeStage::HealthChecking,
         ] {
@@ -2942,6 +3102,7 @@ mod tests {
             assert_eq!(
                 state.core_status,
                 CoreStatus::Upgrading {
+                    previous: crate::PreUpgradeCore::Alive(Default::default()),
                     from_version: "0.30.0".into(),
                     to_version: "0.31.0".into(),
                     stage,

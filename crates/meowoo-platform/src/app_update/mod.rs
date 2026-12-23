@@ -15,8 +15,8 @@ pub const EXPECTED_BUNDLE_EXECUTABLE: &str = "meowoo";
 
 pub use helper::{
     APPLY_UPDATE_FLAG, ApplyUpdateArgs, ENV_UPDATE_READY_FILE, ENV_UPDATE_READY_TOKEN,
-    ENV_UPDATE_ROLLED_BACK, HELPER_PID_FILENAME, HelperError, LaunchModeArg, PreparedHandoff,
-    ROLLBACK_NOTICE_FILENAME, RollbackNotice, acknowledge_update_ready_from_env,
+    ENV_UPDATE_ROLLED_BACK, ENV_UPDATE_WINDOW, HELPER_PID_FILENAME, HelperError, LaunchModeArg,
+    PreparedHandoff, ROLLBACK_NOTICE_FILENAME, RollbackNotice, acknowledge_update_ready_from_env,
     build_launch_services_args, cleanup_stale_update_artifacts, consume_rollback_notice,
     execute_apply_update, execute_apply_update_with_codesign_policy, prepare_same_volume_handoff,
     run_apply_helper_if_requested, terminate_bundle_processes,

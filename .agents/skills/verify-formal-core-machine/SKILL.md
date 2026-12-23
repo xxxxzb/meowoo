@@ -9,7 +9,7 @@ description: "Formally verify the Meowoo core-supervisor state machine (crates/m
 
 ## Scope
 
-- **Covered**: Every reachable `CoreMachine` state across `CoreStatus` (user-mode and `under_helper`), `UpgradeStage` (including `Downloading` through `HealthChecking`), retry attempts, and `pre_upgrade_core` (alive vs exited).
+- **Covered**: Every reachable `CoreMachine` state across `CoreStatus` (user-mode and `under_helper`), `UpgradeStage` (including `Downloading` through `HealthChecking`), retry attempts, and `CoreStatus::Upgrading.previous` (alive vs exited).
 - **Not covered**: Real OS process spawning, Tokio scheduling, Unix socket I/O, or filesystem atomicity in `crates/meowoo-core-manager` (covered by `verify-meowoo`'s `live-backend` suite).
 
 ## Command

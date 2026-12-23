@@ -7,6 +7,7 @@ pub(super) struct CoreUpdateJobs {
     >,
     pub(super) downloads: tokio::task::JoinSet<Result<PreparedCore, String>>,
     pub(super) pending_upgrade_channel: Option<UpdateChannel>,
+    helper_rollback_pending: bool,
 }
 
 pub(super) struct PreparedCore {
@@ -23,6 +24,8 @@ pub(super) struct HelperCoreSyncRequest {
     pub(super) actual_version: CoreVersion,
     pub(super) expected_sha: String,
     pub(super) staged_bin: PathBuf,
+    pub(super) runtime_yaml: String,
+    pub(super) profile: Option<String>,
     pub(super) source_helper_binary: PathBuf,
     pub(super) socket_path: PathBuf,
     pub(super) allow_uid: u32,
@@ -93,11 +96,9 @@ pub(super) async fn prepare_core_update(
     let _ = internal_tx
         .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Verifying))
         .await;
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Verifying));
     let _ = internal_tx
         .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Extracting))
         .await;
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Extracting));
     let (version, sha, binary) = tokio::task::spawn_blocking(move || {
         let binary = store
             .stage_verified_archive(&version, &asset.archive_name, &bytes, &sha)
@@ -109,7 +110,6 @@ pub(super) async fn prepare_core_update(
     let _ = internal_tx
         .send(CoreEvent::UpgradeStageChanged(UpgradeStage::Validating))
         .await;
-    emit.send(BackendEvent::CoreUpgradeStage(UpgradeStage::Validating));
     let actual_version = tokio::select! {
         biased;
         _ = shutdown.cancelled() => return Err("升级任务已取消".into()),
@@ -145,13 +145,72 @@ pub(super) fn validate_core_binary_version(
     }
 }
 
+pub(super) async fn verify_upgraded_core(
+    client: &CoreClient,
+    settings: &AppSettings,
+    mode: OutboundMode,
+    tun: bool,
+    expected: &CoreVersion,
+) -> Result<String, String> {
+    let live = health_check(client, settings.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .map_err(|e| format!("{e}"))?;
+    let version = CoreVersion::reconcile_live_version(&live, Some(expected));
+    if CoreVersion::parse_api_version(&version).as_ref() != Some(expected) {
+        return Err(format!("内核版本不匹配，预期 {expected}，实际 {version}"));
+    }
+    let cfg = client
+        .configs()
+        .await
+        .map_err(|e| format!("读取新内核配置失败：{e}"))?;
+    if cfg.mixed_port != settings.mixed_port.get()
+        || cfg.tun_enable != tun
+        || !cfg.mode.eq_ignore_ascii_case(mode.as_api_str())
+        || !cfg
+            .log_level
+            .eq_ignore_ascii_case(settings.log_level.as_api_str())
+    {
+        return Err("新内核未应用预期的代理端口、TUN、出站模式或日志级别".into());
+    }
+    Ok(version)
+}
+
 impl<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) async fn rollback_pending_helper_core(&mut self) -> Result<(), String> {
+        if !self.core_updates.helper_rollback_pending {
+            return Ok(());
+        }
+        let client = self.helper.client().ok_or("特权助手客户端不可用")?;
+        let status = match client.rollback_core().await {
+            Ok(status) => status,
+            Err(err) if err.is_unavailable() => {
+                client
+                    .wait_for_ready(HELPER_STARTUP_WAIT_TIMEOUT)
+                    .await
+                    .map_err(|e| format!("{e}"))?;
+                client.rollback_core().await.map_err(|e| format!("{e}"))?
+            }
+            Err(err) => return Err(format!("{err}")),
+        };
+        self.core_updates.helper_rollback_pending = false;
+        self.helper.core_pid = status.core_pid;
+        Ok(())
+    }
+
+    pub(super) fn advance_upgrade_stage(&mut self, next: UpgradeStage) {
+        if matches!(self.machine.status, CoreStatus::Upgrading { stage, .. } if stage < next) {
+            let _ = self.machine.step(CoreEvent::UpgradeStageChanged(next));
+            self.emit.send(BackendEvent::CoreUpgradeStage(next));
+        }
+    }
+
     pub(super) async fn run_upgrade_flow(&mut self, prepared: PreparedCore) {
+        self.advance_upgrade_stage(UpgradeStage::Validating);
         let eff = effective_settings(&self.settings, self.active_port);
         let under_helper = self.helper.should_supervise_under_helper();
         let helper_sync_ctx = if under_helper {
@@ -232,18 +291,22 @@ impl<
                 &self.system_hosts,
             )
             .map_err(|err| err.to_string())?;
-            validate_and_commit_yaml(&self.dirs, &staged_bin, &yaml).await
+            validate_and_commit_yaml(&self.dirs, &staged_bin, &yaml).await?;
+            Ok::<_, String>((yaml, profile))
         }
         .await;
-        if let Err(e) = prepare {
-            let _ = self
-                .internal_tx
-                .send(CoreEvent::UpgradeAborted {
-                    reason: format!("当前配置无法通过新内核校验：{e}"),
-                })
-                .await;
-            return;
-        }
+        let (runtime_yaml, profile) = match prepare {
+            Ok(validated) => validated,
+            Err(e) => {
+                let _ = self
+                    .internal_tx
+                    .send(CoreEvent::UpgradeAborted {
+                        reason: format!("当前配置无法通过新内核校验：{e}"),
+                    })
+                    .await;
+                return;
+            }
+        };
 
         if let Some((source_helper_binary, socket_path, allow_uid)) = helper_sync_ctx {
             self.sync_verified_core_to_helper(
@@ -254,6 +317,8 @@ impl<
                     actual_version,
                     expected_sha,
                     staged_bin,
+                    runtime_yaml,
+                    profile,
                     source_helper_binary,
                     socket_path,
                     allow_uid,
@@ -264,11 +329,7 @@ impl<
         }
 
         // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
-        let _ = self
-            .machine
-            .step(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting));
-        self.emit
-            .send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+        self.advance_upgrade_stage(UpgradeStage::Restarting);
         self.accounting
             .finalize_before_core_stop(self.client.as_ref(), self.mode, &eff, unix_now())
             .await;
@@ -292,11 +353,7 @@ impl<
         let pid = core.pid();
         self.managed_core = Some(core);
 
-        let _ = self
-            .machine
-            .step(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking));
-        self.emit
-            .send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
+        self.advance_upgrade_stage(UpgradeStage::HealthChecking);
 
         let Some(c) = self.client.as_ref() else {
             let _ = self
@@ -308,25 +365,8 @@ impl<
             return;
         };
 
-        match health_check(c, eff.mixed_port.get(), Duration::from_secs(5)).await {
-            Ok(api_ver) => {
-                let ver = CoreVersion::reconcile_live_version(&api_ver, Some(&actual_version));
-                let config = c.configs().await;
-                if !config.is_ok_and(|cfg| {
-                    cfg.mode.eq_ignore_ascii_case(self.mode.as_api_str())
-                        && cfg
-                            .log_level
-                            .eq_ignore_ascii_case(eff.log_level.as_api_str())
-                        && cfg.mixed_port == eff.mixed_port.get()
-                }) {
-                    let _ = self
-                        .internal_tx
-                        .send(CoreEvent::UpgradeFailed {
-                            reason: "新内核未应用预期模式、日志级别或代理端口".into(),
-                        })
-                        .await;
-                    return;
-                }
+        match verify_upgraded_core(c, &eff, self.mode, false, &actual_version).await {
+            Ok(ver) => {
                 if let Err(err) = self.store.commit_version(&version, &expected_sha) {
                     let _ = self
                         .internal_tx
@@ -349,15 +389,55 @@ impl<
                     })
                     .await;
             }
-            Err(e) => {
+            Err(reason) => {
                 let _ = self
                     .internal_tx
-                    .send(CoreEvent::UpgradeFailed {
-                        reason: e.to_string(),
-                    })
+                    .send(CoreEvent::UpgradeFailed { reason })
                     .await;
             }
         }
+    }
+
+    pub(super) async fn await_helper_install(
+        &mut self,
+        eff: &AppSettings,
+        mut install: tokio::task::JoinHandle<Result<(), HelperInstallError>>,
+    ) -> Result<(), HelperInstallError> {
+        let old_pid = self.helper.core_pid;
+        let old_exited = || old_pid.is_some_and(|pid| !ManagedCore::recorded_process_exists(pid));
+        if old_exited() {
+            self.handle_helper_core_exit("授权前原内核已退出".into())
+                .await;
+        }
+        let mut progress = delayed_interval(Duration::from_millis(50));
+        let mut accounting = tokio::time::interval(Duration::from_secs(2));
+        let mut switching = false;
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut install => break result,
+                _ = progress.tick(), if self.machine.has_live_core() && old_pid.is_some() => {
+                    if old_exited() {
+                        switching = true;
+                        self.advance_upgrade_stage(UpgradeStage::Restarting);
+                    }
+                }
+                _ = accounting.tick(), if self.machine.has_live_core() && self.client.is_some() => {
+                    if let Some(client) = &self.client {
+                        self.accounting.sample_from_client(
+                            client, self.mode, eff, unix_now(), Duration::from_millis(200),
+                        ).await;
+                    }
+                }
+            }
+        };
+        let result =
+            result.unwrap_or_else(|err| Err(HelperInstallError::Io(std::io::Error::other(err))));
+        if result.is_err() && self.helper.core_pid.is_some() && (switching || old_exited()) {
+            self.handle_helper_core_exit("授权期间原内核已退出".into())
+                .await;
+        }
+        result
     }
 
     /// Syncs an already downloaded, SHA-256 + `-v` + `-t` verified core binary into `meowoo-helper`
@@ -368,14 +448,7 @@ impl<
         eff: &AppSettings,
         req: HelperCoreSyncRequest,
     ) {
-        self.emit.toast(
-            ToastLevel::Info,
-            format!(
-                "新内核 {} 校验通过，等待管理员授权同步至特权助手",
-                req.version
-            ),
-            Some("授权期间不会卸载特权助手，完成后将自动恢复原有代理与 TUN 状态。".into()),
-        );
+        self.advance_upgrade_stage(UpgradeStage::Authorizing);
         let installer = Arc::clone(&self.helper.installer);
         let install_req = HelperInstallRequest {
             source_helper_binary: req.source_helper_binary,
@@ -384,49 +457,43 @@ impl<
             allow_uid: req.allow_uid,
             log_file: Some(self.dirs.logs_dir.join("helper-installer.log")),
         };
-        let install_res =
-            tokio::task::spawn_blocking(move || installer.install(&install_req)).await;
+        let install = tokio::task::spawn_blocking(move || installer.install(&install_req));
+        let install_res = self.await_helper_install(eff, install).await;
         match install_res {
-            Ok(Ok(())) => {
-                // Only now is the core actually being switched; a canceled authorization must not
-                // report a Restarting stage.
-                let _ = self
-                    .machine
-                    .step(CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting));
-                self.emit
-                    .send(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+            Ok(()) => {
+                self.core_updates.helper_rollback_pending = true;
+                self.advance_upgrade_stage(UpgradeStage::Restarting);
             }
-            Ok(Err(HelperInstallError::UserCanceled)) => {
-                let _ = self
-                    .internal_tx
-                    .send(CoreEvent::UpgradeAborted {
-                        reason: "已取消管理员授权，当前特权助手与内核继续运行".into(),
-                    })
-                    .await;
+            Err(HelperInstallError::UserCanceled) => {
+                let _ = self.internal_tx.send(CoreEvent::UpgradeCanceled).await;
                 return;
             }
-            Ok(Err(e)) => {
-                let _ = self
-                    .internal_tx
-                    .send(CoreEvent::UpgradeAborted {
-                        reason: format!("同步新内核至特权助手失败：{e}"),
-                    })
-                    .await;
-                return;
-            }
-            Err(e) => {
-                let _ = self
-                    .internal_tx
-                    .send(CoreEvent::UpgradeAborted {
-                        reason: format!("同步特权助手任务异常中断：{e}"),
-                    })
-                    .await;
+            Err(error) => {
+                let reason = format!("同步新内核至特权助手失败，{error}");
+                let ready =
+                    wait_for_helper_ready(&req.socket_path, HELPER_STARTUP_WAIT_TIMEOUT).await;
+                let event = if self.helper.core_pid.is_some()
+                    && let Ok(status) = ready
+                    && status.core_running
+                    && status.core_pid == self.helper.core_pid
+                    && let Ok(client) = make_helper_core_client(&status)
+                    && health_check(&client, eff.mixed_port.get(), Duration::from_secs(2))
+                        .await
+                        .is_ok()
+                {
+                    CoreEvent::UpgradeAborted { reason }
+                } else {
+                    self.advance_upgrade_stage(UpgradeStage::Restarting);
+                    let _ = self.accounting.flush_if_dirty(unix_now());
+                    CoreEvent::UpgradeFailed { reason }
+                };
+                let _ = self.internal_tx.send(event).await;
                 return;
             }
         }
 
         self.accounting
-            .finalize_before_core_stop(self.client.as_ref(), self.mode, eff, unix_now())
+            .finalize_before_core_stop(None, self.mode, eff, unix_now())
             .await;
         self.streams.disconnect();
 
@@ -456,67 +523,32 @@ impl<
             return;
         };
         let preserve_tun = self.helper.tun_desired;
-        let _ = self
-            .machine
-            .step(CoreEvent::UpgradeStageChanged(UpgradeStage::HealthChecking));
-        self.emit
-            .send(BackendEvent::CoreUpgradeStage(UpgradeStage::HealthChecking));
-        let active_sub_yaml = match load_active_profile_yaml(&self.dirs, eff) {
-            Ok(profile) => profile,
-            Err(reason) => {
-                let _ = self
-                    .internal_tx
-                    .send(CoreEvent::UpgradeFailed { reason })
-                    .await;
-                return;
-            }
-        };
-        let yaml = match build_runtime_config_with_system_hosts(
-            eff,
-            self.mode,
-            preserve_tun,
-            active_sub_yaml.as_deref(),
-            &self.system_hosts,
-        ) {
-            Ok(y) => y,
-            Err(e) => {
-                let _ = self
-                    .internal_tx
-                    .send(CoreEvent::UpgradeFailed {
-                        reason: format!("生成运行时配置失败：{e}"),
-                    })
-                    .await;
-                return;
-            }
-        };
-
+        self.advance_upgrade_stage(UpgradeStage::HealthChecking);
+        let yaml = req.runtime_yaml;
         let apply_res = if preserve_tun {
             apply_core_tun_with_backoff(&hc, &yaml, &self.shutdown).await
         } else {
             hc.apply_core(yaml.clone(), false).await
         };
+        let mut tun_error = None;
         let applied = match apply_res {
             Ok(status) => Ok((status, yaml)),
             Err(HelperClientError::Remote { code, message })
                 if preserve_tun && (code == "tun_blocked" || code == "tun_apply_failed") =>
             {
-                self.helper.tun_desired = false;
-                self.helper.tun_status = if code == "tun_blocked" {
+                let degraded = if code == "tun_blocked" {
                     TunStatus::BlockedByOther {
                         reason: message.clone(),
                     }
                 } else {
                     TunStatus::Off
                 };
-                self.emit.toast_formatted_error(
-                    "内核已更新，但 TUN 模式未能重新开启",
-                    format_text_error("已回退为普通代理模式以保持联网。", &message),
-                );
+                tun_error = Some((message, degraded));
                 match build_runtime_config_with_system_hosts(
                     eff,
                     self.mode,
                     false,
-                    active_sub_yaml.as_deref(),
+                    req.profile.as_deref(),
                     &self.system_hosts,
                 ) {
                     Ok(yaml_off) => hc
@@ -532,36 +564,75 @@ impl<
 
         match applied {
             Ok((status, applied_yaml)) => {
+                let verified = async {
+                    if !status.core_running
+                        || status.core_pid.is_none()
+                        || status.tun_enabled != (preserve_tun && tun_error.is_none())
+                    {
+                        return Err("助手未确认新内核及预期 TUN 状态".to_owned());
+                    }
+                    let binary_version = status
+                        .core_version
+                        .as_deref()
+                        .and_then(CoreVersion::parse_api_version)
+                        .ok_or_else(|| "助手未能确认新内核版本".to_owned())?;
+                    if binary_version != req.actual_version {
+                        return Err(format!(
+                            "助手内核版本不匹配，预期 {}，实际 {binary_version}",
+                            req.actual_version
+                        ));
+                    }
+                    let client = make_helper_core_client(&status)?;
+                    let ver = verify_upgraded_core(
+                        &client,
+                        eff,
+                        self.mode,
+                        status.tun_enabled,
+                        &binary_version,
+                    )
+                    .await?;
+                    Ok((client, ver))
+                }
+                .await;
+                let (client, ver) = match verified {
+                    Ok(live) => live,
+                    Err(reason) => {
+                        let _ = self
+                            .internal_tx
+                            .send(CoreEvent::UpgradeFailed { reason })
+                            .await;
+                        return;
+                    }
+                };
+                self.core_updates.helper_rollback_pending = false;
                 let _ = atomic_write_private(&self.dirs.config_yaml, applied_yaml.as_bytes());
                 self.helper.service_state = HelperServiceState::Installed;
                 self.helper.core_pid = status.core_pid;
                 self.helper.tun_desired = status.tun_enabled;
-                self.helper.tun_status = if status.tun_enabled {
-                    TunStatus::Running
-                } else {
-                    TunStatus::Off
+                self.helper.tun_status = match &tun_error {
+                    Some((_, state)) => state.clone(),
+                    None if status.tun_enabled => TunStatus::Running,
+                    None => TunStatus::Off,
                 };
                 self.helper.consecutive_probe_failures = 0;
-                if let Ok(hc_client) = make_helper_core_client(&status) {
-                    self.client = Some(hc_client);
-                }
-                let ver = status
-                    .core_version
-                    .as_deref()
-                    .map(|live| {
-                        CoreVersion::reconcile_live_version(live, Some(&req.actual_version))
-                    })
-                    .unwrap_or_else(|| req.actual_version.to_string());
+                self.client = Some(client);
                 self.emit
                     .send(BackendEvent::Tun(self.helper.tun_status.clone()));
                 self.core_updates.pending_upgrade_channel = Some(req.channel);
-                match self.store.commit_version(&req.version, &req.expected_sha) {
-                    Ok(_) => self.emit.toast(
+                match (
+                    self.store.commit_version(&req.version, &req.expected_sha),
+                    tun_error,
+                ) {
+                    (Ok(_), Some((message, _))) => self.emit.toast_formatted_error(
+                        "内核已更新，但 TUN 模式未能重新开启",
+                        format_text_error("已恢复普通代理，请检查 TUN 设置。", &message),
+                    ),
+                    (Ok(_), None) => self.emit.toast(
                         ToastLevel::Success,
                         format!("内核已升级至 {ver}（特权助手已同步）"),
                         None,
                     ),
-                    Err(err) => self.emit.toast_formatted_error(
+                    (Err(err), _) => self.emit.toast_formatted_error(
                         "特权助手已升级，本地内核版本保存失败",
                         format_text_error(
                             "特权助手已升级，但保存本地内核版本记录失败，请检查文件权限后重试。",

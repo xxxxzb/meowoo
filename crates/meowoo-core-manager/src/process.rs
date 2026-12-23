@@ -201,45 +201,34 @@ fn generate_secret_from_path(urandom_path: &Path) -> Result<String, ProcessError
 }
 
 #[cfg(unix)]
-fn cmdline_matches_managed_core(cmdline: &str, dirs: &AppDirs) -> bool {
-    let trimmed = cmdline.trim();
-    if trimmed.is_empty() {
-        return false;
+fn managed_core_binary(cmdline: &str, dirs: &AppDirs) -> Option<PathBuf> {
+    let needle = format!(
+        " -d {} -f {}",
+        dirs.home_dir.display(),
+        dirs.config_yaml.display()
+    );
+    let (exe, tail) = cmdline.trim().split_once(&needle)?;
+    if !tail.is_empty() && !tail.starts_with(char::is_whitespace) {
+        return None;
     }
-    let home_str = dirs.home_dir.to_string_lossy();
-    let config_str = dirs.config_yaml.to_string_lossy();
-    let needle = format!(" -d {home_str} -f {config_str}");
-    let Some(flag_pos) = trimmed.find(&needle) else {
-        return false;
-    };
-    let after_flag = &trimmed[flag_pos + needle.len()..];
-    if !after_flag.is_empty() && !after_flag.starts_with(char::is_whitespace) {
-        return false;
-    }
-    let exe_part = trimmed[..flag_pos].trim();
-    Path::new(exe_part)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "meow")
+    let path = Path::new(exe.trim());
+    (path.file_name()? == "meow").then(|| path.to_path_buf())
 }
 
 #[cfg(unix)]
-async fn ps_matches_managed_core(ps_bin: &str, pid: u32, dirs: &AppDirs) -> bool {
-    let Ok(out) = Command::new(ps_bin)
-        .args(["-ww", "-p", &pid.to_string(), "-o", "command="])
+async fn ps_managed_core_binary(ps_bin: &str, pid: u32, dirs: &AppDirs) -> Option<PathBuf> {
+    let out = Command::new(ps_bin)
+        .args(["-ww", "-p", &format!("{pid}"), "-o", "command="])
         .kill_on_drop(true)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
         .await
-    else {
-        return false;
-    };
+        .ok()?;
     if !out.status.success() {
-        return false;
+        return None;
     }
-    let cmdline = String::from_utf8_lossy(&out.stdout);
-    cmdline_matches_managed_core(&cmdline, dirs)
+    managed_core_binary(&String::from_utf8_lossy(&out.stdout), dirs)
 }
 
 /// Reaps a leftover `meow` process ONLY if recorded in our `meow.pid` AND its OS command line
@@ -269,7 +258,7 @@ pub async fn reap_stale_pid(dirs: &AppDirs) {
         } else {
             "kill"
         };
-        if ps_matches_managed_core(ps_bin, pid, dirs).await {
+        if ps_managed_core_binary(ps_bin, pid, dirs).await.is_some() {
             info!(pid, "reaping stale meow core belonging to this app home");
             let _ = Command::new(kill_bin)
                 .args(["-TERM", &pid.to_string()])
@@ -278,13 +267,13 @@ pub async fn reap_stale_pid(dirs: &AppDirs) {
                 .await;
             let deadline = tokio::time::Instant::now() + STALE_REAP_GRACE;
             while tokio::time::Instant::now() < deadline {
-                if !ps_matches_managed_core(ps_bin, pid, dirs).await {
+                if ps_managed_core_binary(ps_bin, pid, dirs).await.is_none() {
                     break;
                 }
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::time::sleep(STALE_REAP_POLL.min(remaining)).await;
             }
-            if ps_matches_managed_core(ps_bin, pid, dirs).await {
+            if ps_managed_core_binary(ps_bin, pid, dirs).await.is_some() {
                 let _ = Command::new(kill_bin)
                     .args(["-KILL", &pid.to_string()])
                     .kill_on_drop(true)
@@ -292,7 +281,7 @@ pub async fn reap_stale_pid(dirs: &AppDirs) {
                     .await;
                 let kill_deadline = tokio::time::Instant::now() + STALE_REAP_KILL_WAIT;
                 while tokio::time::Instant::now() < kill_deadline {
-                    if !ps_matches_managed_core(ps_bin, pid, dirs).await {
+                    if ps_managed_core_binary(ps_bin, pid, dirs).await.is_none() {
                         break;
                     }
                     let remaining =
@@ -318,6 +307,7 @@ pub async fn health_check(
     let addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
     let mut last_err = String::from("timed out waiting for core");
     let check = async {
+        let mut retry = Duration::from_millis(10);
         loop {
             match client.version().await {
                 Ok(info) => {
@@ -336,7 +326,8 @@ pub async fn health_check(
                     last_err = e.to_string();
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(Duration::from_millis(100));
         }
     };
     tokio::time::timeout(timeout, check)
@@ -344,8 +335,80 @@ pub async fn health_check(
         .map_err(|_| ProcessError::HealthCheck(last_err))
 }
 
+#[derive(Debug, Error)]
+pub enum CoreExit {
+    #[error("{0}")]
+    Child(std::process::ExitStatus),
+    #[error("原内核进程已退出")]
+    Adopted,
+}
+
+impl CoreExit {
+    #[must_use]
+    pub fn code(&self) -> Option<i32> {
+        match self {
+            Self::Child(status) => status.code(),
+            Self::Adopted => None,
+        }
+    }
+}
+
+enum CoreProcess {
+    Child(Child),
+    #[cfg(target_os = "macos")]
+    Adopted(AdoptedProcess),
+    Detached,
+}
+
+#[cfg(target_os = "macos")]
+struct AdoptedProcess {
+    pid: rustix::process::Pid,
+    started: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl AdoptedProcess {
+    fn start_time(pid: rustix::process::Pid) -> Option<u64> {
+        use libproc::pid_rusage::{RUsageInfoV4, pidrusage};
+        pidrusage::<RUsageInfoV4>(pid.as_raw_nonzero().get())
+            .ok()
+            .map(|info| info.ri_proc_start_abstime)
+    }
+
+    fn alive(&self) -> Option<bool> {
+        Self::start_time(self.pid)
+            .map(|started| started == self.started)
+            .or_else(|| {
+                (rustix::process::test_kill_process(self.pid) == Err(rustix::io::Errno::SRCH))
+                    .then_some(false)
+            })
+    }
+
+    fn signal(&self, signal: rustix::process::Signal) {
+        if self.alive() == Some(true) {
+            let _ = rustix::process::kill_process(self.pid, signal);
+        }
+    }
+
+    async fn stop(&self) {
+        for (signal, wait) in [
+            (rustix::process::Signal::TERM, SHUTDOWN_WAIT),
+            (rustix::process::Signal::KILL, STALE_REAP_KILL_WAIT),
+        ] {
+            self.signal(signal);
+            let deadline = tokio::time::Instant::now() + wait;
+            while tokio::time::Instant::now() < deadline {
+                if self.alive() == Some(false) {
+                    return;
+                }
+                tokio::time::sleep(STALE_REAP_POLL).await;
+            }
+        }
+    }
+}
+
 pub struct ManagedCore {
-    child: Child,
+    process: CoreProcess,
     pid: Option<u32>,
     owned_pid: Option<u32>,
     binary: PathBuf,
@@ -354,6 +417,74 @@ pub struct ManagedCore {
 }
 
 impl ManagedCore {
+    pub fn recorded_process_exists(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(id) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                return false;
+            };
+            pid > 1 && rustix::process::test_kill_process(id) != Err(rustix::io::Errno::SRCH)
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// Relinquish supervision only after the detached app updater has started.
+    pub fn detach_for_update(mut self) {
+        self.process = CoreProcess::Detached;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub async fn adopt_for_update(dirs: &AppDirs) -> Option<(Self, CoreClient)> {
+        use meowoo_core_client::ControlEndpoint;
+        let pid = fs::read_to_string(&dirs.pid_file)
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()?;
+        if pid <= 1 || pid == std::process::id() {
+            return None;
+        }
+        let raw = i32::try_from(pid).ok()?;
+        let process_pid = rustix::process::Pid::from_raw(raw)?;
+        let started = AdoptedProcess::start_time(process_pid)?;
+        let process = AdoptedProcess {
+            pid: process_pid,
+            started,
+        };
+        // The updater can already have removed the old bundle, making pidpath unavailable.
+        let binary = ps_managed_core_binary("/bin/ps", pid, dirs).await?;
+        let socket = tokio::net::UnixStream::connect(&dirs.control_sock)
+            .await
+            .ok()?;
+        let peer = socket.peer_cred().ok()?;
+        if peer.uid() != rustix::process::geteuid().as_raw() || peer.pid() != Some(raw) {
+            return None;
+        }
+        let secret = read_private_secret(&dirs.secret_file).ok()??;
+        let client = CoreClient::new(
+            ControlEndpoint::Unix(dirs.control_sock.clone()),
+            Some(secret),
+        );
+        if !pid_file_matches(&dirs.pid_file, Some(pid)) || process.alive() != Some(true) {
+            return None;
+        }
+        Some((
+            Self {
+                process: CoreProcess::Adopted(process),
+                pid: Some(pid),
+                owned_pid: Some(pid),
+                binary,
+                pid_file: dirs.pid_file.clone(),
+                control_sock: dirs.control_sock.clone(),
+            },
+            client,
+        ))
+    }
+
     pub fn spawn(binary: &Path, dirs: &AppDirs) -> Result<Self, ProcessError> {
         Self::spawn_with_args(binary, dirs, &["--no-external-plugins"])
     }
@@ -384,7 +515,7 @@ impl ManagedCore {
             let _ = atomic_write_public(&dirs.pid_file, p.to_string().as_bytes());
         }
         Ok(Self {
-            child,
+            process: CoreProcess::Child(child),
             pid,
             owned_pid: pid,
             binary: binary.to_path_buf(),
@@ -395,7 +526,7 @@ impl ManagedCore {
 
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
-        self.child.id().and(self.pid)
+        self.pid
     }
 
     #[must_use]
@@ -403,8 +534,15 @@ impl ManagedCore {
         &self.binary
     }
 
-    pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, ProcessError> {
-        let status = self.child.try_wait()?;
+    pub fn try_wait(&mut self) -> Result<Option<CoreExit>, ProcessError> {
+        let status = match &mut self.process {
+            CoreProcess::Child(child) => child.try_wait()?.map(CoreExit::Child),
+            #[cfg(target_os = "macos")]
+            CoreProcess::Adopted(process) => {
+                (process.alive() == Some(false)).then_some(CoreExit::Adopted)
+            }
+            CoreProcess::Detached => None,
+        };
         if status.is_some() {
             self.pid = None;
         }
@@ -412,7 +550,13 @@ impl ManagedCore {
     }
 
     pub async fn stop_gracefully(&mut self) {
-        if let Some(live_pid) = self.child.id() {
+        #[cfg(target_os = "macos")]
+        if let CoreProcess::Adopted(process) = &self.process {
+            process.stop().await;
+        }
+        if let CoreProcess::Child(child) = &mut self.process
+            && let Some(live_pid) = child.id()
+        {
             #[cfg(unix)]
             {
                 let kill_bin = if Path::new("/bin/kill").is_file() {
@@ -428,9 +572,9 @@ impl ManagedCore {
             }
             #[cfg(not(unix))]
             {
-                let _ = self.child.start_kill();
+                let _ = child.start_kill();
             }
-            if tokio::time::timeout(SHUTDOWN_WAIT, self.child.wait())
+            if tokio::time::timeout(SHUTDOWN_WAIT, child.wait())
                 .await
                 .is_err()
             {
@@ -438,8 +582,8 @@ impl ManagedCore {
                     pid = live_pid,
                     "core did not exit after SIGTERM; sending SIGKILL"
                 );
-                let _ = self.child.kill().await;
-                let _ = self.child.wait().await;
+                let _ = child.kill().await;
+                let _ = child.wait().await;
             }
         }
         self.pid = None;
@@ -456,7 +600,18 @@ impl ManagedCore {
 
 impl Drop for ManagedCore {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        match &mut self.process {
+            CoreProcess::Child(child) => {
+                let _ = child.start_kill();
+            }
+            #[cfg(target_os = "macos")]
+            CoreProcess::Adopted(process) => {
+                if self.pid.is_some() {
+                    process.signal(rustix::process::Signal::KILL);
+                }
+            }
+            CoreProcess::Detached => return,
+        }
         self.pid = None;
         self.cleanup_owned_control_files();
     }
@@ -576,16 +731,16 @@ mod tests {
     fn cmdline_matcher_requires_meow_executable_and_exact_home_and_config_flags() {
         let dirs = AppDirs::from_root(PathBuf::from("/tmp/Library/Application Support/Meowoo"));
         let exact = "/opt/homebrew/bin/meow -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml --secret-file /tmp/s";
-        assert!(cmdline_matches_managed_core(exact, &dirs));
+        assert!(managed_core_binary(exact, &dirs).is_some());
 
         let wrong_exe = "/usr/bin/tail -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml";
-        assert!(!cmdline_matches_managed_core(wrong_exe, &dirs));
+        assert!(managed_core_binary(wrong_exe, &dirs).is_none());
 
         let prefix_config = "/opt/homebrew/bin/meow -d /tmp/Library/Application Support/Meowoo/home -f /tmp/Library/Application Support/Meowoo/config.yaml.bak";
-        assert!(!cmdline_matches_managed_core(prefix_config, &dirs));
+        assert!(managed_core_binary(prefix_config, &dirs).is_none());
 
         let substring_only = "/usr/bin/less /tmp/Library/Application Support/Meowoo/home/log.txt";
-        assert!(!cmdline_matches_managed_core(substring_only, &dirs));
+        assert!(managed_core_binary(substring_only, &dirs).is_none());
     }
 
     #[cfg(unix)]

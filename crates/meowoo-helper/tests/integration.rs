@@ -339,6 +339,22 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             HelperProcessGuard::spawn(sock.clone(), &tmp.path().join("root"), None, other_uid);
         guard.wait_socket_ready().await;
 
+        let mut delayed = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), delayed.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut delayed, b"{}\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut delayed, &mut response)
+            .await
+            .unwrap();
+        assert!(matches!(
+            meowoo_helper_proto::decode_response(&response).unwrap(),
+            HelperResponse::Error { code, .. } if code == "unauthorized"
+        ));
         let client = HelperClient::new(sock).with_expected_peer_uid(my_uid);
         let err = client
             .ping()

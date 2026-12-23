@@ -197,6 +197,7 @@ async fn handle_client_connection(
             "unauthorized unix socket peer",
         )
         .await;
+        crate::finish_peer_rejection(&mut client).await;
         return;
     }
 

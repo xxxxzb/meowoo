@@ -18,12 +18,20 @@ pub(crate) const ACCOUNTING_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// Shorter timeout used during core stop/teardown so shutdown never stalls if the core is already gone.
 pub(crate) const ACCOUNTING_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct AccountingCheckpoint {
+    sampler: TrafficSampler,
+    unassigned_interval: bool,
+    needs_baseline: bool,
+}
+
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
 pub(crate) struct TrafficAccountingRuntime {
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sampler: TrafficSampler,
     unassigned_interval: bool,
+    needs_baseline: bool,
     dirty: bool,
     last_emitted: Option<TrafficAccountingSummary>,
 }
@@ -59,6 +67,7 @@ impl TrafficAccountingRuntime {
             ledger,
             sampler: TrafficSampler::new(),
             unassigned_interval: false,
+            needs_baseline: false,
             dirty: pruned > 0,
             last_emitted: None,
         };
@@ -79,6 +88,48 @@ impl TrafficAccountingRuntime {
     pub(crate) fn reset_core_cursor(&mut self) {
         self.sampler.reset_for_core_restart();
         self.unassigned_interval = false;
+        self.needs_baseline = false;
+    }
+
+    pub(crate) fn checkpoint_for_update(
+        &mut self,
+        now_unix: u64,
+    ) -> std::io::Result<AccountingCheckpoint> {
+        let _ = self.flush_if_dirty(now_unix);
+        if self.dirty {
+            return Err(std::io::Error::other("无法写入流量统计"));
+        }
+        Ok(AccountingCheckpoint {
+            sampler: self.sampler.clone(),
+            unassigned_interval: self.unassigned_interval,
+            needs_baseline: self.needs_baseline,
+        })
+    }
+
+    pub(crate) async fn resume_live_core(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now_unix: u64,
+        checkpoint: Option<AccountingCheckpoint>,
+    ) {
+        if let Some(saved) = checkpoint {
+            self.sampler = saved.sampler;
+            self.unassigned_interval = saved.unassigned_interval;
+            self.needs_baseline = saved.needs_baseline;
+        } else {
+            self.needs_baseline = true;
+        }
+        let _ = self
+            .sample_interval(
+                client,
+                mode,
+                settings,
+                now_unix,
+                ACCOUNTING_TEARDOWN_TIMEOUT,
+            )
+            .await;
     }
 
     pub(crate) async fn finish_subscription_interval(
@@ -142,6 +193,9 @@ impl TrafficAccountingRuntime {
                     .resolve_with_statistics_weighted(pending, stats.as_ref())
             }
         };
+        if std::mem::take(&mut self.needs_baseline) {
+            return Some(false);
+        }
         let reset_day = active_subscription_id
             .map(|id| self.ledger.effective_reset_day(id, settings))
             .unwrap_or(1);

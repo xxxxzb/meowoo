@@ -250,19 +250,19 @@ mod imp {
                 return;
             }
 
-            let status_line = TrayStatusLine::from_app(initial_app);
-            let checks = TrayMenuChecks::from_app(initial_app);
-            let tun_meta =
-                TrayTunItem::from_status(&initial_app.tun_status, initial_app.helper_service);
-            let proxy_groups = TrayProxyGroupsSnapshot::from_app(initial_app);
-            let app_update_meta = TrayAppUpdateItem::from_status(&initial_app.app_update);
+            let snapshot = crate::TrayMenuSnapshot::from_app(initial_app);
+            let status_line = snapshot.status_line;
+            let checks = snapshot.checks;
+            let tun_meta = snapshot.tun;
+            let proxy_groups = snapshot.groups;
+            let app_update_meta = snapshot.update;
 
             let status_item = MenuItem::with_id(MENU_STATUS_ID, &status_line.title, false, None);
             let sep_top = PredefinedMenuItem::separator();
             let sysproxy_item = CheckMenuItem::with_id(
                 MENU_SYSPROXY_ID,
-                "系统代理",
-                true,
+                checks.proxy_title(),
+                checks.proxy_enabled,
                 checks.system_proxy,
                 None,
             );
@@ -399,7 +399,9 @@ mod imp {
 
                 let checks = menu.checks;
                 if force_checks || native.last_checks != Some(checks) {
+                    native.sysproxy_item.set_text(checks.proxy_title());
                     native.sysproxy_item.set_checked(checks.system_proxy);
+                    native.sysproxy_item.set_enabled(checks.proxy_enabled);
                     native.last_checks = Some(checks);
                 }
 

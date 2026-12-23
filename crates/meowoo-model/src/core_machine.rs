@@ -13,6 +13,7 @@ pub enum UpgradeStage {
     Verifying,
     Extracting,
     Validating,
+    Authorizing,
     Restarting,
     HealthChecking,
 }
@@ -22,7 +23,11 @@ impl UpgradeStage {
     pub const fn is_pre_swap(self) -> bool {
         matches!(
             self,
-            Self::Downloading | Self::Verifying | Self::Extracting | Self::Validating
+            Self::Downloading
+                | Self::Verifying
+                | Self::Extracting
+                | Self::Validating
+                | Self::Authorizing
         )
     }
 
@@ -33,6 +38,7 @@ impl UpgradeStage {
             Self::Verifying => "正在校验 SHA-256",
             Self::Extracting => "正在安全解压",
             Self::Validating => "正在验证版本与配置",
+            Self::Authorizing => "等待管理员授权",
             Self::Restarting => "正在切换内核",
             Self::HealthChecking => "正在健康检查",
         }
@@ -61,6 +67,7 @@ pub enum CoreStatus {
         reason: String,
     },
     Upgrading {
+        previous: PreUpgradeCore,
         from_version: String,
         to_version: String,
         stage: UpgradeStage,
@@ -72,6 +79,28 @@ pub enum CoreStatus {
 }
 
 impl CoreStatus {
+    #[must_use]
+    pub fn live_session(&self) -> Option<CoreSession> {
+        match self {
+            Self::Running {
+                pid,
+                started_at_unix,
+                under_helper,
+                ..
+            } => Some(CoreSession {
+                pid: *pid,
+                started_at_unix: *started_at_unix,
+                under_helper: *under_helper,
+            }),
+            Self::Upgrading {
+                previous: PreUpgradeCore::Alive(session),
+                stage,
+                ..
+            } if stage.is_pre_swap() => Some(*session),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn is_running(&self) -> bool {
         matches!(self, Self::Running { .. })
@@ -114,6 +143,11 @@ impl CoreStatus {
             Self::Running { .. } => "内核运行中",
             Self::Backoff { .. } => "内核重连中",
             Self::GaveUp { .. } => "内核启动失败",
+            Self::Upgrading {
+                previous: PreUpgradeCore::Exited { .. },
+                stage,
+                ..
+            } if stage.is_pre_swap() => "原内核已退出",
             Self::Upgrading { .. } => "内核升级中",
             Self::RollingBack { .. } => "正在回滚内核",
         }
@@ -201,16 +235,22 @@ pub fn backoff_secs(attempt: u32) -> u64 {
     (1u64 << shift).min(MAX_BACKOFF_SECS)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum PreUpgradeCore {
-    Alive(CoreStatus),
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CoreSession {
+    pub pid: Option<u32>,
+    pub started_at_unix: u64,
+    pub under_helper: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PreUpgradeCore {
+    Alive(CoreSession),
     Exited { reason: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CoreMachine {
     pub status: CoreStatus,
-    pre_upgrade_core: Option<PreUpgradeCore>,
 }
 
 impl CoreMachine {
@@ -223,30 +263,16 @@ impl CoreMachine {
     /// or a pre-swap upgrade stage whose pre-upgrade core has not exited.
     #[must_use]
     pub fn has_live_core(&self) -> bool {
-        match (&self.status, &self.pre_upgrade_core) {
-            (CoreStatus::Running { .. }, _) => true,
-            (
-                CoreStatus::Upgrading { stage, .. },
-                Some(PreUpgradeCore::Alive(CoreStatus::Running { .. })),
-            ) => stage.is_pre_swap(),
-            _ => false,
-        }
+        self.status.live_session().is_some()
     }
 
-    /// Returns `true` when in a pre-swap upgrade stage while the still-running old core is
-    /// supervised by `meowoo-helper` so helper supervision keeps watching for crashes.
     #[must_use]
     pub fn is_pre_swap_under_helper(&self) -> bool {
-        matches!(
-            (&self.status, &self.pre_upgrade_core),
-            (
-                CoreStatus::Upgrading { stage, .. },
-                Some(PreUpgradeCore::Alive(CoreStatus::Running {
-                    under_helper: true,
-                    ..
-                }))
-            ) if stage.is_pre_swap()
-        )
+        matches!(self.status, CoreStatus::Upgrading { .. })
+            && self
+                .status
+                .live_session()
+                .is_some_and(|session| session.under_helper)
     }
 
     pub fn step(&mut self, event: CoreEvent) -> Vec<CoreEffect> {
@@ -347,42 +373,35 @@ impl CoreMachine {
                 },
                 CoreEvent::UpgradeRequested { target_version },
             ) => {
-                let from_version = version.clone();
-                self.pre_upgrade_core = Some(PreUpgradeCore::Alive(CoreStatus::Running {
-                    version: from_version.clone(),
-                    pid: *pid,
-                    started_at_unix: *started_at_unix,
-                    under_helper: *under_helper,
-                }));
                 self.status = CoreStatus::Upgrading {
-                    from_version,
+                    previous: PreUpgradeCore::Alive(CoreSession {
+                        pid: *pid,
+                        started_at_unix: *started_at_unix,
+                        under_helper: *under_helper,
+                    }),
+                    from_version: version.clone(),
                     to_version: target_version.clone(),
                     stage: UpgradeStage::Downloading,
                 };
                 vec![CoreEffect::RunUpgrade { target_version }]
             }
-            (
-                CoreStatus::Upgrading {
-                    from_version,
-                    to_version,
-                    ..
-                },
-                CoreEvent::UpgradeStageChanged(stage),
-            ) => {
-                self.status = CoreStatus::Upgrading {
-                    from_version: from_version.clone(),
-                    to_version: to_version.clone(),
-                    stage,
-                };
+            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeStageChanged(next)) => {
+                if let CoreStatus::Upgrading { stage, .. } = &mut self.status {
+                    *stage = next;
+                }
                 Vec::new()
             }
-            (CoreStatus::Upgrading { .. }, CoreEvent::ProcessExited { reason, .. }) => {
-                if matches!(self.pre_upgrade_core, Some(PreUpgradeCore::Alive(_))) {
-                    self.pre_upgrade_core = Some(PreUpgradeCore::Exited { reason });
-                    vec![CoreEffect::DisconnectStreams]
-                } else {
-                    Vec::new()
+            (
+                CoreStatus::Upgrading {
+                    previous: PreUpgradeCore::Alive(_),
+                    ..
+                },
+                CoreEvent::ProcessExited { reason, .. },
+            ) => {
+                if let CoreStatus::Upgrading { previous, .. } = &mut self.status {
+                    *previous = PreUpgradeCore::Exited { reason };
                 }
+                vec![CoreEffect::DisconnectStreams]
             }
             (
                 CoreStatus::Upgrading { .. },
@@ -393,7 +412,6 @@ impl CoreMachine {
                     under_helper,
                 },
             ) => {
-                self.pre_upgrade_core = None;
                 self.status = CoreStatus::Running {
                     version,
                     pid,
@@ -402,16 +420,13 @@ impl CoreMachine {
                 };
                 vec![CoreEffect::ConnectStreams]
             }
-            (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeAborted { reason }) => {
-                let from_version = from_version.clone();
-                self.abort_pre_swap_upgrade(&from_version, Some(reason))
+            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeAborted { reason }) => {
+                self.abort_pre_swap_upgrade(Some(reason))
             }
-            (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeCanceled) => {
-                let from_version = from_version.clone();
-                self.abort_pre_swap_upgrade(&from_version, None)
+            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeCanceled) => {
+                self.abort_pre_swap_upgrade(None)
             }
             (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeFailed { reason }) => {
-                self.pre_upgrade_core = None;
                 let prev = from_version.clone();
                 self.status = CoreStatus::RollingBack {
                     to_version: prev,
@@ -473,7 +488,6 @@ impl CoreMachine {
                 if self.status == CoreStatus::Stopped {
                     Vec::new()
                 } else {
-                    self.pre_upgrade_core = None;
                     self.status = CoreStatus::Stopped;
                     vec![CoreEffect::DisconnectStreams, CoreEffect::StopCore]
                 }
@@ -482,14 +496,23 @@ impl CoreMachine {
         }
     }
 
-    fn abort_pre_swap_upgrade(
-        &mut self,
-        from_version: &str,
-        notify_reason: Option<String>,
-    ) -> Vec<CoreEffect> {
-        match self.pre_upgrade_core.take() {
-            Some(PreUpgradeCore::Alive(prev)) => {
-                self.status = prev;
+    fn abort_pre_swap_upgrade(&mut self, notify_reason: Option<String>) -> Vec<CoreEffect> {
+        let CoreStatus::Upgrading {
+            previous,
+            from_version,
+            ..
+        } = &self.status
+        else {
+            return Vec::new();
+        };
+        match previous {
+            PreUpgradeCore::Alive(session) => {
+                self.status = CoreStatus::Running {
+                    version: from_version.clone(),
+                    pid: session.pid,
+                    started_at_unix: session.started_at_unix,
+                    under_helper: session.under_helper,
+                };
                 match notify_reason {
                     Some(detail) => vec![CoreEffect::NotifyError {
                         title: "内核升级未执行，当前内核继续运行".into(),
@@ -498,14 +521,14 @@ impl CoreMachine {
                     None => Vec::new(),
                 }
             }
-            Some(PreUpgradeCore::Exited {
+            PreUpgradeCore::Exited {
                 reason: exit_reason,
-            }) => {
+            } => {
                 let wait_secs = backoff_secs(1);
                 self.status = CoreStatus::Backoff {
                     attempt: 1,
                     wait_secs,
-                    reason: exit_reason,
+                    reason: exit_reason.clone(),
                 };
                 let mut fx = vec![
                     CoreEffect::DisconnectStreams,
@@ -517,28 +540,6 @@ impl CoreMachine {
                 if let Some(detail) = notify_reason {
                     fx.push(CoreEffect::NotifyError {
                         title: "内核升级未执行，原内核已退出正在重连".into(),
-                        detail,
-                    });
-                }
-                fx
-            }
-            None => {
-                let wait_secs = backoff_secs(1);
-                self.status = CoreStatus::Backoff {
-                    attempt: 1,
-                    wait_secs,
-                    reason: format!("升级中止且原内核 {from_version} 状态丢失"),
-                };
-                let mut fx = vec![
-                    CoreEffect::DisconnectStreams,
-                    CoreEffect::ScheduleBackoff {
-                        attempt: 1,
-                        wait_secs,
-                    },
-                ];
-                if let Some(detail) = notify_reason {
-                    fx.push(CoreEffect::NotifyError {
-                        title: "内核升级未执行，正在重连内核".into(),
                         detail,
                     });
                 }
@@ -913,6 +914,7 @@ mod tests {
             UpgradeStage::Verifying,
             UpgradeStage::Extracting,
             UpgradeStage::Validating,
+            UpgradeStage::Authorizing,
         ] {
             m.step(CoreEvent::UpgradeStageChanged(stage));
             assert!(

@@ -145,7 +145,7 @@ impl ExitStability {
 }
 
 fn can_observe(app: &AppState, node: &str) -> bool {
-    app.core_status.is_running()
+    app.core_is_serving()
         && app
             .proxies
             .proxies

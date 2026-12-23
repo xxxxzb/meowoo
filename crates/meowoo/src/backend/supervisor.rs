@@ -125,11 +125,7 @@ impl<
         true
     }
 
-    pub(super) async fn teardown_core_and_proxy(&mut self) {
-        info!("shutting down Meowoo backend");
-        self.accounting
-            .finalize_before_core_stop(self.client.as_ref(), self.mode, &self.settings, unix_now())
-            .await;
+    pub(super) async fn cancel_session_tasks(&mut self) {
         if let Some(active) = self.delay_test.take() {
             active.cancel();
         }
@@ -137,6 +133,14 @@ impl<
             cancel.cancel();
         }
         self.sysproxy_coord.drain_for_shutdown().await;
+    }
+
+    pub(super) async fn teardown_core_and_proxy(&mut self) {
+        info!("shutting down Meowoo backend");
+        self.accounting
+            .finalize_before_core_stop(self.client.as_ref(), self.mode, &self.settings, unix_now())
+            .await;
+        self.cancel_session_tasks().await;
         match disable_sysproxy_if_ours(self.sysproxy_coord.service(), self.active_port.get()).await
         {
             Ok(state) => self.sysproxy_coord.note_observed_state(state),
@@ -145,6 +149,9 @@ impl<
         self.streams.disconnect();
         if let Some(mut core) = self.managed_core.take() {
             core.stop_gracefully().await;
+        }
+        if let Err(err) = self.rollback_pending_helper_core().await {
+            warn!(error = %err, "failed to roll back unverified helper core on shutdown");
         }
         let should_stop_helper_core = core_is_under_helper(&self.machine)
             || self.pending_under_helper
@@ -384,23 +391,18 @@ impl<
                         .await;
                 }
                 CoreEffect::SpawnPreviousCore => {
-                    if self.helper.should_supervise_under_helper() {
-                        if let Some(hc) = self.helper.client()
-                            && let Err(err) = hc.rollback_core().await
-                        {
-                            let _ = self
-                                .internal_tx
-                                .send(CoreEvent::RollbackFailed {
-                                    reason: err.to_string(),
-                                })
-                                .await;
-                            continue;
-                        }
-                    } else if let Some(mut candidate) = self.managed_core.take() {
+                    let previous_helper_pid = self.helper.core_pid;
+                    if let Some(mut candidate) = self.managed_core.take() {
                         candidate.stop_gracefully().await;
                     }
                     match self.prepare_and_spawn_core(&eff).await {
                         Ok(meta) => {
+                            if previous_helper_pid.is_some()
+                                && (!meta.under_helper
+                                    || previous_helper_pid != self.helper.core_pid)
+                            {
+                                self.accounting.reset_core_cursor();
+                            }
                             self.pending_under_helper = meta.under_helper;
                             self.pending_core_version = meta.binary_version.clone();
                             if let Some(c) = self.client.as_ref() {
@@ -462,6 +464,7 @@ impl<
         &mut self,
         eff: &AppSettings,
     ) -> Result<SpawnedCoreMeta, String> {
+        self.rollback_pending_helper_core().await?;
         self.dirs.ensure_layout().map_err(|e| e.to_string())?;
         let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
         let active_sub_yaml = load_active_profile_yaml(&self.dirs, eff)?;
@@ -1033,7 +1036,16 @@ pub(super) fn step_supervision_running(
     pid: Option<u32>,
     under_helper: bool,
 ) -> Vec<CoreEffect> {
-    let started_at_unix = unix_now();
+    step_supervision_running_since(machine, version, pid, under_helper, unix_now())
+}
+
+pub(super) fn step_supervision_running_since(
+    machine: &mut CoreMachine,
+    version: String,
+    pid: Option<u32>,
+    under_helper: bool,
+    started_at_unix: u64,
+) -> Vec<CoreEffect> {
     if machine.status.is_running() {
         machine.step(CoreEvent::SupervisionTransferred {
             version,

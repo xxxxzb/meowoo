@@ -68,6 +68,7 @@ struct CliOptions {
     bundled_core: Option<PathBuf>,
     allow_uid: Option<u32>,
     show_version: bool,
+    wait_ready: bool,
 }
 
 impl CliOptions {
@@ -83,6 +84,7 @@ impl CliOptions {
             bundled_core: None,
             allow_uid: None,
             show_version: false,
+            wait_ready: false,
         };
         while let Some(raw) = iter.next() {
             let arg = raw.as_ref().to_string_lossy();
@@ -119,6 +121,7 @@ impl CliOptions {
                 "-V" | "--version" => {
                     opts.show_version = true;
                 }
+                "--wait-ready" => opts.wait_ready = true,
                 other => {
                     return Err(format!("unknown argument: {other}"));
                 }
@@ -148,6 +151,20 @@ pub struct HelperDaemon {
     core_version: Option<String>,
     restart_count: u64,
     gave_up: bool,
+}
+
+// Keep the backup until the next installation so a lost IPC reply can be retried after a crash.
+fn restore_backup_link(backup: &Path, dest: &Path) -> io::Result<()> {
+    let stage = backup.with_added_extension("restoring");
+    if let Err(err) = fs::remove_file(&stage)
+        && err.kind() != io::ErrorKind::NotFound
+    {
+        return Err(err);
+    }
+    fs::hard_link(backup, &stage)?;
+    let result = fs::rename(&stage, dest);
+    let _ = fs::remove_file(stage);
+    result
 }
 
 impl HelperDaemon {
@@ -259,8 +276,8 @@ impl HelperDaemon {
                 config_yaml,
                 tun_enabled,
             } => self.apply_core(&config_yaml, tun_enabled, cancel).await,
-            HelperRequest::RollbackCore => match self.store.rollback() {
-                Ok(_) => {
+            HelperRequest::RollbackCore => match self.restore_previous_core() {
+                Ok(()) => {
                     self.stop_core().await;
                     self.core_version = self
                         .store
@@ -272,7 +289,7 @@ impl HelperDaemon {
                         status: self.status().await,
                     }
                 }
-                Err(e) => err("rollback_failed", e.to_string()),
+                Err(e) => err("rollback_failed", e),
             },
             HelperRequest::StopCore => {
                 self.stop_core().await;
@@ -281,6 +298,33 @@ impl HelperDaemon {
                 }
             }
         }
+    }
+
+    fn restore_previous_core(&self) -> Result<(), String> {
+        let dir = self.dirs.root.join("bundled");
+        let target = dir.join("meow");
+        if self.bundled_core.as_ref() == Some(&target)
+            && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+        {
+            let pointer = dir.join("current.previous.json");
+            let previous = dir.join("meow.previous");
+            let has_pointer = fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file());
+            let has_previous = fs::symlink_metadata(&previous).is_ok_and(|m| m.is_file());
+            if has_pointer || (has_previous && !self.dirs.current_json.exists()) {
+                if has_previous {
+                    restore_backup_link(&previous, &target).map_err(|e| format!("{e}"))?;
+                }
+                if has_pointer {
+                    restore_backup_link(&pointer, &self.dirs.current_json)
+                        .map_err(|e| format!("{e}"))?;
+                }
+                return Ok(());
+            }
+        }
+        self.store
+            .rollback()
+            .map(|_| ())
+            .map_err(|e| format!("{e}"))
     }
 
     /// Resolves ONLY trusted helper-managed core binaries (committed `current.json` inside the
@@ -932,6 +976,7 @@ async fn wait_for_control_socket(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
+    let mut retry = Duration::from_millis(5);
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
             return Err("helper daemon is shutting down".into());
@@ -944,7 +989,7 @@ async fn wait_for_control_socket(
         }
         tokio::select! {
             _ = cancel.cancelled() => return Err("helper daemon is shutting down".into()),
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = tokio::time::sleep(retry) => retry = (retry * 2).min(Duration::from_millis(25)),
         }
     }
     Err(format!(
@@ -1237,6 +1282,17 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 }
 
 #[cfg(unix)]
+async fn finish_peer_rejection(stream: &mut tokio::net::UnixStream) {
+    // Let an in-flight request reach the socket so the client sees the rejection instead of EPIPE.
+    let mut discard = [0; 512];
+    let _ = tokio::time::timeout(
+        Duration::from_millis(200),
+        tokio::io::AsyncReadExt::read(stream, &mut discard),
+    )
+    .await;
+}
+
+#[cfg(unix)]
 async fn handle_control_connection(
     mut stream: tokio::net::UnixStream,
     peer_auth: Arc<PeerAuthPolicy>,
@@ -1247,6 +1303,7 @@ async fn handle_control_connection(
         warn!(reason = %reason, "rejected unauthorized unix socket peer");
         let resp = err("unauthorized", reason);
         let _ = write_control_response(&mut stream, &resp).await;
+        finish_peer_rejection(&mut stream).await;
         return;
     }
 
@@ -1439,6 +1496,16 @@ async fn main() {
         return;
     }
 
+    if opts.wait_ready {
+        let client = meowoo_platform::helper::HelperClient::new(opts.socket_path)
+            .with_timeout(Duration::from_secs(2));
+        if let Err(err) = client.wait_for_ready(Duration::from_secs(8)).await {
+            eprintln!("meowoo-helper: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let daemon = Arc::new(Mutex::new(HelperDaemon::new(
         opts.root_dir,
         opts.bundled_core,
@@ -1476,6 +1543,7 @@ mod tests {
 
         assert!(CliOptions::parse(["--allow-uid", "not-a-uid"]).is_err());
         assert!(CliOptions::parse(["--unknown"]).is_err());
+        assert!(CliOptions::parse(["--wait-ready"]).unwrap().wait_ready);
     }
 
     #[test]
@@ -2016,6 +2084,66 @@ mod tests {
         );
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    #[tokio::test]
+    async fn rollback_survives_helper_restart_and_rejects_symlink_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bundled");
+        fs::create_dir(&dir).unwrap();
+        let current = dir.join("meow");
+        let previous = dir.join("meow.previous");
+        fs::write(&current, b"candidate").unwrap();
+        let mut daemon = HelperDaemon::new(tmp.path().into(), Some(current.clone()));
+        std::os::unix::fs::symlink(&current, &previous).unwrap();
+        assert!(daemon.restore_previous_core().is_err());
+        fs::remove_file(&previous).unwrap();
+        fs::write(&previous, b"last-good").unwrap();
+        let result = daemon
+            .handle(HelperRequest::RollbackCore, &CancellationToken::new())
+            .await;
+        assert!(matches!(result, HelperResponse::Ok { .. }));
+        drop(daemon);
+        let mut restarted = HelperDaemon::new(tmp.path().into(), Some(current.clone()));
+        assert!(matches!(
+            restarted
+                .handle(HelperRequest::RollbackCore, &CancellationToken::new())
+                .await,
+            HelperResponse::Ok { .. }
+        ));
+        assert_eq!(fs::read(current).unwrap(), b"last-good");
+        assert!(!previous.with_added_extension("restoring").exists());
+    }
+
+    #[test]
+    fn installer_rollback_restores_active_store_pointer_before_bundled_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bundled");
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("meow");
+        fs::write(&target, b"candidate").unwrap();
+        fs::write(dir.join("meow.previous"), b"unused").unwrap();
+        let daemon = HelperDaemon::new(tmp.path().into(), Some(target.clone()));
+        let existing = daemon.store.binary_path_for_version("0.31.1");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"known-good").unwrap();
+        fs::write(
+            dir.join("current.previous.json"),
+            br#"{"version":"0.31.1","sha256":"aa","previous":"0.30.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(daemon.resolve_trusted_core().unwrap(), target);
+        daemon.restore_previous_core().unwrap();
+        assert_eq!(daemon.resolve_trusted_core().unwrap(), existing);
+        drop(daemon);
+        let daemon = HelperDaemon::new(tmp.path().into(), Some(target));
+        daemon.restore_previous_core().unwrap();
+        assert_eq!(daemon.resolve_trusted_core().unwrap(), existing);
+        fs::remove_file(existing).unwrap();
+        assert_eq!(
+            fs::read(daemon.resolve_trusted_core().unwrap()).unwrap(),
+            b"unused"
+        );
     }
 
     #[tokio::test]
