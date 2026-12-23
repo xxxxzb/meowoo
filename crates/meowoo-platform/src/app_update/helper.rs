@@ -585,7 +585,7 @@ pub fn execute_apply_update_with_codesign_policy(
 
         write_rollback_notice_if_configured(args, &reason);
 
-        let _ = launch_bundle_detached(
+        let _ = launch_bundle(
             &args.target_app,
             args.launch_mode,
             &[
@@ -638,7 +638,7 @@ fn recover_after_swap_step2_failure(
     }
     let _ = sync_dir(parent);
     write_rollback_notice_if_configured(args, &reason);
-    let _ = launch_bundle_detached(
+    let _ = launch_bundle(
         &args.target_app,
         args.launch_mode,
         &[
@@ -1158,7 +1158,8 @@ fn launch_bundle(
         LaunchModeArg::DirectExec => {
             let exe = resolve_bundle_executable(target_app)?;
             let mut cmd = Command::new(&exe);
-            cmd.stdin(Stdio::null())
+            cmd.current_dir("/")
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             for (k, v) in env_pairs {
@@ -1173,37 +1174,6 @@ fn launch_bundle(
                 .spawn()
                 .map_err(|e| format!("启动新版本进程失败: {e}"))?;
             Ok(Some(child))
-        }
-    }
-}
-
-fn launch_bundle_detached(
-    target_app: &Path,
-    launch_mode: LaunchModeArg,
-    env_pairs: &[(&str, &str)],
-) -> Result<(), String> {
-    match launch_mode {
-        LaunchModeArg::LaunchServices => {
-            let _ = launch_bundle(target_app, launch_mode, env_pairs)?;
-            Ok(())
-        }
-        LaunchModeArg::DirectExec => {
-            let exe = resolve_bundle_executable(target_app)?;
-            let mut cmd = Command::new(&exe);
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            for (k, v) in env_pairs {
-                cmd.env(k, v);
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::CommandExt as _;
-                cmd.process_group(0);
-            }
-            cmd.spawn()
-                .map(|_| ())
-                .map_err(|e| format!("重新拉起旧版失败: {e}"))
         }
     }
 }
