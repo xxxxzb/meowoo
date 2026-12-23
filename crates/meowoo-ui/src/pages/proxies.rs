@@ -71,6 +71,9 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         return empty_state_view(s, p, content_w, content_h);
     }
 
+    if let Some(editor) = &s.chain_editor {
+        return super::chains::editor(s, editor, p);
+    }
     let narrow = content_w < 860.0;
     let groups = s.app.ordered_groups();
     let group_count = groups.len();
@@ -476,7 +479,24 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         .w_full()
         .items_start()
         .gap(16.0)
-        .child(groups_card)
+        .child(if s.app.settings.active_subscription_id.is_some() {
+            col()
+                .w(if narrow { 196.0 } else { 248.0 })
+                .gap(12.0)
+                .child(groups_card)
+                .child(
+                    crate::widgets::button_tonal(
+                        "px-chains",
+                        Some(&icons::LINK),
+                        "链式代理",
+                        p,
+                        |st| super::chains::open(st, None),
+                    )
+                    .w_full(),
+                )
+        } else {
+            groups_card
+        })
         .child(right_panel)
 }
 

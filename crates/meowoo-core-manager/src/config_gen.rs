@@ -329,12 +329,11 @@ pub fn build_runtime_config(
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
 ) -> Result<String, ConfigGenError> {
-    build_runtime_config_with_overlay_and_system_hosts(
+    build_runtime_config_with_system_hosts(
         settings,
         mode,
         tun_enabled,
         subscription_yaml,
-        settings.active_rule_overlay(),
         &SystemHostsSnapshot::default(),
     )
 }
@@ -348,13 +347,17 @@ pub fn build_runtime_config_with_system_hosts(
     subscription_yaml: Option<&str>,
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<String, ConfigGenError> {
-    build_runtime_config_with_overlay_and_system_hosts(
+    render_config(
         settings,
         mode,
         tun_enabled,
         subscription_yaml,
         settings.active_rule_overlay(),
         system_hosts,
+        settings
+            .active_subscription_id
+            .as_ref()
+            .and_then(|id| settings.dialer_overrides.get(id)),
     )
 }
 
@@ -890,6 +893,47 @@ pub fn build_runtime_config_with_overlay_and_system_hosts(
     overlay: Option<&RuleOverlay>,
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<String, ConfigGenError> {
+    // A candidate profile must never inherit the currently active subscription's dialers.
+    render_config(
+        settings,
+        mode,
+        tun_enabled,
+        subscription_yaml,
+        overlay,
+        system_hosts,
+        None,
+    )
+}
+
+#[must_use]
+pub fn runtime_dialers(yaml: &str) -> BTreeMap<String, String> {
+    if !yaml.contains("dialer-proxy") {
+        return BTreeMap::new();
+    }
+    let Ok(root) = serde_saphyr::from_str::<Value>(yaml) else {
+        return BTreeMap::new();
+    };
+    root["proxies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| {
+            let name = node["name"].as_str()?;
+            let front = node["dialer-proxy"].as_str()?;
+            (!front.is_empty() && front != "DIRECT").then(|| (name.to_owned(), front.to_owned()))
+        })
+        .collect()
+}
+
+fn render_config(
+    settings: &AppSettings,
+    mode: OutboundMode,
+    tun_enabled: bool,
+    subscription_yaml: Option<&str>,
+    overlay: Option<&RuleOverlay>,
+    system_hosts: &SystemHostsSnapshot,
+    dialers: Option<&BTreeMap<String, String>>,
+) -> Result<String, ConfigGenError> {
     let sub_map = match subscription_yaml {
         Some(raw_yaml) => {
             let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
@@ -971,7 +1015,13 @@ pub fn build_runtime_config_with_overlay_and_system_hosts(
             if let Some(items) = proxies_val.as_array() {
                 for (idx, entry) in items.iter().enumerate() {
                     if !is_notice_entry(entry) && validate_proxy_entry(entry, idx).is_ok() {
-                        kept_proxies.push(entry.clone());
+                        let mut node = entry.clone();
+                        if let Some(front) =
+                            node["name"].as_str().and_then(|name| dialers?.get(name))
+                        {
+                            node["dialer-proxy"] = Value::String(front.clone());
+                        }
+                        kept_proxies.push(node);
                     } else if let Some(name) = entry.get("name").and_then(Value::as_str) {
                         removed_proxies.insert(name.to_string());
                     }
@@ -1306,6 +1356,52 @@ pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chain_overrides_are_scoped_and_only_names_leave_the_profile() {
+        let raw = r#"proxies:
+  - {name: Front, type: http, server: example.com, port: 8080}
+  - {name: Exit, type: socks5, server: example.org, port: 1080, username: user, password: sensitive, dialer-proxy: Front}
+  - {name: Local, type: http, server: example.net, port: 1080, dialer-proxy: DIRECT}
+proxy-groups: [{name: Transit, type: select, proxies: [Front]}]
+rules: ['MATCH,Exit']"#;
+        let mut settings = AppSettings {
+            active_subscription_id: Some("a".into()),
+            ..AppSettings::default()
+        };
+        settings
+            .dialer_overrides
+            .insert("a".into(), [("Exit".into(), "Transit".into())].into());
+        let build = |s: &AppSettings| {
+            build_runtime_config(s, OutboundMode::Rule, false, Some(raw)).unwrap()
+        };
+        let config = build(&settings);
+        assert_eq!(
+            runtime_dialers(&config),
+            [("Exit".into(), "Transit".into())].into()
+        );
+        assert_eq!(
+            serde_saphyr::from_str::<Value>(&config).unwrap()["proxies"][1]["password"],
+            "sensitive"
+        );
+        let candidate = build_runtime_config_with_overlay(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(raw),
+            None,
+        )
+        .unwrap();
+        assert_eq!(runtime_dialers(&candidate)["Exit"], "Front");
+        settings.active_subscription_id = Some("b".into());
+        assert_eq!(runtime_dialers(&build(&settings))["Exit"], "Front");
+        assert!(
+            runtime_dialers(
+                &build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap()
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn subscription_notices_are_not_exits_even_in_cached_yaml() {

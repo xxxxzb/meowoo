@@ -75,7 +75,8 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     // Pages that manage their own bounded `El::clip_fade` list viewport sit inside a non-scrolling
     // flex container so Rune never nests two vertical scroll viewports (avoiding wheel trapping).
     let self_scrolling_list_page =
-        matches!(s.app.page, Page::Connections | Page::Logs | Page::Rules);
+        matches!(s.app.page, Page::Connections | Page::Logs | Page::Rules)
+            || (s.app.page == Page::Proxies && s.chain_editor.is_some());
     let content_area = if self_scrolling_list_page {
         col()
             .key("content-scroll")

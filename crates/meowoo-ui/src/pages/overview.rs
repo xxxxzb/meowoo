@@ -364,19 +364,25 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         ),
         s.app.proxies.proxies.len(),
         s.app.traffic_accounting.as_of_unix,
+        (s.chain_target.as_deref(), s.chain_expanded),
         (s.app.exit_ip.as_deref(), s.app.exit_location.as_deref()),
     );
     let mid_row = memo("ov-mid-row", mid_row_version, || {
         #[cfg(test)]
         OVERVIEW_NON_WAVE_BUILDS.with(|c| c.set(c.get() + 1));
-        row()
+        let mid = row()
             .key("ov-mid-row")
             .w_full()
             .gap(16.0)
             .items_stretch()
             .enter_delay(0.025)
             .child(exit_card(s, p))
-            .child(subscription_usage_card(s, p))
+            .child(subscription_usage_card(s, p));
+        if let Some(paths) = super::chains::overview(s, p) {
+            col().w_full().gap(16.0).child(paths).child(mid)
+        } else {
+            mid
+        }
     });
 
     let bottom_row_version = (
@@ -819,7 +825,15 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                 .w_full()
                 .items_center()
                 .justify_between()
-                .child(text("当前出口").font(sans(12.0, 500.0)).color(p.ink2))
+                .child(
+                    text(if s.app.chain_targets().next().is_some() {
+                        "主策略出口"
+                    } else {
+                        "当前出口"
+                    })
+                    .font(sans(12.0, 500.0))
+                    .color(p.ink2),
+                )
                 .child(
                     if s.app.settings.subscriptions.is_empty()
                         && s.app.proxies.leaf_node_count() == 0

@@ -211,10 +211,25 @@ impl SubscriptionJobs {
 
 pub(super) struct ActiveDelayTest {
     group: String,
+    origin: DelayTestOrigin,
     token: CancellationToken,
 }
 
 impl ActiveDelayTest {
+    pub(super) fn cancel_chain(active: &mut Option<Self>, emit: &Emitter) {
+        if active
+            .as_ref()
+            .is_some_and(|test| test.origin == DelayTestOrigin::Chain)
+            && let Some(test) = active.take()
+        {
+            test.token.cancel();
+            emit.send(BackendEvent::GroupDelayTesting {
+                group: test.group,
+                testing: false,
+            });
+        }
+    }
+
     pub(super) fn cancel(self) {
         self.token.cancel();
     }
@@ -398,7 +413,7 @@ impl<
                                 self.active_port,
                                 self.mode,
                                 &res.body,
-                                self.settings.rule_overlay_for(Some(&id)),
+                                Some(&id),
                                 &self.system_hosts,
                             ),
                         )
@@ -524,7 +539,7 @@ impl<
                         self.active_port,
                         self.mode,
                         &res.body,
-                        self.settings.rule_overlay_for(Some(&id)),
+                        Some(&id),
                         &self.system_hosts,
                     ),
                 )
@@ -934,7 +949,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            self.settings.rule_overlay_for(Some(id)),
+            Some(id),
             &self.system_hosts,
         )
         .await
@@ -975,7 +990,7 @@ impl<
     pub(super) async fn read_and_validate_local_profile(
         &self,
         raw_path: &str,
-        overlay: Option<&RuleOverlay>,
+        subscription_id: Option<&str>,
         validation_fail_title: &str,
     ) -> Result<(PathBuf, String, String, usize), String> {
         let src = resolve_local_source_path(raw_path);
@@ -1030,7 +1045,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            overlay,
+            subscription_id,
             &self.system_hosts,
         )
         .await
@@ -1051,7 +1066,7 @@ impl<
     pub(super) async fn parse_and_validate_proxy_links(
         &self,
         content: &str,
-        overlay: Option<&RuleOverlay>,
+        subscription_id: Option<&str>,
         validation_fail_title: &str,
     ) -> Result<(String, usize), String> {
         let (normalized, node_count) = normalize_profile_content(content).map_err(|e| {
@@ -1070,7 +1085,7 @@ impl<
             self.active_port,
             self.mode,
             &normalized,
-            overlay,
+            subscription_id,
             &self.system_hosts,
         )
         .await
@@ -1306,6 +1321,7 @@ pub(super) enum LocalSyncTrigger {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DelayTestOrigin {
+    Chain,
     Manual,
     Auto,
 }
@@ -1337,29 +1353,39 @@ pub(super) fn spawn_group_delay_test(
     };
     let token = shutdown.child_token();
     *active_delay_test = Some(ActiveDelayTest {
+        origin,
         group: group.clone(),
         token: token.clone(),
     });
     let emit_c = Arc::clone(emit);
+    emit_c.send(BackendEvent::GroupDelayTesting {
+        group: group.clone(),
+        testing: true,
+    });
     tokio::spawn(async move {
-        emit_c.send(BackendEvent::GroupDelayTesting {
-            group: group.clone(),
-            testing: true,
-        });
         // Never emit `testing: false` on cancellation: if superseded by a newer test for the same
         // group, clearing here would race and wipe out the newer test's spinner.
         let delay_res = tokio::select! {
             biased;
             _ = token.cancelled() => return,
-            res = c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS) => res,
+            res = async {
+                if origin == DelayTestOrigin::Chain {
+                    c.proxy_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(Some)
+                } else {
+                    c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(|_| None)
+                }
+            } => res,
         };
         if token.is_cancelled() {
             return;
         }
-        if let Err(e) = delay_res
-            && origin == DelayTestOrigin::Manual
-        {
-            emit_c.toast_formatted_error("测速失败", format_client_error(&e));
+        match delay_res {
+            Ok(Some(0)) => emit_c.toast(ToastLevel::Warning, "链路测速未收到响应", None),
+            Ok(Some(ms)) => emit_c.toast(ToastLevel::Success, format!("链路延迟 {ms} ms"), None),
+            Err(e) if origin != DelayTestOrigin::Auto => {
+                emit_c.toast_formatted_error("测速失败", format_client_error(&e))
+            }
+            _ => {}
         }
         let proxies_res = tokio::select! {
             biased;
@@ -1415,25 +1441,44 @@ pub(super) async fn validate_candidate_profile(
     active_port: Port,
     mode: OutboundMode,
     profile_yaml: &str,
-    candidate_overlay: Option<&RuleOverlay>,
+    subscription_id: Option<&str>,
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<(), String> {
     let binary = store.resolve_binary().map_err(|e| e.to_string())?;
-    let eff = effective_settings(settings, active_port);
-    let yaml = build_runtime_config_with_overlay_and_system_hosts(
+    let mut eff = effective_settings(settings, active_port);
+    let validate = async |yaml: String| {
+        let path = dirs.root.join("config.candidate.yaml");
+        atomic_write_private(&path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        let check = validate_config(&binary, &dirs.home_dir, &path).await;
+        let _ = std::fs::remove_file(&path);
+        check.map_err(|e| e.to_string())
+    };
+    // The source must remain usable after restoring the subscription's own dialer.
+    let base = build_runtime_config_with_overlay_and_system_hosts(
         &eff,
         mode,
         false,
         Some(profile_yaml),
-        candidate_overlay,
+        subscription_id.and_then(|id| eff.rule_overlay_for(Some(id))),
         system_hosts,
     )
     .map_err(|e| e.to_string())?;
-    let candidate_path = dirs.root.join("config.candidate.yaml");
-    atomic_write_private(&candidate_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
-    let check = validate_config(&binary, &dirs.home_dir, &candidate_path).await;
-    let _ = std::fs::remove_file(&candidate_path);
-    check.map_err(|e| e.to_string())
+    validate(base).await?;
+    if let Some(id) = subscription_id
+        && eff.dialer_overrides.contains_key(id)
+    {
+        eff.active_subscription_id = Some(id.to_owned());
+        let with_dialers = build_runtime_config_with_system_hosts(
+            &eff,
+            mode,
+            false,
+            Some(profile_yaml),
+            system_hosts,
+        )
+        .map_err(|e| e.to_string())?;
+        validate(with_dialers).await?;
+    }
+    Ok(())
 }
 
 pub(super) fn degrade_subscription_usage_to_local(

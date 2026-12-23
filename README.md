@@ -57,6 +57,16 @@ Meowoo 采用统一的深浅双模配色体系：深色模式为 **Obsidian Slat
   </tr>
 </table>
 
+### 在概览中查看链式代理
+
+![概览中从本机经香港和洛杉矶到达目标的配置路径](docs/screenshots/chain-dark.png)
+
+![展开路径，查看节点、协议和前置策略组](docs/screenshots/chain-light.png)
+
+在 **代理 → 链式代理** 里先选出口，再选同一订阅的前置节点或策略组。应用后，所有使用该出口的规则都会受影响。选择 **恢复订阅配置** 可以撤销本地设置，原始订阅文件保持不变。
+
+也可以直接导入 YAML。概览会识别 `proxies` 中的 `dialer-proxy` 和内核返回的 `relay` 组。路径按配置和策略组当前选择推算。目标与连接数来自使用该出口的连接，动态分组的实际中转可能不同。**链路测速** 测量整条路径到测速地址的延迟。
+
 ### 原生 macOS 菜单栏（纯原生 `NSMenu`）
 
 常驻守护进程 `meowoo` 以 `Accessory` 模式安静驻留在 macOS 菜单栏（`NSStatusItem`：接管流量时显示单色猫耳 `M` 图标与两行实时上下行速率，未接管时图标变暗隐藏速率），**零 Rune / Metal / GPU 依赖**。左键或右键点击图标都会直接弹出统一的纯原生 macOS `NSMenu`，无需打开主窗口即可：
@@ -298,6 +308,8 @@ Meowoo.app/Contents/MacOS/
 ---
 
 ## 测试与验证
+
+同仓库的代码 PR 由维护者在 Apple Silicon Mac 上执行 `./scripts/ci.sh --push --report`，GitHub 检查测试结果与合并内容。运行 `./scripts/release-macos.sh --prepare` 可在本机生成并校验 DMG 和 ZIP，不安装也不上传。详见[贡献和发布指南](CONTRIBUTING.md)。
 
 ```bash
 # 运行完整本地检查（fmt + check + clippy -D warnings + 全工作区测试 + 常驻轻量化自检 + 8 页 960x640 布局检查 + 双二进制隔离真内核 live-e2e）

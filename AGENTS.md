@@ -19,13 +19,16 @@ Read a failing check's message; do not work around it.
 | Every tracked `*.sh` script and `.githooks/*` hook parses cleanly | `scripts/check-shell-syntax.sh` (local `scripts/ci.sh` & `.github/workflows/ci.yml`) |
 | Changed production source has permanent regression tests (`meowoo-ui/src/` → `page_regression_tests.rs` / `meowoo-ui/tests/` / inline UI `#[test]`; `core_machine.rs` / `app_update_machine.rs` → formal test or inline `#[test]`) | `scripts/check-regression-ratchet.sh` (local `scripts/ci.sh` & `.github/workflows/ci.yml`) |
 | Never push or report CI status on a dirty working tree | `.githooks/pre-push`, `scripts/ci.sh --push --report` |
+| Same-repository code PRs need the latest owner-reported `local-ci` for the head commit and integration tree. Fork checks run on a disposable hosted Mac | `.github/workflows/ci.yml`, `scripts/check-local-ci.sh`, `scripts/test-pipeline.sh` |
+| Only publish verified draft assets built from the current main commit. Keep the update signing private key on GitHub | `scripts/release-macos.sh`, `scripts/release-assets.sh`, `.github/workflows/release.yml` |
 | `main` is protected: every change lands via squash-merged PR | GitHub branch protection ruleset on `main` |
 | One `git worktree` off `origin/main` per concurrent agent; remove after merge | Process / judgment |
 | UI, user flows, layout, tray, IPC, or live core verification (`.agents/skills/verify-meowoo/SKILL.md`), visual inspection of every generated `.png`, feature-doc updates, skeptical diff audit (`/interrogate`), independent `PASS`/`PASS+NOTES`, and never auto-merging fork PRs | Process / judgment |
 
 ## Workflow
 
-- Run `./scripts/ci.sh` before pushing.
+- Run `./scripts/ci.sh` before pushing. On the trusted owner Mac use `./scripts/ci.sh --push --report` for a committed PR branch. See [the release guide](CONTRIBUTING.md) before publishing.
+- Never execute untrusted fork code on the maintainer Mac. A bare tag push does not publish a release.
 - One checkout per concurrent agent: give each PR owner its own `git worktree` off `origin/main` (e.g. `../meowoo-wt/<branch>`) and remove it after merge.
 - Land via squash-merged PR (`gh pr merge <pr> --squash`; `--auto` only after verification covers the current head). Only merge PRs explicitly in the operator's current queue.
 - A PR verified only manually gets `FAIL`; update `.agents/skills/verify-meowoo/features/` when user-visible behavior changes.

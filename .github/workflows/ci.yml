@@ -10,20 +10,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   changes:
-    name: Detect changes
+    name: Linux checks
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Regression ratchet
         if: github.event_name == 'pull_request'
@@ -36,27 +37,27 @@ jobs:
           set -euo pipefail
 
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
-            echo "Manual dispatch: running full macOS CI."
+            echo "Manual dispatch: running code checks."
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             BASE_SHA="${{ github.event.pull_request.base.sha }}"
-            CHANGED="$(git diff --name-only "${BASE_SHA}...HEAD")"
+            CHANGED="$(git diff --no-renames --name-only "${BASE_SHA}...HEAD")"
           else
             BEFORE_SHA="${{ github.event.before }}"
             if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" == "0000000000000000000000000000000000000000" ]] \
               || ! git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-              echo "No comparable base commit (${BEFORE_SHA:-empty}); running full macOS CI."
+              echo "No comparable base commit (${BEFORE_SHA:-empty}); running code checks."
               echo "code=true" >> "$GITHUB_OUTPUT"
               exit 0
             fi
-            CHANGED="$(git diff --name-only "${BEFORE_SHA}" "${GITHUB_SHA}")"
+            CHANGED="$(git diff --no-renames --name-only "${BEFORE_SHA}" "${GITHUB_SHA}")"
           fi
 
           if [[ -z "$CHANGED" ]]; then
-            echo "No changed files detected; skipping macOS CI."
+            echo "No changed files detected; skipping code checks."
             echo "code=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -65,7 +66,7 @@ jobs:
           while IFS= read -r path; do
             [[ -z "$path" ]] && continue
             case "$path" in
-              *.md|LICENSE|docs/*|.github/ISSUE_TEMPLATE/*|.github/PULL_REQUEST_TEMPLATE.md)
+              *.md|LICENSE|.github/ISSUE_TEMPLATE/*)
                 echo "doc-only: ${path}"
                 ;;
               *)
@@ -77,93 +78,87 @@ jobs:
 
           echo "code=${NEEDS_CODE_CI}" >> "$GITHUB_OUTPUT"
 
-  check:
-    name: macOS CI
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: macos-15
-    env:
-      CARGO_TERM_COLOR: always
-      MEOW_CORE_TAG: v0.30.0
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Setup Rust toolchain
+      - name: Portable checks
+        if: steps.filter.outputs.code == 'true'
         run: |
-          rustup show active-toolchain
-          rustc --version
-          cargo --version
-          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-          echo "SDKROOT=${SDKROOT}" >> "$GITHUB_ENV"
-          echo "Resolved SDKROOT=${SDKROOT}"
+          bash scripts/check-shell-syntax.sh
+          ./scripts/test-pipeline.sh
+          cargo fmt --check
+          cargo test --locked -p meowoo-model
 
-      - name: Cache Cargo artifacts
-        uses: actions/cache@v6
+  fork:
+    name: Isolated macOS CI for forks
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-cargo-
-
-      - name: Install verified meow core binary
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Check fork on a disposable Mac
         run: |
           set -euo pipefail
-          ASSET="meow-${MEOW_CORE_TAG}-aarch64-apple-darwin.tar.gz"
-          BASE_URL="https://github.com/meow-rs/meow-rs/releases/download/${MEOW_CORE_TAG}"
-          mkdir -p "$RUNNER_TEMP/meow-core" "$HOME/.local/bin"
-          curl -fsSL "${BASE_URL}/${ASSET}" -o "$RUNNER_TEMP/meow-core/${ASSET}"
-          curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "$RUNNER_TEMP/meow-core/${ASSET}.sha256"
-          (cd "$RUNNER_TEMP/meow-core" && shasum -a 256 -c "${ASSET}.sha256")
-          tar -xzf "$RUNNER_TEMP/meow-core/${ASSET}" -C "$RUNNER_TEMP/meow-core"
-          MEOW_BIN="$(find "$RUNNER_TEMP/meow-core" -type f -name meow | head -n 1)"
-          test -n "$MEOW_BIN"
-          install -m 0755 "$MEOW_BIN" "$HOME/.local/bin/meow"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/meow" -v
-
-      - name: Shell script syntax check
-        run: bash scripts/check-shell-syntax.sh
-
-      - name: Format check
-        run: cargo fmt --check
-
-      - name: Compile check
-        run: cargo check --workspace --all-targets
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Workspace tests (unit, formal core machine, UI regression, live core)
-        run: cargo test --workspace
-
-      - name: Build Meowoo binaries (resident daemon + window)
-        run: cargo build -p meowoo -p meowoo-window
+          core=$(./scripts/verified-core.sh)
+          export PATH="${core%/*}:$PATH"
+          SDKROOT=$(xcrun --sdk macosx --show-sdk-path)
+          export SDKROOT
+          cargo check --locked --workspace --all-targets
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo build --locked -p meowoo -p meowoo-window
 
   ci-gate:
     name: CI Gate
-    needs: [changes, check]
+    needs: [changes, fork]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
     steps:
-      - name: Verify required checks
-        shell: bash
+      - name: Require completed checks
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          CODE: ${{ needs.changes.outputs.code }}
+          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          FORK_RESULT: ${{ needs.fork.result }}
         run: |
           set -euo pipefail
-          echo "changes=${{ needs.changes.result }}, code=${{ needs.changes.outputs.code }}, macOS CI=${{ needs.check.result }}"
-          if [[ "${{ needs.changes.result }}" != "success" ]]; then
-            echo "Change detection failed." >&2
-            exit 1
+          [[ "$CHANGES" == success && ( "$CODE" == true || "$CODE" == false ) ]] || exit 1
+          if [[ "$CODE" == true && "$FORK" == true ]]; then
+            [[ "$FORK_RESULT" == success ]] || exit 1
           fi
-          if [[ "${{ needs.changes.outputs.code }}" == "true" ]]; then
-            if [[ "${{ needs.check.result }}" != "success" ]]; then
-              echo "macOS CI did not succeed (${{ needs.check.result }})." >&2
-              exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.changes.outputs.code == 'true' && needs.fork.result == 'skipped'
+        with:
+          persist-credentials: false
+      - name: Verify local macOS checks against the tested tree
+        if: needs.changes.outputs.code == 'true' && needs.fork.result == 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          LOCAL_CI_RETRIES: 12
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            prs=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls")
+            merged=$(jq -c --arg sha "$GITHUB_SHA" '
+              first(.[] | select(.merged_at and .base.ref == "main" and .merge_commit_sha == $sha)) // null
+            ' <<<"$prs")
+            if [[ "$merged" != null ]]; then
+              head_repo=$(jq -r '.head.repo.full_name' <<<"$merged")
+              if [[ "$head_repo" != null && "$head_repo" != "$GITHUB_REPOSITORY" ]]; then
+                echo "Fork checked by the isolated macOS job before merge."
+                exit 0
+              fi
+              tested=$(jq -r .head.sha <<<"$merged")
+              if ./scripts/check-local-ci.sh "$tested" "$tree"; then exit 0; fi
+              echo "Checking for a fresh local run on the squash commit."
             fi
-          else
-            echo "Doc-only change: macOS CI skipped cleanly."
           fi
+          ./scripts/check-local-ci.sh "$TESTED_SHA" "$tree"

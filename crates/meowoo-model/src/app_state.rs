@@ -154,6 +154,14 @@ pub enum UiCommand {
         group: String,
         node: String,
     },
+    SetDialerProxy {
+        subscription_id: String,
+        exit: String,
+        front: Option<String>,
+    },
+    TestChainDelay {
+        exit: String,
+    },
     TestGroupDelay {
         group: String,
     },
@@ -249,6 +257,7 @@ pub enum BackendEvent {
     ProcessMemory(ProcessMemorySnapshot),
     Statistics(StatisticsSnapshot),
     Proxies(ProxiesSnapshot),
+    ProxyDialers(BTreeMap<String, String>),
     GroupDelayTesting {
         group: String,
         testing: bool,
@@ -347,6 +356,7 @@ pub struct AppState {
 
     // Core snapshots
     pub proxies: ProxiesSnapshot,
+    pub proxy_dialers: BTreeMap<String, String>,
     pub statistics: StatisticsSnapshot,
     pub connections: ConnectionsSnapshot,
     pub rules: RulesSnapshot,
@@ -439,6 +449,7 @@ impl Default for AppState {
             core_memory_bytes: None,
             memory_peak_bytes: 0,
             uptime_secs: 0,
+            proxy_dialers: BTreeMap::new(),
             proxies: ProxiesSnapshot::default(),
             statistics: StatisticsSnapshot::default(),
             connections: ConnectionsSnapshot::default(),
@@ -591,6 +602,7 @@ impl AppState {
                 self.session_up_bytes = self.session_up_bytes.max(stats.upload_total);
                 self.statistics = stats;
             }
+            BackendEvent::ProxyDialers(dialers) => self.proxy_dialers = dialers,
             BackendEvent::Proxies(snap) => {
                 if self
                     .selected_group
@@ -1047,6 +1059,7 @@ impl AppState {
             core_memory_bytes: None,
             memory_peak_bytes: 0,
             uptime_secs: 0,
+            proxy_dialers: BTreeMap::new(),
             proxies: ProxiesSnapshot::default(),
             statistics: StatisticsSnapshot::default(),
             connections: ConnectionsSnapshot::default(),

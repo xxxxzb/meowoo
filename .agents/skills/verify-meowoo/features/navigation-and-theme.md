@@ -21,6 +21,8 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
+- Drive `--scene overview-chain` and `--scene overview-chain-light` at `960x640` and `1280x820`. Check that the configured chain below traffic reads 本机 → 香港 01 → 洛杉矶 01 → chatgpt.com. Tap `ov-chain-details` to see every hop and its protocol. Check that the unrelated Tokyo exit stays separate. Run `cargo test -p meowoo-ui overview_chain` for destination matching and direct mode. An ordinary overview without a chain keeps its original layout.
+
 - **Overview baseline, usage variants & exit card:**
   - Drive `--scene overview`, `--scene overview-light`, `--scene overview-usage-estimate`, `--scene overview-usage-estimate-light`, `--scene overview-usage-unset` at `1280x820` and `960x640` with `--chrome` (plus `--crop ov-mem-cell`). Assert `page-Overview`, `nav-Proxies`, `tb-theme`, `ov-today-cell`, `ov-mem-total`, `ov-mem-client`, `ov-mem-core`, `ov-exit-card`, `ov-exit-stability`, `ov-usage-card`, `ov-usage-go-stats`, `ov-top-hosts-card`, and `ov-rule-hits-card`.
   - Drive `--scene overview-exit-flow`, `--scene overview-exit-failures`, and `--scene overview-light` at `--size 960x640 --crop ov-exit-card --chrome`; inspect `ov-exit-stability` for green `通畅`, amber `失败 3 次`, and `稳定性 · 测速` (`100%`).

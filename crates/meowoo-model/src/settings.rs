@@ -420,6 +420,8 @@ pub struct AppSettings {
     /// Proxies page; groups not listed keep their default order after the listed ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proxy_group_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 fn deserialize_present_dns_strategy<'de, D>(
@@ -547,6 +549,8 @@ struct RawAppSettings {
     usage_estimates: BTreeMap<String, StatsUsageConfig>,
     #[serde(default)]
     proxy_group_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for RawAppSettings {
@@ -574,6 +578,7 @@ impl Default for RawAppSettings {
             rule_overlays: d.rule_overlays,
             usage_estimates: d.usage_estimates,
             proxy_group_orders: d.proxy_group_orders,
+            dialer_overrides: d.dialer_overrides,
         }
     }
 }
@@ -616,6 +621,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             rule_overlays: raw.rule_overlays,
             usage_estimates: raw.usage_estimates,
             proxy_group_orders: raw.proxy_group_orders,
+            dialer_overrides: raw.dialer_overrides,
         })
     }
 }
@@ -644,6 +650,7 @@ impl Default for AppSettings {
             rule_overlays: BTreeMap::new(),
             usage_estimates: BTreeMap::new(),
             proxy_group_orders: BTreeMap::new(),
+            dialer_overrides: BTreeMap::new(),
         }
     }
 }
@@ -743,6 +750,7 @@ impl AppSettings {
         self.rule_overlays.remove(subscription_id);
         self.usage_estimates.remove(subscription_id);
         self.proxy_group_orders.remove(subscription_id);
+        self.dialer_overrides.remove(subscription_id);
     }
 
     /// Drops entries from every per-subscription map whose key is neither a live subscription
@@ -758,6 +766,7 @@ impl AppSettings {
         self.rule_overlays.retain(|k, _| is_live(k));
         self.usage_estimates.retain(|k, _| is_live(k));
         self.proxy_group_orders.retain(|k, _| is_live(k));
+        self.dialer_overrides.retain(|k, _| is_live(k));
     }
 }
 
@@ -1356,6 +1365,9 @@ mod tests {
                 },
             );
             settings
+                .dialer_overrides
+                .insert(scope.into(), BTreeMap::new());
+            settings
                 .proxy_group_orders
                 .insert(scope.into(), vec!["节点选择".into()]);
         }
@@ -1364,6 +1376,7 @@ mod tests {
         assert!(!settings.rule_overlays.contains_key("sub-gone"));
         assert!(!settings.usage_estimates.contains_key("sub-gone"));
         assert!(!settings.proxy_group_orders.contains_key("sub-gone"));
+        assert!(!settings.dialer_overrides.contains_key("sub-gone"));
         assert!(settings.proxy_group_orders.contains_key("sub-stale"));
 
         // Simulates a stale UiCommand::SaveSettings re-inserting entries for a deleted subscription.
@@ -1372,11 +1385,13 @@ mod tests {
             assert!(settings.rule_overlays.contains_key(scope));
             assert!(settings.usage_estimates.contains_key(scope));
             assert!(settings.proxy_group_orders.contains_key(scope));
+            assert!(settings.dialer_overrides.contains_key(scope));
         }
         for orphan in ["sub-gone", "sub-stale"] {
             assert!(!settings.rule_overlays.contains_key(orphan));
             assert!(!settings.usage_estimates.contains_key(orphan));
             assert!(!settings.proxy_group_orders.contains_key(orphan));
+            assert!(!settings.dialer_overrides.contains_key(orphan));
         }
 
         // An active_subscription_id scope is preserved even if metadata list is empty.

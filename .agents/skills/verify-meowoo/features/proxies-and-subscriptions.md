@@ -26,6 +26,8 @@ Proxies and subscriptions guide first-time users from an empty node list through
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
+- On `--scene proxies`, tap `px-chains`, then `chain-pick-东京 01`. The exit and groups leading back to it are excluded. Select `chain-pick-东京 02` and tap `chain-save`. On `--scene overview-chain`, tap `ov-chain-details` and `ov-chain-edit` to change the upstream. Run `cargo test -p meowoo-ui overview_chain_editor` to verify the subscription ID, chain probe and `chain-restore` commands.
+
 - **Group card framing:** drive `--scene proxies` and `--scene proxies-light` at `1280x820` and `960x640` with `--chrome`; assert `px-groups-card` is present and encloses all `grp-*` rows in both tree bounds and PNGs.
 - **Drag reorder:** on `--scene proxies`, drag `grp-OpenAI` (`{"t": 0.3, "type": "drag", "key": "grp-OpenAI", "dy": 100, "dur": 1.0}`) with `mark:mid` (`t=0.95`) and `mark:end` (`t=2.4`); verify lifted shadow mid-drag and reordered list with `自动选择` still selected at `mark:end`.
 - **Empty onboarding & inline validation:** drive `--scene proxies-empty --chrome` (assert `px-empty`, `pe-add-btn`, `pe-paste`, `pe-import-file` present; `px-search` absent), then tap `pe-add-btn` (`t=0.1`, `mark:end` at `t=0.3`) and confirm `先粘贴一个订阅链接` appears in tree and PNG.

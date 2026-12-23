@@ -45,6 +45,8 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::InstallHelper => "InstallHelper",
         UiCommand::UninstallHelper => "UninstallHelper",
         UiCommand::SelectProxy { .. } => "SelectProxy",
+        UiCommand::SetDialerProxy { .. } => "SetDialerProxy",
+        UiCommand::TestChainDelay { .. } => "TestChainDelay",
         UiCommand::TestGroupDelay { .. } => "TestGroupDelay",
         UiCommand::CloseConnection(_) => "CloseConnection",
         UiCommand::CloseAllConnections => "CloseAllConnections",
@@ -102,6 +104,7 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::TrafficAccounting(_) => "TrafficAccounting",
         BackendEvent::ProcessMemory(_) => "ProcessMemory",
         BackendEvent::Statistics(_) => "Statistics",
+        BackendEvent::ProxyDialers(_) => "ProxyDialers",
         BackendEvent::Proxies(_) => "Proxies",
         BackendEvent::GroupDelayTesting { .. } => "GroupDelayTesting",
         BackendEvent::Connections(_) => "Connections",
@@ -204,6 +207,14 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             group: "节点选择".into(),
             node: "香港 01".into(),
         },
+        UiCommand::SetDialerProxy {
+            subscription_id: "sub".into(),
+            exit: "住宅".into(),
+            front: Some("香港".into()),
+        },
+        UiCommand::TestChainDelay {
+            exit: "住宅".into(),
+        },
         UiCommand::TestGroupDelay {
             group: "节点选择".into(),
         },
@@ -294,7 +305,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 52, "expected all 52 UiCommand variants");
+    assert_eq!(seen_tags.len(), 54, "expected all 54 UiCommand variants");
 }
 
 #[test]
@@ -467,6 +478,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             download_total: 8192,
             proxies: stat_by_proxy,
         }),
+        BackendEvent::ProxyDialers([("住宅".into(), "香港".into())].into()),
         BackendEvent::Proxies(ProxiesSnapshot {
             proxies: proxies_map,
         }),
@@ -640,7 +652,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 35, "expected all 35 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 36, "expected all 36 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
