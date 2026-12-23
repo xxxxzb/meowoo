@@ -4,7 +4,9 @@ set -euo pipefail
 # Build and package Meowoo as a native macOS .app bundle (`dist/Meowoo.app`),
 # and by default install it into `/Applications/Meowoo.app` (or `~/Applications/Meowoo.app`).
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/cargo-worktree.sh
+source "$ROOT_DIR/scripts/cargo-worktree.sh"
 APP_NAME="Meowoo"
 BIN_NAME="meowoo"
 WINDOW_BIN_NAME="meowoo-window"

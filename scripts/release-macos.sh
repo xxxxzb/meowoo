@@ -40,6 +40,10 @@ require_main() {
 
 if [[ "$mode" != --prepare ]]; then
   require_main
+  if [[ "$mode" == --publish && -f "$stage/source-sha" && ! -e "$stage/.signing-requested" ]]; then
+    echo "Resuming staged release $tag."
+    mode=--resume
+  fi
   if [[ "$mode" == --publish ]]; then
     tags=$(git ls-remote --tags origin "refs/tags/$tag")
     if [[ -n "$tags" || -e "$stage" ]] || git show-ref --verify --quiet "refs/tags/$tag"; then
@@ -82,7 +86,11 @@ if ! git show-ref --verify --quiet "refs/tags/$tag"; then
 fi
 [[ "$(git rev-parse "refs/tags/$tag^{commit}")" == "$SOURCE_SHA" ]] || fail "Wrong local tag commit"
 git push origin "refs/tags/$tag"
-./scripts/release-assets.sh stage
+if ! ./scripts/release-assets.sh stage; then
+  fail "Draft upload stopped. Check the error, then run ./scripts/release-macos.sh --resume to retry."
+fi
+draft_id=$(cat "$stage/.draft-id")
 gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION" -f "source_sha=$SOURCE_SHA" \
-  -f "zip_sha256=$ZIP_SHA256" -f "dmg_sha256=$DMG_SHA256"
+  -f "draft_id=$draft_id" -f "zip_sha256=$ZIP_SHA256" -f "dmg_sha256=$DMG_SHA256"
+touch "$stage/.signing-requested"
 echo "Signing requested. Check the Release macOS run for publication status."

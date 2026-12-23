@@ -8,7 +8,9 @@ set -euo pipefail
 #   scripts/ci.sh --report         # Run checks and report commit status `local-ci` to GitHub (requires clean tree & pushed HEAD)
 #   scripts/ci.sh --push --report  # Run checks on clean tree, push current branch if green, and report `local-ci` to GitHub
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# shellcheck source=scripts/cargo-worktree.sh
+source "$ROOT_DIR/scripts/cargo-worktree.sh"
 cd "$ROOT_DIR"
 
 if [[ "$(uname -s)" == "Darwin" && -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then

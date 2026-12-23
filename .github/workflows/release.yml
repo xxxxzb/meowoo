@@ -11,6 +11,10 @@ on:
         description: Tested main commit
         required: true
         type: string
+      draft_id:
+        description: Numeric ID of the locally verified draft
+        required: true
+        type: string
       zip_sha256:
         description: Locally verified ZIP SHA-256
         required: true
@@ -37,6 +41,7 @@ jobs:
     env:
       VERSION: ${{ inputs.version }}
       SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_DRAFT_ID: ${{ inputs.draft_id }}
       ZIP_SHA256: ${{ inputs.zip_sha256 }}
       DMG_SHA256: ${{ inputs.dmg_sha256 }}
     steps:
