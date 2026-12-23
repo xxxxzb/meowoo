@@ -184,6 +184,7 @@ fn load_settings_with_env(
 fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
     match event {
         BackendEvent::CoreStatus(_)
+        | BackendEvent::CoreUpgradeStage(_)
         | BackendEvent::ActivePort(_)
         | BackendEvent::SystemProxy(_)
         | BackendEvent::SystemProxyTakeoverRequired(_)
@@ -192,6 +193,7 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::Config(_)
         | BackendEvent::Proxies(_)
         | BackendEvent::AppUpdateStatus(_)
+        | BackendEvent::UpdateRestore(_)
         | BackendEvent::Settings(_) => true,
         BackendEvent::Traffic(_) => taking_over,
         _ => false,
@@ -466,10 +468,20 @@ fn main() {
         dev_mode,
         std::env::var_os("MEOWOO_MIXED_PORT").as_deref(),
     );
+    let after_app_update = backend::has_pending_app_handoff(&dirs)
+        || [
+            meowoo_platform::app_update::ENV_UPDATE_READY_FILE,
+            meowoo_platform::app_update::ENV_UPDATE_ROLLED_BACK,
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
     let mut initial_state = AppState::default();
     initial_state.mode = settings.effective_outbound_mode();
     initial_state.port_draft = settings.mixed_port.to_string();
     initial_state.settings = settings.clone();
+    if after_app_update {
+        initial_state.update_restore = meowoo_model::UpdateRestore::Restoring;
+    }
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
 
     let isolated_data_dir = env_data_dir.as_deref().is_some_and(|d| !d.is_empty());
@@ -684,6 +696,7 @@ fn main() {
                 let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
                 backend::run_backend_with_launch(
                     backend::BackendLaunch {
+                        after_app_update,
                         dirs,
                         settings,
                         allow_auto_app_update,
@@ -753,10 +766,9 @@ fn main() {
         let tray_server = Arc::clone(&ipc_server);
         let tray_cmd_tx = cmd_tx.clone();
         let tray_sync = Arc::clone(&tray_coalescer);
-        let initial_tray_state = ipc_server.state_snapshot();
 
         run_accessory_app_loop(move || {
-            meowoo_tray::install(&initial_tray_state, move |ev| match ev {
+            meowoo_tray::install(&tray_server.state_snapshot(), move |ev| match ev {
                 NativeTrayEvent::LeftClickDown(_) | NativeTrayEvent::RightClickDown => {}
                 NativeTrayEvent::ToggleSystemProxy => {
                     let _ = tray_cmd_tx.try_send(UiCommand::ToggleSystemProxy);

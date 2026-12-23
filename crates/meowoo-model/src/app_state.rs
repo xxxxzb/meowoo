@@ -244,6 +244,22 @@ pub enum UiCommand {
     Quit,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateRestore {
+    #[default]
+    Idle,
+    Restoring,
+    Reconnecting,
+    WaitingForPort,
+}
+
+impl UpdateRestore {
+    #[must_use]
+    pub fn is_active(self) -> bool {
+        self != Self::Idle
+    }
+}
+
 /// Coalesced backend updates pushed from the Tokio runtime to the Rune UI thread.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BackendEvent {
@@ -293,6 +309,7 @@ pub enum BackendEvent {
     /// flow returns, so it cannot drive a live subtitle.)
     CoreUpgradeStage(UpgradeStage),
     AppUpdateStatus(AppUpdateStatus),
+    UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
     SubscriptionImportFinished {
@@ -321,6 +338,7 @@ pub struct AppState {
     pub settings: AppSettings,
     pub app_version: String,
     pub app_update: AppUpdateStatus,
+    pub update_restore: UpdateRestore,
     pub core_status: CoreStatus,
     pub core_compatibility: CompatibilityStatus,
     /// Latest streaming byte progress of an in-flight core upgrade download.
@@ -421,6 +439,7 @@ impl Default for AppState {
             settings: AppSettings::default(),
             app_version: env!("CARGO_PKG_VERSION").into(),
             app_update: AppUpdateStatus::Idle,
+            update_restore: UpdateRestore::Idle,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             core_upgrade_progress: None,
@@ -507,6 +526,7 @@ impl AppState {
     /// Applies a backend event to UI state on the UI thread.
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
+            BackendEvent::UpdateRestore(state) => self.update_restore = state,
             BackendEvent::CoreStatus(status) => {
                 let restarted = status.is_running()
                     && (!self.core_status.is_running()
@@ -797,6 +817,41 @@ impl AppState {
     }
 
     #[must_use]
+    pub fn core_update_in_progress(&self) -> bool {
+        matches!(
+            self.core_status,
+            CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
+        )
+    }
+
+    #[must_use]
+    pub fn core_status_label(&self) -> &'static str {
+        match self.update_restore {
+            UpdateRestore::Reconnecting => "正在重连内核",
+            UpdateRestore::WaitingForPort => "等待端口释放",
+            UpdateRestore::Restoring if !self.core_status.is_running() => "正在恢复代理",
+            _ => self.core_status.status_label(),
+        }
+    }
+
+    #[must_use]
+    pub fn update_restore_message(&self) -> Option<String> {
+        let port = self.active_mixed_port();
+        match self.update_restore {
+            UpdateRestore::Idle => None,
+            UpdateRestore::Reconnecting => Some(format!("正在重连内核 · 端口 {port}")),
+            UpdateRestore::WaitingForPort => Some(format!("等待端口 {port} 释放")),
+            UpdateRestore::Restoring => Some(match self.core_status {
+                CoreStatus::Backoff { wait_secs, .. } => {
+                    format!("{wait_secs} 秒后重试 · 端口 {port}")
+                }
+                CoreStatus::Running { .. } => format!("正在恢复系统代理 · {port}"),
+                _ => format!("正在恢复代理 · 端口 {port}"),
+            }),
+        }
+    }
+
+    #[must_use]
     pub fn active_mixed_port(&self) -> Port {
         self.active_port.unwrap_or(self.settings.mixed_port)
     }
@@ -998,6 +1053,7 @@ impl AppState {
             mode: self.mode,
             settings: self.settings.clone(),
             app_update: self.app_update.clone(),
+            update_restore: self.update_restore,
             core_status: self.core_status.clone(),
             active_port: self.active_port,
             system_proxy: self.system_proxy.clone(),
@@ -1031,6 +1087,7 @@ impl AppState {
             settings: AppSettings::default(),
             app_version: String::new(),
             app_update: AppUpdateStatus::Idle,
+            update_restore: UpdateRestore::Idle,
             core_status: CoreStatus::Stopped,
             core_compatibility: CompatibilityStatus::Supported,
             core_upgrade_progress: None,
@@ -1106,7 +1163,8 @@ impl AppState {
 
     #[must_use]
     pub fn is_taking_over_traffic(&self) -> bool {
-        self.core_status.is_running()
+        (self.core_status.is_running()
+            || matches!(self.core_status, CoreStatus::Upgrading { stage, .. } if stage.is_pre_swap()))
             && (self.system_proxy.is_ours() || self.tun_status.is_active())
     }
 

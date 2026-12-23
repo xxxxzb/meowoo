@@ -725,7 +725,7 @@ fn push_verified_stage_copy_lines(
     stage_name: &str,
     dst: &str,
     mode: &str,
-) -> Result<(), HelperInstallError> {
+) -> Result<String, HelperInstallError> {
     let q_src = shell_single_quote(src)?;
     let q_sha = shell_single_quote(expected_sha)?;
     let q_dst = shell_single_quote(dst)?;
@@ -739,7 +739,24 @@ fn push_verified_stage_copy_lines(
     lines.push(format!("[ \"$ACTUAL_SHA\" = {q_sha} ]"));
     lines.push(format!("/usr/sbin/chown root:wheel {stage_file}"));
     lines.push(format!("/bin/chmod {mode} {stage_file}"));
-    lines.push(format!("/bin/mv -f {stage_file} {q_dst}"));
+    Ok(format!("/bin/mv -f {stage_file} {q_dst}"))
+}
+
+fn backup_install_file(
+    prepare: &mut Vec<String>,
+    restore: &mut Vec<String>,
+    path: &str,
+    name: &str,
+) -> Result<(), HelperInstallError> {
+    let dst = shell_single_quote(path)?;
+    let backup = format!(r#""$STAGE_DIR/old-{name}""#);
+    prepare.push(format!(r#"[ ! -L {dst} ]"#));
+    prepare.push(format!(
+        r#"if [ -e {dst} ]; then [ -f {dst} ]; /bin/cp -pP {dst} {backup}; fi"#
+    ));
+    restore.push(format!(
+        r#"if [ -f {backup} ]; then /bin/mv -f {backup} {dst}; else /bin/rm -f {dst}; fi"#
+    ));
     Ok(())
 }
 
@@ -786,6 +803,7 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
     let q_plist_parent = shell_single_quote(plist_parent_str)?;
     let q_plist = shell_single_quote(plist_path)?;
     let q_sock = shell_single_quote(sock_path)?;
+    let q_bin = shell_single_quote(dst_bin)?;
     let q_root = shell_single_quote(root_dir)?;
     let q_plist_b64 = shell_single_quote(&plist_b64)?;
     let stage_template = format!("{root_dir}/.install-stage.XXXXXX");
@@ -795,15 +813,17 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         "set -eu".to_string(),
         "umask 077".to_string(),
         "STAGE_DIR=''".to_string(),
-        "cleanup_tmp() { [ -n \"$STAGE_DIR\" ] && /bin/rm -rf \"$STAGE_DIR\"; }".to_string(),
+        "SWAPPING=0".into(),
+        r#"cleanup_tmp() {
+    rc=$?
+    trap - EXIT
+    set +e
+    if [ "$SWAPPING" = 1 ]; then restore_install; fi
+    if [ -n "$STAGE_DIR" ]; then /bin/rm -rf "$STAGE_DIR"; fi
+    exit "$rc"
+}"#
+        .into(),
         "trap cleanup_tmp EXIT".to_string(),
-        format!(
-            "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
-        ),
-        // Wait up to 13s (26 x 0.5s), strictly exceeding the LaunchDaemon plist ExitTimeOut=10s.
-        format!(
-            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; i=$((i + 1)); done"
-        ),
         format!(
             "/usr/bin/install -d -m 0755 -o root -g wheel {q_bin_parent} {q_plist_parent} {q_root}"
         ),
@@ -812,14 +832,17 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
     ];
 
-    push_verified_stage_copy_lines(
+    let mut restore = Vec::new();
+    backup_install_file(&mut lines, &mut restore, dst_bin, "helper")?;
+    backup_install_file(&mut lines, &mut restore, plist_path, "plist")?;
+    let mut install = vec![push_verified_stage_copy_lines(
         &mut lines,
         src_helper,
         &helper_sha,
         "helper.bin",
         dst_bin,
         "0755",
-    )?;
+    )?];
 
     if let (Some(src_core), Some(dst_core)) = (
         spec.source_core_binary.as_ref(),
@@ -839,14 +862,31 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         lines.push(format!(
             "/usr/bin/install -d -m 0700 -o root -g wheel {q_core_parent}"
         ));
-        push_verified_stage_copy_lines(
+        let pointer = format!("{root_dir}/current.json");
+        let old_pointer = format!("{core_parent_str}/current.previous.json");
+        let previous = format!("{dst_core_str}.previous");
+        backup_install_file(&mut lines, &mut restore, dst_core_str, "core")?;
+        backup_install_file(&mut lines, &mut restore, &pointer, "pointer")?;
+        let pointer = shell_single_quote(&pointer)?;
+        for (name, target) in [("core", &previous), ("pointer", &old_pointer)] {
+            backup_install_file(&mut lines, &mut restore, target, &format!("prev-{name}"))?;
+            let target = shell_single_quote(target)?;
+            lines.push(format!(
+                r#"if [ -f "$STAGE_DIR/old-{name}" ]; then /bin/ln "$STAGE_DIR/old-{name}" "$STAGE_DIR/prev-{name}"; fi"#
+            ));
+            install.push(format!(
+                r#"if [ -f "$STAGE_DIR/prev-{name}" ]; then /bin/mv -f "$STAGE_DIR/prev-{name}" {target}; else /bin/rm -f {target}; fi"#
+            ));
+        }
+        install.push(format!("/bin/rm -f {pointer}"));
+        install.push(push_verified_stage_copy_lines(
             &mut lines,
             src_core_str,
             &core_sha,
             "core.bin",
             dst_core_str,
             "0755",
-        )?;
+        )?);
     }
 
     if !spec.source_geodata_files.is_empty() {
@@ -879,14 +919,15 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
             }
             let dst_geo = helper_home.join(file_name);
             let dst_geo_str = validate_abs_path(&dst_geo, "dest_geodata_file")?;
-            push_verified_stage_copy_lines(
+            backup_install_file(&mut lines, &mut restore, dst_geo_str, &format!("geo-{idx}"))?;
+            install.push(push_verified_stage_copy_lines(
                 &mut lines,
                 src_geo_str,
                 &geo_sha,
                 &format!("geo-{idx}.dat"),
                 dst_geo_str,
                 "0644",
-            )?;
+            )?);
         }
     }
 
@@ -895,10 +936,31 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         "/usr/bin/plutil -lint \"$STAGE_DIR/launchd.plist\" >/dev/null".to_string(),
         "/usr/sbin/chown root:wheel \"$STAGE_DIR/launchd.plist\"".to_string(),
         "/bin/chmod 0644 \"$STAGE_DIR/launchd.plist\"".to_string(),
+        "stop_service() {".into(),
+        format!(
+            "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
+        ),
+        // Wait up to 13s (26 x 0.5s), strictly exceeding the LaunchDaemon plist ExitTimeOut=10s.
+        format!(
+            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep 0.5; i=$((i + 1)); done; return 1"
+        ),
+        "}".into(),
+        "restore_install() {".into(),
+        "stop_service".into(),
+        restore.join("\n"),
+        format!("if [ -f {q_plist} ]; then /bin/launchctl bootstrap system {q_plist}; fi"),
+        "}".into(),
+        "stop_service".into(),
+        "SWAPPING=1".into(),
+    ]);
+    lines.extend(install);
+    lines.extend([
         format!("/bin/mv -f \"$STAGE_DIR/launchd.plist\" {q_plist}"),
         format!("/bin/rm -f {q_sock}"),
         format!("/bin/launchctl enable {q_service} >/dev/null 2>&1 || true"),
         format!("/bin/launchctl bootstrap system {q_plist}"),
+        format!("{q_bin} --wait-ready --socket {q_sock}"),
+        "SWAPPING=0".into(),
         "printf '%s\\n' 'meowoo-helper installed'".to_string(),
     ]);
 
@@ -1153,6 +1215,124 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_script_restores_files_and_restarts_previous_helper_if_bootstrap_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root = base.join("helper root");
+        let bundled = root.join("bundled");
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let req = HelperInstallRequest {
+            source_helper_binary: base.join("new-helper"),
+            source_core_binary: Some(base.join("new-core")),
+            source_geodata_files: vec![base.join("Country.mmdb")],
+            allow_uid: 501,
+            log_file: None,
+        };
+        std::fs::write(
+            &req.source_helper_binary,
+            r#"#!/bin/sh
+            [ "$1" = --wait-ready ] && [ "$2" = --socket ] || exit 2
+            exit "$PROBE_RESULT"
+        "#,
+        )
+        .unwrap();
+        std::fs::write(req.source_core_binary.as_ref().unwrap(), "candidate core").unwrap();
+        std::fs::write(&req.source_geodata_files[0], "candidate geo").unwrap();
+        let mut spec = prepare_install_spec(&req).unwrap();
+        spec.launchd = HelperLaunchdSpec {
+            label: "test.meowoo.isolated".into(),
+            binary_path: base.join("helper"),
+            socket_path: base.join("helper.sock"),
+            root_dir: root.clone(),
+            allow_uid: 501,
+            bundled_core_path: Some(bundled.join("meow")),
+        };
+        spec.plist_path = base.join("helper.plist");
+        let files = [
+            (spec.launchd.binary_path.clone(), "old helper"),
+            (spec.plist_path.clone(), "old plist"),
+            (bundled.join("meow"), "old core"),
+            (root.join("current.json"), "old pointer"),
+            (bundled.join("meow.previous"), "older core"),
+            (bundled.join("current.previous.json"), "older pointer"),
+            (root.join("home/Country.mmdb"), "old geo"),
+        ];
+        for (path, content) in &files {
+            std::fs::write(path, content).unwrap();
+        }
+        let script = build_install_script(&spec)
+            .unwrap()
+            .replace("/bin/launchctl", "mock_service")
+            .replace(
+                "/usr/bin/install -d -m 0755 -o root -g wheel",
+                "/bin/mkdir -p",
+            )
+            .replace(
+                "/usr/bin/install -d -m 0700 -o root -g wheel",
+                "/bin/mkdir -p",
+            )
+            .lines()
+            .filter(|l| !l.starts_with("/usr/sbin/chown "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "launchctl",
+            "chown",
+            "/usr/bin/install",
+            "/Library/",
+            "/var/run/",
+        ] {
+            assert!(!script.contains(forbidden));
+        }
+        let run = |fail, probe_result| {
+            let mock = r#"mock_service() {
+                case "$1" in
+                    print) return 1 ;;
+                    bootstrap)
+                        if [ "$FAIL_ONCE" = 1 ]; then FAIL_ONCE=0; return 17; fi
+                        /bin/cp "$3" started.plist ;;
+                esac
+            }"#;
+            Command::new("/bin/sh")
+                .current_dir(base)
+                .env("FAIL_ONCE", if fail { "1" } else { "0" })
+                .env("PROBE_RESULT", probe_result)
+                .arg("-c")
+                .arg(format!("{mock}\n{script}"))
+                .output()
+                .unwrap()
+        };
+        for (fail, probe, expected) in [(true, "0", 17), (false, "23", 23)] {
+            let failure = run(fail, probe);
+            assert_eq!(failure.status.code(), Some(expected), "{failure:?}");
+            assert_eq!(
+                std::fs::read_to_string(base.join("started.plist")).unwrap(),
+                "old plist"
+            );
+            for (path, content) in &files {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), *content);
+            }
+        }
+        let success = run(false, "0");
+        assert!(success.status.success(), "{success:?}");
+        assert_eq!(
+            std::fs::read_to_string(bundled.join("meow")).unwrap(),
+            "candidate core"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bundled.join("meow.previous")).unwrap(),
+            "old core"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bundled.join("current.previous.json")).unwrap(),
+            "old pointer"
+        );
+        assert!(!root.join("current.json").exists());
+    }
+
     #[test]
     fn install_and_uninstall_scripts_are_quoted_verify_sha256_never_use_sudo_or_cp_l() {
         let helper_sha = "a".repeat(64);
@@ -1199,6 +1379,18 @@ mod tests {
         assert!(install_script.contains("/usr/sbin/chown root:wheel"));
         assert!(install_script.contains("/bin/launchctl bootstrap system"));
         assert!(install_script.contains("trap cleanup_tmp EXIT"));
+        let stop = install_script.find("/bin/launchctl bootout").unwrap();
+        let backup = install_script.find("old-core").unwrap();
+        assert!(install_script.rfind("/usr/bin/shasum").unwrap() < stop);
+        assert!(install_script.find("/usr/bin/plutil -lint").unwrap() < stop);
+        assert!(
+            backup < stop
+                && stop
+                    < install_script
+                        .find(r#"/bin/mv -f "$STAGE_DIR/core.bin""#)
+                        .unwrap()
+        );
+        assert!(install_script.contains("current.previous.json"));
 
         #[cfg(unix)]
         {
@@ -1417,7 +1609,7 @@ mod tests {
                 "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
             ];
             let mut copy_lines = Vec::new();
-            push_verified_stage_copy_lines(
+            let install = push_verified_stage_copy_lines(
                 &mut copy_lines,
                 &source.to_string_lossy(),
                 sha,
@@ -1426,6 +1618,7 @@ mod tests {
                 "0755",
             )
             .unwrap();
+            copy_lines.push(install);
             for line in copy_lines {
                 if !line.starts_with("/usr/sbin/chown ") {
                     lines.push(line);

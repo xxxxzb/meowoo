@@ -46,6 +46,18 @@ static SCENES: &[SceneSpec] = &[
     ("overview-light", |s| {
         load_scene(s, Page::Overview, ThemePreference::Light, false)
     }),
+    ("overview-update-restoring", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Dark, false);
+        s.app = AppState::default();
+        s.app.settings.theme = ThemePreference::Dark;
+        s.app.update_restore = meowoo_model::UpdateRestore::Restoring;
+    }),
+    ("overview-update-waiting", |s| {
+        load_scene(s, Page::Overview, ThemePreference::Light, false);
+        s.app = AppState::default();
+        s.app.settings.theme = ThemePreference::Light;
+        s.app.update_restore = meowoo_model::UpdateRestore::WaitingForPort;
+    }),
     ("overview-chain", |s| {
         load_chain_scene(s, ThemePreference::Dark)
     }),

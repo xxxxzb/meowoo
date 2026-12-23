@@ -32,7 +32,7 @@ use meowoo_model::{
     SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
     ThemePreference, ToastLevel, ToastNotice, TodayHostItem, TodayRuleHitItem,
     TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes, TrafficWindow,
-    TunStatus, UiCommand, UpdateChannel, UpgradeStage,
+    TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
 };
 
 /// Exhaustive compile-time witness ensuring every `UiCommand` variant has a regression sample.
@@ -99,6 +99,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
 fn backend_event_tag(ev: &BackendEvent) -> &'static str {
     match ev {
         BackendEvent::CoreStatus(_) => "CoreStatus",
+        BackendEvent::UpdateRestore(_) => "UpdateRestore",
         BackendEvent::Capabilities { .. } => "Capabilities",
         BackendEvent::Traffic(_) => "Traffic",
         BackendEvent::TrafficAccounting(_) => "TrafficAccounting",
@@ -438,6 +439,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
     };
 
     let primary_samples = vec![
+        BackendEvent::UpdateRestore(UpdateRestore::Restoring),
         BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
             pid: Some(12345),
@@ -652,10 +654,13 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 36, "expected all 36 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 37, "expected all 37 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
+        BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort),
+        BackendEvent::UpdateRestore(UpdateRestore::Reconnecting),
+        BackendEvent::UpdateRestore(UpdateRestore::Idle),
         BackendEvent::CoreUpdateChecking(false),
         BackendEvent::CoreStatus(CoreStatus::Stopped),
         BackendEvent::CoreStatus(CoreStatus::Starting { attempt: 2 }),

@@ -27,6 +27,7 @@ pub use api::{
 pub use app_state::{
     AppState, BackendEvent, CoreUpdateInfo, ExitInfo, HostTrafficSummary, QuickSwitchNode,
     RuleHitSummary, ToastLevel, ToastNotice, TodayHostItem, TodayRuleHitItem, UiCommand,
+    UpdateRestore,
 };
 pub use app_update_machine::{
     AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine, AppUpdateOffer,

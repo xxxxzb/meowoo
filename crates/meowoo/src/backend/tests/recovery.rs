@@ -90,7 +90,14 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
     let server = tokio::spawn(async move {
-        for (status, total) in [(200, 100), (503, 600), (200, 600), (200, 650)] {
+        for (status, total) in [
+            (200, 100),
+            (503, 600),
+            (200, 600),
+            (200, 650),
+            (503, 700),
+            (200, 715),
+        ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 2048];
             assert!(stream.read(&mut buffer).await.unwrap() > 0);
@@ -123,7 +130,6 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
             .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
             .await;
     }
-    server.await.unwrap();
     let summary = runtime
         .next_summary_to_emit(true, true, now, &settings)
         .unwrap();
@@ -136,6 +142,24 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
         summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
         50
     );
+    runtime
+        .finish_subscription_interval(&client, mode, &settings, now)
+        .await;
+    let saved = runtime.checkpoint_for_update(now).unwrap();
+    let cursor = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+    let mut after_update = TrafficAccountingRuntime::load(temp.path().join("ledger.json"), now);
+    after_update
+        .resume_live_core(&client, mode, &settings, now, Some(cursor))
+        .await;
+    let summary = after_update
+        .next_summary_to_emit(true, true, now, &settings)
+        .unwrap();
+    assert_eq!(summary.today.proxy_down, 715);
+    assert_eq!(
+        summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+        50
+    );
+    server.await.unwrap();
 }
 
 #[tokio::test]

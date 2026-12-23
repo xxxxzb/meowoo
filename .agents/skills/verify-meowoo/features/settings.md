@@ -17,6 +17,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
 - Scroll down for Network/TUN, DNS, Application & Core Updates, and Logging.
+- `重启应用` keeps the running proxy. `升级内核` leaves the app open and warns about the brief interruption when the core switches. The restart button waits for a core update or rollback to finish.
 
 ## Driving it with verify-meowoo
 
@@ -38,6 +39,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - At `--size 960x640 --chrome` on `--scene settings`, enter `80` + `Enter`, `abc` + `Enter`, then `18080` + `Enter` in `set-port-in`; assert `set-port-error` present without overlapping `set-port-in` and `toast-card` absent on errors, then `set-port-error` absent after recovery.
   - On `--scene settings-light`, tap `set-port-in` and `Cmd+A`, capturing `--crop set-port-in` at both marks to verify caret/selection contrast.
 - **App self-update & core check/upgrade rows (scroll `wheel dy: -720`):**
+  - Drive `--scene overview-update-restoring` and `--scene overview-update-waiting` at `960x640` with `--chrome`. The toolbar shows `tb-update-restore` and the port while confirming the current session. Both switches return with the observed states. In Settings, use `wheel dy: -1030` at minimum size to inspect both update rows together.
   - Drive `--scene settings-update-checking`, `--scene settings-update-downloading`, `--scene settings-update-ready`, `--scene settings-update-ready-light`, `--scene settings-update-manual`, `--scene settings-update-failed` at `960x640` / `1280x820` with `--chrome`; verify `app-update-busy` / `app-update-progress` / `app-restart-update` / `app-manual-download` / `app-retry-update` and `sb-app-update-pill` visibility inside `set-app-update-card`.
   - Drive `--scene settings-core-checking` (`1280x820` & `960x640`), `--scene settings-core-alpha-uptodate`, `--scene settings-core-alpha-uptodate-light`, `--scene settings-core-upgrade-downloading`, `--scene settings-core-upgrade-unknown-size`, `--scene settings-core-upgrade-verifying`, `--scene settings-core-rollback` with `--chrome`; verify `set-core-card` is absent, `core-check-busy` + `core-upgrade-shimmer` appear in `checking`, `settings-core-alpha-uptodate*` shows `v0.31.3-alpha+d0ab7e4`, amber `未验证版本` pill, and green `当前已是最新 Alpha 版` without overflow at `960x640`, `core-upgrade-shimmer` is absent in `downloading` (determinate bar) and present in the other three, while `core-upgrade-busy` replaces `core-check-update` / `core-upgrade`.
 - **Live isolated settings & linked local-file reload:** run `live-e2e` to inspect `live-settings.png` (`内核运行中` + isolated config path); for local-source sync, import a temp YAML, edit it to V2 and tap `set-reload-cfg`, then break/delete it and confirm rollback toast preserves V2.

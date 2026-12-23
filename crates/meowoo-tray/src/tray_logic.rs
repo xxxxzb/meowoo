@@ -522,13 +522,32 @@ pub struct TrayMenuSnapshot {
 impl TrayMenuSnapshot {
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
+        let mut tun = TrayTunItem::from_status(&app.tun_status, app.helper_service);
+        if app.update_restore.is_active() {
+            tun.enabled = false;
+            tun.title = "TUN 模式（恢复中）".into();
+        }
+        let update = if (app.core_update_in_progress() || app.update_restore.is_active())
+            && matches!(app.app_update, AppUpdateStatus::ReadyToRestart { .. })
+        {
+            TrayAppUpdateItem {
+                title: if app.update_restore.is_active() {
+                    "代理恢复后可重启应用".into()
+                } else {
+                    "内核更新完成后可重启应用".into()
+                },
+                enabled: false,
+            }
+        } else {
+            TrayAppUpdateItem::from_status(&app.app_update)
+        };
         Self {
             status_line: TrayStatusLine::from_app(app),
             checks: TrayMenuChecks::from_app(app),
-            tun: TrayTunItem::from_status(&app.tun_status, app.helper_service),
+            tun,
             mode: app.mode,
             groups: TrayProxyGroupsSnapshot::from_app(app),
-            update: TrayAppUpdateItem::from_status(&app.app_update),
+            update,
         }
     }
 }
@@ -536,14 +555,25 @@ impl TrayMenuSnapshot {
 /// Native right-click menu checkmark snapshot used to suppress redundant menu updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrayMenuChecks {
+    pub proxy_enabled: bool,
     pub system_proxy: bool,
     pub tun: bool,
 }
 
 impl TrayMenuChecks {
     #[must_use]
+    pub fn proxy_title(self) -> &'static str {
+        if self.proxy_enabled {
+            "系统代理"
+        } else {
+            "系统代理（恢复中）"
+        }
+    }
+
+    #[must_use]
     pub fn from_app(app: &AppState) -> Self {
         Self {
+            proxy_enabled: !app.update_restore.is_active(),
             system_proxy: app.system_proxy.is_ours(),
             tun: app.tun_status.is_active(),
         }
@@ -652,6 +682,9 @@ pub struct TrayStatusLine {
 impl TrayStatusLine {
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
+        if let Some(title) = app.update_restore_message() {
+            return Self { title };
+        }
         let mode_label = match app.mode {
             OutboundMode::Rule => "规则模式",
             OutboundMode::Global => "全局模式",
@@ -675,7 +708,7 @@ impl TrayStatusLine {
             CoreStatus::Stopped => format!("内核已停止 · {mode_label}"),
             CoreStatus::Backoff { .. } => "内核异常，等待重试…".to_string(),
             CoreStatus::GaveUp { .. } => "内核启动失败".to_string(),
-            CoreStatus::Upgrading { .. } => "正在更新代理内核…".to_string(),
+            CoreStatus::Upgrading { stage, .. } => format!("{} · 端口 {port}", stage.label()),
             CoreStatus::RollingBack { .. } => "正在回滚代理内核…".to_string(),
         };
         Self { title }
@@ -1836,6 +1869,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tray_distinguishes_update_recovery_from_core_upgrade() {
+        use meowoo_model::{UpdateRestore, UpgradeStage};
+        let mut app = AppState::default();
+        app.update_restore = UpdateRestore::WaitingForPort;
+        let waiting = TrayMenuSnapshot::from_app(&app);
+        assert_eq!(waiting.status_line.title, "等待端口 7890 释放");
+        assert!(!waiting.checks.proxy_enabled && !waiting.tun.enabled);
+        assert!(
+            waiting.checks.proxy_title().contains("恢复中") && waiting.tun.title.contains("恢复中")
+        );
+        app.update_restore = UpdateRestore::Idle;
+        app.system_proxy = SystemProxyState::Ours { port: 7890 };
+        app.tun_status = TunStatus::Running;
+        app.core_status = CoreStatus::Upgrading {
+            from_version: "0.30.0".into(),
+            to_version: "0.31.0".into(),
+            stage: UpgradeStage::Downloading,
+        };
+        app.app_update = AppUpdateStatus::ReadyToRestart {
+            version: "0.10.0".into(),
+            release_url: String::new(),
+            notes: None,
+        };
+        let preparing = TrayMenuSnapshot::from_app(&app);
+        assert!(app.is_taking_over_traffic());
+        assert!(preparing.status_line.title.contains("下载新内核"));
+        assert!(preparing.checks.system_proxy && preparing.tun.checked);
+        assert!(!preparing.update.enabled);
+        app.core_status = CoreStatus::Running {
+            version: "0.31.0".into(),
+            pid: Some(42),
+            started_at_unix: 0,
+            under_helper: true,
+        };
+        let active = TrayMenuSnapshot::from_app(&app);
+        assert!(active.checks.proxy_enabled && active.tun.enabled && active.update.enabled);
+        assert!(active.status_line.title.contains("系统代理 + TUN"));
     }
 
     #[test]

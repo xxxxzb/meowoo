@@ -259,7 +259,7 @@ fn sidebar(s: &UiState, p: &Palette) -> El {
         ),
         (
             std::mem::discriminant(&s.app.core_status),
-            s.app.core_status.status_label(),
+            s.app.core_status_label(),
         ),
         (
             s.app.uptime_secs,
@@ -379,13 +379,14 @@ fn sidebar_inner(s: &UiState, p: &Palette) -> El {
         CoreStatus::Stopped => p.ink3,
     };
 
-    let core_busy = matches!(
-        s.app.core_status,
-        CoreStatus::Starting { .. }
-            | CoreStatus::Backoff { .. }
-            | CoreStatus::Upgrading { .. }
-            | CoreStatus::RollingBack { .. }
-    );
+    let core_busy = s.app.update_restore.is_active()
+        || matches!(
+            s.app.core_status,
+            CoreStatus::Starting { .. }
+                | CoreStatus::Backoff { .. }
+                | CoreStatus::Upgrading { .. }
+                | CoreStatus::RollingBack { .. }
+        );
     let mut core_dot = el().size(6.0, 6.0).radius(3.0).fill(dot_color);
     if core_busy {
         core_dot = core_dot.looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0));
@@ -415,7 +416,7 @@ fn sidebar_inner(s: &UiState, p: &Palette) -> El {
                 .gap(8.0)
                 .child(core_dot)
                 .child(
-                    text(s.app.core_status.status_label())
+                    text(s.app.core_status_label())
                         .font(sans(12.0, 400.0))
                         .color(p.ink2)
                         .grow(1.0),
@@ -585,84 +586,7 @@ fn toolbar_tun_dot(tun_status: &TunStatus, helper_service: HelperServiceState) -
     }
 }
 
-fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
-    let subtitle = match s.app.page {
-        Page::Overview => {
-            if s.app.core_status.is_running() {
-                format!("一切正常 · {}模式运行中", s.app.mode.label())
-            } else {
-                s.app.core_status.status_label().into()
-            }
-        }
-        Page::Proxies => {
-            let leaf_count = s.app.proxies.leaf_node_count();
-            if leaf_count == 0 {
-                "尚未添加节点 · 流量全部直连".into()
-            } else {
-                format!(
-                    "{} 个策略组 · {} 个节点",
-                    s.app.proxies.visible_groups().len(),
-                    leaf_count
-                )
-            }
-        }
-        Page::Connections => {
-            if s.app.conn_paused {
-                "已暂停更新".into()
-            } else {
-                "实时更新".into()
-            }
-        }
-        Page::Stats => match s.app.stats.tab {
-            StatsTab::Split => format!("分流统计 · 保留最近 {STATS_RETENTION_DAYS} 天"),
-            StatsTab::Usage => "订阅用量 · 消耗与周期外推".into(),
-        },
-        Page::Rules => "自上而下匹配，命中第一条即停止".into(),
-        Page::Dns => match s.app.settings.dns_strategy {
-            meowoo_model::DnsConfigStrategy::Subscription => "跟随订阅 DNS".into(),
-            meowoo_model::DnsConfigStrategy::Override => {
-                format!("{} · 加密上游", s.app.settings.dns_mode.label())
-            }
-        },
-        Page::Logs => "内核实时输出".into(),
-        Page::Settings => String::new(),
-    };
-
-    let mode_seg = seg_container(
-        "main:mode-seg",
-        p,
-        vec![
-            seg_item(
-                "tb-rule",
-                "规则",
-                s.app.mode == OutboundMode::Rule,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Rule);
-                },
-            ),
-            seg_item(
-                "tb-global",
-                "全局",
-                s.app.mode == OutboundMode::Global,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Global);
-                },
-            ),
-            seg_item(
-                "tb-direct",
-                "直连",
-                s.app.mode == OutboundMode::Direct,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Direct);
-                },
-            ),
-        ],
-    )
-    .motion(Spring::NONE);
-
+fn proxy_toggles(s: &UiState, p: &Palette) -> El {
     let sys_on = s.app.system_proxy.is_ours();
     let sys_other = s.app.system_proxy.other_app_endpoint().is_some();
 
@@ -744,13 +668,112 @@ fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
                 })),
         );
 
-    let proxy_toggles = row()
+    row()
         .key("tb-proxy-toggles")
         .items_center()
         .gap(12.0)
         .motion(Spring::NONE)
         .child(sysproxy_cluster)
-        .child(tun_cluster);
+        .child(tun_cluster)
+}
+
+fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
+    let subtitle = match s.app.page {
+        Page::Overview => {
+            if s.app.update_restore == meowoo_model::UpdateRestore::WaitingForPort {
+                "端口释放后将自动恢复".into()
+            } else if s.app.update_restore.is_active() {
+                "正在确认代理状态".into()
+            } else if s.app.core_status.is_running() {
+                format!("一切正常 · {}模式运行中", s.app.mode.label())
+            } else {
+                s.app.core_status.status_label().into()
+            }
+        }
+        Page::Proxies => {
+            let leaf_count = s.app.proxies.leaf_node_count();
+            if leaf_count == 0 {
+                "尚未添加节点 · 流量全部直连".into()
+            } else {
+                format!(
+                    "{} 个策略组 · {} 个节点",
+                    s.app.proxies.visible_groups().len(),
+                    leaf_count
+                )
+            }
+        }
+        Page::Connections => {
+            if s.app.conn_paused {
+                "已暂停更新".into()
+            } else {
+                "实时更新".into()
+            }
+        }
+        Page::Stats => match s.app.stats.tab {
+            StatsTab::Split => format!("分流统计 · 保留最近 {STATS_RETENTION_DAYS} 天"),
+            StatsTab::Usage => "订阅用量 · 消耗与周期外推".into(),
+        },
+        Page::Rules => "自上而下匹配，命中第一条即停止".into(),
+        Page::Dns => match s.app.settings.dns_strategy {
+            meowoo_model::DnsConfigStrategy::Subscription => "跟随订阅 DNS".into(),
+            meowoo_model::DnsConfigStrategy::Override => {
+                format!("{} · 加密上游", s.app.settings.dns_mode.label())
+            }
+        },
+        Page::Logs => "内核实时输出".into(),
+        Page::Settings => String::new(),
+    };
+
+    let mode_seg = seg_container(
+        "main:mode-seg",
+        p,
+        vec![
+            seg_item(
+                "tb-rule",
+                "规则",
+                s.app.mode == OutboundMode::Rule,
+                p,
+                |st| {
+                    st.set_mode(OutboundMode::Rule);
+                },
+            ),
+            seg_item(
+                "tb-global",
+                "全局",
+                s.app.mode == OutboundMode::Global,
+                p,
+                |st| {
+                    st.set_mode(OutboundMode::Global);
+                },
+            ),
+            seg_item(
+                "tb-direct",
+                "直连",
+                s.app.mode == OutboundMode::Direct,
+                p,
+                |st| {
+                    st.set_mode(OutboundMode::Direct);
+                },
+            ),
+        ],
+    )
+    .motion(Spring::NONE);
+
+    let proxy_toggles = if let Some(message) = s.app.update_restore_message() {
+        row()
+            .key("tb-update-restore")
+            .items_center()
+            .gap(8.0)
+            .child(
+                el().size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.accent)
+                    .looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0)),
+            )
+            .child(text(message).font(sans(12.0, 500.0)).color(p.ink2))
+    } else {
+        proxy_toggles(s, p)
+    };
 
     let appearance_cluster = row()
         .key("tb-appearance")

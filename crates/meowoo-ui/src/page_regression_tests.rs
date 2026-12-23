@@ -1284,6 +1284,20 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
             UiCommand::RestartToApplyAppUpdate
         );
 
+        assert!(cmd_rx.try_recv().is_err());
+        let running = rt.state.app.core_status.clone();
+        rt.update(|s, _| {
+            s.app.core_status = CoreStatus::Upgrading {
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Downloading,
+            };
+        });
+        rt.frame(0.42);
+        assert!(rt.find("app-restart-update").is_none());
+        assert!(rt.find("app-update-busy").is_some());
+        rt.update(|s, _| s.app.core_status = running);
+
         // 6. ManualDownloadRequired -> app-manual-download + sidebar pill visible
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::ManualDownloadRequired {
@@ -10226,12 +10240,20 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
     rt.frame(0.20);
     rt.frame(1.20);
     let idle_texts = texts_under_key(&rt, "core-update-row");
-    assert!(idle_texts.iter().any(|t| t == "独立版本化内核"));
+    assert!(
+        idle_texts
+            .iter()
+            .any(|t| t.contains("升级内核时连接会短暂中断"))
+    );
     assert!(idle_texts.iter().any(|t| t == "未验证版本"));
     let idle_sub = rt
         .elements()
         .into_iter()
-        .find(|el| el.text.as_deref() == Some("独立版本化内核"))
+        .find(|el| {
+            el.text
+                .as_deref()
+                .is_some_and(|s| s.contains("升级内核时连接会短暂中断"))
+        })
         .expect("idle subtitle");
     assert_eq!(idle_sub.text_color, Some(Palette::dark().ink3));
 
@@ -10249,6 +10271,55 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
             .any(|t| t.contains("回滚至 Prerelease-Alpha") && !t.contains("vPrerelease-Alpha")),
         "rollback text must omit bogus v prefix on non-SemVer tags: {rb_texts:?}"
     );
+}
+
+#[test]
+fn app_update_shows_recovery_until_both_switches_have_a_confirmed_state() {
+    use meowoo_model::UpdateRestore;
+    let mut app = AppState::default();
+    app.update_restore = UpdateRestore::Restoring;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("tb-update-restore").is_some());
+    assert!(rt.find("tb-tun").is_none() && rt.find("tb-sysproxy").is_none());
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::UpdateRestore(UpdateRestore::Reconnecting))
+    });
+    rt.frame(0.05);
+    assert!(
+        texts_under_key(&rt, "tb-update-restore")
+            .iter()
+            .any(|text| text.contains("正在重连内核 · 端口 7890"))
+    );
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort))
+    });
+    rt.frame(0.1);
+    assert!(
+        texts_under_key(&rt, "tb-update-restore")
+            .iter()
+            .any(|text| text.contains("等待端口 7890 释放"))
+    );
+    rt.update(|s, _| {
+        s.app.apply_event(BackendEvent::Tun(TunStatus::Running));
+        s.app
+            .apply_event(BackendEvent::SystemProxy(SystemProxyState::Ours {
+                port: 7890,
+            }));
+        s.app
+            .apply_event(BackendEvent::UpdateRestore(UpdateRestore::Idle));
+    });
+    rt.frame(0.3);
+    rt.frame(1.0);
+    assert!(rt.find("tb-update-restore").is_none());
+    assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "tb-tun"));
 }
 
 #[test]

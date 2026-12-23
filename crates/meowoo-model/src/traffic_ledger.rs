@@ -889,7 +889,7 @@ fn build_subscription_usage_summary(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct ConnCursor {
     upload: u64,
     download: u64,
@@ -939,7 +939,7 @@ pub enum ConnectionSampleOutcome {
 
 /// Stateful per-core-process sampler converting `/connections` snapshots into exact
 /// proxy/direct byte deltas without double-counting across polls or core restarts.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TrafficSampler {
     prev_totals: Option<(u64, u64)>,
     prev_conns: BTreeMap<String, ConnCursor>,

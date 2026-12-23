@@ -290,6 +290,7 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::CoreUpgradeProgress { .. }
         | BackendEvent::CoreUpgradeStage(_)
         | BackendEvent::AppUpdateStatus(_)
+        | BackendEvent::UpdateRestore(_)
         | BackendEvent::RequestAppQuitForUpdate
         | BackendEvent::SubscriptionImportFinished { .. }
         | BackendEvent::SubscriptionSourceLoaded { .. }

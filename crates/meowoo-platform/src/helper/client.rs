@@ -210,6 +210,27 @@ impl HelperClient {
         self.call_status(HelperRequest::Ping).await
     }
 
+    pub async fn wait_for_ready(
+        &self,
+        timeout: Duration,
+    ) -> Result<HelperStatus, HelperClientError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_error = HelperClientError::Timeout(timeout);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout_at(deadline, self.ping()).await {
+                Ok(Ok(status)) => return Ok(status),
+                Ok(Err(err @ HelperClientError::VersionMismatch { .. })) => return Err(err),
+                Ok(Err(err)) => last_error = err,
+                Err(_) => break,
+            }
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_millis(120)).min(deadline),
+            )
+            .await;
+        }
+        Err(last_error)
+    }
+
     /// Queries the helper's current supervised core & TUN status.
     ///
     /// # Errors
@@ -390,6 +411,41 @@ mod tests {
             received.is_empty(),
             "client must NOT transmit any YAML/credentials before peer UID verification passes"
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_requires_a_reply_from_the_expected_protocol_before_the_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("wait.sock");
+        let client = HelperClient::new(sock.clone())
+            .with_expected_peer_uid(current_effective_uid().unwrap());
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+            drop(stream);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+            let response = HelperResponse::VersionMismatch {
+                installed: 0,
+                expected: PROTOCOL_VERSION,
+            };
+            stream
+                .write_all(&encode_response(&response).unwrap())
+                .await
+                .unwrap();
+        });
+        assert!(matches!(
+            client.wait_for_ready(Duration::from_secs(2)).await,
+            Err(HelperClientError::VersionMismatch { installed: 0, .. })
+        ));
+        srv.await.unwrap();
+        let _ = std::fs::remove_file(&sock);
+        let _silent = UnixListener::bind(&sock).unwrap();
+        assert!(matches!(
+            client.wait_for_ready(Duration::from_millis(100)).await,
+            Err(HelperClientError::Timeout(_))
+        ));
     }
 
     #[tokio::test]

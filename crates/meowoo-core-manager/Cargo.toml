@@ -28,6 +28,9 @@ url = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15"
+
 [dev-dependencies]
 tempfile = { workspace = true }
 
