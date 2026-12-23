@@ -8,7 +8,7 @@
 
 **Meowoo 是一款用 Rust 编写的 macOS 原生代理客户端。**
 
-点击菜单栏里的猫爪图标就能切换节点。代理接管流量时，猫爪旁会显示实时上传和下载速度。关掉窗口，[meow-rs](https://github.com/meow-rs/meow-rs) 内核继续运行。
+订阅链接过期后，Meowoo 仍能在本机统计代理流量，帮你判断剩余流量能不能撑到下次重置。
 
 **简体中文** | [English](README_EN.md)
 
@@ -16,7 +16,7 @@
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
 ![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
 
-**[下载最新版 ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [安装与配置](#下载与安装) · [界面预览](#界面预览) · [更新说明](#应用更新与内核更新) · [从源码构建](#从源码构建)
+**[下载最新版 ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [流量预测](#流量统计与用量预测) · [安装与配置](#下载与安装) · [界面预览](#界面预览) · [更新说明](#应用更新与内核更新) · [从源码构建](#从源码构建)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
@@ -29,6 +29,23 @@
 
 **Meowoo** 源于底层托管的 [meow-rs](https://github.com/meow-rs/meow-rs) 内核，在 `Meow` 后面多拖了一点尾音，念起来就像猫咪轻声应和的一句「喵呜～」。
 
+## 流量统计与用量预测
+
+有些订阅链接只能用一次，有些五分钟就过期。成功导入后，即使无法再用原链接查询用量，Meowoo 也能继续记录这台 Mac 的代理流量。
+
+打开 **统计 → 订阅用量**，就能看到本周期用了多少、还剩多少，以及按日均用量推算的期末用量。
+
+- **之前同步过用量**，Meowoo 会在上次已知用量的基础上，累加之后的本机代理流量。
+- **订阅没有提供用量**，可以设置套餐总额和每月重置日，按节点倍率估算消耗。
+- **多台设备共用套餐**，可用服务商后台的已用量做一次手动校准。其他设备之后的消耗不会自动计入本机统计，实际计费以服务商为准。
+
+下图是一个 200 GB 套餐的演示。第 18 天已用 164 GB，还剩 36 GB。照这个速度，30 天预计会用掉 **273.33 GB**，超出套餐 **73.33 GB**。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
+  <img src="docs/screenshots/stats-light.png" alt="订阅用量、本地估算、周期趋势和节点倍率" width="100%" />
+</picture>
+
 ## 下载与安装
 
 支持 **macOS 13 及以上版本的 Apple Silicon Mac**。安装包已包含代理内核。
@@ -36,7 +53,9 @@
 1. 从 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest) 下载以 `macos-arm64.dmg` 结尾的文件，打开后将 **Meowoo.app** 拖入「应用程序」。
 2. 打开 **设置 → 订阅 → 添加订阅**，粘贴订阅链接或导入本地 YAML。Meowoo 在本机解析 Clash / mihomo 配置和分享链接。
 3. 在 **代理** 页选择节点，打开右上角的 **系统代理**。需要 TUN 模式时，按提示安装特权助手。
-4. 回到 **概览** 查看出口和实时流量。按 `⌘W` 关闭窗口后，仍可在菜单栏切换节点和出站模式。按 `⌘Q` 退出应用并停止代理。
+4. 在 **概览** 查看出口和实时流量。
+
+点击菜单栏里的猫爪图标就能切换节点。代理接管流量时，猫爪旁会显示实时上传和下载速度。关掉窗口，[meow-rs](https://github.com/meow-rs/meow-rs) 内核继续运行。
 
 发布页另提供 ZIP 和 `SHA256SUMS.txt`。当前版本采用 ad-hoc 签名，尚未经过 Apple 公证。若首次打开受阻，请先核对来源和校验值，再到「系统设置 → 隐私与安全性」查看「仍要打开」选项。
 
@@ -46,7 +65,11 @@
 
 ## 界面预览
 
-以下主页面使用 v0.10.1 的演示数据，截图随 GitHub 深浅主题切换。开头的概览图展示了一条从本机经香港、洛杉矶到达目标的代理路径。
+主页面截图使用 v0.10.1 的演示数据，随 GitHub 深浅主题切换。
+
+### 链式代理示例
+
+假设你希望访问 ChatGPT 时先经过香港节点，再从洛杉矶节点出站。上方的概览图展示了这条路径。
 
 在 **代理 → 链式代理** 中先选出口，再从同一订阅选择前置节点或策略组。设置会影响所有使用该出口的规则，选择 **恢复订阅配置** 可撤销。
 
@@ -102,15 +125,6 @@
     </td>
   </tr>
 </table>
-
-### 订阅用量与周期预测
-
-在 **统计 → 订阅用量** 查看当前周期的用量和趋势。如果订阅没有返回用量，可以设置总额度、重置日和节点倍率，按本机流量估算。其他设备消耗的流量可手动校准，最终用量以服务商记录为准。
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
-  <img src="docs/screenshots/stats-light.png" alt="订阅用量、本地估算、周期趋势和节点倍率" width="100%" />
-</picture>
 
 ## 应用更新与内核更新
 

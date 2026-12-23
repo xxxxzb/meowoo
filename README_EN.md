@@ -8,7 +8,7 @@
 
 **Meowoo is a native macOS proxy client written in Rust.**
 
-Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic, live upload and download speeds appear beside the paw. Close the window and [meow-rs](https://github.com/meow-rs/meow-rs) keeps routing traffic.
+Even after a subscription link expires, Meowoo can track proxy traffic on your Mac and estimate whether your data will last until the next reset.
 
 [简体中文](README.md) | **English**
 
@@ -16,7 +16,7 @@ Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic,
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
 ![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
 
-**[Download ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [Get started](#download-and-install) · [Screenshots](#screenshots) · [Updates](#app-and-core-updates) · [Build](#build-from-source)
+**[Download ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [Usage forecasts](#traffic-tracking-and-usage-forecasts) · [Get started](#download-and-install) · [Screenshots](#screenshots) · [Updates](#app-and-core-updates) · [Build](#build-from-source)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
@@ -29,6 +29,23 @@ Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic,
 
 **Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"*.
 
+## Traffic tracking and usage forecasts
+
+Some subscription links work only once. Others expire after five minutes. Once you’ve imported a profile, Meowoo can keep tracking proxy traffic on this Mac even if the original link no longer returns usage data.
+
+Open **Stats → Subscription usage** (统计 → 订阅用量) to see how much data you’ve used, how much remains and what you’re likely to use by the end of the cycle at your current daily average.
+
+- **If you’ve synced usage before**, Meowoo adds subsequent local traffic to the last known total.
+- **If your provider supplies no usage data**, set your allowance and monthly reset day. Meowoo can account for different node multipliers.
+- **If you share a plan across devices**, calibrate the estimate with the total from your provider’s dashboard. Later traffic from other devices won’t appear automatically. Your provider determines the final bill.
+
+In this example, 164 GB of a 200 GB plan is already gone on day 18, leaving 36 GB. At that pace, projected usage for the 30-day cycle is **273.33 GB**, or **73.33 GB over the limit**.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
+  <img src="docs/screenshots/stats-light.png" alt="Local usage estimate, cycle forecast and node multipliers" width="100%" />
+</picture>
+
 ## Download and install
 
 Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. The app includes the proxy core.
@@ -36,7 +53,9 @@ Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. The app includes t
 1. Download the file ending in `macos-arm64.dmg` from [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest). Open it and drag **Meowoo.app** into Applications.
 2. Go to **Settings → Subscriptions → Add subscription** (设置 → 订阅 → 添加订阅). Paste a subscription URL or select a local YAML file. Meowoo parses Clash / mihomo profiles and share links locally.
 3. Select a node in **Proxies** (代理) and turn on **System Proxy** in the top right. For TUN mode, install the privileged helper when prompted.
-4. Check the exit node and live traffic in **Overview** (概览). Press `⌘W` to close the window. You can still switch nodes and routing modes from the menu bar. Press `⌘Q` to quit and stop the proxy.
+4. Check the exit node and live traffic in **Overview** (概览).
+
+Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic, live upload and download speeds appear beside the paw. Close the window and [meow-rs](https://github.com/meow-rs/meow-rs) keeps routing traffic.
 
 The release page also offers a ZIP and `SHA256SUMS.txt`. The app is ad-hoc signed and has yet to be notarized by Apple. If macOS blocks the first launch, verify the source and checksum before looking for **Open Anyway** in System Settings → Privacy & Security.
 
@@ -46,7 +65,11 @@ The release page also offers a ZIP and `SHA256SUMS.txt`. The app is ad-hoc signe
 
 ## Screenshots
 
-The eight main views use the built-in demo data in v0.10.1 and follow your GitHub color scheme. The overview above shows a route through Hong Kong and Los Angeles.
+The eight main views use the built-in demo data in v0.10.1 and follow your GitHub color scheme.
+
+### Proxy chain example
+
+Suppose you want to reach ChatGPT via a node in Hong Kong and an exit in Los Angeles. The Overview screenshot at the top shows this route.
 
 In **Proxies → Proxy chain** (代理 → 链式代理), select an exit and then an upstream node or group from the same subscription. This affects all rules using that exit.
 
@@ -102,15 +125,6 @@ Overview infers the path from the configuration and current selections. Dynamic 
     </td>
   </tr>
 </table>
-
-### Subscription usage and forecasts
-
-Open **Stats → Subscription usage** (统计 → 订阅用量) to see the current cycle and usage trend. If the provider supplies no usage data, set an allowance, reset day and node multipliers to estimate usage on this Mac. You can adjust the estimate for other devices. Your provider’s figures determine billing.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
-  <img src="docs/screenshots/stats-light.png" alt="Local usage estimate, cycle forecast and node multipliers" width="100%" />
-</picture>
 
 ## App and core updates
 
