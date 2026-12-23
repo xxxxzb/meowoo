@@ -57,6 +57,8 @@ MEOWOO_DEMO=1 cargo run -p meowoo-window
 5. `cargo build -p meowoo -p meowoo-window`
 6. 常驻轻量化基线自检（`resident-audit`：无 GPU 框架链接、关窗零残留、`footprint` ≤ 20 MB）、8 个主页面 `960x640` 窗口 chrome 重叠检查与双二进制隔离真内核 `live-e2e` 冒烟测试
 
+本地 CI 和 macOS 打包将成品放在当前工作区的 `target/debug` 或 `target/release`，中间文件按工作区路径存入 `target/worktrees/`。脚本会忽略外部指定的 Cargo 构建目录，避免复用其他工作区中带有旧路径的测试程序。首次切换后需要重新编译一次。
+
 ## 维护者提交同仓库 PR
 
 只在受信任的 Apple Silicon Mac 上执行已经审阅的代码。同步 `origin/main` 后提交改动，在工作区干净时运行以下命令。
@@ -76,7 +78,7 @@ MEOWOO_DEMO=1 cargo run -p meowoo-window
 | 命令 | 效果 |
 | --- | --- |
 | `./scripts/release-macos.sh --prepare` | 默认模式。在 `dist/` 生成并检查应用、DMG 和 ZIP，不安装、不推送、不上传 |
-| `./scripts/release-macos.sh --publish` | 本机复验主干、打包、推送附注标签、上传 GitHub 草稿并请求签名和公开发布 |
+| `./scripts/release-macos.sh --publish` | 本机复验主干、打包、推送附注标签、上传 GitHub 草稿并请求签名和公开发布。若上次上传中断，自动从原始包继续 |
 | `./scripts/release-macos.sh --resume` | 复用同一提交在 `dist/vX.Y.Z/` 保存的原始包，补传草稿缺少的文件并重新请求发布 |
 
 1. 将 `Cargo.toml` 和 `Cargo.lock` 中的版本更新为高于最新稳定版的版本，通过 PR 合入 `main`。同步到主干最新提交，确认工作区干净。单独推送标签不会启动发布。
@@ -84,7 +86,11 @@ MEOWOO_DEMO=1 cargo run -p meowoo-window
 3. 在维护者 Mac 运行 `--publish`。应用由本机 `codesign` 签名，默认使用 ad-hoc，可通过 `MEOWOO_CODESIGN_IDENTITY` 和按需设置的 `MEOWOO_CODESIGN_REQUIREMENT` 配置证书和验签要求。流程不包含 Apple 公证。
 4. 前往 [Release macOS](https://github.com/xxxxzb/meowoo/actions/workflows/release.yml) 确认运行成功。GitHub 在 Ubuntu 上核对主干、标签、草稿、SHA-256 和 ZIP 中的应用信息，使用 Ed25519 签署更新清单并自验，上传 `SHA256SUMS.txt` 和 `meowoo-update-manifest.json` 后发布。
 
-如果仅签名或上传中断，修复报错后可重跑失败的 Actions 任务，或在原工作目录运行 `--resume`。若文件哈希、标签指向或主干已变化，请先核对原因。脚本不会覆盖冲突文件或已公开版本。
+### 上传中断后怎样恢复
+
+- 每个附件最多尝试 4 次，依次等待 2、4、8 秒。每次重试都会重新查询 GitHub。已上传且 SHA-256 相同的文件会跳过。GitHub 的[附件上传接口](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)按文件接收内容，中断的单个文件从头重传。
+- 保留原工作区的 `dist/vX.Y.Z/`。如果进程退出或重试耗尽，在原工作区再次运行 `./scripts/release-macos.sh --publish` 即可继续。脚本会复验本地提交、包校验值、CI 状态和草稿编号。若 GitHub 已收到签名请求，请在 Actions 中重跑失败任务，或明确使用 `--resume` 重新请求签名。
+- 本机与 GitHub 使用同一草稿编号。遇到 `starter` 状态的未完成附件，脚本会等到最后更新时间已过一分钟，再核对附件编号、文件名、上传者、大小和摘要状态。只清理符合条件且状态未变的占位记录。哈希冲突、草稿被替换、标签指向或主干变化时会停止，请先核对原因。
 
 ## 隐私与安全提醒
 

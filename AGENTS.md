@@ -20,7 +20,8 @@ Read a failing check's message; do not work around it.
 | Changed production source has permanent regression tests (`meowoo-ui/src/` → `page_regression_tests.rs` / `meowoo-ui/tests/` / inline UI `#[test]`; `core_machine.rs` / `app_update_machine.rs` → formal test or inline `#[test]`) | `scripts/check-regression-ratchet.sh` (local `scripts/ci.sh` & `.github/workflows/ci.yml`) |
 | Never push or report CI status on a dirty working tree | `.githooks/pre-push`, `scripts/ci.sh --push --report` |
 | Same-repository code PRs need the latest owner-reported `local-ci` for the head commit and integration tree. Fork checks run on a disposable hosted Mac | `.github/workflows/ci.yml`, `scripts/check-local-ci.sh`, `scripts/test-pipeline.sh` |
-| Only publish verified draft assets built from the current main commit. Keep the update signing private key on GitHub | `scripts/release-macos.sh`, `scripts/release-assets.sh`, `.github/workflows/release.yml` |
+| Local CI and packaging isolate Cargo outputs and intermediates per checkout | `scripts/cargo-worktree.sh`, `scripts/test-cargo-worktrees.sh` |
+| Only publish verified assets from the current main commit and the same draft. Resume interrupted uploads without replacing completed assets. Keep the update signing private key on GitHub | `scripts/release-macos.sh`, `scripts/release-assets.sh`, `scripts/test-pipeline.sh`, `.github/workflows/release.yml` |
 | `main` is protected: every change lands via squash-merged PR | GitHub branch protection ruleset on `main` |
 | One `git worktree` off `origin/main` per concurrent agent; remove after merge | Process / judgment |
 | UI, user flows, layout, tray, IPC, or live core verification (`.agents/skills/verify-meowoo/SKILL.md`), visual inspection of every generated `.png`, feature-doc updates, skeptical diff audit (`/interrogate`), independent `PASS`/`PASS+NOTES`, and never auto-merging fork PRs | Process / judgment |
