@@ -1,216 +1,103 @@
 name: Release macOS
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Release version label (without leading v, e.g. 0.1.0)'
-        required: false
-        default: ''
-      meow_core_tag:
-        description: 'meow-rs release tag to bundle (e.g. v0.30.0)'
-        required: false
-        default: 'v0.30.0'
-      allow_skip_update_signing:
-        description: 'Allow building/publishing without MEOWOO_APP_UPDATE_PUBLIC_KEY / MEOWOO_APP_UPDATE_PRIVATE_KEY (debug/manual override only)'
-        required: false
-        type: boolean
-        default: false
+      version:
+        description: Workspace version without v
+        required: true
+        type: string
+      source_sha:
+        description: Tested main commit
+        required: true
+        type: string
+      zip_sha256:
+        description: Locally verified ZIP SHA-256
+        required: true
+        type: string
+      dmg_sha256:
+        description: Locally verified DMG SHA-256
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: macos-release
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Package macOS (arm64)
-    runs-on: macos-15
+  publish:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      statuses: read
     env:
-      CARGO_TERM_COLOR: always
-      MEOW_CORE_TAG: ${{ inputs.meow_core_tag || 'v0.30.0' }}
-      RELEASE_ARCH: arm64
-      MEOW_TARGET: aarch64-apple-darwin
+      VERSION: ${{ inputs.version }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      ZIP_SHA256: ${{ inputs.zip_sha256 }}
+      DMG_SHA256: ${{ inputs.dmg_sha256 }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Resolve and validate release version
-        id: ver
         env:
-          INPUT_RELEASE_VERSION: ${{ inputs.release_version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          CARGO_VER="$(awk -F'"' '/^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
-          if [[ -z "${CARGO_VER}" ]]; then
-            echo "::error::Failed to read workspace version from Cargo.toml."
+          cargo_version=$(awk -F'"' '/^version[[:space:]]*=/{print $2;exit}' Cargo.toml)
+          if [[ -z "$VERSION" || "$VERSION" != "$cargo_version" || "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release version or source commit does not match main"
             exit 1
           fi
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          elif [[ -n "${INPUT_RELEASE_VERSION}" ]]; then
-            VER="${INPUT_RELEASE_VERSION#v}"
-          else
-            VER="${CARGO_VER}"
-          fi
-          if [[ "${VER}" != "${CARGO_VER}" ]]; then
-            echo "::error::Release version '${VER}' does not match Cargo.toml version '${CARGO_VER}'. Runtime env!(\"CARGO_PKG_VERSION\") would diverge from the release tag and cause repeated self-update loops; bump Cargo.toml before releasing."
+          if [[ ! "$ZIP_SHA256" =~ ^[0-9a-f]{64}$ || ! "$DMG_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Expected two SHA-256 digests"
             exit 1
           fi
-          echo "version=${VER}" >> "$GITHUB_OUTPUT"
-          echo "Validated release version=${VER} (matches Cargo.toml)"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          ./scripts/check-local-ci.sh "$SOURCE_SHA" "$tree"
+          ./scripts/release-assets.sh download
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Inspect bundled version, architecture and update key
+        run: uv run python scripts/verify-release-zip.py "release-assets/Meowoo-$VERSION-macos-arm64.zip" "$VERSION"
 
       - name: Validate app update public key
         env:
           MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
-          ALLOW_SKIP_UPDATE_SIGNING: ${{ inputs.allow_skip_update_signing || 'false' }}
         run: |
           set -euo pipefail
-          if [[ -n "${MEOWOO_APP_UPDATE_PUBLIC_KEY}" ]]; then
-            python3 scripts/generate-app-update-manifest.py --validate-public-key
-          elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then
-            echo "::warning::MEOWOO_APP_UPDATE_PUBLIC_KEY is unset and allow_skip_update_signing=true; packaged app will degrade to manual-download-only updates."
-          else
-            echo "::error::MEOWOO_APP_UPDATE_PUBLIC_KEY secret is required for release builds so the packaged app can verify future in-app updates. Configure the secret or dispatch with allow_skip_update_signing=true."
+          expected=$(uv run python scripts/generate-app-update-manifest.py --validate-public-key --public-key-file scripts/app-update.pub)
+          configured=$(uv run python scripts/generate-app-update-manifest.py --validate-public-key)
+          if [[ "$configured" != "$expected" ]]; then
+            echo "::error::Signing configuration does not match the embedded update key"
             exit 1
           fi
-
-      - name: Setup Rust toolchain
-        run: |
-          rustup show active-toolchain
-          rustc --version
-          cargo --version
-          SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-          echo "SDKROOT=${SDKROOT}" >> "$GITHUB_ENV"
-          echo "Resolved SDKROOT=${SDKROOT}"
-
-      - name: Cache Cargo artifacts
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: release-${{ runner.os }}-arm64-cargo-${{ hashFiles('**/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: |
-            release-${{ runner.os }}-arm64-cargo-
-
-      - name: Download and verify meow core binary
-        run: |
-          set -euo pipefail
-          ASSET="meow-${MEOW_CORE_TAG}-${MEOW_TARGET}.tar.gz"
-          BASE_URL="https://github.com/meow-rs/meow-rs/releases/download/${MEOW_CORE_TAG}"
-          mkdir -p "$RUNNER_TEMP/meow-core"
-          curl -fsSL "${BASE_URL}/${ASSET}" -o "$RUNNER_TEMP/meow-core/${ASSET}"
-          curl -fsSL "${BASE_URL}/${ASSET}.sha256" -o "$RUNNER_TEMP/meow-core/${ASSET}.sha256"
-          (cd "$RUNNER_TEMP/meow-core" && shasum -a 256 -c "${ASSET}.sha256")
-          tar -xzf "$RUNNER_TEMP/meow-core/${ASSET}" -C "$RUNNER_TEMP/meow-core"
-          MEOW_BIN="$(find "$RUNNER_TEMP/meow-core" -type f -name meow | head -n 1)"
-          test -n "$MEOW_BIN"
-          install -m 0755 "$MEOW_BIN" "$RUNNER_TEMP/meow-core/meow-bin"
-          "$RUNNER_TEMP/meow-core/meow-bin" -v
-
-      - name: Build and package DMG + ZIP
-        env:
-          MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
-          MEOWOO_CODESIGN_REQUIREMENT: ${{ vars.MEOWOO_CODESIGN_REQUIREMENT || vars.MEOW_CODESIGN_REQUIREMENT }}
-        run: |
-          ./scripts/package-macos.sh \
-            --no-install \
-            --core "$RUNNER_TEMP/meow-core/meow-bin" \
-            --version "${{ steps.ver.outputs.version }}" \
-            --arch "${RELEASE_ARCH}" \
-            --dmg \
-            --zip
-
-      - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: meowoo-macos-arm64
-          path: |
-            dist/Meowoo-*.dmg
-            dist/Meowoo-*.dmg.sha256
-            dist/Meowoo-*.zip
-            dist/Meowoo-*.zip.sha256
-          retention-days: 1
-          if-no-files-found: error
-
-  publish:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout signing tooling
-        uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            scripts/generate-app-update-manifest.py
-
-      - name: Download built artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: meowoo-macos-arm64
-          path: release-assets
-
-      - name: Generate combined SHA256SUMS.txt
-        run: |
-          cd release-assets
-          cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Generate and verify signed update manifest
         env:
           MEOWOO_APP_UPDATE_PRIVATE_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PRIVATE_KEY || secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}
           MEOWOO_APP_UPDATE_PUBLIC_KEY: ${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}
-          ALLOW_SKIP_UPDATE_SIGNING: ${{ inputs.allow_skip_update_signing || 'false' }}
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ -n "${MEOWOO_APP_UPDATE_PRIVATE_KEY}" ]]; then
-            if [[ -z "${MEOWOO_APP_UPDATE_PUBLIC_KEY//[[:space:]]/}" ]]; then
-              echo "::error::MEOWOO_APP_UPDATE_PUBLIC_KEY secret is required whenever MEOWOO_APP_UPDATE_PRIVATE_KEY is set so generate-app-update-manifest.py can verify the signing private key matches the embedded public key."
-              exit 1
-            fi
-            python3 scripts/generate-app-update-manifest.py \
-              --version "$VERSION" \
-              --assets-dir release-assets \
-              --repo "$GITHUB_REPOSITORY" \
-              --arches arm64 \
-              --require-all-arches \
-              --output release-assets/meowoo-update-manifest.json
-          elif [[ "${ALLOW_SKIP_UPDATE_SIGNING}" == "true" ]]; then
-            echo "::warning::MEOWOO_APP_UPDATE_PRIVATE_KEY is unset and allow_skip_update_signing=true; publishing release without meowoo-update-manifest.json"
-          else
-            echo "::error::MEOWOO_APP_UPDATE_PRIVATE_KEY secret is required to sign meowoo-update-manifest.json. Configure the Ed25519 signing secret or dispatch with allow_skip_update_signing=true."
+          if [[ -z "${MEOWOO_APP_UPDATE_PRIVATE_KEY//[[:space:]]/}" || -z "${MEOWOO_APP_UPDATE_PUBLIC_KEY//[[:space:]]/}" ]]; then
+            echo "::error::Both update signing keys are required"
             exit 1
           fi
+          published_at=$(git show -s --format=%cI HEAD)
+          uv run python scripts/generate-app-update-manifest.py \
+            --version "$VERSION" --repo "$GITHUB_REPOSITORY" --assets-dir release-assets \
+            --arches arm64 --require-all-arches --published-at "$published_at" \
+            --output release-assets/meowoo-update-manifest.json
 
-      - name: Create GitHub Release
+      - name: Publish verified draft
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          ASSETS=(
-            release-assets/Meowoo-*.dmg
-            release-assets/Meowoo-*.zip
-            release-assets/SHA256SUMS.txt
-          )
-          if [[ -f release-assets/meowoo-update-manifest.json ]]; then
-            ASSETS+=(release-assets/meowoo-update-manifest.json)
-          fi
-          gh release create "$TAG" \
-            "${ASSETS[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "Meowoo ${TAG}" \
-            --generate-notes
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release-assets.sh publish

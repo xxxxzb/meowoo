@@ -54,6 +54,12 @@ enum FakeBundleBehavior {
     HangWithSubprocess { child_pid_file: PathBuf },
 }
 
+fn manifest_python() -> Command {
+    let mut cmd = Command::new("uv");
+    cmd.args(["run", "python"]);
+    cmd
+}
+
 fn build_fake_app_bundle(
     parent_dir: &Path,
     version: &str,
@@ -1174,7 +1180,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
         ),
     ] {
         let manifest_out = tmp.path().join(format!("manifest-{case_name}.json"));
-        let py_out = Command::new("/usr/bin/python3")
+        let py_out = manifest_python()
             .arg(&script)
             .args([
                 "--version",
@@ -1187,7 +1193,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
                 "--output",
                 manifest_out.to_str().unwrap(),
             ])
-            .env("PATH", "/usr/bin:/bin")
             .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", priv_material)
             .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", pub_material)
             .output()
@@ -1237,7 +1242,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
     // 5. Default `--arches` matches arm64-only `--require-all-arches`; missing required `arm64`
     //    archive, missing multi-arch archive, and invalid `--arches` MUST fail cleanly without writing output.
     let default_arch_out = tmp.path().join("manifest-default-arches.json");
-    let default_arch_out_res = Command::new("/usr/bin/python3")
+    let default_arch_out_res = manifest_python()
         .arg(&script)
         .args([
             "--version",
@@ -1248,7 +1253,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             "--output",
             default_arch_out.to_str().unwrap(),
         ])
-        .env("PATH", "/usr/bin:/bin")
         .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
         .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .output()
@@ -1263,7 +1267,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
     let empty_assets_dir = tmp.path().join("empty-assets");
     fs::create_dir_all(&empty_assets_dir).unwrap();
     let missing_arm64_out = tmp.path().join("missing-arm64-manifest.json");
-    let missing_arm64 = Command::new("/usr/bin/python3")
+    let missing_arm64 = manifest_python()
         .arg(&script)
         .args([
             "--version",
@@ -1276,7 +1280,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             "--output",
             missing_arm64_out.to_str().unwrap(),
         ])
-        .env("PATH", "/usr/bin:/bin")
         .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
         .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .output()
@@ -1296,7 +1299,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
     );
 
     let missing_x86_out = tmp.path().join("missing-x86-manifest.json");
-    let missing_x86 = Command::new("/usr/bin/python3")
+    let missing_x86 = manifest_python()
         .arg(&script)
         .args([
             "--version",
@@ -1309,7 +1312,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             "--output",
             missing_x86_out.to_str().unwrap(),
         ])
-        .env("PATH", "/usr/bin:/bin")
         .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
         .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .output()
@@ -1321,7 +1323,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
     assert!(!missing_x86_out.exists());
 
     let bad_arch_out = tmp.path().join("bad-arch-manifest.json");
-    let bad_arch = Command::new("/usr/bin/python3")
+    let bad_arch = manifest_python()
         .arg(&script)
         .args([
             "--version",
@@ -1333,7 +1335,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             "--output",
             bad_arch_out.to_str().unwrap(),
         ])
-        .env("PATH", "/usr/bin:/bin")
         .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
         .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .output()
@@ -1346,7 +1347,7 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
 
     // 6. Invalid prerelease semver (`v0.3.0-rc..1`) MUST be rejected with non-zero exit & no output file.
     let bad_manifest_out = tmp.path().join("bad-semver-manifest.json");
-    let bad_status = Command::new("/usr/bin/python3")
+    let bad_status = manifest_python()
         .arg(&script)
         .args([
             "--version",
@@ -1356,7 +1357,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             "--output",
             bad_manifest_out.to_str().unwrap(),
         ])
-        .env("PATH", "/usr/bin:/bin")
         .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
         .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
         .status()
@@ -1398,11 +1398,10 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
     let pub_pem = format!("-----BEGIN PUBLIC KEY-----\n{pub_spki_b64}\n-----END PUBLIC KEY-----\n");
 
     let run_validate = |key_env: Option<&str>, extra_args: &[&str]| {
-        let mut cmd = Command::new("/usr/bin/python3");
+        let mut cmd = manifest_python();
         cmd.arg(&script)
             .arg("--validate-public-key")
             .args(extra_args)
-            .env("PATH", "/usr/bin:/bin")
             .env_remove("MEOWOO_APP_UPDATE_PUBLIC_KEY");
         if let Some(val) = key_env {
             cmd.env("MEOWOO_APP_UPDATE_PUBLIC_KEY", val);
@@ -1502,9 +1501,8 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
 
     // 3. Omitting required flags without `--validate-public-key` still fails argparse validation,
     //    and normal manifest generation rejects off-curve / non-canonical public keys uniformly.
-    let missing_required_args = Command::new("/usr/bin/python3")
+    let missing_required_args = manifest_python()
         .arg(&script)
-        .env("PATH", "/usr/bin:/bin")
         .output()
         .expect("run manifest generator without required flags");
     assert_eq!(
@@ -1526,7 +1524,7 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
         ("whitespace-only-pub", "   "),
     ] {
         let out_json = tmp.path().join(format!("rejected-{label}.json"));
-        let out = Command::new("/usr/bin/python3")
+        let out = manifest_python()
             .arg(&script)
             .args([
                 "--version",
@@ -1539,7 +1537,6 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
                 "--output",
                 out_json.to_str().expect("out json"),
             ])
-            .env("PATH", "/usr/bin:/bin")
             .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
             .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", bad_pub)
             .output()
@@ -1554,225 +1551,120 @@ fn e2e_release_workflow_and_public_key_validation_gates() {
         );
     }
 
-    // 4. `.github/workflows/release.yml` parses cleanly as YAML and runs both fail-fast gates
-    //    before Rust setup / core download / packaging, plus requires public key in publish job.
-    let workflow_raw = fs::read_to_string(&workflow_path).expect("read release.yml");
-    let workflow: serde_json::Value = serde_saphyr::from_str(&workflow_raw)
-        .expect("release.yml must parse cleanly as valid YAML");
-
-    let build_steps = workflow["jobs"]["build"]["steps"]
-        .as_array()
-        .expect("jobs.build.steps array");
-    let step_idx = |name: &str| {
-        build_steps
-            .iter()
-            .position(|step| step["name"].as_str() == Some(name))
-            .unwrap_or_else(|| panic!("missing build step '{name}' in release.yml"))
-    };
-
-    let checkout_idx = step_idx("Checkout");
-    let ver_idx = step_idx("Resolve and validate release version");
-    let pubkey_idx = step_idx("Validate app update public key");
-    let rust_idx = step_idx("Setup Rust toolchain");
-    let core_idx = step_idx("Download and verify meow core binary");
-    let pkg_idx = step_idx("Build and package DMG + ZIP");
-
-    assert!(
-        checkout_idx < ver_idx && ver_idx < pubkey_idx && pubkey_idx < rust_idx,
-        "fail-fast gates must run after Checkout and before Setup Rust toolchain"
-    );
-    assert!(
-        pubkey_idx < core_idx && pubkey_idx < pkg_idx,
-        "fail-fast gates must run before downloading core or compiling/packaging"
-    );
-
-    let ver_step = &build_steps[ver_idx];
-    assert_eq!(ver_step["id"].as_str(), Some("ver"));
-    assert_eq!(
-        ver_step["env"]["INPUT_RELEASE_VERSION"].as_str(),
-        Some("${{ inputs.release_version }}")
-    );
-    let ver_run = ver_step["run"]
-        .as_str()
-        .expect("version validation step run script");
-    assert!(
-        ver_run.contains("Cargo.toml") && ver_run.contains("CARGO_VER"),
-        "version validation step must compare against Cargo.toml"
-    );
-
-    // Execute the real version gate script against repo Cargo.toml for match and mismatch cases.
-    let workspace_ver = env!("CARGO_PKG_VERSION");
-    let gh_output = tmp.path().join("github_output.txt");
-    let ver_ok = Command::new("/bin/bash")
-        .args(["-c", ver_run])
-        .current_dir(&repo_root)
-        .env("PATH", "/usr/bin:/bin")
-        .env("GITHUB_REF_TYPE", "tag")
-        .env("GITHUB_REF_NAME", format!("v{workspace_ver}"))
-        .env("INPUT_RELEASE_VERSION", "")
-        .env("GITHUB_OUTPUT", &gh_output)
-        .output()
-        .expect("execute version gate script (matching tag)");
-    assert!(
-        ver_ok.status.success(),
-        "matching tag v{workspace_ver} must pass version gate: stdout={} stderr={}",
-        String::from_utf8_lossy(&ver_ok.stdout),
-        String::from_utf8_lossy(&ver_ok.stderr)
-    );
-    assert!(
-        fs::read_to_string(&gh_output)
-            .expect("read GITHUB_OUTPUT")
-            .contains(&format!("version={workspace_ver}")),
-        "version gate must emit version={workspace_ver} to GITHUB_OUTPUT"
-    );
-
-    let ver_bad = Command::new("/bin/bash")
-        .args(["-c", ver_run])
-        .current_dir(&repo_root)
-        .env("PATH", "/usr/bin:/bin")
-        .env("GITHUB_REF_TYPE", "tag")
-        .env("GITHUB_REF_NAME", "v99.99.99")
-        .env("INPUT_RELEASE_VERSION", "")
-        .env("GITHUB_OUTPUT", &gh_output)
-        .output()
-        .expect("execute version gate script (mismatched tag)");
-    assert!(
-        !ver_bad.status.success(),
-        "mismatched tag v99.99.99 must fail version gate before compilation"
-    );
-    assert!(
-        String::from_utf8_lossy(&ver_bad.stdout).contains("::error::"),
-        "mismatched tag must emit ::error:: annotation"
-    );
-
-    let dispatch_mismatch = Command::new("/bin/bash")
-        .args(["-c", ver_run])
-        .current_dir(&repo_root)
-        .env("PATH", "/usr/bin:/bin")
-        .env("GITHUB_REF_TYPE", "branch")
-        .env("GITHUB_REF_NAME", "main")
-        .env("INPUT_RELEASE_VERSION", "v99.99.99")
-        .env("GITHUB_OUTPUT", &gh_output)
-        .output()
-        .expect("execute version gate script (dispatch mismatch)");
-    assert!(
-        !dispatch_mismatch.status.success(),
-        "workflow_dispatch with mismatched release_version must fail version gate"
-    );
-
-    let gh_output_default = tmp.path().join("github_output_default.txt");
-    let dispatch_default = Command::new("/bin/bash")
-        .args(["-c", ver_run])
-        .current_dir(&repo_root)
-        .env("PATH", "/usr/bin:/bin")
-        .env("GITHUB_REF_TYPE", "branch")
-        .env("GITHUB_REF_NAME", "main")
-        .env("INPUT_RELEASE_VERSION", "")
-        .env("GITHUB_OUTPUT", &gh_output_default)
-        .output()
-        .expect("execute version gate script (dispatch default)");
-    assert!(
-        dispatch_default.status.success()
-            && fs::read_to_string(&gh_output_default)
-                .expect("read default GITHUB_OUTPUT")
-                .contains(&format!("version={workspace_ver}")),
-        "workflow_dispatch with empty release_version must fall back to Cargo.toml"
-    );
-
-    // Execute the real public-key gate script for valid, missing, skip-allowed, and malformed+skip cases.
-    let pubkey_step = &build_steps[pubkey_idx];
-    assert_eq!(
-        pubkey_step["env"]["MEOWOO_APP_UPDATE_PUBLIC_KEY"].as_str(),
-        Some("${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}")
-    );
-    assert_eq!(
-        pubkey_step["env"]["ALLOW_SKIP_UPDATE_SIGNING"].as_str(),
-        Some("${{ inputs.allow_skip_update_signing || 'false' }}")
-    );
-    let pubkey_run = pubkey_step["run"]
-        .as_str()
-        .expect("public key validation step run script");
-    assert!(
-        pubkey_run.contains("--validate-public-key"),
-        "public key gate must call --validate-public-key"
-    );
-
-    let run_pubkey_gate = |pub_key: &str, allow_skip: &str| {
-        Command::new("/bin/bash")
-            .args(["-c", pubkey_run])
-            .current_dir(&repo_root)
-            .env("PATH", "/usr/bin:/bin")
-            .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", pub_key)
-            .env("ALLOW_SKIP_UPDATE_SIGNING", allow_skip)
-            .output()
-            .expect("execute public key gate script")
-    };
-
-    let pk_valid = run_pubkey_gate(&pub_raw_b64, "false");
-    assert!(
-        pk_valid.status.success(),
-        "valid public key must pass gate: {}",
-        String::from_utf8_lossy(&pk_valid.stderr)
-    );
-    let pk_missing = run_pubkey_gate("", "false");
-    assert!(
-        !pk_missing.status.success()
-            && String::from_utf8_lossy(&pk_missing.stdout).contains("::error::"),
-        "empty public key without opt-in must fail with ::error::"
-    );
-    let pk_skip = run_pubkey_gate("", "true");
-    assert!(
-        pk_skip.status.success()
-            && String::from_utf8_lossy(&pk_skip.stdout).contains("::warning::"),
-        "empty public key with allow_skip_update_signing=true must warn and continue"
-    );
-    let pk_malformed_even_with_skip = run_pubkey_gate(&off_curve_raw_b64, "true");
-    assert!(
-        !pk_malformed_even_with_skip.status.success(),
-        "malformed public key must still fail even when allow_skip_update_signing=true"
-    );
-
-    // Confirm publish job requires MEOWOO_APP_UPDATE_PUBLIC_KEY whenever private key is set.
-    let publish_steps = workflow["jobs"]["publish"]["steps"]
-        .as_array()
-        .expect("jobs.publish.steps array");
-    let manifest_step = publish_steps
-        .iter()
-        .find(|step| step["name"].as_str() == Some("Generate and verify signed update manifest"))
-        .expect("missing publish manifest step");
-    assert_eq!(
-        manifest_step["env"]["MEOWOO_APP_UPDATE_PRIVATE_KEY"].as_str(),
-        Some("${{ secrets.MEOWOO_APP_UPDATE_PRIVATE_KEY || secrets.MEOW_APP_UPDATE_PRIVATE_KEY }}")
-    );
-    assert_eq!(
-        manifest_step["env"]["MEOWOO_APP_UPDATE_PUBLIC_KEY"].as_str(),
-        Some("${{ secrets.MEOWOO_APP_UPDATE_PUBLIC_KEY || secrets.MEOW_APP_UPDATE_PUBLIC_KEY }}")
-    );
-    let manifest_run = manifest_step["run"]
-        .as_str()
-        .expect("publish manifest step run script");
-    assert!(
-        manifest_run.contains("meowoo-update-manifest.json"),
-        "publish manifest step must output meowoo-update-manifest.json"
-    );
-    for (label, missing_pub) in [("empty-pub", ""), ("whitespace-pub", "   ")] {
-        let publish_missing_pub = Command::new("/bin/bash")
-            .args(["-c", manifest_run])
-            .current_dir(&repo_root)
-            .env("PATH", "/usr/bin:/bin")
-            .env("GITHUB_REF_NAME", format!("v{workspace_ver}"))
-            .env("GITHUB_REPOSITORY", "xxxxzb/meowoo")
-            .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
-            .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", missing_pub)
-            .env("ALLOW_SKIP_UPDATE_SIGNING", "false")
-            .output()
-            .expect("execute publish manifest gate without public key");
-        assert!(
-            !publish_missing_pub.status.success()
-                && String::from_utf8_lossy(&publish_missing_pub.stdout).contains("::error::"),
-            "{label}: publish job must fail with ::error:: when private key is set without public key"
+    let workflow: serde_json::Value =
+        serde_saphyr::from_str(&fs::read_to_string(workflow_path).expect("release workflow"))
+            .expect("release workflow YAML");
+    assert!(workflow["on"]["push"].is_null());
+    assert!(workflow["on"]["workflow_dispatch"]["inputs"].is_object());
+    let publish = &workflow["jobs"]["publish"];
+    assert_eq!(publish["runs-on"], "ubuntu-latest");
+    let steps = publish["steps"].as_array().unwrap();
+    let index = |name: &str| steps.iter().position(|s| s["name"] == name).unwrap();
+    let version = index("Resolve and validate release version");
+    let public = index("Validate app update public key");
+    let sign = index("Generate and verify signed update manifest");
+    let release = index("Publish verified draft");
+    assert!(version < public && public < sign && sign < release);
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(
+            step["env"]["MEOWOO_APP_UPDATE_PRIVATE_KEY"].is_string(),
+            i == sign
         );
     }
+    let fixture_git = r#"
+        git() {
+            case "$1" in
+                rev-parse) echo "$GITHUB_SHA" ;;
+                show) echo 2026-03-01T12:00:00+00:00 ;;
+                *) return 1 ;;
+            esac
+        }
+    "#;
+    let run = |i: usize| {
+        let mut cmd = Command::new("/bin/bash");
+        let step = steps[i]["run"].as_str().unwrap();
+        cmd.args(["-c", &format!("{fixture_git}\n{step}")])
+            .current_dir(tmp.path())
+            .env("GITHUB_REPOSITORY", "xxxxzb/meowoo")
+            .env("GITHUB_SHA", "a".repeat(40))
+            .env("SOURCE_SHA", "a".repeat(40))
+            .env("DMG_SHA256", "b".repeat(64))
+            .env("ZIP_SHA256", "c".repeat(64))
+            .env("VERSION", "0.3.0")
+            .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", &pub_raw_b64)
+            .env_remove("MEOWOO_APP_UPDATE_PRIVATE_KEY");
+        cmd
+    };
+    fs::write(tmp.path().join("Cargo.toml"), "version = \"0.3.0\"\n").unwrap();
+    let scripts = tmp.path().join("scripts");
+    fs::create_dir(&scripts).unwrap();
+    fs::copy(&script, scripts.join("generate-app-update-manifest.py")).unwrap();
+    fs::write(scripts.join("app-update.pub"), &pub_spki_b64).unwrap();
+    for name in ["check-local-ci.sh", "release-assets.sh"] {
+        let stub = scripts.join(name);
+        fs::write(&stub, "#!/bin/bash\nexit 0\n").unwrap();
+        fs::set_permissions(stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(run(version).output().unwrap().status.success());
+    for (key, value) in [
+        ("VERSION", "0.4.0"),
+        ("SOURCE_SHA", "stale"),
+        ("ZIP_SHA256", "bad"),
+        ("DMG_SHA256", "bad"),
+    ] {
+        assert!(
+            !run(version)
+                .env(key, value)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    assert!(run(public).output().unwrap().status.success());
+    for invalid in [
+        "",
+        &off_curve_raw_b64,
+        &BASE64.encode(SigningKey::from_bytes(&[7; 32]).verifying_key().to_bytes()),
+    ] {
+        assert!(
+            !run(public)
+                .env("MEOWOO_APP_UPDATE_PUBLIC_KEY", invalid)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+    fs::rename(assets_dir, tmp.path().join("release-assets")).unwrap();
+    let output = tmp
+        .path()
+        .join("release-assets/meowoo-update-manifest.json");
+    for (key, value) in [
+        ("MEOWOO_APP_UPDATE_PUBLIC_KEY", "   "),
+        ("MEOWOO_APP_UPDATE_PRIVATE_KEY", ""),
+        ("MEOWOO_APP_UPDATE_PRIVATE_KEY", pub_raw_b64.as_str()),
+    ] {
+        let failed = run(sign)
+            .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+            .env(key, value)
+            .output()
+            .unwrap();
+        assert!(!failed.status.success());
+        assert!(!output.exists());
+    }
+    let signed = run(sign)
+        .env("MEOWOO_APP_UPDATE_PRIVATE_KEY", &raw_seed_b64)
+        .output()
+        .unwrap();
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+    assert_eq!(json["version"], "0.3.0");
+    assert!(json["platforms"]["macos-arm64"]["signature"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
