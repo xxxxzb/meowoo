@@ -309,6 +309,8 @@ Meowoo.app/Contents/MacOS/
 
 ## 测试与验证
 
+同仓库的代码 PR 由维护者在 Apple Silicon Mac 上执行 `./scripts/ci.sh --push --report`，GitHub 检查测试结果与合并内容。运行 `./scripts/release-macos.sh --prepare` 可在本机生成并校验 DMG 和 ZIP，不安装也不上传。详见[贡献和发布指南](CONTRIBUTING.md)。
+
 ```bash
 # 运行完整本地检查（fmt + check + clippy -D warnings + 全工作区测试 + 常驻轻量化自检 + 8 页 960x640 布局检查 + 双二进制隔离真内核 live-e2e）
 ./scripts/ci.sh

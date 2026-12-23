@@ -306,6 +306,8 @@ See [docs/meowoo-design.md](docs/meowoo-design.md) for the UI design tokens and 
 
 ## Testing and verification
 
+For same-repository code PRs, the owner runs `./scripts/ci.sh --push --report` on a trusted Apple Silicon Mac. GitHub verifies the result against the merge tree. Run `./scripts/release-macos.sh --prepare` to build and verify a DMG and ZIP locally without installing or uploading them. See the [contribution and release guide](CONTRIBUTING.md).
+
 ```bash
 # Full local CI (fmt, check, clippy -D warnings, workspace tests, resident-audit, 8-page 960x640 chrome audit, dual-binary live-e2e)
 ./scripts/ci.sh

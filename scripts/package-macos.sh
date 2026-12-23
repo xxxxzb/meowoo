@@ -136,7 +136,8 @@ if [[ "$ARCH_LABEL" != "arm64" ]]; then
 fi
 
 if [[ -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
-  export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+  export SDKROOT
 fi
 
 # Read workspace version from Cargo.toml unless overridden via --version.
@@ -188,12 +189,12 @@ fi
 
 echo "==> Building ${BIN_NAME}, ${WINDOW_BIN_NAME}, and meowoo-helper (${PROFILE})..."
 if [[ "$PROFILE" == "release" ]]; then
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
+  cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" --release -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/release/$BIN_NAME"
   WINDOW_BIN_PATH="$ROOT_DIR/target/release/$WINDOW_BIN_NAME"
   HELPER_BIN_PATH="$ROOT_DIR/target/release/meowoo-helper"
 else
-  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
+  cargo build --locked --manifest-path "$ROOT_DIR/Cargo.toml" -p "$BIN_NAME" -p "$WINDOW_BIN_NAME" -p meowoo-helper
   BIN_PATH="$ROOT_DIR/target/debug/$BIN_NAME"
   WINDOW_BIN_PATH="$ROOT_DIR/target/debug/$WINDOW_BIN_NAME"
   HELPER_BIN_PATH="$ROOT_DIR/target/debug/meowoo-helper"
