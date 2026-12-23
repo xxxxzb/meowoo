@@ -8,7 +8,7 @@
 
 **Meowoo is a native macOS proxy client written in Rust.**
 
-Click the cat ears in the menu bar to switch nodes and check speeds. Close the window and [meow-rs](https://github.com/meow-rs/meow-rs) keeps routing traffic.
+Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic, live upload and download speeds appear beside the paw. Close the window and [meow-rs](https://github.com/meow-rs/meow-rs) keeps routing traffic.
 
 [简体中文](README.md) | **English**
 
@@ -29,7 +29,7 @@ Click the cat ears in the menu bar to switch nodes and check speeds. Close the w
 
 **Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"* instead of a utilitarian *"Meow Desktop."*
 
-That's also how it's meant to feel on your Mac: like a quiet cat curled up in the menu bar, sipping almost no memory until you tap the cat-ear `M` icon to check traffic or switch nodes.
+That's also how it's meant to feel on your Mac: like a quiet cat curled up in the menu bar, sipping almost no memory until you tap the paw icon to check traffic or switch nodes.
 
 ## Download and install
 
