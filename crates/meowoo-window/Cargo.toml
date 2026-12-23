@@ -2,7 +2,7 @@
 name = "meowoo-window"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish.workspace = true
 description = "On-demand GPU-rendered Rune window binary for Meowoo communicating with the resident daemon over ui.sock"
 repository.workspace = true

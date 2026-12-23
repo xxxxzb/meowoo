@@ -259,6 +259,7 @@ chmod 0755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 cp "$WINDOW_BIN_PATH" "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
 chmod 0755 "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
 cp "$ICNS_PATH" "$STAGE_APP/Contents/Resources/AppIcon.icns"
+cp "$ROOT_DIR/LICENSE" "$STAGE_APP/Contents/Resources/LICENSE"
 printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
 
 mkdir -p "$STAGE_APP/Contents/Resources/helper"

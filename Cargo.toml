@@ -17,7 +17,7 @@ members = [
 [workspace.package]
 version = "0.10.1"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 publish = false
 description = "Native GPU-rendered macOS proxy client supervising the meow-rs core"
 repository = "https://github.com/xxxxzb/meowoo"
