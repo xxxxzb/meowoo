@@ -6,200 +6,128 @@
   <img alt="Meowoo～ — Native macOS Proxy · Pure Rust" src="docs/screenshots/hero-light.png" width="760" />
 </picture>
 
-**一只安静待在 macOS 菜单栏里的纯 Rust 原生代理小猫，轻巧托管 [meow-rs](https://github.com/meow-rs/meow-rs) 内核。**
+**Meowoo 是一款用 Rust 编写的 macOS 原生代理客户端。**
+
+点一下菜单栏里的猫耳图标，就能切换节点、查看网速。关掉窗口，[meow-rs](https://github.com/meow-rs/meow-rs) 内核继续运行。
 
 **简体中文** | [English](README_EN.md)
 
 ![macOS 13+ Apple Silicon](https://img.shields.io/badge/macOS-13.0%2B%20Apple%20Silicon-0c0e15?style=flat-square&logo=apple&logoColor=8d92ff)
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
-![UI Rune](https://img.shields.io/badge/UI-Rune%20(GPU)-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
-![Theme Obsidian Slate & Cool Porcelain](https://img.shields.io/badge/Theme-Obsidian%20Slate%20%2F%20Cool%20Porcelain-0c0e15?style=flat-square&labelColor=0c0e15&color=5b5fe0)
 ![License MIT](https://img.shields.io/badge/License-MIT-0c0e15?style=flat-square&color=5b5fe0)
 
-[界面预览](#界面预览) · [为什么选 Meowoo](#为什么选-meowoo) · [实测内存占用](#实测内存占用) · [下载与安装](#下载与安装) · [从源码构建](#从源码构建) · [架构设计](#架构设计) · [参与贡献](#参与贡献与安全)
-
-<br />
+**[下载最新版 ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [安装与配置](#下载与安装) · [界面预览](#界面预览) · [更新说明](#应用更新与内核更新) · [从源码构建](#从源码构建)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/overview-light.png">
-  <img alt="Meowoo 概览" src="docs/screenshots/overview-dark.png" width="100%" />
+  <img src="docs/screenshots/overview-light.png" alt="概览显示实时流量、链式代理路径、出口和订阅用量" width="100%" />
 </picture>
 
 </div>
 
----
+## 下载与安装
 
-## 为什么叫 Meowoo
+支持 **macOS 13 及以上版本的 Apple Silicon Mac**。安装包已包含代理内核。
 
-**Meowoo** 源于底层托管的 [meow-rs](https://github.com/meow-rs/meow-rs) 内核，在 `Meow` 后面多拖了一点尾音，念起来就像猫咪轻声应和的一句「喵呜～」。
+1. 从 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest) 下载以 `macos-arm64.dmg` 结尾的文件，打开后将 **Meowoo.app** 拖入「应用程序」。
+2. 打开 **设置 → 订阅 → 添加订阅**，粘贴订阅链接或导入本地 YAML。Meowoo 在本机解析 Clash / mihomo 配置和分享链接。
+3. 在 **代理** 页选择节点，打开右上角的 **系统代理**。需要 TUN 模式时，按提示安装特权助手。
+4. 回到 **概览** 查看出口和实时流量。按 `⌘W` 关闭窗口后，仍可在菜单栏切换节点和出站模式。按 `⌘Q` 退出应用并停止代理。
 
-我们不想把它叫成冷冰冰的 `Meow Desktop`——希望它更像一只安静窝在菜单栏角落的小猫：平时几乎不占内存、不打扰你；点一下猫耳 `M` 图标，切节点、看流量又随时在线。
+发布页另提供 ZIP 和 `SHA256SUMS.txt`。当前版本采用 ad-hoc 签名，尚未经过 Apple 公证。若首次打开受阻，请先核对来源和校验值，再到「系统设置 → 隐私与安全性」查看「仍要打开」选项。
 
----
+**支持的分享链接**
+
+`ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://`。也支持明文和 Base64 订阅列表。订阅链接保存在 macOS 钥匙串中。
 
 ## 界面预览
 
-### 统一深浅双模主题
+以下主页面使用 v0.10.1 的演示数据，截图随 GitHub 深浅主题切换。开头的概览图展示了一条从本机经香港、洛杉矶到达目标的代理路径。
 
-Meowoo 采用统一的深浅双模配色体系：深色模式为 **Obsidian Slate**（黑曜石板岩），浅色模式为 **Cool Porcelain**（冷瓷白），以 **鸢尾靛（Iris Indigo）** 为主强调色、**海盐青** 为直连辅色。界面跟随 macOS 系统外观自动切换，所有关键文本、三级文字阶梯与按钮对比度都经过 WCAG 2.1 AA 自动化回归测试把关。
+在 **代理 → 链式代理** 中先选出口，再从同一订阅选择前置节点或策略组。设置会影响所有使用该出口的规则，选择 **恢复订阅配置** 可撤销。
+
+**概览** 根据配置和当前节点推算路径，动态策略组的实际中转可能不同。点 **链路测速** 可测整条路径的延迟。
 
 <table>
   <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/overview-dark.png" alt="概览 - Obsidian Slate 深色" />
-      <br /><sub><b>Obsidian Slate · 概览（深色）</b></sub>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/proxies-dark.png">
+        <img src="docs/screenshots/proxies-light.png" alt="代理 · 按地区筛选节点，测速后切换组内节点" width="100%" />
+      </picture>
+      <br /><b>代理</b> · 按地区筛选节点，测速后切换组内节点
     </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/overview-light.png" alt="概览 - Cool Porcelain 浅色" />
-      <br /><sub><b>Cool Porcelain · 概览（浅色）</b></sub>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/drawer-dark.png">
+        <img src="docs/screenshots/drawer-light.png" alt="连接 · 查看发起连接的进程、命中规则和代理路径" width="100%" />
+      </picture>
+      <br /><b>连接</b> · 查看发起连接的进程、命中规则和代理路径
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/rules-dark.png">
+        <img src="docs/screenshots/rules-light.png" alt="规则 · 查看命中次数，调整规则顺序或停用单条规则" width="100%" />
+      </picture>
+      <br /><b>规则</b> · 查看命中次数，调整规则顺序或停用单条规则
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/dns-dark.png">
+        <img src="docs/screenshots/dns-light.png" alt="DNS · 查询域名，检查 Fake-IP 记录和解析耗时" width="100%" />
+      </picture>
+      <br /><b>DNS</b> · 查询域名，检查 Fake-IP 记录和解析耗时
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/logs-dark.png">
+        <img src="docs/screenshots/logs-light.png" alt="日志 · 按级别和关键词筛选，暂停滚动排查问题" width="100%" />
+      </picture>
+      <br /><b>日志</b> · 按级别和关键词筛选，暂停滚动排查问题
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
+        <img src="docs/screenshots/settings-light.png" alt="设置 · 管理订阅、代理端口、系统代理和 TUN 模式" width="100%" />
+      </picture>
+      <br /><b>设置</b> · 管理订阅、代理端口、系统代理和 TUN 模式
     </td>
   </tr>
 </table>
 
-### 在概览中查看链式代理
+### 订阅用量与周期预测
 
-![概览中从本机经香港和洛杉矶到达目标的配置路径](docs/screenshots/chain-dark.png)
+在 **统计 → 订阅用量** 查看当前周期的用量和趋势。如果订阅没有返回用量，可以设置总额度、重置日和节点倍率，按本机流量估算。其他设备消耗的流量可手动校准，最终用量以服务商记录为准。
 
-![展开路径，查看节点、协议和前置策略组](docs/screenshots/chain-light.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
+  <img src="docs/screenshots/stats-light.png" alt="订阅用量、本地估算、周期趋势和节点倍率" width="100%" />
+</picture>
 
-在 **代理 → 链式代理** 里先选出口，再选同一订阅的前置节点或策略组。应用后，所有使用该出口的规则都会受影响。选择 **恢复订阅配置** 可以撤销本地设置，原始订阅文件保持不变。
+## 应用更新与内核更新
 
-也可以直接导入 YAML。概览会识别 `proxies` 中的 `dialer-proxy` 和内核返回的 `relay` 组。路径按配置和策略组当前选择推算。目标与连接数来自使用该出口的连接，动态分组的实际中转可能不同。**链路测速** 测量整条路径到测速地址的延迟。
+打开 **设置 → 应用与内核**，选择要更新的项目。
 
-### 原生 macOS 菜单栏（纯原生 `NSMenu`）
+| 操作 | 更新时会发生什么 |
+| --- | --- |
+| **重启应用** | 新应用接管原内核，保留端口和已有连接。原窗口回到上次的页面，后台运行时不会弹窗。 |
+| **升级内核** | 下载、校验和等待授权期间，旧内核继续工作。取消授权可稍后重试。切换时连接可能短暂中断，验证失败会尝试回滚。 |
 
-常驻守护进程 `meowoo` 以 `Accessory` 模式安静驻留在 macOS 菜单栏（`NSStatusItem`：接管流量时显示单色猫耳 `M` 图标与两行实时上下行速率，未接管时图标变暗隐藏速率），**零 Rune / Metal / GPU 依赖**。左键或右键点击图标都会直接弹出统一的纯原生 macOS `NSMenu`，无需打开主窗口即可：
+应用更新后，系统代理和 TUN 开关会显示核实后的状态。如果需要重启内核且原端口被占用，Meowoo 会等待端口释放并重试。也可以在 **设置 → 网络** 手动改端口。
 
-- 查看当前运行状态与出口摘要；
-- 一键勾选/取消 **系统代理** 与 **TUN 模式**；
-- 在 **出站模式** 子菜单中切换 `规则 (Rule)` / `全局 (Global)` / `直连 (Direct)`；
-- 在 **策略组** 动态子菜单中直接切换各策略组节点；
-- 触发应用更新、按需打开主窗口（`打开 Meowoo`）或彻底退出（`退出 Meowoo`）。
+首次从 v0.10.0 或更早版本更新时，旧应用仍可能停止一次内核。
 
-> [!NOTE]
-> `crates/meowoo-ui/src/menubar.rs` 与仓库中的 `menubar-dark.png` / `menubar-light.png` 仅作为无头卡片预览（`meowoo-window --scene menubar*`）与设计参考保留；生产运行时不常驻任何独立的 Rune 菜单栏浮窗，以将后台常驻内存压至最低。
-
-### 全部功能页面（8 大主页面）
-
-主窗口按需以独立的 `meowoo-window` 进程运行，包含 **概览、代理、连接、统计、规则、DNS、日志、设置** 8 个主页面（`⌘1`–`⌘8` 快速切换）：
-
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/proxies-dark.png" alt="代理节点与策略组" />
-      <br /><sub><b>代理</b> · 策略组、地区筛选、延迟信号格、按延迟排序与测速</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/drawer-dark.png" alt="实时连接与详情抽屉" />
-      <br /><sub><b>连接</b> · 实时连接表与侧滑详情抽屉（规则、链路、Fake-IP、进程路径）</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/rules-dark.png" alt="规则与规则集" />
-      <br /><sub><b>规则</b> · 规则集更新、按策略筛选、命中统计、单条开关与排序</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/dns-dark.png" alt="DNS 诊断与记录" />
-      <br /><sub><b>DNS</b> · 实时域名解析、Fake-IP 标记、缓存清空与解析记录表</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/logs-dark.png" alt="实时分级日志" />
-      <br /><sub><b>日志</b> · 按级别筛选、关键词检索、暂停日志流与打开日志目录</sub>
-    </td>
-    <td align="center" width="50%">
-      <img src="docs/screenshots/settings-dark.png" alt="系统与内核设置" />
-      <br /><sub><b>设置</b> · 深浅外观切换、订阅管理、端口、局域网共享、DNS 与内核更新</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## 为什么选 Meowoo
-
-- **同 Bundle 双二进制架构，关窗即 100% 释放 GPU 内存**：`Meowoo.app/Contents/MacOS/` 内将常驻守护进程 `meowoo` 与按需 GPU 主窗口 `meowoo-window` 彻底拆分。常驻 `meowoo` 仅承载内核监管、纯原生 `NSMenu` 托盘与本地 `ui.sock` IPC（**零 `rune` / `Metal` / `QuartzCore` 链接**）；主窗口由 [Rune UI](https://github.com/anomalyco/rune)（Metal / `wgpu`）直接绘制、静止零重绘，按下 `⌘W` 关闭窗口时 `meowoo-window` 进程直接退出，全部显存与渲染缓冲由系统彻底回收，而后台代理与菜单栏不受任何影响。
-- **稳稳看护你的 `meow` 内核**：托管 [meow-rs](https://github.com/meow-rs/meow-rs)（`>= 0.30`）代理内核，通过本地 Unix Domain Socket（`controller.sock`）和 `0600` 权限 Bearer Secret 通信。每次启动与升级前都会用 `meow -v` 和 `meow -t` 做校验，崩溃退避重试与升级失败回滚由经过穷举 BFS 检验的状态机驱动。
-- **订阅与分享链接全部本地离线解析**：兼容 Clash / mihomo YAML 订阅和本地文件，也内置了离线链接转换器，支持 `ss://`、`trojan://`、`vless://`、`vmess://`、`hysteria2://`、`hy2://`、`anytls://` 明文和 Base64 订阅，节点凭据只在你自己的 Mac 上解析，不经过第三方转换服务。
-- **克制、清晰的权限与安全边界**：
-  - 配置、订阅文件、流量台账、本地源文件映射与控制密钥采用 `0600` 权限原子写入，订阅链接存放在 macOS 钥匙串（`app.meowoo`）。
-  - 双二进制 IPC 套接字 `ui.sock` 强制 `0600` 权限并通过内核态 `getpeereid`（`peer_cred()`）校验同 UID，拒绝符号链接与跨用户连接；单实例锁 `meowoo.lock` 使用 `0600` + `O_NOFOLLOW` + `flock`。
-  - 系统代理按网络服务接管和还原；遇到其他代理应用占用或 PAC 时会先向你确认，退出时只清理自己写入的配置。
-  - TUN 模式交给独立特权守护进程 `meowoo-helper`，通过版本化 IPC 通信，只接受通过 SHA-256 校验与 `-v`/`-t` 验证的官方发布归档，并限制局域网允许网段。
-- **全工作区零 `unsafe`**：Workspace 强制启用 `unsafe_code = "forbid"`、`await_holding_lock = "deny"` 和 `dbg_macro = "deny"`，并由依赖 DAG 测试守住 11 个 crate 的模块边界。
-
----
+![设置中的应用更新和内核更新入口](docs/screenshots/update-dark.png)
 
 ## 实测内存占用
 
-相比动辄占用 200 MB 到 400 MB 以上的 Electron / WebView 客户端，切换至同 Bundle 双二进制架构后，常驻 `meowoo`（含原生 macOS `NSMenu` 托盘，零 `Metal` / `QuartzCore` 链接）与 `meow` 内核在 `--background` 菜单栏常驻模式下合计仅约 **16.8 MiB** 物理内存；按需打开 `1280×820` Retina GPU 主窗口（`meowoo-window`）时三进程合计约 **117.1 MiB**；关闭主窗口仅留菜单栏后，`meowoo-window` 立即退出归零（`0 B`），客户端物理内存回落 **89.0%**（常驻 `meowoo` 与 `meow` 内核合计约 **19.6 MiB**）。
+在 Apple M1 Pro、macOS 15.6.1 上，用 v0.10.1 发布包运行三次隔离测试。每次关窗两秒后，窗口进程均已退出，常驻进程 `meowoo` 的物理内存占用中位数为 **5.14 MiB**，范围为 4.99–5.17 MiB。
 
-以下为本仓库 `0.5.0` Release 构建在真机隔离环境下的实测数据（5 轮交替冷启动，依次测量后台常驻、前台打开主窗口、关闭主窗口后归零与按需重开，取中位数与最小到最大区间）：
-
-| 使用形态 | 常驻 `meowoo` `phys_footprint` | 按需 `meowoo-window` `phys_footprint` | `meow` 内核 `phys_footprint` | 全部进程合计 `phys_footprint` | 全部进程合计 `ps -o rss=` |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **常驻菜单栏后台**（`--background`，原生 `NSMenu`，无窗口） | **10.7 MiB**（10.4 至 10.8 MiB） | **0 B**（未启动） | **6.2 MiB**（5.9 至 6.6 MiB） | **16.8 MiB**（16.4 至 17.3 MiB） | **46.4 MiB**（46.0 至 46.9 MiB） |
-| **关闭主窗口仅留菜单栏**（`meowoo-window` 退出归零） | **12.1 MiB**（11.8 至 12.2 MiB） | **0 B**（进程已退出） | **7.5 MiB**（7.4 至 7.7 MiB） | **19.6 MiB**（19.4 至 19.8 MiB） | **52.7 MiB**（52.5 至 52.7 MiB） |
-| **打开主窗口**（前台 `1280×820` Retina GPU 窗口） | **12.2 MiB**（11.9 至 12.2 MiB） | **97.4 MiB**（94.8 至 101.9 MiB） | **7.5 MiB**（7.3 至 7.7 MiB） | **117.1 MiB**（114.4 至 121.4 MiB） | **139.6 MiB**（138.1 至 142.7 MiB） |
-
-测量环境、复现命令与剖面拆解：
-
-- **测试设备**：Apple M1 Pro（10 核，16 GB 统一内存），macOS 15.6.1（24G90）。
-- **测试版本**：`cargo build --release -p meowoo -p meowoo-window`（`0.5.0`）搭配 `meow`（`Meow Meta 0.30.0`）；`otool -L target/release/meowoo` 确认零 `Metal` / `QuartzCore` / `AVFoundation` / `IOSurface` 框架链接。
-- **复现命令**（每次在独立短路径 `MEOWOO_DATA_DIR` 与空闲本地端口 `MEOWOO_MIXED_PORT` 下冷启动，`MEOWOO_NO_SYSPROXY=1` 避免改动宿主机系统代理）：
-  ```bash
-  # 先编译双二进制 Release 版本
-  cargo build --release -p meowoo -p meowoo-window
-
-  # 1. 常驻菜单栏后台模式（仅启动 meowoo 守护进程 + 原生 NSMenu + meow 内核）
-  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-bg MEOWOO_MIXED_PORT=17901 \
-    MEOWOO_CORE_BINARY="$(which meow)" target/release/meowoo --background
-
-  # 2. 前台主窗口模式（自动拉起同目录 meowoo-window；测打开态后按 Cmd+W 关闭窗口，静置 3 秒测关窗归零态）
-  MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/mw-fg MEOWOO_MIXED_PORT=17902 \
-    MEOWOO_CORE_BINARY="$(which meow)" target/release/meowoo
-
-  # 3. 一键运行常驻轻量化基线自动化自检（校验零 GPU 链接、0600 ui.sock、关窗零残留与 footprint <= 20 MB）
-  .agents/skills/verify-meowoo/scripts/verify-meowoo.sh resident-audit --run-id bench --release
-  ```
-- **采样方法与冷启动耗时**：每轮交替冷启动后台与前台实例，等待 `ui.sock` 就绪且 `controller.sock` 通过 `0600` Bearer 密钥响应 `GET /version` 返回 `200 OK`（冷启动就绪中位数：后台常驻 **33.4 ms** [`29.0`–`44.0 ms`]，前台启动含拉起 `meowoo-window` **48.1 ms** [`44.9`–`52.2 ms`]），稳定静置 3 秒后复验接口并采集全部存活 PID 的 macOS `proc_pid_rusage`（`RUsageInfoV4::ri_phys_footprint`，与「活动监视器」内存列及概览页显示同源）、`ps -o rss=` 与 `footprint -p`。关闭 `meowoo-window` 后确认进程零残留并静置 3 秒采样，随后以 `meowoo-window --socket <ui.sock> --first-pixels` 测量按需重开主窗口至首帧 GPU 像素就绪耗时（端到端中位数 **164.1 ms** [`140.2`–`212.1 ms`]，其中 GPU 初始化约 `9.9 ms`、首帧渲染约 `11.0 ms`）。
-- **进程级 GPU 归零与内存拆解**：
-  - 打开主窗口时，全部 `2560×1640` Retina 渲染缓冲与 Metal 图形资源均严格隔离在 `meowoo-window` 子进程内（`IOSurface` `48 MB`、`IOAccelerator (graphics)` `19 MB`、`Owned physical footprint (unmapped)` `6.4 MB`、`MALLOC_*` 约 `21 MB`）。
-  - 关闭主窗口后，`meowoo-window` 直接 `exit(0)`，操作系统 100% 回收全部 GPU 表面、Metal 上下文与字体排版内存；常驻 `meowoo` 进程不含任何 GPU 栈（`IOSurface 0 B`，主体为约 `6.8 MB` `MALLOC_*` 与系统数据段），连续 5 次二次启动拉起并关闭窗口后常驻占用平稳在 `13.5` 至 `14.7 MiB`，每次均无任何 `meowoo-window` 残留。
-- **后台静默 CPU 与唤醒**：最后窗口断连后，常驻 `meowoo` 自动将后台遥测流降级回 `Hibernate`（断开全部 4 条 WebSocket 流并清零瞬时速率，仅保留变化触发的外部系统代理检测与低频分流记账）。8 秒静默采样测得 `--background` 仅消耗 CPU **1.29 ms**（**0.02%**）、`pkg_idle_wkups` **0.00 次/秒**；关窗后仅留菜单栏仅消耗 CPU **1.04 ms**（**0.01%**）、`pkg_idle_wkups` **0.00 次/秒**。
-- **使用说明**：以上为空置默认配置下的基线占用；加载大型规则集、高频 DNS 缓存或大量并发连接时，`meow` 内核内存会随之正常增长。`ps -o rss=` 高于 `phys_footprint` 是因为 macOS `rss` 会计入多进程共享的只读系统框架（如 AppKit / CoreFoundation）。
-
----
-
-## 下载与安装
-
-前往 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases) 下载安装包（仅支持 Apple Silicon，已内置 `arm64` 架构的 `meow` 内核与 `SHA256SUMS.txt` 校验文件）：
-
-- **Apple Silicon（M1 及更新机型）**：`Meowoo-<version>-macos-arm64.dmg`（或 `.zip`）
-
-打开 `.dmg`，把 **Meowoo.app** 拖进 `Applications` 即可开始使用。
-
-> [!NOTE]
-> 目前发布包采用 ad-hoc 签名（暂未接入 Apple Developer ID 公证），首次打开可能被 macOS Gatekeeper 拦截，可任选以下方式放行：
-> 1. **系统设置（推荐）**：双击尝试打开后，前往 **系统设置 → 隐私与安全性**，滑到底部「安全性」栏点击 **仍要打开**。
-> 2. **终端命令**（如果系统直接提示「已损坏，无法打开」且设置里没有出现「仍要打开」）：
->    ```bash
->    xattr -dr com.apple.quarantine /Applications/Meowoo.app
->    ```
-
----
-
-### 应用更新与内核更新
-
-在「设置 → 应用与内核」里可以分别检查和安装两类更新。
-
-- **重启应用**会保留正在运行的代理内核、连接和端口。新应用会接管原内核，确认系统代理和 TUN 的状态后再显示开关。原来只在菜单栏运行，更新后仍留在后台。原来开着窗口，更新后会回到之前的页面。
-- **升级内核**时，下载和校验期间可以继续使用代理，运行时长和流量照常显示。如果 macOS 请求管理员授权，取消后仍使用原内核，稍后可以直接重试。切换内核时连接可能短暂中断，应用保持打开。新内核验证失败时会尝试恢复旧版。
-
-如果更新后需要重新启动内核，而原端口仍被占用，Meowoo 会等端口释放后自动恢复。也可以在「设置 → 网络」手动指定其他端口。
+测试关闭了菜单栏图标和系统代理，单独测量常驻进程，未计入代理内核和特权助手。可用仓库的 [resident-audit](.agents/skills/verify-meowoo/scripts/verify-meowoo.sh) 复测。
 
 ## 快捷键
 
@@ -210,8 +138,8 @@ Meowoo 采用统一的深浅双模配色体系：深色模式为 **Obsidian Slat
 | `⌘F` | 聚焦当前页面搜索框（代理 / 连接 / 规则 / DNS / 日志） |
 | `⌘O` | 回到概览 |
 | `Esc` | 关闭连接详情抽屉 / 统计用量配置弹窗 / 系统代理接管提示 |
-| `⌘W` | 关闭主窗口（`meowoo-window` 退出释放 100% GPU 内存，常驻 `meowoo` 与内核继续在菜单栏运行） |
-| `⌘Q` | 通过 `ui.sock` 通知常驻守护进程彻底退出 Meowoo，并清理内核进程与系统代理 |
+| `⌘W` | 关闭窗口，菜单栏和代理内核继续运行 |
+| `⌘Q` | 退出应用，停止内核并清理应用接管的系统代理 |
 
 ---
 
@@ -290,9 +218,9 @@ Meowoo.app/Contents/MacOS/
 │   │   └── helper.sock (版本化 IPC)            ──▶ meowoo-helper (按需 TUN 特权助手)
 │   └── ui.sock (0600 + getpeereid 同 UID 校验 + flock 单实例锁 meowoo.lock)
 │         ▲
-│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=1)
+│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=2)
 │         ▼
-└── meowoo-window   (按需 GPU 渲染窗口进程 · 关窗即 exit(0) 100% 释放内存)
+└── meowoo-window   (按需 GPU 渲染窗口进程 · 关闭窗口后退出)
     └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + 统一深浅双模主题)
 ```
 
@@ -330,10 +258,13 @@ cargo test -p meowoo-model --test formal_core_machine -- --nocapture
 # 构建双二进制，查看全部内置 Rune 无头场景并导出截图
 cargo build -p meowoo -p meowoo-window
 target/debug/meowoo-window --list-scenes
-target/debug/meowoo-window --scene overview --size 1280x820 --chrome --snap /tmp/overview.png
+target/debug/meowoo-window --scene overview-chain --size 1280x1040 --at 1 --chrome --snap target/overview-dark.png
+target/debug/meowoo-window --scene overview-chain-light --size 1280x1040 --at 1 --chrome --snap target/overview-light.png
+target/debug/meowoo-window --scene settings-update-resumed --size 1280x820 --at 1 --crop settings-app-update-section --snap target/update-dark.png
 
 # 单独运行常驻轻量化基线自动化自检（校验零 GPU 链接、0600 ui.sock、关窗零残留与常驻 footprint <= 20 MB）
-.agents/skills/verify-meowoo/scripts/verify-meowoo.sh resident-audit --run-id local-check
+cargo build --release -p meowoo -p meowoo-window
+.agents/skills/verify-meowoo/scripts/verify-meowoo.sh resident-audit --release --run-id local-check
 ```
 
 ---
