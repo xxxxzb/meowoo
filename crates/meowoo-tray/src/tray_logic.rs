@@ -708,6 +708,11 @@ impl TrayStatusLine {
             CoreStatus::Stopped => format!("内核已停止 · {mode_label}"),
             CoreStatus::Backoff { .. } => "内核异常，等待重试…".to_string(),
             CoreStatus::GaveUp { .. } => "内核启动失败".to_string(),
+            CoreStatus::Upgrading { stage, .. }
+                if stage.is_pre_swap() && !app.core_is_serving() =>
+            {
+                format!("原内核已退出 · {}", stage.label())
+            }
             CoreStatus::Upgrading { stage, .. } => format!("{} · 端口 {port}", stage.label()),
             CoreStatus::RollingBack { .. } => "正在回滚代理内核…".to_string(),
         };
@@ -1886,6 +1891,7 @@ mod tests {
         app.system_proxy = SystemProxyState::Ours { port: 7890 };
         app.tun_status = TunStatus::Running;
         app.core_status = CoreStatus::Upgrading {
+            previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
             from_version: "0.30.0".into(),
             to_version: "0.31.0".into(),
             stage: UpgradeStage::Downloading,
@@ -1900,6 +1906,13 @@ mod tests {
         assert!(preparing.status_line.title.contains("下载新内核"));
         assert!(preparing.checks.system_proxy && preparing.tun.checked);
         assert!(!preparing.update.enabled);
+        app.apply_event(meowoo_model::BackendEvent::CoreUpgradeStage(
+            UpgradeStage::Authorizing,
+        ));
+        let authorizing = TrayMenuSnapshot::from_app(&app);
+        assert!(authorizing.status_line.title.contains("等待管理员授权"));
+        assert!(authorizing.checks.system_proxy && authorizing.tun.checked);
+        assert!(!authorizing.update.enabled);
         app.core_status = CoreStatus::Running {
             version: "0.31.0".into(),
             pid: Some(42),

@@ -363,6 +363,177 @@ async fn snapshot_poll_is_concurrent_single_flight_and_cancelled_on_disconnect()
 }
 
 #[tokio::test]
+async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_hide_core_exit() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let settings = AppSettings::default();
+    let (emit, events) = test_emitter();
+    let (sender, _receiver) = async_mpsc::channel(8);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let mut rt = BackendRuntime {
+        dirs: dirs.clone(),
+        store: CoreStore::new(dirs.clone(), None),
+        sysproxy_coord: SysproxyCoordinator::new(
+            Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
+            SystemProxyState::Off,
+        ),
+        system_hosts_path: dirs.root.join("system-hosts.isolated"),
+        system_hosts: SystemHostsSnapshot::default(),
+        system_hosts_fingerprint: None,
+        keychain: Arc::new(InMemoryCredentialStore::default()),
+        settings: settings.clone(),
+        active_port: settings.mixed_port,
+        mode: OutboundMode::Rule,
+        machine: CoreMachine::new(),
+        managed_core: None,
+        pending_under_helper: false,
+        pending_core_version: None,
+        helper: isolated_helper(),
+        client: Some(client),
+        streams: StreamSupervisor::new(),
+        accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
+        delay_test: None,
+        backoff_deadline: None,
+        internal_tx: sender,
+        app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
+        core_updates: CoreUpdateJobs::default(),
+        subscriptions: SubscriptionJobs::default(),
+        rule_provider_refresh: None,
+        shutdown: CancellationToken::new(),
+        emit: Arc::clone(&emit),
+    };
+    step_supervision_running(&mut rt.machine, "0.30.0".into(), Some(42), true);
+    rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.31.0".into(),
+    });
+    rt.advance_upgrade_stage(UpgradeStage::Authorizing);
+    let cancel = tokio::spawn(async move {
+        let (mut connections, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(connections.read(&mut buf).await.unwrap() > 0);
+        let body = r#"{"downloadTotal":550,"connections":[]}"#;
+        connections
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let (mut statistics, _) = listener.accept().await.unwrap();
+        let n = statistics.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("/statistics"));
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = statistics
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+        });
+        Err(HelperInstallError::UserCanceled)
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        rt.await_helper_install(&settings, cancel),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
+    let summary = rt
+        .accounting
+        .next_summary_to_emit(true, true, unix_now(), &settings)
+        .unwrap();
+    assert_eq!(summary.today.total_down(), 550);
+    assert!(rt.machine.has_live_core());
+
+    rt.client = None;
+    let mut child = tokio::process::Command::new("/bin/sleep")
+        .arg("10")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let old_pid = child.id();
+    rt.helper.core_pid = old_pid;
+    rt.helper.tun_status = TunStatus::Running;
+    let (finish, ready) = tokio::sync::oneshot::channel();
+    let install = tokio::spawn(async move {
+        ready.await.unwrap();
+        Err(HelperInstallError::UserCanceled)
+    });
+    let observe = async {
+        child.kill().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !drain_events(&events)
+                .contains(&BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        finish.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(biased; rt.await_helper_install(&settings, install), observe);
+    assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
+    assert!(!rt.machine.has_live_core());
+    rt.handle_core_event(CoreEvent::UpgradeCanceled).await;
+    assert!(matches!(rt.machine.status, CoreStatus::Backoff { .. }));
+    assert!(rt.helper.core_pid.is_none());
+    assert_eq!(rt.helper.tun_status, TunStatus::Off);
+    assert!(dirs.traffic_ledger_json.is_file());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let next = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let response = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 1024];
+        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        let body = r#"{"downloadTotal":900,"connections":[]}"#;
+        stream
+            .write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+    });
+    rt.accounting
+        .sample_from_client(
+            &next,
+            OutboundMode::Global,
+            &settings,
+            unix_now(),
+            ACCOUNTING_RPC_TIMEOUT,
+        )
+        .await;
+    response.await.unwrap();
+    let summary = rt
+        .accounting
+        .next_summary_to_emit(true, true, unix_now(), &settings)
+        .unwrap();
+    assert_eq!(summary.today.total_down(), 550 + 900);
+
+    step_supervision_running(&mut rt.machine, "0.30.0".into(), old_pid, true);
+    rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.31.0".into(),
+    });
+    rt.helper.core_pid = old_pid;
+    let canceled = tokio::spawn(async { Err(HelperInstallError::UserCanceled) });
+    let result = rt.await_helper_install(&settings, canceled).await;
+    assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
+    assert!(rt.helper.core_pid.is_none());
+    assert!(!rt.machine.has_live_core());
+    rt.handle_core_event(CoreEvent::UpgradeCanceled).await;
+    assert!(matches!(rt.machine.status, CoreStatus::Backoff { .. }));
+}
+
+#[tokio::test]
 async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_listener() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(temp.path().into());

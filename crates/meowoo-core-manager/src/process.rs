@@ -307,6 +307,7 @@ pub async fn health_check(
     let addr = SocketAddr::from(([127, 0, 0, 1], mixed_port));
     let mut last_err = String::from("timed out waiting for core");
     let check = async {
+        let mut retry = Duration::from_millis(10);
         loop {
             match client.version().await {
                 Ok(info) => {
@@ -325,7 +326,8 @@ pub async fn health_check(
                     last_err = e.to_string();
                 }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(Duration::from_millis(100));
         }
     };
     tokio::time::timeout(timeout, check)

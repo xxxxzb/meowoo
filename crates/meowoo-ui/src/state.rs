@@ -86,6 +86,7 @@ pub struct UiState {
     pub(crate) pending_quit_for_update: bool,
     pub(crate) backend_disconnected: bool,
     visibility_sync: VisibilitySync,
+    page_sync_pending: bool,
     pub(crate) overview_data_rev: u64,
     pub(crate) chain_target: Option<String>,
     pub(crate) chain_expanded: bool,
@@ -262,6 +263,7 @@ fn is_usage_sync_toast(notice: &ToastNotice) -> bool {
 fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
     match ev {
         BackendEvent::CoreStatus(_)
+        | BackendEvent::CoreUpgradeStage(_)
         | BackendEvent::TrafficAccounting(_)
         | BackendEvent::ProcessMemory(_)
         | BackendEvent::Statistics(_)
@@ -288,7 +290,6 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::CoreUpdateChecked(_)
         | BackendEvent::CoreUpdateChecking(_)
         | BackendEvent::CoreUpgradeProgress { .. }
-        | BackendEvent::CoreUpgradeStage(_)
         | BackendEvent::AppUpdateStatus(_)
         | BackendEvent::UpdateRestore(_)
         | BackendEvent::RequestAppQuitForUpdate
@@ -374,7 +375,7 @@ impl UiState {
         let sysproxy_bypass_edit = TextEdit::new(format_system_proxy_bypass_for_editor(
             &app.settings.system_proxy_bypass,
         ));
-        let wave_active = matches!(app.core_status, CoreStatus::Running { .. });
+        let wave_active = app.core_is_serving();
         let traffic_wave_proxy_amp =
             crate::chart::target_traffic_wave_amplitude(app.current_proxy_bps, wave_active, 7.0);
         let traffic_wave_direct_amp =
@@ -393,6 +394,7 @@ impl UiState {
             pending_quit_for_update: false,
             backend_disconnected: false,
             visibility_sync: VisibilitySync::Idle,
+            page_sync_pending: false,
             overview_data_rev: 0,
             chain_target: None,
             chain_expanded: false,
@@ -633,6 +635,20 @@ impl UiState {
         if self.has_pending_visibility_report() {
             self.report_main_visible();
         }
+        if self.page_sync_pending {
+            self.report_page();
+        }
+    }
+
+    fn report_page(&mut self) {
+        self.page_sync_pending = self.bridge.as_ref().is_some_and(|bridge| {
+            matches!(
+                bridge
+                    .command_tx
+                    .try_send(UiCommand::WindowPage(self.app.page)),
+                Err(TrySendError::Full(_))
+            )
+        });
     }
 
     #[must_use]
@@ -673,13 +689,13 @@ impl UiState {
             && !self.menubar_only
             && self.app.page == Page::Overview
             && self.app.traffic_window == TrafficWindow::Wave
-            && matches!(self.app.core_status, CoreStatus::Running { .. })
+            && self.app.core_is_serving()
     }
 
     /// Advances the Overview live traffic waveform phase and eases both Proxy/Direct amplitudes
     /// toward real-time throughput using Rune's logical clock.
     pub fn advance_traffic_wave(&mut self, clock: f64) -> bool {
-        let active = matches!(self.app.core_status, CoreStatus::Running { .. });
+        let active = self.app.core_is_serving();
         let target_proxy =
             crate::chart::target_traffic_wave_amplitude(self.app.current_proxy_bps, active, 7.0);
         let target_direct =
@@ -800,9 +816,9 @@ impl UiState {
             let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
             let is_running_status =
                 matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
-            let left_running_status = matches!(
+            let status_changed = matches!(
                 &ev,
-                BackendEvent::CoreStatus(status) if !status.is_running()
+                BackendEvent::CoreStatus(_) | BackendEvent::CoreUpgradeStage(_)
             );
             let is_toast = matches!(&ev, BackendEvent::Toast(_));
             let clears_usage_sync = match &ev {
@@ -878,7 +894,7 @@ impl UiState {
             {
                 self.close_subscription_edit();
             }
-            if left_running_status {
+            if status_changed && !self.app.core_is_serving() {
                 self.app.testing_group = None;
             }
             if is_running_status {
@@ -926,7 +942,12 @@ impl UiState {
     }
 
     pub fn go(&mut self, page: Page) {
-        self.app.page = page;
+        if self.app.page != page {
+            self.app.page = page;
+            if self.window_control_rx.is_some() {
+                self.report_page();
+            }
+        }
         self.chain_editor = None;
         if page == Page::Overview {
             self.bump_overview_rev();

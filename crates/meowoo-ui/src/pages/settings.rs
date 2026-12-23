@@ -1645,6 +1645,7 @@ fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
 
     let mut progress_el: Option<El> = None;
     let (subtitle_text, subtitle_color) = match &s.app.app_update {
+        AppUpdateStatus::Idle if s.app.app_update_confirmed => ("应用已更新".into(), p.good_ink),
         AppUpdateStatus::Idle => ("更新应用时，代理内核会继续运行".into(), p.ink3),
         AppUpdateStatus::Checking { .. } => {
             progress_el = Some(
@@ -1916,7 +1917,11 @@ fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
                     .pt(4.0)
                     .child(shimmer_bar("core-upgrade-shimmer", p)),
             );
-            (format!("{} {target_label}…", stage.label()), p.ink2)
+            if *stage == UpgradeStage::Authorizing {
+                ("等待管理员授权 · 取消后继续使用当前内核".into(), p.ink2)
+            } else {
+                (format!("{} {target_label}…", stage.label()), p.ink2)
+            }
         }
     } else if let CoreStatus::RollingBack { to_version, reason } = &s.app.core_status {
         let target_label = format_core_version_label(to_version);

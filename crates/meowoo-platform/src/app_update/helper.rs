@@ -10,6 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use meowoo_model::Page;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -19,6 +20,7 @@ use crate::util::current_effective_uid;
 use crate::util::{atomic_write_no_symlink, run_command_with_timeout, sync_dir};
 
 pub const APPLY_UPDATE_FLAG: &str = "--apply-app-update";
+pub const ENV_UPDATE_WINDOW: &str = "MEOWOO_UPDATE_WINDOW";
 pub const ENV_UPDATE_READY_FILE: &str = "MEOWOO_UPDATE_READY_FILE";
 pub const ENV_UPDATE_READY_TOKEN: &str = "MEOWOO_UPDATE_READY_TOKEN";
 pub const ENV_UPDATE_ROLLED_BACK: &str = "MEOWOO_UPDATE_ROLLED_BACK";
@@ -98,9 +100,14 @@ pub struct ApplyUpdateArgs {
     pub wait_timeout_ms: u64,
     pub ready_timeout_ms: u64,
     pub launch_mode: LaunchModeArg,
+    pub reopen_page: Option<Page>,
 }
 
 impl ApplyUpdateArgs {
+    fn window_target(&self) -> &'static str {
+        self.reopen_page.map_or("background", Page::scene_name)
+    }
+
     #[must_use]
     pub fn to_cli_args(&self) -> Vec<OsString> {
         let mut args = vec![
@@ -125,6 +132,8 @@ impl ApplyUpdateArgs {
             OsString::from(self.ready_timeout_ms.to_string()),
             OsString::from("--launch-mode"),
             OsString::from(self.launch_mode.as_str()),
+            OsString::from("--resume-window"),
+            OsString::from(self.window_target()),
         ];
         if let Some(notice) = &self.rollback_notice_file {
             args.push(OsString::from("--rollback-notice-file"));
@@ -181,6 +190,9 @@ impl PreparedHandoff {
 #[must_use]
 pub fn build_launch_services_args(target_app: &Path, env_pairs: &[(&str, &str)]) -> Vec<OsString> {
     let mut args = Vec::with_capacity(env_pairs.len() * 2 + 1);
+    if env_pairs.contains(&(ENV_UPDATE_WINDOW, "background")) {
+        args.push(OsString::from("-g"));
+    }
     for (k, v) in env_pairs {
         args.push(OsString::from("--env"));
         args.push(OsString::from(format!("{k}={v}")));
@@ -300,6 +312,7 @@ pub fn prepare_same_volume_handoff(
             wait_timeout_ms: DEFAULT_WAIT_TIMEOUT_MS,
             ready_timeout_ms: DEFAULT_READY_TIMEOUT_MS,
             launch_mode,
+            reopen_page: Some(Page::Overview),
         },
     })
 }
@@ -339,6 +352,7 @@ fn parse_apply_args(args: &[OsString]) -> Result<ApplyUpdateArgs, HelperError> {
     let mut wait_timeout_ms = DEFAULT_WAIT_TIMEOUT_MS;
     let mut ready_timeout_ms = DEFAULT_READY_TIMEOUT_MS;
     let mut launch_mode = LaunchModeArg::LaunchServices;
+    let mut reopen_page = Some(Page::Overview);
 
     let mut i = 0;
     while i < args.len() {
@@ -395,6 +409,14 @@ fn parse_apply_args(args: &[OsString]) -> Result<ApplyUpdateArgs, HelperError> {
                     HelperError::InvalidArgs(format!("bad --ready-timeout-ms: {s}"))
                 })?;
             }
+            "--resume-window" => {
+                reopen_page = match val.to_str() {
+                    Some("background") => None,
+                    target => Some(target.and_then(Page::from_scene_name).ok_or_else(|| {
+                        HelperError::InvalidArgs("invalid --resume-window".into())
+                    })?),
+                };
+            }
             "--launch-mode" => {
                 let s = val
                     .to_str()
@@ -428,6 +450,7 @@ fn parse_apply_args(args: &[OsString]) -> Result<ApplyUpdateArgs, HelperError> {
         wait_timeout_ms,
         ready_timeout_ms,
         launch_mode,
+        reopen_page,
     })
 }
 
@@ -520,6 +543,7 @@ pub fn execute_apply_update_with_codesign_policy(
                 args.ready_file.to_string_lossy().as_ref(),
             ),
             (ENV_UPDATE_READY_TOKEN, args.ready_token.as_str()),
+            (ENV_UPDATE_WINDOW, args.window_target()),
         ],
     );
 
@@ -564,7 +588,10 @@ pub fn execute_apply_update_with_codesign_policy(
         let _ = launch_bundle_detached(
             &args.target_app,
             args.launch_mode,
-            &[(ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str())],
+            &[
+                (ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str()),
+                (ENV_UPDATE_WINDOW, args.window_target()),
+            ],
         );
 
         if !quarantine_path.starts_with(&args.stage_dir) {
@@ -614,7 +641,10 @@ fn recover_after_swap_step2_failure(
     let _ = launch_bundle_detached(
         &args.target_app,
         args.launch_mode,
-        &[(ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str())],
+        &[
+            (ENV_UPDATE_ROLLED_BACK, args.expected_version.as_str()),
+            (ENV_UPDATE_WINDOW, args.window_target()),
+        ],
     );
     let _ = fs::remove_dir_all(&args.stage_dir);
     let _ = sync_dir(parent);
@@ -1547,11 +1577,23 @@ mod tests {
             wait_timeout_ms: 5_000,
             ready_timeout_ms: 8_000,
             launch_mode: LaunchModeArg::DirectExec,
+            reopen_page: Some(Page::Settings),
         };
         let cli = orig.to_cli_args();
         assert_eq!(cli[0], APPLY_UPDATE_FLAG);
         let parsed = parse_apply_args(&cli[1..]).expect("roundtrip parse");
         assert_eq!(parsed, orig);
+        for page in Page::ALL.into_iter().map(Some).chain([None]) {
+            let mut args = orig.clone();
+            args.reopen_page = page;
+            let parsed = parse_apply_args(&args.to_cli_args()[1..]).unwrap();
+            assert_eq!(parsed.reopen_page, page);
+            let launch = build_launch_services_args(
+                &args.target_app,
+                &[(ENV_UPDATE_WINDOW, parsed.window_target())],
+            );
+            assert_eq!(launch.iter().any(|a| a == "-g"), page.is_none());
+        }
     }
 
     #[test]
@@ -1844,6 +1886,7 @@ mod tests {
             wait_timeout_ms: 1_000,
             ready_timeout_ms: 1_000,
             launch_mode: LaunchModeArg::DirectExec,
+            reopen_page: Some(Page::Settings),
         };
 
         let err = recover_after_swap_step2_failure(

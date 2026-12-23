@@ -114,7 +114,10 @@ impl BackendIntervals {
 /// Async hook invoked right before `RestartToApplyAppUpdate` spawns the detached
 /// `--apply-app-update` helper, allowing the resident daemon to broadcast `IpcMessage::Shutdown`
 /// over `ui.sock` and wait for active `meowoo-window` processes to exit cleanly.
-pub type ResumeWindows = Box<dyn FnOnce() + Send>;
+pub struct ResumeWindows {
+    pub page: Option<meowoo_model::Page>,
+    pub on_failure: Box<dyn FnOnce() + Send>,
+}
 pub type BeforeAppUpdateHandoff = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ResumeWindows> + Send>>
         + Send
@@ -440,6 +443,9 @@ async fn run_backend_with_deps_and_hosts<
         settings.auto_check_app_update,
         &emit,
     );
+    if after_app_update {
+        app_updater.set_auto_check(settings.auto_check_app_update);
+    }
     app_updater.on_before_handoff = on_before_app_update_handoff;
 
     let (system_hosts, system_hosts_fingerprint) =
@@ -809,15 +815,7 @@ async fn run_backend_with_deps_and_hosts<
             }
             _ = helper_supervise_ticker.tick(), if (rt.machine.status.is_under_helper() || rt.machine.is_pre_swap_under_helper()) && !rt.helper.op_in_flight => {
                 if let Some(exit_reason) = supervise_helper_core(&mut rt.helper, &rt.emit).await {
-                    let _ = rt.accounting.flush_if_dirty(unix_now());
-                    rt.accounting.reset_core_cursor();
-                    let fx = rt.machine.step(CoreEvent::ProcessExited {
-                        code: None,
-                        reason: exit_reason,
-                    });
-                    rt.emit
-                        .send(BackendEvent::CoreStatus(rt.machine.status.clone()));
-                    rt.execute_effects(fx).await;
+                    rt.handle_helper_core_exit(exit_reason).await;
                     if rt.streams.is_main_visible() {
                         sample_and_emit_memory(
                             rt.machine.has_live_core(),
@@ -1030,6 +1028,10 @@ impl<
     }
 
     pub(super) async fn handle_core_event(&mut self, ev: CoreEvent) {
+        if let CoreEvent::UpgradeStageChanged(stage) = ev {
+            self.advance_upgrade_stage(stage);
+            return;
+        }
         let completed_upgrade = matches!(
             (&self.machine.status, &ev),
             (
@@ -1905,11 +1907,6 @@ impl<
                 }
                 self.emit
                     .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                self.emit.toast(
-                    ToastLevel::Info,
-                    format!("开始升级内核到 {version}"),
-                    Some(UpgradeStage::Downloading.label().into()),
-                );
                 self.core_updates.pending_upgrade_channel = None;
                 self.core_updates.downloads.spawn(prepare_core_update(
                     self.store.clone(),
@@ -2889,7 +2886,7 @@ impl<
                     });
                 }
             }
-            UiCommand::Quit => {}
+            UiCommand::WindowPage(_) | UiCommand::Quit => {}
         }
     }
 }

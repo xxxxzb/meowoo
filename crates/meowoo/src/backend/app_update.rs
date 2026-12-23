@@ -746,7 +746,7 @@ impl<
 
     pub(super) async fn execute_apply_and_restart_handoff(
         &mut self,
-        handoff: meowoo_platform::app_update::PreparedHandoff,
+        mut handoff: meowoo_platform::app_update::PreparedHandoff,
     ) -> bool {
         let restore_proxy = self.sysproxy_coord.desired_enabled_for_persistence();
         let restore_tun = self.helper.tun_desired || self.helper.tun_status.is_active();
@@ -765,11 +765,14 @@ impl<
             Some(hook) => Some(hook().await),
             None => None,
         };
+        if let Some(window) = &resume {
+            handoff.args.reopen_page = window.page;
+        }
         if let Err(err) = handoff.spawn_detached() {
             let _ = std::fs::remove_file(UpdateSession::path(&self.dirs));
             handoff.cleanup();
             if let Some(resume) = resume {
-                resume();
+                (resume.on_failure)();
             }
             self.fail_app_handoff(format!("{err}"), "无法启动应用更新器，已保留当前代理连接。");
             return false;

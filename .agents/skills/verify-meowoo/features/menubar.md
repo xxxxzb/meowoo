@@ -14,6 +14,7 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 ## How to get to it (user POV)
 
 - Left-click or right-click the Meowoo icon in the macOS menu bar to open the native `NSMenu`.
+- With the window closed, apply a ready update from the menu. The app should return in the background without raising a window. With a window open it should return to its last page. Run `cargo test -p meowoo --test ipc_runtime update_window_opens` and `cargo test -p meowoo --bin meowoo relaunch_restores` for the isolated checks.
 - During an app update the status line shows recovery or the specific port it is waiting for. The two proxy controls display `恢复中` until confirmed. A core update shows its current stage and keeps the app restart action disabled until it finishes.
 - Choose `打开 Meowoo` to open/focus the main window; press `Cmd+W` to close the window while keeping the proxy running; press `Cmd+Q` or choose `退出 Meowoo` to quit completely.
 

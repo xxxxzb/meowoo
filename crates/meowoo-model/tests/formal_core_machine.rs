@@ -98,6 +98,10 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
             CoreEvent::UpgradeStageChanged(UpgradeStage::Validating),
         ),
         (
+            "UpgradeStage(Authorizing)",
+            CoreEvent::UpgradeStageChanged(UpgradeStage::Authorizing),
+        ),
+        (
             "UpgradeStage(Restarting)",
             CoreEvent::UpgradeStageChanged(UpgradeStage::Restarting),
         ),
@@ -178,6 +182,7 @@ fn is_expected_pre_swap_stage(stage: UpgradeStage) -> bool {
             | UpgradeStage::Verifying
             | UpgradeStage::Extracting
             | UpgradeStage::Validating
+            | UpgradeStage::Authorizing
     )
 }
 
@@ -201,6 +206,12 @@ fn check_state_invariants(
         }
         _ => false,
     };
+    assert_eq!(
+        m.status.live_session().is_some(),
+        expected_live,
+        "published session must match process liveness: {}",
+        format_trace(trace)
+    );
     assert_eq!(
         m.has_live_core(),
         expected_live,
@@ -310,11 +321,20 @@ fn check_transition_invariants(
         }
     }
 
-    if let (CoreStatus::Upgrading { .. }, CoreEvent::ProcessExited { .. }) = (before, event) {
+    if let (CoreStatus::Upgrading { .. }, CoreEvent::ProcessExited { reason, .. }) = (before, event)
+    {
+        let mut expected = before.clone();
+        if let CoreStatus::Upgrading { previous, .. } = &mut expected
+            && matches!(pre_upgrade, ExpectedPreUpgrade::Alive { .. })
+        {
+            *previous = meowoo_model::PreUpgradeCore::Exited {
+                reason: reason.clone(),
+            };
+        }
         assert_eq!(
             after,
-            before,
-            "I5 violated: ProcessExited during Upgrading changed status to {after:?}\nTrace: {}",
+            &expected,
+            "I5 violated: an exit must only record the first exit reason during Upgrading\nTrace: {}",
             format_trace(trace)
         );
         match pre_upgrade {
@@ -567,6 +587,7 @@ fn upgrade_stage_kind(stage: UpgradeStage) -> &'static str {
         UpgradeStage::Verifying => "Verifying",
         UpgradeStage::Extracting => "Extracting",
         UpgradeStage::Validating => "Validating",
+        UpgradeStage::Authorizing => "Authorizing",
         UpgradeStage::Restarting => "Restarting",
         UpgradeStage::HealthChecking => "HealthChecking",
     }
@@ -577,6 +598,7 @@ const ALL_UPGRADE_STAGE_KINDS: &[&str] = &[
     "Verifying",
     "Extracting",
     "Validating",
+    "Authorizing",
     "Restarting",
     "HealthChecking",
 ];

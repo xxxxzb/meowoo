@@ -13,7 +13,7 @@ use meowoo_ipc::{
     ClientRole, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, IpcError, IpcMessage, WindowTarget,
     encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
 };
-use meowoo_model::{AppState, BackendEvent, Page, ToastLevel, UiCommand};
+use meowoo_model::{AppState, BackendEvent, Page, ToastLevel, UiCommand, UpdateRestore};
 use meowoo_platform::helper::current_effective_uid;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -157,6 +157,7 @@ impl OpenWindowTracker {
 }
 
 struct UiClientChannels {
+    page: Page,
     ctrl_tx: tokio_mpsc::Sender<IpcMessage>,
     event_tx: tokio_mpsc::Sender<IpcMessage>,
 }
@@ -180,6 +181,7 @@ const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 struct SharedServer {
     hub: Mutex<HubState>,
     visibility_delivery_lock: tokio::sync::Mutex<()>,
+    restore_changed: tokio::sync::Notify,
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
     on_open_main_window: Option<GenerationalOpenMainWindowHandler>,
     on_last_ui_disconnected: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -228,6 +230,10 @@ impl SharedServer {
         let was_taking_over = hub.state.is_taking_over_traffic();
         let is_toast = matches!(event, BackendEvent::Toast(_));
         hub.state.apply_event(event.clone());
+        if matches!(event, BackendEvent::UpdateRestore(state) if state != UpdateRestore::Restoring)
+        {
+            self.restore_changed.notify_waiters();
+        }
         let now_taking_over = hub.state.is_taking_over_traffic();
         // When background takeover turns off with no visible UI or popover, clear transient rates
         // so stale speeds never flash if takeover is later re-enabled before the first /traffic tick.
@@ -317,12 +323,21 @@ impl SharedServer {
             snapshot.toast = None;
         }
         hub.state.toast = None;
+        let page = snapshot.page;
+        hub.state.focus_app_update = false;
+        hub.state.app_update_confirmed = false;
         let welcome_msg = IpcMessage::welcome(snapshot);
         // `writer_task` writes `welcome_msg` before polling `ctrl_rx`/`event_rx`, so registering
         // the channels inside this critical section guarantees `Welcome` strictly precedes any
         // subsequent broadcast `Event` or control frame.
-        hub.ui_clients
-            .insert(client_id, UiClientChannels { ctrl_tx, event_tx });
+        hub.ui_clients.insert(
+            client_id,
+            UiClientChannels {
+                page,
+                ctrl_tx,
+                event_tx,
+            },
+        );
         Some(RegisteredUiClient {
             client_id,
             welcome_msg,
@@ -388,7 +403,15 @@ impl SharedServer {
     /// Forwards a `UiCommand` from an authenticated `UiWindow`. Visibility commands are updated
     /// and `try_send`-dispatched inside the `hub` lock so they stay strictly ordered with
     /// disconnect downgrades.
-    async fn dispatch_ui_command(&self, cmd: UiCommand) {
+    async fn dispatch_ui_command(&self, client_id: u64, cmd: UiCommand) {
+        if let UiCommand::WindowPage(page) = cmd {
+            if let Ok(mut hub) = self.hub.lock()
+                && let Some(window) = hub.ui_clients.get_mut(&client_id)
+            {
+                window.page = page;
+            }
+            return;
+        }
         if let UiCommand::SetUiVisibility {
             main_visible,
             popover_visible,
@@ -633,6 +656,22 @@ impl IpcServerHandle {
         self.shared.connected_ui_count()
     }
 
+    pub fn confirm_app_update(&self) {
+        if let Ok(mut hub) = self.shared.hub.lock() {
+            hub.state.app_update_confirmed = true;
+        }
+    }
+
+    #[must_use]
+    pub fn update_window_page(&self) -> Option<Page> {
+        let hub = self.shared.hub.lock().ok()?;
+        hub.ui_clients
+            .iter()
+            .filter(|(_, window)| !window.ctrl_tx.is_closed())
+            .max_by_key(|(id, _)| *id)
+            .map(|(_, window)| window.page)
+    }
+
     /// Returns how many unauthorized peer connections were rejected by UID verification.
     #[must_use]
     pub fn rejected_peer_count(&self) -> usize {
@@ -775,6 +814,7 @@ pub fn spawn_ipc_server_with_open_generation(
             toast_queued_at: None,
         }),
         visibility_delivery_lock: tokio::sync::Mutex::new(()),
+        restore_changed: tokio::sync::Notify::new(),
         backend_cmd_tx,
         on_open_main_window,
         on_last_ui_disconnected: Mutex::new(None),
@@ -1017,6 +1057,18 @@ async fn handle_ui_window(
     if *shutdown_rx.borrow() {
         return;
     }
+    let changed = shared.restore_changed.notified();
+    let restoring = shared
+        .hub
+        .lock()
+        .is_ok_and(|hub| hub.state.update_restore == UpdateRestore::Restoring);
+    if restoring {
+        let grace = Duration::from_millis(200).min(shared.handshake_timeout / 2);
+        tokio::select! {
+            _ = shutdown_rx.changed() => return,
+            _ = tokio::time::timeout(grace, changed) => {}
+        }
+    }
     let Some(RegisteredUiClient {
         client_id,
         welcome_msg,
@@ -1136,7 +1188,7 @@ async fn handle_ui_window(
             frame = read_async_frame(&mut read_half, max_frame_bytes, frame_read_timeout) => {
                 match frame {
                     Ok(Some(IpcMessage::Command { command })) => {
-                        shared.dispatch_ui_command(*command).await;
+                        shared.dispatch_ui_command(client_id, *command).await;
                     }
                     Ok(Some(IpcMessage::OpenMainWindow { page })) => {
                         let _ = shared.handle_open_main_window(page);

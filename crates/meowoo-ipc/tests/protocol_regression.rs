@@ -90,6 +90,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::OpenLogFolder => "OpenLogFolder",
         UiCommand::RevealConfigFile => "RevealConfigFile",
         UiCommand::SaveSettings(_) => "SaveSettings",
+        UiCommand::WindowPage(_) => "WindowPage",
         UiCommand::SetUiVisibility { .. } => "SetUiVisibility",
         UiCommand::Quit => "Quit",
     }
@@ -288,6 +289,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::OpenLogFolder,
         UiCommand::RevealConfigFile,
         UiCommand::SaveSettings(custom_settings),
+        UiCommand::WindowPage(Page::Settings),
         UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
@@ -306,7 +308,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 54, "expected all 54 UiCommand variants");
+    assert_eq!(seen_tags.len(), 55, "expected all 55 UiCommand variants");
 }
 
 #[test]
@@ -673,6 +675,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             reason: "5 consecutive crashes".into(),
         }),
         BackendEvent::CoreStatus(CoreStatus::Upgrading {
+            previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
             from_version: "0.30.0".into(),
             to_version: "0.31.0".into(),
             stage: UpgradeStage::HealthChecking,
@@ -911,7 +914,7 @@ fn all_ipc_message_variants_and_handshake_validation_work_and_reject_mismatches(
     assert_eq!(into_welcome_state(welcome).unwrap(), AppState::default());
 
     // Version mismatch rejection (both lower and higher versions)
-    for bad_ver in [0, PROTOCOL_VERSION + 1, u32::MAX] {
+    for bad_ver in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1, u32::MAX] {
         let bad_hello = IpcMessage::Hello {
             protocol_version: bad_ver,
             role: ClientRole::UiWindow,

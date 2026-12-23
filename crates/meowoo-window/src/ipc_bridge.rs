@@ -247,6 +247,14 @@ mod tests {
             let mut initial = AppState::demo_fixture(ThemePreference::Dark, false);
             initial.mode = OutboundMode::Global;
             initial.active_port = Some(Port::try_new(18890).expect("valid port"));
+            initial.core_status = CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(
+                    initial.core_status.live_session().expect("demo core"),
+                ),
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: meowoo_model::UpgradeStage::Authorizing,
+            };
             write_frame(&mut stream, &IpcMessage::welcome(initial)).expect("send welcome");
             stream.flush().expect("flush welcome");
 
@@ -281,12 +289,20 @@ mod tests {
             )
             .expect("send shutdown");
             stream.flush().expect("flush server frames");
-            assert_eq!(PROTOCOL_VERSION, 1);
+            assert_eq!(PROTOCOL_VERSION, 2);
         });
 
         let conn = connect_ui_bridge_with_timeout(&sock_path, Duration::from_secs(2))
             .expect("connect ui bridge");
         assert_eq!(conn.initial_state.mode, OutboundMode::Global);
+        assert!(conn.initial_state.core_is_serving());
+        assert!(matches!(
+            conn.initial_state.core_status,
+            CoreStatus::Upgrading {
+                stage: meowoo_model::UpgradeStage::Authorizing,
+                ..
+            }
+        ));
         assert_eq!(
             conn.initial_state.active_port,
             Some(Port::try_new(18890).expect("port"))

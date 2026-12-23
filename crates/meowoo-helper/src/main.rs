@@ -976,6 +976,7 @@ async fn wait_for_control_socket(
     cancel: &CancellationToken,
 ) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
+    let mut retry = Duration::from_millis(5);
     while Instant::now() < deadline {
         if cancel.is_cancelled() {
             return Err("helper daemon is shutting down".into());
@@ -988,7 +989,7 @@ async fn wait_for_control_socket(
         }
         tokio::select! {
             _ = cancel.cancelled() => return Err("helper daemon is shutting down".into()),
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            _ = tokio::time::sleep(retry) => retry = (retry * 2).min(Duration::from_millis(25)),
         }
     }
     Err(format!(

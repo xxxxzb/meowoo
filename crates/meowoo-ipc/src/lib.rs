@@ -31,7 +31,7 @@ pub use socket_path::{
 };
 
 /// Bump whenever IPC message schemas, framing, or handshake semantics change incompatibly.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Role of a peer connecting to the resident backend `ui.sock` endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

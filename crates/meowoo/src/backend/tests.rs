@@ -502,6 +502,11 @@ async fn slow_core_download_allows_channel_change_and_rejects_stale_upgrade() {
         .await;
         let (_held, _) = listener.accept().await.unwrap();
         assert_eq!(jobs.downloads.len(), 1);
+        assert!(
+            !drain_events(&events)
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Toast(_)))
+        );
         dispatch_isolated(
             UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
             &dirs,
@@ -10142,33 +10147,41 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
         emit: Arc::clone(&emit),
     };
 
+    let runtime_yaml =
+        meowoo_core_manager::build_runtime_config(&settings, OutboundMode::Rule, true, None)
+            .unwrap();
     let sync_request = || HelperCoreSyncRequest {
         channel: UpdateChannel::Stable,
         version: "0.99.0".into(),
         actual_version: CoreVersion::new(0, 99, 0),
         expected_sha: "deadbeef".into(),
         staged_bin: staged_bin.clone(),
+        runtime_yaml: runtime_yaml.clone(),
+        profile: None,
         source_helper_binary: helper_bin.clone(),
         socket_path: helper_sock.clone(),
         allow_uid: 501,
     };
     rt.sync_verified_core_to_helper(&settings, sync_request())
         .await;
-
     let ev = internal_rx.recv().await.expect("cancel event");
-    assert!(matches!(ev, CoreEvent::UpgradeAborted { .. }));
-    assert!(
-        rt.machine.has_live_core(),
-        "canceled authorization must leave machine in pre-swap Upgrading with live old core"
-    );
-    assert!(
-        !drain_events(&ev_rx)
-            .iter()
-            .any(|e| matches!(e, BackendEvent::CoreUpgradeStage(_))),
-        "a canceled authorization must not report any upgrade stage"
-    );
+    assert_eq!(ev, CoreEvent::UpgradeCanceled);
+    rt.handle_core_event(ev).await;
+    assert_eq!(rt.machine.status.running_pid(), Some(42));
+    let events = drain_events(&ev_rx);
+    assert!(events.contains(&BackendEvent::CoreUpgradeStage(UpgradeStage::Authorizing)));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        BackendEvent::Toast(_)
+            | BackendEvent::CoreUpgradeStage(
+                UpgradeStage::Restarting | UpgradeStage::HealthChecking
+            )
+    )));
     assert!(server.applied_calls.lock().unwrap().is_empty());
     assert!(store.read_pointer().unwrap().is_none());
+    let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.99.0".into(),
+    });
 
     rt.helper.installer = Arc::new(RecordingInstaller {
         captured: captured_cancel,
@@ -10201,16 +10214,66 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
     assert!(store.read_pointer().unwrap().is_none());
     server.applied_calls.lock().unwrap().clear();
     drain_events(&ev_rx);
+    let live_pid = Some(std::process::id());
+    rt.helper.core_pid = live_pid;
+    {
+        let mut state = server.state.lock().await;
+        state.core_pid = live_pid;
+        state.timeout_next_probe = true;
+        state.download_total = 550;
+    }
+    rt.accounting
+        .sample_from_client(
+            rt.client.as_ref().unwrap(),
+            OutboundMode::Global,
+            &settings,
+            unix_now(),
+            ACCOUNTING_RPC_TIMEOUT,
+        )
+        .await;
+    let before = rt
+        .accounting
+        .next_summary_to_emit(true, true, unix_now(), &settings)
+        .unwrap();
+    assert_eq!(before.today.total_down(), 550);
     let _ = rt.machine.step(CoreEvent::UpgradeRequested {
         target_version: "0.99.0".into(),
     });
+    let started = tokio::time::Instant::now();
     rt.sync_verified_core_to_helper(&settings, sync_request())
         .await;
-    assert!(matches!(
-        internal_rx.recv().await,
-        Some(CoreEvent::UpgradeAborted { .. })
-    ));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    {
+        let mut state = server.state.lock().await;
+        assert!(!state.timeout_next_probe);
+        state.download_total = 900;
+    }
+    rt.accounting
+        .sample_from_client(
+            rt.client.as_ref().unwrap(),
+            OutboundMode::Global,
+            &settings,
+            unix_now(),
+            ACCOUNTING_RPC_TIMEOUT,
+        )
+        .await;
+    let after = rt
+        .accounting
+        .next_summary_to_emit(true, true, unix_now(), &settings)
+        .unwrap();
+    assert_eq!(after.today.total_down(), 900);
+    let aborted = internal_rx.recv().await.unwrap();
+    assert!(matches!(aborted, CoreEvent::UpgradeAborted { .. }));
+    rt.handle_core_event(aborted).await;
     assert!(server.applied_calls.lock().unwrap().is_empty());
+    let aborted_events = drain_events(&ev_rx);
+    assert!(aborted_events.contains(&BackendEvent::CoreUpgradeStage(UpgradeStage::Authorizing)));
+    assert!(!aborted_events.contains(&BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting)));
+
+    server.state.lock().await.core_pid = Some(4242);
+    let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.99.0".into(),
+    });
 
     // 2. Authorized sync -> passes staged_bin + Country.mmdb, preserves TUN, commits pointer, emits UpgradeSucceeded.
     let captured_ok = Arc::new(Mutex::new(Vec::new()));
@@ -10248,14 +10311,18 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
         .collect();
     assert_eq!(
         stages,
-        vec![UpgradeStage::Restarting, UpgradeStage::HealthChecking],
+        vec![
+            UpgradeStage::Authorizing,
+            UpgradeStage::Restarting,
+            UpgradeStage::HealthChecking
+        ],
         "UI must see the stages live and in order: {ui_events:?}"
     );
     let ev = internal_rx.recv().await.expect("success event");
     assert!(matches!(
         ev,
         CoreEvent::UpgradeSucceeded {
-            version,
+            ref version,
             pid: Some(4242),
             under_helper: true,
             ..
@@ -10281,6 +10348,12 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
 
     rt.rollback_pending_helper_core().await.unwrap();
     assert_eq!(server.rollback_calls.load(Ordering::Acquire), 0);
+    rt.handle_core_event(ev).await;
+    rt.helper.core_pid = live_pid;
+    server.state.lock().await.core_pid = live_pid;
+    let _ = rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.99.0-alpha+bad".into(),
+    });
     rt.sync_verified_core_to_helper(
         &settings,
         HelperCoreSyncRequest {
@@ -10289,6 +10362,8 @@ async fn helper_upgrade_sync_passes_staged_core_and_geodata_and_preserves_tun() 
             actual_version: "0.99.0-alpha+bad".parse().unwrap(),
             expected_sha: "deadbeef".into(),
             staged_bin,
+            runtime_yaml,
+            profile: None,
             source_helper_binary: tmp.path().join("meowoo-helper"),
             socket_path: server.socket.clone(),
             allow_uid: 501,
@@ -11673,6 +11748,8 @@ struct RestartMockHelper {
 struct RestartMockHelperState {
     core_running: bool,
     core_pid: Option<u32>,
+    timeout_next_probe: bool,
+    download_total: u64,
     tun_enabled: bool,
     mixed_port: u16,
     mode: String,
@@ -11702,6 +11779,8 @@ impl RestartMockHelper {
         let state = Arc::new(tokio::sync::Mutex::new(RestartMockHelperState {
             core_running: false,
             core_pid: None,
+            timeout_next_probe: false,
+            download_total: 0,
             tun_enabled: false,
             mixed_port: 0,
             mode: "rule".into(),
@@ -11729,6 +11808,9 @@ impl RestartMockHelper {
                             let first_line = req.lines().next().unwrap_or("");
                             let (status_line, body) = if first_line.starts_with("GET /version") {
                                 ("200 OK", format!(r#"{{"version":"{version}"}}"#))
+                            } else if first_line.starts_with("GET /connections") {
+                                let total = st.lock().await.download_total;
+                                ("200 OK", format!(r#"{{"downloadTotal":{total},"connections":[]}}"#))
                             } else if first_line.starts_with("PATCH /configs") {
                                 if let Some((_, raw_body)) = req.split_once("\r\n\r\n")
                                     && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_body)
@@ -11806,6 +11888,11 @@ impl RestartMockHelper {
                             }
                             let resp = match decode_request(line.as_bytes()) {
                                 Ok(HelperRequest::Ping | HelperRequest::Status) => {
+                                    if std::mem::take(&mut st.lock().await.timeout_next_probe) {
+                                        tokio::time::sleep(Duration::from_secs(3)).await;
+                                        drop(w);
+                                        return;
+                                    }
                                     let g = st.lock().await;
                                     HelperResponse::Ok {
                                         status: make_status(&g, &api),
@@ -14141,7 +14228,17 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
 
     let ui_events = drain_events(&ev_rx);
     let mut saw_success_toast = false;
+    let mut last_stage = UpgradeStage::Downloading;
     for ev in ui_events {
+        if let BackendEvent::CoreUpgradeStage(stage)
+        | BackendEvent::CoreStatus(CoreStatus::Upgrading { stage, .. }) = &ev
+        {
+            assert!(
+                *stage >= last_stage,
+                "late progress after {last_stage:?}: {stage:?}"
+            );
+            last_stage = *stage;
+        }
         if let BackendEvent::Toast(t) = &ev
             && t.level == ToastLevel::Success
             && t.title.contains(alpha_full)
@@ -14404,6 +14501,14 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
                 actual_version: alpha_parsed.clone(),
                 expected_sha: alpha_sha.clone(),
                 staged_bin: staged_bin.clone(),
+                runtime_yaml: meowoo_core_manager::build_runtime_config(
+                    &settings,
+                    helper_rt.mode,
+                    helper_rt.helper.tun_desired,
+                    None,
+                )
+                .unwrap(),
+                profile: None,
                 source_helper_binary: helper_bin,
                 socket_path: helper_sock,
                 allow_uid: 501,

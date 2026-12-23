@@ -13,13 +13,14 @@ Core lifecycle and backend supervise a real `meow` proxy core in an isolated dat
 ## How to get to it (user POV)
 
 - Launch `meowoo` (supervises `meow`, serves `ui.sock`, and spawns `meowoo-window` unless `--background` / `MEOWOO_NO_WINDOW=1`).
-- Choose `重启应用` for a staged application update. The resident transfers supervision of the same core, active port, proxy settings and traffic counters. A regular quit still stops the core and restores the system proxy.
-- Choose `升级内核` to switch the core independently. Download and preflight checks keep the old core live. The switch may interrupt active connections.
+- Choose `重启应用` for a staged application update. The resident transfers supervision of the same core, active port, proxy settings and traffic counters. The next automatic update check follows the regular 12-hour schedule. A regular quit still stops the core and restores the system proxy.
+- Choose `升级内核` to switch the core independently. Download, preflight checks and the authorization prompt keep the old core live. Canceling the prompt preserves the session and the update offer. The switch may interrupt active connections.
 - Edit mixed port, toggle System Proxy or TUN, import/reload/delete profiles, close the window (`Cmd+W`), or quit (`Cmd+Q` / menu bar `退出 Meowoo`).
 
 ## Driving it with verify-meowoo
 
 - Run `cargo test -p meowoo --bin meowoo -- live_backend_update_ live_backend_apply_and_restart helper_upgrade_sync failed_counter_read`. Check that an established HTTP CONNECT tunnel survives removal of the old bundle, that the helper receives no stop or reconfiguration request during handoff, and that a busy port remains selected even past the normal cold-start grace period. The existing listener must keep its settings until the port is free.
+- Run `cargo test -p meowoo-model preflight_and_canceled_authorization` and `cargo test -p meowoo --bin meowoo -- helper_upgrade_sync core_upgrade_and_cold_start authorization_completion` to check that progress advances in order, old session data stays visible and an authorization cancellation leaves the same core running. If the old process exits before cancellation, verify recovery and that the first traffic sample from the new process counts in full.
 - Verify the new core's reported version, port, outbound mode, log level and TUN state before committing it. Run `cargo test -p meowoo-helper rollback` to exercise the installer backup and legacy version pointer in isolated directories.
 - Run `cargo test -p meowoo-platform -- install_script readiness_requires` to simulate failed registration and missing readiness replies. The installer must restore the old files and restart the previous service. The helper tests use temporary sockets and a simulated service manager.
 

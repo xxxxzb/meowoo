@@ -33,7 +33,9 @@ pub use app_update_machine::{
     AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine, AppUpdateOffer,
     AppUpdateStatus, AppVersion, ManualUpdateReason, UpdateCapability,
 };
-pub use core_machine::{CoreEffect, CoreEvent, CoreMachine, CoreStatus, UpgradeStage};
+pub use core_machine::{
+    CoreEffect, CoreEvent, CoreMachine, CoreSession, CoreStatus, PreUpgradeCore, UpgradeStage,
+};
 pub use rule_overlay::{
     BOOTSTRAP_RULE_SCOPE, LiveRuleSlot, ResolvedRule, ResolvedRules, RuleMove, RuleOverlay,
     RulePlacement, RuleRef, apply_rule_overlay,

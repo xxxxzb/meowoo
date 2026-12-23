@@ -83,7 +83,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
             .filter(|c| c.chains.first() == Some(&target.name))
     };
     let count = matches().count();
-    let live = app.core_status.is_running() && app.mode != OutboundMode::Direct && !app.conn_paused;
+    let live = app.core_is_serving() && app.mode != OutboundMode::Direct && !app.conn_paused;
     let destination = matches().next().filter(|_| live).map(|c| {
         let name = c.metadata.display_host();
         if matches().all(|other| other.metadata.display_host() == name) {
@@ -92,7 +92,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
             "多个目标"
         }
     });
-    let context = if !app.core_status.is_running() {
+    let context = if !app.core_is_serving() {
         "内核未运行".into()
     } else if app.mode == OutboundMode::Direct {
         "直连模式".into()
@@ -140,7 +140,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
         ));
     }
     let testing = app.testing_group.as_ref() == Some(&target.name);
-    if app.core_status.is_running() {
+    if app.core_is_serving() {
         let exit = target.name.clone();
         head = head.child(button_tonal_busy(
             "ov-chain-test",

@@ -1288,6 +1288,7 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         let running = rt.state.app.core_status.clone();
         rt.update(|s, _| {
             s.app.core_status = CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "0.31.0".into(),
                 stage: UpgradeStage::Downloading,
@@ -1543,6 +1544,7 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
         // Downloading with a known size: deterministic progress bar, busy tag replaces actions.
         rt.update(|s, _| {
             s.app.core_status = CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "0.31.0".into(),
                 stage: UpgradeStage::Downloading,
@@ -1578,6 +1580,7 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
                 UpgradeStage::Verifying,
                 UpgradeStage::Extracting,
                 UpgradeStage::Validating,
+                UpgradeStage::Authorizing,
                 UpgradeStage::Restarting,
                 UpgradeStage::HealthChecking,
             ] {
@@ -1628,6 +1631,50 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             );
         }
     }
+}
+
+#[test]
+fn returning_to_settings_after_update_centers_once_without_stealing_later_scrolls() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    app.focus_app_update = true;
+    app.app_update_confirmed = true;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.01, tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let ([_, y, _, h], _) = rt.presented("app-update-row").unwrap();
+    assert!(y >= TOOLBAR_HEIGHT && y + h <= 640.0, "update row at y={y}");
+    assert!(
+        texts_under_key(&rt, "app-update-row")
+            .iter()
+            .any(|s| s == "应用已更新")
+    );
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::AppUpdateStatus(AppUpdateStatus::Checking {
+                manual: true,
+            }))
+    });
+    rt.frame(1.01);
+    assert!(!rt.state.app.app_update_confirmed);
+    rt.wheel(640.0, 400.0, 1200.0);
+    for i in 61..=120 {
+        let t = f64::from(i) / 60.0;
+        rt.update(|s, tx| {
+            crate::on_poll(s, t, tx);
+        });
+        rt.frame(t);
+    }
+    let ([_, y, _, _], _) = rt.presented("app-update-row").unwrap();
+    assert!(y > 640.0, "unexpected focus after scrolling away at y={y}");
 }
 
 #[test]
@@ -10174,6 +10221,7 @@ fn settings_core_up_to_date_matches_app_update_green_and_formats_non_semver_tags
         s.app.select_update_channel(UpdateChannel::Alpha);
         s.app
             .apply_event(BackendEvent::CoreStatus(CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "Prerelease-Alpha".into(),
                 stage: UpgradeStage::Downloading,

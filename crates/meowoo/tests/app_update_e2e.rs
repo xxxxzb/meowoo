@@ -94,7 +94,7 @@ fn build_fake_app_bundle(
         FakeBundleBehavior::Healthy { marker_file } => {
             let marker = marker_file.to_string_lossy();
             format!(
-                "#!/bin/sh\nset -eu\nif [ -n \"${{MEOWOO_UPDATE_READY_FILE:-}}\" ]; then\n  printf '%s' \"${{MEOWOO_UPDATE_READY_TOKEN:-ready}}\" > \"${{MEOWOO_UPDATE_READY_FILE}}\"\nfi\nprintf '%s|%s\\n' \"{version}\" \"${{MEOWOO_UPDATE_ROLLED_BACK:-}}\" >> \"{marker}\"\n"
+                "#!/bin/sh\nset -eu\nif [ -n \"${{MEOWOO_UPDATE_READY_FILE:-}}\" ]; then\n  printf '%s' \"${{MEOWOO_UPDATE_READY_TOKEN:-ready}}\" > \"${{MEOWOO_UPDATE_READY_FILE}}\"\nfi\nprintf '%s|%s|%s\\n' \"{version}\" \"${{MEOWOO_UPDATE_ROLLED_BACK:-}}\" \"${{MEOWOO_UPDATE_WINDOW:-}}\" >> \"{marker}\"\n"
             )
         }
         FakeBundleBehavior::HealthyWithStartupCleanup {
@@ -460,6 +460,7 @@ async fn e2e_normal_upgrade_fetches_verifies_swaps_handshakes_and_cleans_up() {
         LaunchModeArg::DirectExec,
     )
     .expect("prepare same-volume 0700 handoff");
+    handoff.args.reopen_page = Some(meowoo_model::Page::Settings);
     handoff.args.wait_pid = parent_pid;
     handoff.args.wait_timeout_ms = 5_000;
     handoff.args.ready_timeout_ms = 5_000;
@@ -488,7 +489,7 @@ async fn e2e_normal_upgrade_fetches_verifies_swaps_handshakes_and_cleans_up() {
     assert_eq!(read_bundle_short_version(&target_app), "0.3.0");
     let marker = fs::read_to_string(&marker_file).expect("new app wrote launch marker");
     assert!(
-        marker.contains("0.3.0|"),
+        marker.contains("0.3.0||settings"),
         "expected v0.3.0 launch marker, got: {marker}"
     );
     assert!(
@@ -817,6 +818,7 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
             LaunchModeArg::DirectExec,
         )
         .expect("prepare rollback test handoff");
+        handoff.args.reopen_page = None;
         handoff.args.wait_pid = parent_pid;
         handoff.args.wait_timeout_ms = 3_000;
         handoff.args.ready_timeout_ms = ready_timeout_ms;
@@ -860,7 +862,7 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
         // 3. Restored 0.2.0 app was relaunched with MEOWOO_UPDATE_ROLLED_BACK=0.3.0.
         let saw_relaunch = wait_until(Duration::from_secs(3), || {
             fs::read_to_string(&relaunch_marker)
-                .map(|s| s.contains("0.2.0|0.3.0"))
+                .map(|s| s.contains("0.2.0|0.3.0|background"))
                 .unwrap_or(false)
         });
         assert!(

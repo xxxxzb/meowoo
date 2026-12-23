@@ -940,9 +940,12 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
         format!(
             "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
         ),
-        // Wait up to 13s (26 x 0.5s), strictly exceeding the LaunchDaemon plist ExitTimeOut=10s.
+        // Quick probes for a clean exit, with 13s total for launchd's 10s ExitTimeOut.
         format!(
-            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep 0.5; i=$((i + 1)); done; return 1"
+            "for delay in 0.05 0.10 0.15 0.20; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep \"$delay\"; done"
+        ),
+        format!(
+            "i=0; while [ \"$i\" -lt 25 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep 0.5; i=$((i + 1)); done; return 1"
         ),
         "}".into(),
         "restore_install() {".into(),
@@ -1374,7 +1377,8 @@ mod tests {
         );
         assert!(install_script.contains("[ ! -L '/tmp/Meowoo'\\''s Build/meowoo-helper' ]"));
         assert!(install_script.contains("[ ! -L '/tmp/Meowoo'\\''s Build/Country.mmdb' ]"));
-        assert!(install_script.contains("-lt 26"));
+        assert!(install_script.contains("for delay in 0.05 0.10 0.15 0.20"));
+        assert!(install_script.contains("-lt 25"));
         assert!(install_script.contains("/usr/bin/plutil -lint"));
         assert!(install_script.contains("/usr/sbin/chown root:wheel"));
         assert!(install_script.contains("/bin/launchctl bootstrap system"));

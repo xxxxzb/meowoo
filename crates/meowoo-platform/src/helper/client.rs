@@ -216,6 +216,7 @@ impl HelperClient {
     ) -> Result<HelperStatus, HelperClientError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let mut last_error = HelperClientError::Timeout(timeout);
+        let mut retry = Duration::from_millis(10);
         while tokio::time::Instant::now() < deadline {
             match tokio::time::timeout_at(deadline, self.ping()).await {
                 Ok(Ok(status)) => return Ok(status),
@@ -223,10 +224,8 @@ impl HelperClient {
                 Ok(Err(err)) => last_error = err,
                 Err(_) => break,
             }
-            tokio::time::sleep_until(
-                (tokio::time::Instant::now() + Duration::from_millis(120)).min(deadline),
-            )
-            .await;
+            tokio::time::sleep_until((tokio::time::Instant::now() + retry).min(deadline)).await;
+            retry = (retry * 2).min(Duration::from_millis(120));
         }
         Err(last_error)
     }

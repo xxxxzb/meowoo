@@ -329,6 +329,12 @@ static SCENES: &[SceneSpec] = &[
             },
         )
     }),
+    ("settings-update-resumed", |s| {
+        load_scene(s, Page::Settings, ThemePreference::Dark, false);
+        s.app.tun_status = TunStatus::Running;
+        s.app.focus_app_update = true;
+        s.app.app_update_confirmed = true;
+    }),
     ("settings-update-ready", |s| {
         load_app_update_scene(
             s,
@@ -400,6 +406,7 @@ static SCENES: &[SceneSpec] = &[
             s,
             ThemePreference::Dark,
             CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "0.31.0".into(),
                 stage: UpgradeStage::Downloading,
@@ -412,6 +419,7 @@ static SCENES: &[SceneSpec] = &[
             s,
             ThemePreference::Light,
             CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "0.31.0".into(),
                 stage: UpgradeStage::Downloading,
@@ -424,9 +432,23 @@ static SCENES: &[SceneSpec] = &[
             s,
             ThemePreference::Dark,
             CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
                 from_version: "0.30.0".into(),
                 to_version: "0.31.0".into(),
                 stage: UpgradeStage::Validating,
+            },
+            None,
+        )
+    }),
+    ("settings-core-authorizing", |s| {
+        load_core_upgrade_scene(
+            s,
+            ThemePreference::Light,
+            CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Authorizing,
             },
             None,
         )
@@ -726,7 +748,8 @@ fn load_core_upgrade_scene(
     progress: Option<(u64, u64)>,
 ) {
     load_scene(s, Page::Settings, theme, false);
-    s.app.core_status = status;
+    s.app
+        .apply_event(meowoo_model::BackendEvent::CoreStatus(status));
     s.app.core_upgrade_progress = progress;
 }
 
@@ -1291,6 +1314,10 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
         return true;
     }
     let mut changed = backend_changed || control_changed;
+    if std::mem::take(&mut s.app.focus_app_update) && s.app.page == Page::Settings {
+        tx.scroll_center_in_instant("content-scroll", pages::settings::APP_UPDATE_ROW_KEY);
+        changed = true;
+    }
     if s.apply_scene_rate_ticks(clock, tx) {
         changed = true;
     }
@@ -1605,6 +1632,37 @@ mod tests {
     }
 
     #[test]
+    fn update_focus_is_consumed_once_and_page_reporting_retries_the_latest_page() {
+        let (command_tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (_tx, event_rx) = std::sync::mpsc::sync_channel(8);
+        let mut app = AppState::default();
+        app.page = Page::Settings;
+        app.focus_app_update = true;
+        let mut ui = UiState::new(
+            app,
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        let (_control_tx, control_rx) = std::sync::mpsc::channel();
+        ui.window_control_rx = Some(control_rx);
+        assert!(on_poll(&mut ui, 0.1, &mut Tx::default()));
+        assert!(!ui.app.focus_app_update);
+        ui.go(Page::Rules);
+        ui.go(Page::Dns);
+        ui.go(Page::Logs);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::WindowPage(Page::Rules));
+        let _ = on_poll(&mut ui, 0.2, &mut Tx::default());
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::WindowPage(Page::Logs));
+        let _ = on_poll(&mut ui, 0.3, &mut Tx::default());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn visibility_report_retries_in_on_poll_after_full_channel() {
         use meowoo_model::BackendEvent;
         use std::sync::mpsc;
@@ -1736,6 +1794,10 @@ mod tests {
         let mut tx = Tx::default();
         assert!(on_poll(&mut ui, 0.1, &mut tx));
         assert_eq!(ui.app.page, Page::Settings);
+        assert_eq!(
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::WindowPage(Page::Settings)
+        );
 
         ctrl_tx
             .send(WindowControl::ShutdownWindow)

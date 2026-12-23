@@ -391,11 +391,18 @@ impl<
                         .await;
                 }
                 CoreEffect::SpawnPreviousCore => {
+                    let previous_helper_pid = self.helper.core_pid;
                     if let Some(mut candidate) = self.managed_core.take() {
                         candidate.stop_gracefully().await;
                     }
                     match self.prepare_and_spawn_core(&eff).await {
                         Ok(meta) => {
+                            if previous_helper_pid.is_some()
+                                && (!meta.under_helper
+                                    || previous_helper_pid != self.helper.core_pid)
+                            {
+                                self.accounting.reset_core_cursor();
+                            }
                             self.pending_under_helper = meta.under_helper;
                             self.pending_core_version = meta.binary_version.clone();
                             if let Some(c) = self.client.as_ref() {

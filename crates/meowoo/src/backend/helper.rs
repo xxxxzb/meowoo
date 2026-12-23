@@ -9,11 +9,6 @@ pub(super) async fn supervise_helper_core<H: HelperServiceInstaller + 'static>(
         Ok(status) => {
             helper.consecutive_probe_failures = 0;
             if !status.core_running {
-                helper.core_pid = None;
-                if helper.tun_status.is_active() {
-                    helper.tun_status = TunStatus::Off;
-                    emit.send(BackendEvent::Tun(TunStatus::Off));
-                }
                 return Some("特权助手托管的内核进程意外退出".into());
             }
             helper.core_pid = status.core_pid;
@@ -45,11 +40,6 @@ pub(super) async fn supervise_helper_core<H: HelperServiceInstaller + 'static>(
             helper.consecutive_probe_failures = helper.consecutive_probe_failures.saturating_add(1);
             if helper.consecutive_probe_failures >= 2 {
                 helper.consecutive_probe_failures = 0;
-                helper.core_pid = None;
-                if helper.tun_status.is_active() {
-                    helper.tun_status = TunStatus::Off;
-                    emit.send(BackendEvent::Tun(TunStatus::Off));
-                }
                 warn!(error = %err, "privileged helper connection lost; triggering recovery");
                 return Some(format!("特权助手连接异常断开：{err}"));
             }
@@ -64,6 +54,19 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) async fn handle_helper_core_exit(&mut self, reason: String) {
+        self.helper.core_pid = None;
+        self.client = None;
+        if self.helper.tun_status.is_active() {
+            self.helper.tun_status = TunStatus::Off;
+            self.emit.send(BackendEvent::Tun(TunStatus::Off));
+        }
+        let _ = self.accounting.flush_if_dirty(unix_now());
+        self.accounting.reset_core_cursor();
+        self.handle_core_event(CoreEvent::ProcessExited { code: None, reason })
+            .await;
+    }
+
     pub(super) async fn handle_toggle_tun(&mut self) {
         if self.helper.op_in_flight {
             self.emit.toast(
