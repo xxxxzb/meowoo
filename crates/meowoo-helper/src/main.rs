@@ -388,30 +388,7 @@ impl HelperDaemon {
                     .map_err(|e| e.to_string())?;
             }
         }
-        let verify_secret_file = |allow_missing: bool| -> Result<(), String> {
-            match fs::symlink_metadata(&self.dirs.secret_file) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => Ok(()),
-                Ok(_) => Err(format!(
-                    "refused non-regular secret file {}",
-                    self.dirs.secret_file.display()
-                )),
-                Err(e) if allow_missing && e.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!(
-                    "stat secret {}: {e}",
-                    self.dirs.secret_file.display()
-                )),
-            }
-        };
-        verify_secret_file(true)?;
-        let secret = ensure_secret_file(&self.dirs).map_err(|e| e.to_string())?;
-        verify_secret_file(false)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            fs::set_permissions(&self.dirs.secret_file, fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(secret)
+        ensure_secret_file(&self.dirs).map_err(|e| e.to_string())
     }
 
     async fn apply_core(
@@ -476,10 +453,16 @@ impl HelperDaemon {
 
         let control_socket_path = self.dirs.control_sock.clone();
 
-        // Seamless hot-reload path: when the supervised core is already running on the same
-        // binary and mixed-port, apply via `PUT /configs?force=true` so TUN toggles and settings
-        // changes never drop active ports or WebSocket streams.
-        if self.refresh_running_state().await && self.running_meta.as_ref() == Some(&desired_meta) {
+        // The core only reads its secret at startup.
+        if self.refresh_running_state().await
+            && self.running_meta.as_ref() == Some(&desired_meta)
+            && self
+                .api_target
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|target| target.secret == secret)
+        {
             let client = CoreClient::new(ControlEndpoint::Unix(control_socket_path), Some(secret));
             let reload_res = tokio::select! {
                 _ = cancel.cancelled() => {

@@ -5,6 +5,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 ## Sub-features
 
 - Subscription imports exclude quota and expiry notices from node counts and strategy groups. Regenerating the runtime config also filters cached profiles.
+- Subscription downloads and usage queries follow bounded redirects without sending a `Referer`. An HTTPS hop cannot redirect back to HTTP.
 
 - `proxies-groups-card-layout`: left strategy-group card (`px-groups-card`) tightly frames all `grp-*` rows at `1280x820` and `960x640` in dark and light modes.
 - `proxies-group-reorder`: dragging a `grp-*` row (`px-groups-reorder-hint`) reorders and persists per subscription without changing selection; plain tap selects.
@@ -21,6 +22,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 ## Driving it with verify-meowoo
 
 - Run `cargo test -p meowoo-core-manager subscription_notices` for cached YAML and empty-group rejection. In `live-backend`, the URI import test loads a quota notice before JP Test and checks the core exposes only the real node from the pair.
+- Run `cargo test -p meowoo-core-manager subscription_redirects_` to check request headers at a second loopback origin and the HTTPS downgrade policy.
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 

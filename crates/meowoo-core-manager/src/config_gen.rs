@@ -1178,6 +1178,10 @@ pub struct SubscriptionFetcher {
     max_body_bytes: usize,
 }
 
+fn is_https_downgrade(previous: &[url::Url], next: &url::Url) -> bool {
+    next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https")
+}
+
 impl SubscriptionFetcher {
     pub fn new() -> Result<Self, ConfigGenError> {
         Self::with_timeout(Duration::from_secs(20))
@@ -1186,6 +1190,13 @@ impl SubscriptionFetcher {
     pub fn with_timeout(timeout: Duration) -> Result<Self, ConfigGenError> {
         let client = reqwest::Client::builder()
             .no_proxy()
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if is_https_downgrade(attempt.previous(), attempt.url()) {
+                    return attempt.error("refused subscription redirect from HTTPS to HTTP");
+                }
+                reqwest::redirect::Policy::default().redirect(attempt)
+            }))
             .timeout(timeout)
             .user_agent("clash.meta/meowoo")
             .build()
@@ -2402,6 +2413,68 @@ rules:
         let parsed_w: Value = serde_saphyr::from_str(&yaml_w).unwrap();
         assert!(parsed_w["dns"].get("listen").is_none());
         assert_eq!(parsed_w["dns"]["nameserver"], json!([DEFAULT_DNS_UPSTREAM]));
+    }
+
+    #[tokio::test]
+    async fn subscription_redirects_omit_referer_for_profile_and_usage() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        async fn respond(listener: &TcpListener, response: &str) -> bool {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut stream).lines();
+            let mut has_referer = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                has_referer |= line.to_ascii_lowercase().starts_with("referer:");
+            }
+            stream.write_all(response.as_bytes()).await.unwrap();
+            has_referer
+        }
+
+        let start = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let end = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/private/feed?key=sample",
+            start.local_addr().unwrap()
+        );
+        let redirect = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{}/feed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            end.local_addr().unwrap()
+        );
+        let body = "proxies: []";
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nSubscription-Userinfo: total=42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let server = tokio::spawn(async move {
+            let mut observed = [false; 2];
+            for sent in &mut observed {
+                respond(&start, &redirect).await;
+                *sent = respond(&end, &ok).await;
+            }
+            observed
+        });
+        let fetcher = SubscriptionFetcher::with_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(fetcher.fetch(&url).await.unwrap().body, body);
+        assert_eq!(
+            fetcher.fetch_userinfo(&url).await.unwrap().total_bytes,
+            Some(42)
+        );
+        assert_eq!(server.await.unwrap(), [false, false]);
+    }
+
+    #[test]
+    fn subscription_redirects_never_downgrade_after_https() {
+        let http = url::Url::parse("http://example.test/feed").unwrap();
+        let https = url::Url::parse("https://example.test/feed").unwrap();
+        let chain = [http, https];
+        assert!(!is_https_downgrade(&chain[..1], &chain[0]));
+        assert!(!is_https_downgrade(&chain[..1], &chain[1]));
+        assert!(!is_https_downgrade(&chain, &chain[1]));
+        assert!(is_https_downgrade(&chain, &chain[0]));
     }
 
     #[tokio::test]

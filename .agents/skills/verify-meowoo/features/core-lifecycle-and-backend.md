@@ -24,6 +24,7 @@ Preconditions: `doctor` reports `READY` and a real `meow` binary (`>= 0.30`) is 
 
 - **Zero host LaunchDaemon side effects:** confirm `/Library/LaunchDaemons/app.meowoo.helper.plist` and `/var/run/meowoo-helper.sock` were not created or modified.
 - **Resident lightweight baseline:** run `"$V" resident-audit --run-id "$RUN_ID"` (add `--release` for release audit) and confirm exit code `0` in `resident-audit/resident-audit.log`.
+- Run `cargo test -p meowoo-core-manager secret_file_` for private token reuse, rotation and link rejection. In `live-backend`, the helper should keep the core PID for ordinary reloads and restart the core after token rotation, with the API still usable.
 - **Full-stack dual-binary E2E:** run `"$V" live-e2e --run-id "$RUN_ID"` and visually inspect `target/verify-proof/$RUN_ID/live-e2e/live-settings.png` (`内核运行中` + isolated config path).
 - **Live Overview memory & honest exit-card check:** run `live-e2e` with `[{"t": 2.5, "type": "mark", "name": "end"}]` and `--label live-overview --at mark:end`; assert `ov-mem-client` / `ov-mem-core` live readings and `ov-exit-stability` showing `—` (no fabricated percentage on fresh idle startup), and inspect `live-overview.png`.
 
