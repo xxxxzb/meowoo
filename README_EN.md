@@ -25,6 +25,12 @@ Click the cat ears in the menu bar to switch nodes and check speeds. Close the w
 
 </div>
 
+## Why the name "Meowoo"?
+
+**Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"* instead of a utilitarian *"Meow Desktop."*
+
+That's also how it's meant to feel on your Mac: like a quiet cat curled up in the menu bar, sipping almost no memory until you tap the cat-ear `M` icon to check traffic or switch nodes.
+
 ## Download and install
 
 Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. The app includes the proxy core.
