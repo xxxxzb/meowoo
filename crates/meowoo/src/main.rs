@@ -197,7 +197,7 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::GroupDelayTesting { .. }
         | BackendEvent::Subscriptions(_, _)
         | BackendEvent::TrafficAccounting(_)
-        // TODO(integration): include BackendEvent::ExitChecking(_) with ExitIp.
+        | BackendEvent::ExitChecking(_)
         | BackendEvent::ExitIp { .. }
         | BackendEvent::AppUpdateStatus(_)
         | BackendEvent::UpdateRestore(_)
@@ -814,9 +814,8 @@ fn main() {
                     if tray_server
                         .tray_menu_snapshot()
                         .is_some_and(|m| m.quick.check_enabled)
-                        && let Some(command) = meowoo_tray::refresh_exit_command()
                     {
-                        let _ = tray_cmd_tx.try_send(command);
+                        let _ = tray_cmd_tx.try_send(UiCommand::RefreshExit);
                     }
                 }
                 NativeTrayEvent::AppUpdateAction => match tray_server.state_snapshot().app_update {
@@ -894,8 +893,12 @@ mod tests {
         for event in [
             BackendEvent::Subscriptions(Vec::new(), None),
             BackendEvent::TrafficAccounting(Box::default()),
+            BackendEvent::ExitChecking(1),
             BackendEvent::ExitIp {
-                ip: "203.0.113.23".into(),
+                request: 1,
+                checked_at: 1,
+                country: None,
+                ip: Some("203.0.113.23".into()),
                 location: None,
             },
             BackendEvent::GroupDelayTesting {

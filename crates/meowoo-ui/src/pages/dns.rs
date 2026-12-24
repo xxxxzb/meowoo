@@ -615,7 +615,7 @@ fn site_card(s: &UiState, p: &Palette) -> El {
                             .wrap(),
                     )
                     .child(button_tonal("dns-switch", None, "切换节点", p, |st| {
-                        st.go(meowoo_model::Page::Proxies)
+                        st.go_to_proxy_group(st.app.primary_group_name())
                     })),
             );
     }

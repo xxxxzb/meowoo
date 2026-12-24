@@ -46,7 +46,7 @@ fn subscription_check_and_budget_track_the_live_subscription_not_the_stats_tab()
     assert!(switched.usage_line.contains("本地估算"));
     let budget = switched.budget.unwrap();
     assert!(
-        budget.contains("12 天") && budget.contains("3.00 GB"),
+        budget.contains("约 4 天用完") && budget.contains("3 GB/天"),
         "{budget}"
     );
 
@@ -294,7 +294,7 @@ fn exit_check_never_presents_a_previous_result_as_pending_or_failed() {
     status.exit_failed = true;
     let failed = TrayQuickActions::from_app(&app, &status);
     assert_eq!(failed.check_title, "出口检测失败 · 重新检测");
-    assert_eq!(failed.check_enabled, refresh_exit_command().is_some());
+    assert!(failed.check_enabled);
     app.exit_ip = None;
     assert!(quick(&app).check_title.contains("尚未检测"));
     app.core_status = CoreStatus::Stopped;

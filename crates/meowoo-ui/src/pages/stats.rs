@@ -1316,7 +1316,7 @@ fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
     } else {
         String::new()
     };
-    col()
+    let details = col()
         .w_full()
         .gap(3.0)
         .child(
@@ -1334,7 +1334,25 @@ fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
                 .font(sans(11.5, 400.0).lh(17.0))
                 .color(p.ink3)
                 .wrap(),
+        );
+    if s.app.settings.active_subscription_id.as_deref() == Some(usage.subscription_id.as_str())
+        && matches!(
+            usage.budget_outlook(),
+            Some(UsageOutlook::RunsOutIn(_) | UsageOutlook::Exhausted | UsageOutlook::OverQuota)
         )
+    {
+        details.child(button_ghost(
+            "stats-low-multiplier",
+            None,
+            "查看低倍率节点",
+            true,
+            false,
+            p,
+            UiState::go_to_low_multiplier_nodes,
+        ))
+    } else {
+        details
+    }
 }
 
 fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {

@@ -4,7 +4,9 @@ use std::net::IpAddr;
 use meowoo_model::format::{format_bytes, redact_urls_in_text};
 use meowoo_model::{AppState, OutboundMode, Port, ProxyNode, ResolvedUsageView, UsageAlertLevel};
 
-use crate::bridge::{TrayInputs, budget_label, refresh_exit_command};
+use crate::bridge::TrayInputs;
+use meowoo_model::api::DelayStatus;
+use meowoo_model::stats::UsageOutlook;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCopy {
@@ -97,14 +99,15 @@ impl TrayQuickActions {
             subscriptions: subscriptions(app, inputs.privacy),
             exit_line,
             usage_line: usage_line(&usage),
-            budget: budget_label(&usage),
+            budget: usage
+                .remaining_bytes
+                .filter(|&v| v > 0)
+                .and_then(|_| usage.budget_label()),
             favorites: shortcuts("常用节点", inputs.favorites, app, &groups, inputs.privacy),
             recent: shortcuts("最近使用", inputs.recent, app, &groups, inputs.privacy),
             copy_port,
             check_title: check_title(app, inputs, ready),
-            check_enabled: copy_port.is_some()
-                && !inputs.exit_pending
-                && refresh_exit_command().is_some(),
+            check_enabled: copy_port.is_some() && !inputs.exit_pending,
         }
     }
 }
@@ -220,13 +223,17 @@ fn delay_label(app: &AppState, name: &str, groups: &[&ProxyNode]) -> String {
     {
         return "测速中…".into();
     }
-    let node = app.proxies.proxies.get(name);
-    if let Some(ms) = node.and_then(ProxyNode::latest_delay_ms) {
-        format!("{ms} ms")
-    } else if node.is_some_and(|n| n.history.last().is_some_and(|sample| sample.delay == 0)) {
-        "测速失败".into()
-    } else {
-        "未测速".into()
+    match app
+        .proxies
+        .proxies
+        .get(name)
+        .map(|node| node.delay_status(false))
+    {
+        Some(DelayStatus::Success(ms)) => format!("{ms} ms"),
+        Some(DelayStatus::Timeout) => "测速超时".into(),
+        Some(DelayStatus::Failed) => "测速失败".into(),
+        Some(DelayStatus::Testing) => "测速中…".into(),
+        _ => "未测速".into(),
     }
 }
 
@@ -267,14 +274,11 @@ fn usage_line(usage: &ResolvedUsageView) -> String {
     } else if remaining == 0 {
         "套餐已用尽".into()
     } else {
-        let risk = if usage.elapsed_days == 0 || usage.cycle_daily_avg_bytes == 0 {
-            "暂无预测"
-        } else if usage.projected_overage_bytes > 0 {
-            "预计超额"
-        } else if usage.alert_level != UsageAlertLevel::None {
-            "余量偏低"
-        } else {
-            "预计够用"
+        let risk = match usage.budget_outlook() {
+            Some(UsageOutlook::RunsOutIn(_)) => "预计超额",
+            Some(UsageOutlook::EnoughUntilReset) => "预计够用",
+            _ if usage.alert_level != UsageAlertLevel::None => "余量偏低",
+            _ => "暂无预测",
         };
         format!("余 {} · {risk}", format_bytes(remaining))
     };

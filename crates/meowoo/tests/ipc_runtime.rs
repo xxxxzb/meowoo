@@ -1118,11 +1118,23 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
             ..Default::default()
         },
     )));
+    server.publish_event(BackendEvent::ActivePort(Port::try_new(28732).unwrap()));
+    server.publish_event(BackendEvent::ExitChecking(42));
+    assert!(
+        server
+            .tray_menu_snapshot()
+            .unwrap()
+            .quick
+            .check_title
+            .contains("正在检测")
+    );
     server.publish_event(BackendEvent::ExitIp {
-        ip: "203.0.113.58".into(),
+        request: 42,
+        checked_at: 1,
+        country: None,
+        ip: Some("203.0.113.58".into()),
         location: None,
     });
-    server.publish_event(BackendEvent::ActivePort(Port::try_new(28732).unwrap()));
     let next = server.tray_menu_snapshot().unwrap().quick;
     assert!(next.budget.is_some());
     assert!(next.check_title.contains("203.0.113.58"));

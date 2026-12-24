@@ -977,7 +977,7 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                         })
                     } else {
                         button_ghost("ov-switch-exit", None, "切换", false, false, p, |st| {
-                            st.go(Page::Proxies)
+                            st.go_to_proxy_group(st.app.primary_group_name())
                         })
                     },
                 ),
@@ -1259,7 +1259,17 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
         UsageAlertLevel::Critical { .. } => c.border(1.5, p.bad.alpha(0.85)),
         UsageAlertLevel::None => c,
     };
-    c.child(header).child(body).into_el()
+    c = c.child(header).child(body);
+    if let Some(label) = usage.budget_label() {
+        c = c.child(
+            text(label)
+                .key("ov-daily-budget")
+                .font(sans(12.0, 500.0))
+                .color(p.ink2)
+                .wrap(),
+        );
+    }
+    c.into_el()
 }
 
 fn route_pill(key: String, route: TrafficRoute, p: &Palette) -> El {

@@ -11,7 +11,6 @@ mod quick_actions;
 pub mod tray_logic;
 
 pub use app_loop::{dispatch_to_main, run_accessory_app_loop, stop_accessory_app_loop};
-pub use bridge::refresh_exit_command;
 pub use native_tray::{
     NativeTrayEvent, copy_proxy, current_displays, install, sync, sync_snapshot, teardown,
 };
