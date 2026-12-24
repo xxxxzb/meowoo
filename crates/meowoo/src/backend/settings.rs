@@ -10,6 +10,106 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) async fn add_user_rule(&mut self, raw: &str) -> Option<usize> {
+        use meowoo_model::rule_overlay::{first_fallback, is_fallback};
+        let Some(core) = self.client.clone() else {
+            self.emit
+                .toast(ToastLevel::Warning, "内核未运行，无法添加规则", None);
+            return None;
+        };
+        if !raw.contains(',') || raw.contains(['\n', '\r']) {
+            self.emit.toast_formatted_error(
+                "添加规则失败",
+                format_text_error("请输入一条完整的规则", "规则格式无效"),
+            );
+            return None;
+        }
+        let Ok(profile) = profile_or_notify(&self.dirs, &self.settings, &self.emit) else {
+            return None;
+        };
+        let Ok(base) = extract_base_rules(profile.as_deref()) else {
+            self.emit
+                .toast(ToastLevel::Warning, "无法读取当前订阅的规则", None);
+            return None;
+        };
+        let before = match core.rules().await {
+            Ok(s) => s,
+            Err(e) => {
+                self.emit
+                    .toast_formatted_error("读取当前规则失败", format_client_error(&e));
+                return None;
+            }
+        };
+        let target = first_fallback(&before.rules);
+        if target.is_some() && raw.split_once(',').is_some_and(|(t, _)| is_fallback(t)) {
+            self.emit.toast(
+                ToastLevel::Warning,
+                "已有启用的兜底规则，请先停用原规则",
+                None,
+            );
+            return None;
+        }
+        let anchor = if let Some(to) = target {
+            let resolved =
+                meowoo_model::apply_rule_overlay(&base, self.settings.active_rule_overlay())
+                    .with_prefix_rules(self.system_hosts.direct_rules());
+            let Some(anchor) = resolved.rule_ref_at(Some(&before.rules), to) else {
+                self.emit.toast(
+                    ToastLevel::Warning,
+                    "规则列表已变化，请重新加载后再添加",
+                    None,
+                );
+                return None;
+            };
+            Some(anchor)
+        } else {
+            None
+        };
+        if let Err(e) = core.append_rule(raw).await {
+            self.emit
+                .toast_formatted_error("添加规则失败", format_client_error(&e));
+            return None;
+        }
+        let tail = before.rules.len();
+        let positioned = if let Some(to) = target
+            && let Err(e) = core.reorder_rule(tail, to).await
+        {
+            self.emit
+                .toast_formatted_error("调整新规则位置失败", format_client_error(&e));
+            false
+        } else {
+            true
+        };
+        let saved = positioned
+            && edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                next.active_rule_overlay_mut()
+                    .insert_user_rule(raw, &base, anchor);
+            });
+        if saved {
+            self.sync_runtime_config_on_disk();
+            self.emit.toast(
+                ToastLevel::Success,
+                "已添加规则",
+                Some(format!(
+                    "第 {} 条 · 规则模式下生效",
+                    target.unwrap_or(tail) + 1
+                )),
+            );
+        } else if let Err(e) = self.hot_apply_system_hosts_update().await {
+            self.emit.toast_formatted_error(
+                "无法恢复原规则，请重新加载配置",
+                format_text_error("运行规则可能与已保存的配置不一致", &e),
+            );
+        } else {
+            self.emit
+                .toast(ToastLevel::Warning, "新规则未保存，已恢复原规则", None);
+        }
+        if let Ok(rules) = core.rules().await {
+            self.emit.send(BackendEvent::Rules(rules));
+        }
+        saved.then_some(target.unwrap_or(tail))
+    }
+
     pub(super) async fn apply_settings_change(
         &mut self,
         candidate: &AppSettings,

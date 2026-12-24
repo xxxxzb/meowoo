@@ -2420,9 +2420,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 1, to: 0 })
-        .unwrap();
-    cmd_tx
         .send(UiCommand::ToggleRule {
             index: 0,
             disabled: true,
@@ -4939,7 +4936,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rejected rule must not create/persist settings overlay"
     );
 
-    // 1. Add two rules, reorder both above MATCH, and disable index 0.
+    // Newly added rules are immediately reachable before MATCH.
     cmd_tx
         .send(UiCommand::AppendRule {
             rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
@@ -4951,7 +4948,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         })
         .expect("append beta");
     let after_append = vec![
-        ("Match".into(), "".into(), "节点选择".into(), false),
         (
             "DomainSuffix".into(),
             "alpha.test".into(),
@@ -4964,16 +4960,13 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
             "节点选择".into(),
             false,
         ),
+        ("Match".into(), "".into(), "节点选择".into(), false),
     ];
     let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
 
-    // Reorder beta (2 -> 0) and alpha (2 -> 1) -> [beta, alpha, MATCH].
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 0 })
+        .send(UiCommand::ReorderRule { from: 1, to: 0 })
         .expect("reorder beta to top");
-    cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
-        .expect("reorder alpha before match");
     cmd_tx
         .send(UiCommand::ToggleRule {
             index: 0,
@@ -5253,7 +5246,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         })
         .expect("append only-a");
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 3, to: 0 })
+        .send(UiCommand::ReorderRule { from: 2, to: 0 })
         .expect("move only-a to top");
     cmd_tx
         .send(UiCommand::ToggleRule {
@@ -6424,7 +6417,7 @@ async fn bootstrap_main_visible_state_cancels_mid_flight_without_leaking_or_mark
         let cancel = cancel.clone();
         let done = Arc::clone(&done);
         async move {
-            bootstrap_main_visible_state(&client, 17890, &emit, true, cancel, done).await;
+            bootstrap_main_visible_state(&client, &emit, true, cancel, done).await;
         }
     });
 

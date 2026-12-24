@@ -9,6 +9,18 @@ use crate::api::RuleEntry;
 /// Scope key used in `AppSettings::rule_overlays` when no subscription is active (bootstrap mode).
 pub const BOOTSTRAP_RULE_SCOPE: &str = "__default__";
 
+#[must_use]
+pub fn is_fallback(kind: &str) -> bool {
+    kind.trim().eq_ignore_ascii_case("match") || kind.trim().eq_ignore_ascii_case("final")
+}
+
+#[must_use]
+pub fn first_fallback(rules: &[RuleEntry]) -> Option<usize> {
+    rules
+        .iter()
+        .position(|r| !r.extra.disabled && is_fallback(&r.rule_type))
+}
+
 fn is_zero(v: &usize) -> bool {
     *v == 0
 }
@@ -87,6 +99,26 @@ impl RuleOverlay {
         }
     }
 
+    pub fn insert_user_rule(&mut self, rule: &str, base: &[String], fallback: Option<RuleRef>) {
+        let raw = rule.trim();
+        if raw.is_empty() {
+            return;
+        }
+        let occurrence = base
+            .iter()
+            .chain(&self.added_rules)
+            .filter(|r| r.trim() == raw)
+            .count();
+        self.record_append(raw);
+        if let Some(anchor) = fallback {
+            self.record_move(
+                RuleRef::new(raw, occurrence),
+                RulePlacement::Before { anchor },
+                base,
+            );
+        }
+    }
+
     /// Records a rule reorder and prunes superseded earlier moves of the same rule.
     pub fn record_move(&mut self, rule: RuleRef, placement: RulePlacement, base_rules: &[String]) {
         if placement.anchor() == Some(&rule) {
@@ -108,7 +140,7 @@ impl RuleOverlay {
         self.moves.push(RuleMove { rule, placement });
 
         let unmoved = build_base_with_added(base_rules, &self.added_rules);
-        let moved = apply_moves(unmoved.clone(), &self.moves);
+        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules);
         if moved == unmoved {
             self.moves.clear();
         }
@@ -373,7 +405,7 @@ pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) 
     let empty = RuleOverlay::default();
     let ov = overlay.unwrap_or(&empty);
     let tagged = build_base_with_added(base_rules, &ov.added_rules);
-    let ordered = apply_moves(tagged, &ov.moves);
+    let ordered = apply_moves(tagged, &ov.moves, &ov.disabled_rules);
     let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
     let entries = ordered
         .into_iter()
@@ -406,7 +438,7 @@ fn build_base_with_added(base_rules: &[String], added_rules: &[String]) -> Vec<R
     out
 }
 
-fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove]) -> Vec<RuleRef> {
+fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove], disabled: &[RuleRef]) -> Vec<RuleRef> {
     for mv in moves {
         let Some(src_idx) = items.iter().position(|r| r == &mv.rule) else {
             continue;
@@ -417,11 +449,25 @@ fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove]) -> Vec<RuleRef> {
                 items.insert(0, item);
             }
             RulePlacement::Before { anchor } => {
-                if anchor == &mv.rule || !items.iter().any(|r| r == anchor) {
+                if anchor == &mv.rule {
                     continue;
                 }
                 let item = items.remove(src_idx);
-                if let Some(anchor_idx) = items.iter().position(|r| r == anchor) {
+                let is_catch_all = |r: &RuleRef| {
+                    r.rule
+                        .split_once(',')
+                        .is_some_and(|(kind, _)| is_fallback(kind))
+                };
+                let target = items.iter().position(|r| r == anchor).or_else(|| {
+                    if is_catch_all(anchor) {
+                        items.iter().position(|candidate| {
+                            is_catch_all(candidate) && !disabled.contains(candidate)
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(anchor_idx) = target {
                     items.insert(anchor_idx, item);
                 } else {
                     items.insert(src_idx.min(items.len()), item);
@@ -627,6 +673,40 @@ mod tests {
             proxy: proxy.into(),
             size: -1,
             extra: RuleExtra::default(),
+        }
+    }
+
+    #[test]
+    fn new_rule_precedes_first_enabled_match_after_refresh_without_moving_legacy_rules() {
+        let mut live = vec![
+            entry(0, "Match", "", "DIRECT"),
+            entry(1, "Domain", "one.test", "DIRECT"),
+            entry(2, "MATCH", "", "A"),
+        ];
+        live[0].extra.disabled = true;
+        assert_eq!(first_fallback(&live), Some(2));
+        let mut overlay = RuleOverlay::default();
+        let mut base = strs(&["DOMAIN,one.test,DIRECT", "MATCH,A"]);
+        overlay.record_append("DOMAIN,old.test,DIRECT");
+        overlay.insert_user_rule(
+            "DOMAIN,new.test,DIRECT",
+            &base,
+            Some(RuleRef::new("MATCH,A", 0)),
+        );
+        for policy in ["A", "B"] {
+            base[1] = format!("MATCH,{policy}");
+            let resolved = apply_rule_overlay(&base, Some(&overlay))
+                .with_prefix_rules(strs(&["DOMAIN,hosts.test,DIRECT"]));
+            assert_eq!(
+                resolved.raw_rules(),
+                strs(&[
+                    "DOMAIN,hosts.test,DIRECT",
+                    "DOMAIN,one.test,DIRECT",
+                    "DOMAIN,new.test,DIRECT",
+                    &base[1],
+                    "DOMAIN,old.test,DIRECT"
+                ])
+            );
         }
     }
 

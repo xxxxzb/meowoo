@@ -167,6 +167,12 @@ pub enum UiCommand {
     },
     CloseConnection(String),
     CloseAllConnections,
+    CloseConnections(Vec<String>),
+    RefreshExit,
+    DiagnoseSite {
+        request: u64,
+        domain: String,
+    },
     ToggleRule {
         index: usize,
         disabled: bool,
@@ -292,8 +298,17 @@ pub enum BackendEvent {
     SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt),
     Tun(TunStatus),
     HelperService(HelperServiceState),
+    SiteDiagnosis(crate::diagnosis::SiteDiagnosis),
+    RuleSaved {
+        rule: String,
+        index: Option<usize>,
+    },
+    ExitChecking(u64),
     ExitIp {
-        ip: String,
+        request: u64,
+        checked_at: u64,
+        country: Option<String>,
+        ip: Option<String>,
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
@@ -389,6 +404,11 @@ pub struct AppState {
     pub logs: VecDeque<LogEntry>,
     pub exit_ip: Option<String>,
     pub exit_location: Option<String>,
+    pub exit_country: Option<String>,
+    pub exit_checked_at: Option<u64>,
+    pub exit_pending: bool,
+    pub exit_failed: bool,
+    pub exit_request: Option<u64>,
     pub core_update: Option<CoreUpdateInfo>,
 
     // Per-page UI state
@@ -485,6 +505,11 @@ impl Default for AppState {
             logs: VecDeque::new(),
             exit_ip: None,
             exit_location: None,
+            exit_country: None,
+            exit_checked_at: None,
+            exit_pending: false,
+            exit_failed: false,
+            exit_request: None,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,
@@ -532,7 +557,12 @@ impl AppState {
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::UpdateRestore(state) => self.update_restore = state,
-            BackendEvent::CoreStatus(status) => self.apply_core_status(status),
+            BackendEvent::CoreStatus(status) => {
+                if !status.is_running() {
+                    self.invalidate_exit();
+                }
+                self.apply_core_status(status);
+            }
             BackendEvent::Capabilities {
                 capabilities,
                 dns_stats,
@@ -588,7 +618,12 @@ impl AppState {
                 self.session_up_bytes = self.session_up_bytes.max(stats.upload_total);
                 self.statistics = stats;
             }
-            BackendEvent::ProxyDialers(dialers) => self.proxy_dialers = dialers,
+            BackendEvent::ProxyDialers(dialers) => {
+                if self.proxy_dialers != dialers {
+                    self.invalidate_exit();
+                }
+                self.proxy_dialers = dialers;
+            }
             BackendEvent::Proxies(snap) => {
                 if self
                     .selected_group
@@ -602,6 +637,21 @@ impl AppState {
                 }
                 if snap.leaf_node_count() > 0 {
                     self.empty_sub_error = None;
+                }
+                if snap.proxies.iter().any(|(key, node)| {
+                    node.now.as_ref()
+                        != self
+                            .proxies
+                            .proxies
+                            .get(key)
+                            .and_then(|old| old.now.as_ref())
+                }) || self
+                    .proxies
+                    .proxies
+                    .keys()
+                    .any(|key| !snap.proxies.contains_key(key))
+                {
+                    self.invalidate_exit();
                 }
                 self.proxies = snap;
             }
@@ -655,9 +705,6 @@ impl AppState {
                 self.dns_answer = Some(answer);
             }
             BackendEvent::LogsBatch(batch) => {
-                if self.log_paused {
-                    return;
-                }
                 for entry in batch {
                     self.logs.push_front(entry);
                     while self.logs.len() > MAX_LOG_ENTRIES {
@@ -666,7 +713,13 @@ impl AppState {
                 }
             }
             BackendEvent::Config(cfg) => {
-                self.mode = OutboundMode::parse_lenient(&cfg.mode);
+                let mode = OutboundMode::parse_lenient(&cfg.mode);
+                if self.mode != mode
+                    || (cfg.mixed_port != 0 && self.active_mixed_port().get() != cfg.mixed_port)
+                {
+                    self.invalidate_exit();
+                }
+                self.mode = mode;
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
                     self.active_port = Some(port);
                     self.port_draft = port.to_string();
@@ -678,10 +731,19 @@ impl AppState {
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
             BackendEvent::Settings(settings) => {
+                if self.settings.active_subscription_id != settings.active_subscription_id
+                    || self.settings.manual_exit_check != settings.manual_exit_check
+                    || self.settings.active_rule_overlay() != settings.active_rule_overlay()
+                {
+                    self.invalidate_exit();
+                }
                 self.select_update_channel(settings.update_channel);
                 self.settings = *settings;
             }
             BackendEvent::ActivePort(port) => {
+                if self.active_mixed_port() != port {
+                    self.invalidate_exit();
+                }
                 self.active_port = Some(port);
                 self.port_draft = port.to_string();
                 if let Some(prompt) = &mut self.sysproxy_takeover {
@@ -724,9 +786,28 @@ impl AppState {
             BackendEvent::HelperService(state) => {
                 self.helper_service = state;
             }
-            BackendEvent::ExitIp { ip, location } => {
-                self.exit_ip = Some(ip);
-                self.exit_location = location;
+            BackendEvent::SiteDiagnosis(_) | BackendEvent::RuleSaved { .. } => {}
+            BackendEvent::ExitChecking(id) => {
+                self.invalidate_exit();
+                self.exit_pending = true;
+                self.exit_request = Some(id);
+            }
+            BackendEvent::ExitIp {
+                request,
+                ip,
+                location,
+                country,
+                checked_at,
+            } => {
+                if self.exit_request == Some(request) {
+                    self.exit_request = None;
+                    self.exit_pending = false;
+                    self.exit_failed = ip.is_none();
+                    self.exit_checked_at = Some(checked_at);
+                    self.exit_ip = ip;
+                    self.exit_location = location;
+                    self.exit_country = country;
+                }
             }
             BackendEvent::CoreUpdateChecked(info) => {
                 if info.channel == self.settings.update_channel {
@@ -761,6 +842,9 @@ impl AppState {
             }
             BackendEvent::RequestAppQuitForUpdate => {}
             BackendEvent::Subscriptions(subs, active_id) => {
+                if self.settings.active_subscription_id != active_id {
+                    self.invalidate_exit();
+                }
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;
             }
@@ -785,6 +869,16 @@ impl AppState {
                 self.toast_details_open = false;
             }
         }
+    }
+
+    pub fn invalidate_exit(&mut self) {
+        self.exit_request = None;
+        self.exit_pending = false;
+        self.exit_failed = false;
+        self.exit_ip = None;
+        self.exit_country = None;
+        self.exit_location = None;
+        self.exit_checked_at = None;
     }
 
     #[must_use]
@@ -1080,6 +1174,11 @@ impl AppState {
             proxies: self.proxies.clone(),
             exit_ip: self.exit_ip.clone(),
             exit_location: self.exit_location.clone(),
+            exit_country: self.exit_country.clone(),
+            exit_checked_at: self.exit_checked_at,
+            exit_pending: self.exit_pending,
+            exit_failed: self.exit_failed,
+            exit_request: self.exit_request,
             stats: popover_stats,
             popover_node_raw_bytes,
             ..Self::empty_popover()
@@ -1138,6 +1237,11 @@ impl AppState {
             logs: VecDeque::new(),
             exit_ip: None,
             exit_location: None,
+            exit_country: None,
+            exit_checked_at: None,
+            exit_pending: false,
+            exit_failed: false,
+            exit_request: None,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,
@@ -1216,7 +1320,7 @@ impl AppState {
         if self.mode == OutboundMode::Direct {
             return ExitInfo {
                 name: "DIRECT".into(),
-                badge: "CN".into(),
+                badge: self.exit_country.clone().unwrap_or_else(|| "--".into()),
                 subtitle: "直连模式 · 不经过代理节点".into(),
                 delay_ms: None,
                 route_hops: vec!["DIRECT".into()],
@@ -1229,7 +1333,7 @@ impl AppState {
         let Some(start) = primary else {
             return ExitInfo {
                 name: "DIRECT".into(),
-                badge: "--".into(),
+                badge: self.exit_country.clone().unwrap_or_else(|| "--".into()),
                 subtitle: "未配置策略组".into(),
                 delay_ms: None,
                 route_hops: vec!["DIRECT".into()],
@@ -1241,7 +1345,11 @@ impl AppState {
         let chain = self.proxies.resolve_chain(&start);
         let leaf_name = chain.last().cloned().unwrap_or_else(|| start.clone());
         let leaf = self.proxies.proxies.get(&leaf_name);
-        let badge = country_badge(&leaf_name).to_string();
+        let badge = if leaf_name.eq_ignore_ascii_case("DIRECT") {
+            self.exit_country.clone().unwrap_or_else(|| "--".into())
+        } else {
+            country_badge(&leaf_name).to_string()
+        };
         let subtitle = leaf.map_or_else(
             || "代理节点".into(),
             |node| {
@@ -1255,11 +1363,11 @@ impl AppState {
         let delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
         let stability = leaf.and_then(ProxyNode::stability_display);
         let mut route_hops = Vec::with_capacity(chain.len() + 1);
-        route_hops.push(if self.mode == OutboundMode::Global {
-            "GLOBAL".into()
-        } else {
-            "MATCH".into()
-        });
+        if self.mode == OutboundMode::Rule {
+            route_hops.push("MATCH".into());
+        } else if start != "GLOBAL" {
+            route_hops.push("GLOBAL".into());
+        }
         route_hops.extend(chain);
         ExitInfo {
             name: leaf_name,

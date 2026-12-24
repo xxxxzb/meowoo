@@ -2172,6 +2172,34 @@ fn general_section(s: &UiState, p: &Palette) -> El {
     let login = s.app.settings.launch_at_login;
     let body = card(p)
         .key("set-general-card")
+        .child(setting_row(
+            "自动检测出口",
+            "线路变更后，经本机代理访问 Cloudflare 检测出口 IP。关闭后可手动检测。",
+            switch_control(
+                "set-auto-exit",
+                !s.app.settings.manual_exit_check,
+                false,
+                p,
+                |st| {
+                    let mut cfg = st.app.settings.clone();
+                    cfg.manual_exit_check = !cfg.manual_exit_check;
+                    st.dispatch(UiCommand::SaveSettings(cfg));
+                },
+            ),
+            false,
+            p,
+        ))
+        .child(setting_row(
+            "截图隐私模式",
+            "仅显示流量和运行摘要，隐藏地址、节点、订阅及通知详情。",
+            switch_control("set-privacy", s.app.settings.privacy_mode, false, p, |st| {
+                let mut cfg = st.app.settings.clone();
+                cfg.privacy_mode = true;
+                st.dispatch(UiCommand::SaveSettings(cfg));
+            }),
+            false,
+            p,
+        ))
         .w_full()
         .child(setting_row(
             "登录时打开",

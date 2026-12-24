@@ -49,8 +49,8 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
-    button_ghost, button_tonal, card, country_badge_box, pill, progress_bar_fluid_colored,
-    seg_container, seg_item, tag, usage_source_badge_colors,
+    button_ghost, button_primary, button_tonal, card, country_badge_box, pill,
+    progress_bar_fluid_colored, seg_container, seg_item, tag, usage_source_badge_colors,
 };
 
 /// Stable horizontal slot width for the Overview proxy rate column so digit-count shifts across
@@ -78,7 +78,90 @@ fn traffic_history_hash(proxy: &VecDeque<u64>, direct: &VecDeque<u64>, sample_n:
     h
 }
 
+fn route_bar(s: &UiState, p: &Palette) -> El {
+    let mut bar = row()
+        .key("ov-route-bar")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(8.0);
+    if s.app.core_is_serving() {
+        if !s.app.is_taking_over_traffic() {
+            bar = bar.child(button_tonal(
+                "ov-enable-sysproxy",
+                None,
+                "开启系统代理",
+                p,
+                |st| {
+                    st.dispatch(meowoo_model::UiCommand::ToggleSystemProxy);
+                },
+            ));
+        }
+        bar = bar.child(
+            el().key("ov-copy-proxy")
+                .role("button")
+                .label("复制本地代理地址")
+                .cursor(Cursor::Pointer)
+                .h(28.0)
+                .px(10.0)
+                .center()
+                .radius(7.0)
+                .hover(p.nav_hover)
+                .child(
+                    text(format!(
+                        "复制代理地址 · {}",
+                        s.app.active_mixed_port().get()
+                    ))
+                    .font(sans(12.0, 500.0))
+                    .color(p.ink2),
+                )
+                .on_press_tx(|st: &mut UiState, tx| {
+                    let port = st.app.active_mixed_port().get();
+                    tx.copy(format!("http://127.0.0.1:{port}"));
+                    st.show_toast(
+                        meowoo_model::ToastLevel::Success,
+                        "已复制本地代理地址",
+                        None,
+                    );
+                }),
+        );
+    }
+    bar.child(el().grow(1.0))
+        .child(button_tonal("ov-diagnose", None, "网站诊断", p, |st| {
+            st.go(Page::Dns)
+        }))
+        .child(button_ghost(
+            "ov-privacy",
+            None,
+            "截图隐私",
+            false,
+            false,
+            p,
+            |st| {
+                let mut cfg = st.app.settings.clone();
+                cfg.privacy_mode = true;
+                st.dispatch(meowoo_model::UiCommand::SaveSettings(cfg));
+            },
+        ))
+}
+
 pub fn view(s: &UiState, p: &Palette) -> El {
+    if s.app.settings.subscriptions.is_empty()
+        && s.app.proxies.leaf_node_count() == 0
+        && s.app.connections.connections.is_empty()
+        && !s.app.is_taking_over_traffic()
+        && s.app.session_down_bytes == 0
+        && s.app.session_up_bytes == 0
+    {
+        return col().w_full().gap(16.0).child(card(p).key("ov-welcome").w_full().padding(28.0).gap(16.0)
+            .child(text("添加第一份订阅").font(sans(22.0,600.0)).color(p.ink))
+            .child(text("导入订阅链接或本地配置，选择节点后开启系统代理。也可以只在需要的应用中指定本地代理。").font(sans(13.0,400.0)).color(p.ink2).wrap())
+            .child(row().items_center().gap(16.0)
+                .child(button_primary("ov-add-sub",Some(&icons::PLUS),"添加订阅",p,|st|st.go(Page::Proxies)))
+                .child(text("选择节点   ›   开启系统代理").font(sans(12.0,500.0)).color(p.ink3)))
+            .into_el()).child(route_bar(s,p));
+    }
+
     let (proxy_num, proxy_unit) = format_rate(s.app.current_proxy_bps);
     let (direct_num, direct_unit) = format_rate(s.app.current_direct_bps);
     let palette_key = (p.dark, p.translucent, p.appearance_matched);
@@ -407,6 +490,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
     col()
         .w_full()
         .gap(16.0)
+        .child(route_bar(s, p))
         .child(traffic_card)
         .child(mid_row)
         .child(bottom_row)
@@ -494,11 +578,7 @@ fn today_traffic_cell(today: &SplitPeriodData, p: &Palette) -> El {
             )
     };
 
-    let header_meta = if today.new_connections > 0 {
-        format!("{} 连接", format_count(today.new_connections))
-    } else {
-        "今天".into()
-    };
+    let header_meta = "本地时间";
 
     col()
         .key("ov-today-cell")
@@ -741,6 +821,8 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
     for (idx, hop) in exit.route_hops.iter().enumerate() {
         let is_end = idx == last_idx;
         let hop_el = el()
+            .min_w(0.0)
+            .shrink()
             .h(21.0)
             .px(7.0)
             .radius(5.0)
@@ -749,6 +831,8 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
             .center()
             .child(
                 text(hop)
+                    .truncate()
+                    .min_w(0.0)
                     .font(sans(11.0, if is_end { 500.0 } else { 400.0 }))
                     .color(if is_end { p.accent_text } else { p.ink2 }),
             );
@@ -809,6 +893,55 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                 ),
         );
 
+    let state = if s.app.exit_pending {
+        "检测中"
+    } else if s.app.exit_failed {
+        "检测失败"
+    } else if s.app.exit_ip.is_some() {
+        "已检测"
+    } else {
+        "未检测"
+    };
+    let age = s
+        .app
+        .exit_checked_at
+        .map(|time| {
+            format!(
+                " · {}",
+                meowoo_model::format::format_relative_unix(time, crate::state::unix_now())
+            )
+        })
+        .unwrap_or_default();
+    let probe = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(format!("Cloudflare · {state}{age}"))
+                .key("ov-probe-state")
+                .font(sans(11.0, 400.0))
+                .color(if s.app.exit_failed {
+                    p.warn_ink
+                } else {
+                    p.ink3
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(button_tonal(
+            "ov-refresh-exit",
+            None,
+            if s.app.exit_failed {
+                "重试"
+            } else {
+                "检测出口"
+            },
+            p,
+            |st| {
+                st.dispatch(meowoo_model::UiCommand::RefreshExit);
+            },
+        ));
     card(p)
         .key("ov-exit-card")
         .grow(1.08)
@@ -826,10 +959,10 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                 .items_center()
                 .justify_between()
                 .child(
-                    text(if s.app.chain_targets().next().is_some() {
+                    text(if s.app.mode == meowoo_model::OutboundMode::Rule {
                         "主策略出口"
                     } else {
-                        "当前出口"
+                        "所选出口"
                     })
                     .font(sans(12.0, 500.0))
                     .color(p.ink2),
@@ -851,6 +984,7 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
         )
         .child(top)
         .child(hops_row)
+        .child(probe)
         .child(foot)
         .into_el()
 }
@@ -1171,11 +1305,10 @@ fn classify_rank_item_route(item: &SplitRankItem) -> TrafficRoute {
 fn top_hosts_card(today: &SplitPeriodData, p: &Palette) -> El {
     let rows: Vec<El> = if today.top_domains.is_empty() {
         vec![
-            el().key("ov-hosts-empty").py(24.0).center().child(
-                text("今天暂无目标流量记录")
-                    .font(sans(12.0, 400.0))
-                    .color(p.ink3),
-            ),
+            el().key("ov-hosts-empty")
+                .py(24.0)
+                .center()
+                .child(text("暂无活跃目标").font(sans(12.0, 400.0)).color(p.ink3)),
         ]
     } else {
         today
@@ -1233,7 +1366,7 @@ fn top_hosts_card(today: &SplitPeriodData, p: &Palette) -> El {
                 .items_center()
                 .justify_between()
                 .child(text("流量最多的目标").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(text("今天").font(sans(11.0, 400.0)).color(p.ink3)),
+                .child(text("当前活跃连接").font(sans(11.0, 400.0)).color(p.ink3)),
         )
         .child(col().w_full().gap(11.0).children(rows))
         .into_el()
@@ -1244,7 +1377,7 @@ fn rule_hits_card(s: &UiState, p: &Palette) -> El {
     let rows: Vec<El> = if hits.is_empty() {
         vec![
             el().key("ov-rules-empty").py(24.0).center().child(
-                text("今天暂无规则命中记录")
+                text("当前连接暂无规则命中")
                     .font(sans(12.0, 400.0))
                     .color(p.ink3),
             ),
@@ -1326,7 +1459,7 @@ fn rule_hits_card(s: &UiState, p: &Palette) -> El {
                 .justify_between()
                 .child(text("规则命中").font(sans(12.0, 500.0)).color(p.ink2))
                 .child(
-                    text("今天 · 按连接数")
+                    text("当前活跃连接 · 按连接数")
                         .font(sans(11.0, 400.0))
                         .color(p.ink3),
                 ),

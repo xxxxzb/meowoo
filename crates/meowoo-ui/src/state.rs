@@ -101,6 +101,14 @@ pub struct UiState {
     pub dns_query_edit: TextEdit,
     pub dns_search_edit: TextEdit,
     pub log_search_edit: TextEdit,
+    pub confirm_connections: Option<(Vec<String>, usize)>,
+    pub log_limit: usize,
+    pub log_expanded: Option<u64>,
+    pub frozen_logs: Option<VecDeque<meowoo_model::LogEntry>>,
+    pub site_request: Option<u64>,
+    pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
+    pub pending_rule: Option<(String, Option<String>)>,
+    pub rule_limit: usize,
     pub port_edit: TextEdit,
     /// Inline validation error for the Settings mixed-port input (`set-port-in`).
     pub port_error: Option<String>,
@@ -204,6 +212,23 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
         UiCommand::CloseConnection(id) => {
             app.connections.connections.retain(|c| &c.id != id);
         }
+        UiCommand::CloseConnections(ids) => {
+            let closing: std::collections::HashSet<_> = ids.iter().collect();
+            app.connections
+                .connections
+                .retain(|c| !closing.contains(&c.id));
+            if app
+                .selected_conn_id
+                .as_ref()
+                .is_some_and(|id| closing.contains(id))
+            {
+                app.selected_conn_id = None;
+            }
+        }
+        UiCommand::RefreshExit => {
+            app.invalidate_exit();
+            app.exit_pending = true;
+        }
         UiCommand::CloseAllConnections => {
             app.connections.connections.clear();
         }
@@ -275,14 +300,17 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::LogsBatch(_)
         | BackendEvent::Config(_)
         | BackendEvent::Settings(_)
+        | BackendEvent::ActivePort(_)
+        | BackendEvent::ExitChecking(_)
         | BackendEvent::ExitIp { .. }
         | BackendEvent::Subscriptions(..) => true,
-        BackendEvent::Capabilities { .. }
+        BackendEvent::SiteDiagnosis(_)
+        | BackendEvent::RuleSaved { .. }
+        | BackendEvent::Capabilities { .. }
         | BackendEvent::Traffic(_)
         | BackendEvent::RuleProviders(_)
         | BackendEvent::DnsResults(_)
         | BackendEvent::DnsQueryAnswer(_)
-        | BackendEvent::ActivePort(_)
         | BackendEvent::SystemProxy(_)
         | BackendEvent::SystemProxyTakeoverRequired(_)
         | BackendEvent::Tun(_)
@@ -407,6 +435,14 @@ impl UiState {
             dns_query_edit,
             dns_search_edit: TextEdit::new(""),
             log_search_edit: TextEdit::new(""),
+            confirm_connections: None,
+            log_limit: 150,
+            log_expanded: None,
+            frozen_logs: None,
+            site_request: None,
+            site_report: None,
+            pending_rule: None,
+            rule_limit: 150,
             port_edit,
             port_error: None,
             sysproxy_bypass_open: false,
@@ -573,6 +609,19 @@ impl UiState {
             cmd
         };
 
+        if should_reset_exit
+            || matches!(
+                &optimistic,
+                UiCommand::SelectProxy { .. }
+                    | UiCommand::SetMode(_)
+                    | UiCommand::SetDialerProxy { .. }
+            )
+            || matches!(&optimistic,UiCommand::SaveSettings(cfg) if cfg.manual_exit_check != self.app.settings.manual_exit_check)
+        {
+            self.app.invalidate_exit();
+            self.site_request = None;
+            self.site_report = None;
+        }
         if should_reset_exit {
             self.exit_stability.reset(unix_now(), has_bridge);
         }
@@ -687,6 +736,7 @@ impl UiState {
     pub fn should_animate_traffic_wave(&self) -> bool {
         self.bridge.is_some()
             && !self.menubar_only
+            && !self.app.settings.privacy_mode
             && self.app.page == Page::Overview
             && self.app.traffic_window == TrafficWindow::Wave
             && self.app.core_is_serving()
@@ -809,6 +859,7 @@ impl UiState {
             .iter()
             .rposition(|event| matches!(event, BackendEvent::Statistics(_)));
         let mut overview_changed = false;
+        let mut route_snapshot = false;
         for (index, ev) in events.into_iter().enumerate() {
             if event_affects_overview_panels(&ev) {
                 overview_changed = true;
@@ -854,6 +905,46 @@ impl UiState {
                 BackendEvent::SubscriptionEditFinished { id, ok, error } => {
                     edit_finished = Some((id.clone(), *ok, error.clone()));
                 }
+                _ => {}
+            }
+            match &ev {
+                BackendEvent::SiteDiagnosis(report)
+                    if self.site_request == Some(report.request) =>
+                {
+                    self.site_request = None;
+                    self.site_report = Some(report.clone());
+                }
+                BackendEvent::RuleSaved { rule, index }
+                    if self
+                        .pending_rule
+                        .as_ref()
+                        .is_some_and(|(text, _)| text == rule) =>
+                {
+                    if let Some((draft, sub)) = self.pending_rule.take()
+                        && sub == self.app.settings.active_subscription_id
+                        && self.add_rule_edit.text.is_empty()
+                        && !self.app.add_rule_open
+                    {
+                        if let Some(index) = index
+                            && self.app.page == Page::Rules
+                        {
+                            self.focus_rule(&format!("#{}", index + 1));
+                        } else if index.is_none() {
+                            self.add_rule_edit.replace_text(draft);
+                            self.app.add_rule_open = true;
+                        }
+                    }
+                }
+                BackendEvent::CoreStatus(status) if !status.is_running() => {
+                    self.site_request = None;
+                    self.site_report = None;
+                }
+                BackendEvent::Proxies(_)
+                | BackendEvent::Config(_)
+                | BackendEvent::Settings(_)
+                | BackendEvent::Subscriptions(..)
+                | BackendEvent::ActivePort(_)
+                | BackendEvent::ProxyDialers(_) => route_snapshot = true,
                 _ => {}
             }
             self.app.apply_event(ev);
@@ -912,6 +1003,19 @@ impl UiState {
             }
             changed = true;
         }
+        if route_snapshot
+            && !disconnected
+            && self.app.core_is_serving()
+            && !self.menubar_only
+            && !self.app.settings.manual_exit_check
+            && !self.app.settings.privacy_mode
+            && !self.app.exit_pending
+            && self.app.exit_checked_at.is_none()
+            && self.app.exit_ip.is_none()
+            && self.app.active_subscription().is_some()
+        {
+            self.dispatch(UiCommand::RefreshExit);
+        }
         if overview_changed {
             self.bump_overview_rev();
         }
@@ -941,7 +1045,14 @@ impl UiState {
         }
     }
 
+    pub fn focus_rule(&mut self, query: &str) {
+        self.app.rule_policy_filter = None;
+        self.app.rule_search = query.to_string();
+        self.rule_search_edit.replace_text(query);
+    }
+
     pub fn go(&mut self, page: Page) {
+        self.confirm_connections = None;
         if self.app.page != page {
             self.app.page = page;
             if self.window_control_rx.is_some() {

@@ -380,6 +380,8 @@ fn sanitize_loaded_system_proxy_bypass(entries: Vec<String>) -> Vec<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
+    pub privacy_mode: bool,
+    pub manual_exit_check: bool,
     pub theme: ThemePreference,
     #[serde(default)]
     pub window_material: WindowMaterial,
@@ -518,6 +520,8 @@ where
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawAppSettings {
+    privacy_mode: bool,
+    manual_exit_check: bool,
     theme: ThemePreference,
     #[serde(default)]
     window_material: WindowMaterial,
@@ -558,6 +562,8 @@ impl Default for RawAppSettings {
         let d = AppSettings::default();
         Self {
             theme: d.theme,
+            privacy_mode: d.privacy_mode,
+            manual_exit_check: d.manual_exit_check,
             window_material: d.window_material,
             mixed_port: d.mixed_port,
             allow_lan: d.allow_lan,
@@ -601,6 +607,8 @@ impl<'de> Deserialize<'de> for AppSettings {
         };
         Ok(Self {
             theme: raw.theme,
+            privacy_mode: raw.privacy_mode,
+            manual_exit_check: raw.manual_exit_check,
             window_material: raw.window_material,
             mixed_port: raw.mixed_port,
             allow_lan: raw.allow_lan,
@@ -629,6 +637,8 @@ impl<'de> Deserialize<'de> for AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            privacy_mode: false,
+            manual_exit_check: false,
             theme: ThemePreference::Dark,
             window_material: WindowMaterial::Solid,
             mixed_port: Port::DEFAULT_MIXED,

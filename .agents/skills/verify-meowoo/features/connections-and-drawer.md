@@ -4,6 +4,9 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 
 ## Sub-features
 
+- Search until one of seven rows matches, click `cx-close-matched` and check the six unrelated IDs survive. No matching action should be offered for an empty result. `cx-close-all` shows the hidden count. Check Escape and `cx-cancel`, then `cx-confirm` with a new connection created after the prompt appeared.
+- In `conn-drawer`, use `drawer-locate-rule`, `drawer-dns`, `drawer-logs`, and `drawer-add-rule`. Verify the prefilled search or rule and that returning preserves the connection filter.
+
 - `conn-list-filters`: filter pills `cx-all`, `cx-proxy`, `cx-direct` and search `cx-search`, updating `cx-active-count` and `cx-filtered-count` inside `conn-table-card` / `conn-table-header`.
 - `conn-empty-and-nomatch-reset`: distinguishes truly empty (`connections-empty`: `暂无活跃连接`, `cx-clear-filter` absent) from filtered no-match (`connections-nomatch`: filter summary + `cx-clear-filter` one-click reset).
 - `conn-drawer-open` / `conn-drawer-escape`: clicking a row (`conn-c2`) opens the inspector drawer; pressing `Escape` dismisses it.

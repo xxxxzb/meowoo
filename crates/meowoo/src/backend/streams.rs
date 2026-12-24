@@ -57,6 +57,8 @@ pub(super) struct StreamSupervisor {
     pub(super) taking_over: bool,
     pub(super) active: Option<ActiveStreams>,
     pub(super) full_bootstrap_done: Arc<AtomicBool>,
+    pub(super) exit_probe: Option<CancellationToken>,
+    pub(super) site_probe: Option<CancellationToken>,
     bootstrap_cancel: Option<CancellationToken>,
     shutdown: CancellationToken,
     cached_ws_memory_bytes: Option<u64>,
@@ -76,6 +78,8 @@ impl StreamSupervisor {
             taking_over: false,
             active: None,
             full_bootstrap_done: Arc::new(AtomicBool::new(false)),
+            exit_probe: None,
+            site_probe: None,
             bootstrap_cancel: None,
             shutdown,
             cached_ws_memory_bytes: None,
@@ -159,6 +163,12 @@ impl StreamSupervisor {
     }
 
     pub(super) fn disconnect(&mut self) {
+        for token in [self.exit_probe.take(), self.site_probe.take()]
+            .into_iter()
+            .flatten()
+        {
+            token.cancel();
+        }
         self.cancel_bootstrap();
         self.active = None;
         self.cached_ws_memory_bytes = None;
@@ -469,7 +479,6 @@ where
 
 pub(super) async fn bootstrap_main_visible_state(
     client: &CoreClient,
-    mixed_port: u16,
     emit: &Arc<Emitter>,
     include_initial_probes: bool,
     cancel: CancellationToken,
@@ -505,16 +514,6 @@ pub(super) async fn bootstrap_main_visible_state(
         emit.send(BackendEvent::Config(cfg));
     }
     if include_initial_probes {
-        let Some(exit_opt) = run_cancellable(Some(&cancel), lookup_exit_ip(mixed_port)).await
-        else {
-            return;
-        };
-        if let Some(exit) = exit_opt {
-            emit.send(BackendEvent::ExitIp {
-                ip: exit.ip,
-                location: exit.location_label,
-            });
-        }
         full_bootstrap_done.store(true, Ordering::Release);
     }
 }

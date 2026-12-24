@@ -4,6 +4,11 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 
 ## Sub-features
 
+- On an empty installation, check that `ov-welcome` and `ov-add-sub` replace inactive charts. With a subscription, check local-only, system proxy, TUN and externally managed states separately. `ov-copy-proxy` must use the active port.
+- Use `ov-refresh-exit` to check Cloudflare through the local proxy. Change nodes twice and verify that old probes cannot populate the current IP. Check the failure and retry states and the direct-mode region. The selected policy and the observed endpoint can differ.
+- Open `ov-privacy`. Only the read-only `privacy-summary` and its exit control should remain. Test with a drawer and a queued toast. Leave via `privacy-end`. Check `set-auto-exit` and `set-privacy` in General.
+- `ov-diagnose` opens DNS. Destination and rule tables describe active connections only.
+
 - `nav-sidebar` / `nav-shortcuts`: clicks `nav-Overview`..`nav-Settings` or presses `Cmd+1`..`Cmd+8`, `Cmd+,` (Settings), `Cmd+O` (Overview), gliding `nav-active-bg` + `nav-active-indicator` smoothly with zero idle redraws at rest.
 - `toolbar-controls`: outbound mode segmented toggle (`tb-rule` / `tb-global` / `tb-direct`), `tb-sysproxy` + `tb-sysproxy-conflict-dot`, `tb-tun` + status dots (`tb-tun-warn-dot` / `tb-tun-busy-dot`), and theme button (`tb-theme`) stay aligned without overflow at `960x640` and `1280x820`.
 - `toast-one-shot-and-wrap`: backend toasts deliver once (not replayed on every window reopen) and wrap long titles inside `toast-card` (`toast-title`).

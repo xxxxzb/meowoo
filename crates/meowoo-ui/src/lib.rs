@@ -1358,6 +1358,9 @@ fn on_window_quit(s: &mut UiState, _tx: &mut Tx) {
 }
 
 fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.app.settings.privacy_mode {
+        return false;
+    }
     match ev.key {
         Key::Command('1') => {
             s.go(Page::Overview);
@@ -1428,6 +1431,9 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.app.sysproxy_takeover.is_some() {
             s.dismiss_sysproxy_takeover();
+            return true;
+        }
+        if s.confirm_connections.take().is_some() {
             return true;
         }
         if s.app.selected_conn_id.is_some() {

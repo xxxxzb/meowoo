@@ -678,7 +678,7 @@ async fn run_backend_with_deps_and_hosts<
                     }
                     let was_main_visible = rt.streams.is_main_visible();
                     let is_visibility_cmd = matches!(cmd, UiCommand::SetUiVisibility { .. });
-                    if !is_visibility_cmd {
+                    if !is_visibility_cmd && !matches!(cmd, UiCommand::RefreshExit | UiCommand::DiagnoseSite { .. }) {
                         rt.streams.cancel_bootstrap();
                     }
                     rt.handle_command(cmd).await;
@@ -1152,11 +1152,6 @@ impl<
                                 },
                             ));
                         }
-                        spawn_exit_ip_refresh(
-                            self.active_port.get(),
-                            self.shutdown.clone(),
-                            &self.emit,
-                        );
                     }
                 } else {
                     self.mode = next_mode;
@@ -1240,11 +1235,6 @@ impl<
                         if let Ok(p) = c.proxies().await {
                             self.emit.send(BackendEvent::Proxies(p));
                         }
-                        spawn_exit_ip_refresh(
-                            self.active_port.get(),
-                            self.shutdown.clone(),
-                            &self.emit,
-                        );
                     }
                 }
             }
@@ -1334,6 +1324,18 @@ impl<
                     } else if let Ok(snap) = c.connections().await {
                         self.emit.send(BackendEvent::Connections(snap));
                     }
+                }
+            }
+            UiCommand::CloseConnections(ids) => {
+                if let Some(client) = self.client.clone() {
+                    let emit = self.emit.clone();
+                    let shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _=shutdown.cancelled()=>{},
+                            ()=close_connections(client,ids,emit)=>{},
+                        }
+                    });
                 }
             }
             UiCommand::CloseAllConnections => {
@@ -1476,28 +1478,8 @@ impl<
                 }
             }
             UiCommand::AppendRule { rule } => {
-                if let Some(c) = self.client.clone() {
-                    let trimmed = rule.trim();
-                    if trimmed.is_empty() {
-                        return;
-                    }
-                    if let Err(e) = c.append_rule(trimmed).await {
-                        self.emit
-                            .toast_formatted_error("添加规则失败", format_client_error(&e));
-                    } else {
-                        let saved =
-                            edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                next.active_rule_overlay_mut().record_append(trimmed);
-                            });
-                        if saved {
-                            self.sync_runtime_config_on_disk();
-                            self.emit.toast(ToastLevel::Success, "已添加规则", None);
-                        }
-                        if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                    }
-                }
+                let index = self.add_user_rule(rule.trim()).await;
+                self.emit.send(BackendEvent::RuleSaved { rule, index });
             }
             UiCommand::RefreshRuleProvider(name) => {
                 if let Some(c) = self.client.as_ref() {
@@ -1525,6 +1507,41 @@ impl<
                         refresh_all_rule_providers_concurrent(c, cancel, emit_c).await;
                     });
                 }
+            }
+            UiCommand::RefreshExit => {
+                let token = self.shutdown.child_token();
+                if let Some(old) = self.streams.exit_probe.replace(token.clone()) {
+                    old.cancel();
+                }
+                spawn_exit_ip_refresh(
+                    self.active_port.get(),
+                    token,
+                    &self.emit,
+                    self.client.is_some(),
+                );
+            }
+            UiCommand::DiagnoseSite { request, domain } => {
+                let token = self.shutdown.child_token();
+                if let Some(old) = self.streams.site_probe.replace(token.clone()) {
+                    old.cancel();
+                }
+                let result = meowoo_model::diagnosis::SiteDiagnosis {
+                    request,
+                    domain,
+                    ..Default::default()
+                };
+                let Some(client) = self.client.clone() else {
+                    self.emit.send(BackendEvent::SiteDiagnosis(result));
+                    return;
+                };
+                let emit = self.emit.clone();
+                let port = self.active_port.get();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _=token.cancelled()=>{},
+                        done=diagnose_site(client,port,result)=>emit.send(BackendEvent::SiteDiagnosis(done)),
+                    }
+                });
             }
             UiCommand::QueryDns(domain) => {
                 if let Some(c) = self.client.as_ref() {
@@ -2808,8 +2825,16 @@ impl<
             UiCommand::OpenLogFolder => open_directory(&self.dirs.logs_dir),
             UiCommand::RevealConfigFile => reveal_in_file_manager(&self.dirs.config_yaml),
             UiCommand::SaveSettings(next) => {
+                if next.manual_exit_check
+                    && !self.settings.manual_exit_check
+                    && let Some(token) = self.streams.exit_probe.take()
+                {
+                    token.cancel();
+                }
                 edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
                     new.theme = next.theme;
+                    new.privacy_mode = next.privacy_mode;
+                    new.manual_exit_check = next.manual_exit_check;
                     new.window_material = next.window_material;
                     new.usage_estimates = next.usage_estimates;
                     new.proxy_group_orders = next.proxy_group_orders;
@@ -2848,11 +2873,9 @@ impl<
                         let cancel = self.streams.begin_bootstrap();
                         let done = Arc::clone(&self.streams.full_bootstrap_done);
                         let emit_c = Arc::clone(&self.emit);
-                        let mixed_port = self.active_port.get();
                         tokio::spawn(async move {
                             bootstrap_main_visible_state(
                                 &c,
-                                mixed_port,
                                 &emit_c,
                                 need_initial_probes,
                                 cancel,
@@ -3021,20 +3044,114 @@ fn persist_session_outbound_mode(
     }
 }
 
-fn spawn_exit_ip_refresh(port: u16, shutdown: CancellationToken, emit: &Arc<Emitter>) {
+async fn close_connections(client: CoreClient, ids: Vec<String>, emit: Arc<Emitter>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failed = None;
+    let mut ids = ids.into_iter().filter(|id| !id.is_empty());
+    loop {
+        while tasks.len() < 8 {
+            let Some(id) = ids.next() else { break };
+            let c = client.clone();
+            tasks.spawn(async move { c.close_connection(&id).await });
+        }
+        match tasks.join_next().await {
+            None => break,
+            Some(Ok(Err(e))) => failed = Some(e),
+            _ => {}
+        }
+    }
+    if let Some(e) = failed {
+        emit.toast_formatted_error("部分连接已结束或断开失败", format_client_error(&e));
+    }
+    if let Ok(snapshot) = client.connections().await {
+        emit.send(BackendEvent::Connections(snapshot));
+    }
+}
+
+async fn diagnose_site(
+    client: CoreClient,
+    port: u16,
+    mut report: meowoo_model::diagnosis::SiteDiagnosis,
+) -> meowoo_model::diagnosis::SiteDiagnosis {
+    use meowoo_model::diagnosis::hostname;
+    let Some(host) = hostname(&report.domain) else {
+        return report;
+    };
+    let before = tokio::time::timeout(Duration::from_millis(500), client.connections())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let check = async {
+        let started = std::time::Instant::now();
+        let result = meowoo_platform::exit_ip::check_site(port, &host).await;
+        (result, started.elapsed().as_millis() as u64)
+    };
+    let probe = async {
+        tokio::join!(
+            check,
+            tokio::time::timeout(Duration::from_secs(5), client.dns_query(&host))
+        )
+    };
+    tokio::pin!(probe);
+    let observe = async {
+        let before = before?;
+        let known: std::collections::HashSet<_> =
+            before.connections.into_iter().map(|c| c.id).collect();
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            let snapshot = client.connections().await.ok()?;
+            if let Some(conn) = snapshot.connections.into_iter().find(|c| {
+                !known.contains(&c.id)
+                    && c.metadata.display_host().eq_ignore_ascii_case(&host)
+                    && c.metadata.destination_port == 443
+            }) {
+                return Some(conn);
+            }
+        }
+        None
+    };
+    let ((result, elapsed), dns) = tokio::select! {
+        completed=&mut probe=>completed,
+        hit=observe=>{
+            if let Some(conn)=hit {
+                report.rule=Some(conn.display_rule());
+                report.chains=conn.chains;
+            }
+            probe.await
+        }
+    };
+    report.result = result;
+    report.elapsed_ms = elapsed;
+    report.dns = dns.ok().and_then(Result::ok);
+    report
+}
+
+fn spawn_exit_ip_refresh(
+    port: u16,
+    shutdown: CancellationToken,
+    emit: &Arc<Emitter>,
+    running: bool,
+) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+    emit.send(BackendEvent::ExitChecking(request));
     let emit_c = Arc::clone(emit);
     tokio::spawn(async move {
         let exit = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            exit = lookup_exit_ip(port) => exit,
+            exit = async {if running {lookup_exit_ip(port).await} else {None}} => exit,
         };
-        if let Some(exit) = exit {
-            emit_c.send(BackendEvent::ExitIp {
-                ip: exit.ip,
-                location: exit.location_label,
-            });
-        }
+        let (ip, location, country) = exit
+            .map(|info| (Some(info.ip), info.location_label, info.country_code))
+            .unwrap_or_default();
+        emit_c.send(BackendEvent::ExitIp {
+            request,
+            checked_at: unix_now(),
+            ip,
+            location,
+            country,
+        });
     });
 }
 

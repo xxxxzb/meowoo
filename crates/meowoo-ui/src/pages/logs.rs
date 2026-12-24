@@ -11,9 +11,41 @@ use crate::widgets::{
     seg_container, seg_item, table_empty_state,
 };
 
+fn redacted_log(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    let cut = [
+        "/",
+        "\\",
+        "://",
+        "token",
+        "authorization",
+        "bearer ",
+        "password",
+        "secret",
+        "cookie",
+        "api_key",
+        "apikey",
+        "api-key",
+        "passwd",
+    ]
+    .iter()
+    .filter_map(|needle| lower.find(needle))
+    .min();
+    if let Some(index) = cut {
+        let prefix = &message[..index];
+        let visible = prefix
+            .rsplit_once(char::is_whitespace)
+            .map_or("", |(head, _)| head);
+        format!("{visible} [已隐藏后续敏感内容]")
+    } else {
+        message.to_owned()
+    }
+}
+
 pub fn view(s: &UiState, p: &Palette) -> El {
     let lv = s.app.log_level_filter;
-    let total_logs = s.app.logs.len();
+    let logs = s.frozen_logs.as_ref().unwrap_or(&s.app.logs);
+    let total_logs = logs.len();
     let trimmed_search = s.app.log_search.trim();
     let q = trimmed_search.to_ascii_lowercase();
     let mut filter_parts = Vec::new();
@@ -32,24 +64,40 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             seg_item("lv-all", "全部", lv.is_none(), p, |st| {
                 st.app.log_level_filter = None;
             }),
-            seg_item("lv-dbg", "调试", lv == Some(LogLevel::Debug), p, |st| {
-                st.app.log_level_filter = Some(LogLevel::Debug);
-            }),
-            seg_item("lv-inf", "信息", lv == Some(LogLevel::Info), p, |st| {
-                st.app.log_level_filter = Some(LogLevel::Info);
-            }),
-            seg_item("lv-wrn", "警告", lv == Some(LogLevel::Warning), p, |st| {
-                st.app.log_level_filter = Some(LogLevel::Warning);
-            }),
+            seg_item(
+                "lv-dbg",
+                "调试及以上",
+                lv == Some(LogLevel::Debug),
+                p,
+                |st| {
+                    st.app.log_level_filter = Some(LogLevel::Debug);
+                },
+            ),
+            seg_item(
+                "lv-inf",
+                "信息及以上",
+                lv == Some(LogLevel::Info),
+                p,
+                |st| {
+                    st.app.log_level_filter = Some(LogLevel::Info);
+                },
+            ),
+            seg_item(
+                "lv-wrn",
+                "警告及以上",
+                lv == Some(LogLevel::Warning),
+                p,
+                |st| {
+                    st.app.log_level_filter = Some(LogLevel::Warning);
+                },
+            ),
             seg_item("lv-err", "错误", lv == Some(LogLevel::Error), p, |st| {
                 st.app.log_level_filter = Some(LogLevel::Error);
             }),
         ],
     );
 
-    let filtered: Vec<_> = s
-        .app
-        .logs
+    let filtered: Vec<_> = logs
         .iter()
         .filter(|entry| {
             let lv_ok = lv.is_none_or(|min| entry.level >= min);
@@ -61,7 +109,12 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         .collect();
     let filtered_count = filtered.len();
 
-    let count_label = if is_filtered && total_logs > 0 {
+    let count_label = if filtered_count > s.log_limit {
+        format!(
+            "已显示 {} / {filtered_count} 条 · 缓存 {total_logs} 条",
+            s.log_limit
+        )
+    } else if is_filtered && total_logs > 0 {
         format!("匹配 {filtered_count} / {total_logs} 条 · 最新在上")
     } else {
         format!("显示 {total_logs} 条 · 最新在上")
@@ -108,7 +161,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     }),
                     if s.app.log_paused { "继续" } else { "暂停" },
                     p,
-                    |st| st.app.log_paused = !st.app.log_paused,
+                    |st| {
+                        st.app.log_paused = !st.app.log_paused;
+                        st.frozen_logs = st.app.log_paused.then(|| st.app.logs.clone());
+                    },
                 ))
                 .child(button_ghost(
                     "log-open-folder",
@@ -123,7 +179,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 )),
         );
 
-    let visible: Vec<_> = filtered.into_iter().take(150).collect();
+    let visible: Vec<_> = filtered.into_iter().take(s.log_limit).collect();
     let row_count = visible.len();
     let has_rows = !visible.is_empty();
     let rows: Vec<El> = if !has_rows {
@@ -154,7 +210,14 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     LogLevel::Error => (p.bad_ink, p.bad_soft),
                     LogLevel::Silent => (p.ink3, p.tag_bg),
                 };
+                let id = entry.id;
                 let mut r = row()
+                    .cursor(rune::Cursor::Pointer)
+                    .role("button")
+                    .label("展开或收起日志")
+                    .on_press(move |st: &mut UiState| {
+                        st.log_expanded = (st.log_expanded != Some(id)).then_some(id)
+                    })
                     .key(format!("log-{}", entry.id))
                     .w_full()
                     .h(34.0)
@@ -205,7 +268,50 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 if entry.level == LogLevel::Error {
                     r = r.fill(p.bad_row);
                 }
-                r
+                if s.log_expanded == Some(id) {
+                    let preview = redacted_log(&entry.message);
+                    col().w_full().child(r).child(
+                        col()
+                            .w_full()
+                            .px(16.0)
+                            .py(12.0)
+                            .gap(8.0)
+                            .child(
+                                text(&entry.message)
+                                    .font(mono(12.0, 400.0))
+                                    .color(p.ink)
+                                    .wrap(),
+                            )
+                            .child(
+                                text(format!("复制预览 · {preview}"))
+                                    .key("log-preview")
+                                    .font(mono(11.0, 400.0))
+                                    .color(p.ink2)
+                                    .wrap(),
+                            )
+                            .child(
+                                el().key("log-copy")
+                                    .role("button")
+                                    .cursor(rune::Cursor::Pointer)
+                                    .py(4.0)
+                                    .child(
+                                        text("复制脱敏内容")
+                                            .font(sans(12.0, 500.0))
+                                            .color(p.accent_text),
+                                    )
+                                    .on_press_tx(move |st: &mut UiState, tx| {
+                                        tx.copy(preview.clone());
+                                        st.show_toast(
+                                            meowoo_model::ToastLevel::Success,
+                                            "已复制脱敏日志",
+                                            None,
+                                        );
+                                    }),
+                            ),
+                    )
+                } else {
+                    r
+                }
             })
             .collect()
     };
@@ -216,6 +322,15 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         .pt(LIST_FADE_TOP)
         .pb(LIST_FADE_BOTTOM)
         .children(rows);
+    if filtered_count > row_count {
+        inner_col = inner_col.child(button_tonal(
+            "log-load-more",
+            None,
+            "加载更多",
+            p,
+            |st| st.log_limit += 150,
+        ));
+    }
     if has_rows {
         inner_col = inner_col.growth(GrowthSpec {
             spring: motion::SURFACE,

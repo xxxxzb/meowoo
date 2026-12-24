@@ -81,12 +81,29 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
     rt.frame(0.25);
     assert!(rt.find("conn-drawer").is_none());
 
-    // Close-all button dispatches CloseAllConnections.
+    let ids = rt
+        .state
+        .app
+        .connections
+        .connections
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
     click_key(&mut rt, "cx-close-all", 0.30);
-    assert_eq!(
-        cmd_rx.try_recv().expect("CloseAllConnections dispatched"),
-        UiCommand::CloseAllConnections
-    );
+    assert!(cmd_rx.try_recv().is_err());
+    rt.update(|s, _| {
+        s.app
+            .connections
+            .connections
+            .push(meowoo_model::ConnectionEntry {
+                id: "late".into(),
+                ..Default::default()
+            })
+    });
+    rt.frame(0.32);
+    click_key(&mut rt, "cx-confirm", 0.35);
+    assert_eq!(cmd_rx.try_recv().unwrap(), UiCommand::CloseConnections(ids));
+    assert_eq!(rt.state.app.connections.connections[0].id, "late");
 }
 
 #[test]
@@ -497,8 +514,12 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
         on_quit: None,
     };
 
+    let mut app = AppState::default();
+    app.settings.subscriptions = AppState::demo_fixture(ThemePreference::Dark, false)
+        .settings
+        .subscriptions;
     let mut rt = Runtime::new(
-        UiState::new(AppState::default(), Some(bridge)),
+        UiState::new(app, Some(bridge)),
         shell::view,
         (960.0, 640.0),
         Env::new(true, 2.0),
@@ -581,15 +602,9 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     rt.frame(0.0);
 
     // 1. Fresh non-demo state before core startup: no fabricated 99.8%, no fake 0.30.0 version, no fake "最近 1 小时".
-    assert_eq!(texts_under_key(&rt, "ov-exit-ip"), vec!["出口 IP", "—"]);
-    assert_eq!(
-        texts_under_key(&rt, "ov-exit-location"),
-        vec!["所在地", "—"]
-    );
-    assert_eq!(
-        texts_under_key(&rt, "ov-exit-stability"),
-        vec!["稳定性", "—"]
-    );
+    assert!(rt.find("ov-welcome").is_some());
+    assert!(rt.find("ov-add-sub").is_some());
+    assert!(rt.find("ov-traffic-chart").is_none());
     let all_initial_texts: Vec<String> = rt
         .elements()
         .into_iter()
@@ -682,9 +697,13 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     ev_tx
         .send(BackendEvent::Proxies(snap.clone()))
         .expect("send tested proxies");
+    ev_tx.send(BackendEvent::ExitChecking(1)).unwrap();
     ev_tx
         .send(BackendEvent::ExitIp {
-            ip: "198.51.100.42".into(),
+            request: 1,
+            checked_at: 42,
+            country: None,
+            ip: Some("198.51.100.42".into()),
             location: Some("日本 · 东京".into()),
         })
         .expect("send exit ip");
@@ -7126,7 +7145,9 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
             assert_eq!(texts_under_key(&rt, "ov-host-route-4"), vec!["拦截"]);
             let rule_texts = texts_under_key(&rt, "ov-rule-hits-card");
             assert!(
-                rule_texts.iter().any(|t| t.contains("今天 · 按连接数")),
+                rule_texts
+                    .iter()
+                    .any(|t| t.contains("当前活跃连接 · 按连接数")),
                 "{label}: rule hits card must indicate today's connection-count basis: {rule_texts:?}"
             );
             assert!(
@@ -10823,4 +10844,245 @@ fn overview_chain_editor_filters_cycles_and_dispatches_scoped_changes_and_probe(
             front: None
         }
     );
+}
+
+#[test]
+fn filtered_bulk_close_targets_only_matches_and_never_empty_sets() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.app.connections.connections = (0..7)
+            .map(|n| ConnectionEntry {
+                id: n.to_string(),
+                metadata: ConnectionMetadata {
+                    host: format!("target{n}.test"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        s.app.conn_search = "target4".into();
+        s.conn_search_edit.replace_text("target4");
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        texts_under_key(&rt, "cx-close-matched"),
+        ["断开匹配的 1 条"]
+    );
+    click_key(&mut rt, "cx-close-all", 0.2);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "cx-cancel", 0.3);
+    assert!(rx.try_recv().is_err());
+    click_key(&mut rt, "cx-close-matched", 0.4);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnections(vec!["4".into()])
+    );
+    assert_eq!(rt.state.app.connections.connections.len(), 6);
+    assert!(rt.find("cx-close-matched").is_none());
+}
+
+#[test]
+fn drawer_prefills_investigations_and_preserves_connection_search() {
+    for (action, target) in [
+        ("drawer-locate-rule", Page::Rules),
+        ("drawer-dns", Page::Dns),
+        ("drawer-logs", Page::Logs),
+        ("drawer-add-rule", Page::Rules),
+    ] {
+        let (mut rt, rx) = make_runtime(Page::Connections);
+        click_key(&mut rt, "conn-c2", 0.1);
+        rt.update(|s, _| s.app.conn_search = "prev".into());
+        rt.frame(0.7);
+        let conn = rt
+            .state
+            .app
+            .connections
+            .connections
+            .iter()
+            .find(|c| c.id == "c2")
+            .unwrap()
+            .clone();
+        let host = conn.metadata.display_host();
+        click_key(&mut rt, action, 0.8);
+        assert_eq!(rt.state.app.page, target, "{action}");
+        match action {
+            "drawer-add-rule" => assert!(rt.state.add_rule_edit.text.contains(host)),
+            "drawer-locate-rule" => assert!(!rt.state.app.rule_search.is_empty()),
+            "drawer-dns" => assert_eq!(rx.try_recv().unwrap(), UiCommand::QueryDns(host.into())),
+            _ => assert_eq!(rt.state.app.log_search, host),
+        }
+        rt.update(|s, _| s.go(Page::Connections));
+        assert_eq!(rt.state.app.conn_search, "prev");
+    }
+}
+
+#[test]
+fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
+    let (mut rt, rx) = make_runtime(Page::Rules);
+    let (tx, events) = mpsc::sync_channel(4);
+    rt.update(|s, _| {
+        s.bridge.as_mut().unwrap().event_rx = events;
+        s.app.rules.rules = vec![
+            meowoo_model::RuleEntry {
+                rule_type: "Match".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+            meowoo_model::RuleEntry {
+                index: 1,
+                rule_type: "DOMAIN".into(),
+                payload: "a.test".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+        ];
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "rule-before-1", 0.2);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::ReorderRule { from: 1, to: 0 }
+    );
+    click_key(&mut rt, "rule-add-open", 0.3);
+    assert!(
+        texts_under_key(&rt, "rule-position")
+            .join("")
+            .contains("第 2 条")
+    );
+    let raw = "DOMAIN,example.test,DIRECT";
+    rt.update(|s, _| s.add_rule_edit.replace_text(raw));
+    rt.frame(0.4);
+    click_key(&mut rt, "add-rule-submit", 0.5);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::AppendRule { rule: raw.into() }
+    );
+    tx.send(BackendEvent::RuleSaved {
+        rule: raw.into(),
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(rt.state.app.add_rule_open);
+    assert_eq!(rt.state.add_rule_edit.text, raw);
+    rt.frame(0.7);
+    click_key(&mut rt, "add-rule-submit", 0.8);
+    tx.send(BackendEvent::RuleSaved {
+        rule: raw.into(),
+        index: Some(1),
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert_eq!(rt.state.app.rule_search, "#2");
+}
+
+#[test]
+fn pause_keeps_new_logs_and_redacted_preview_hides_sensitive_suffix() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    rt.update(|s,_| {
+        s.app.logs.clear();
+        s.app.apply_event(BackendEvent::LogsBatch((1..=155).map(|id| meowoo_model::LogEntry{
+            id,level:LogLevel::Info,message:"connect https://user:pass@example.test/key?token=secret path /private/name/file".into(),..Default::default()
+        }).collect()));
+    });
+    rt.frame(0.1);
+    assert!(rt.find("log-load-more").is_some());
+    assert!(
+        texts_under_key(&rt, "log-count-summary")
+            .join("")
+            .contains("150 / 155")
+    );
+    click_key(&mut rt, "log-155", 0.2);
+    let preview = texts_under_key(&rt, "log-preview").join("");
+    assert!(preview.contains("connect"));
+    assert!(!preview.contains("pass") && !preview.contains("secret") && !preview.contains("name"));
+    click_key(&mut rt, "log-pause", 0.3);
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::LogsBatch(vec![meowoo_model::LogEntry {
+                id: 156,
+                level: LogLevel::Info,
+                message: "arrived".into(),
+                ..Default::default()
+            }]))
+    });
+    rt.frame(0.4);
+    assert!(rt.find("log-156").is_none());
+    click_key(&mut rt, "log-pause", 0.5);
+    assert!(rt.find("log-156").is_some());
+}
+
+#[test]
+fn privacy_view_never_mounts_underlying_page_drawer_or_notice() {
+    for page in Page::ALL {
+        let (mut rt, rx) = make_runtime(page);
+        rt.update(|s, _| {
+            s.app.settings.privacy_mode = true;
+            s.app.selected_conn_id = Some("c2".into());
+            s.app.exit_ip = Some("192.0.2.80".into());
+            s.show_toast(
+                ToastLevel::Info,
+                "private.example",
+                Some("my-private-node".into()),
+            );
+        });
+        rt.frame(0.1);
+        rt.frame(1.0);
+        let texts = rt
+            .elements()
+            .into_iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(texts.contains("退出隐私模式"));
+        assert!(!texts.contains("private") && !texts.contains("192.0.2.80"));
+        assert!(rt.find("conn-drawer").is_none() && rt.find("window-stage").is_none());
+        click_key(&mut rt, "privacy-end", 1.1);
+        assert!(matches!(rx.try_recv(),Ok(UiCommand::SaveSettings(cfg)) if !cfg.privacy_mode));
+    }
+}
+
+#[test]
+fn site_diagnosis_uses_bare_hostname_and_discards_late_results() {
+    use meowoo_model::diagnosis::{SiteDiagnosis, SiteResult};
+    let (mut rt, rx) = make_runtime(Page::Dns);
+    let (tx, events) = mpsc::sync_channel(4);
+    rt.update(|s, _| {
+        s.bridge.as_mut().unwrap().event_rx = events;
+        s.dns_query_edit
+            .replace_text("https://example.test/private");
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "dns-diagnose", 0.2);
+    assert!(rx.try_recv().is_err());
+    rt.update(|s, _| {
+        s.app.toast = None;
+        s.dns_query_edit.replace_text("example.test");
+    });
+    rt.frame(0.3);
+    click_key(&mut rt, "dns-diagnose", 0.4);
+    let UiCommand::DiagnoseSite { request, domain } = rx.try_recv().unwrap() else {
+        panic!("missing site check")
+    };
+    assert_eq!(domain, "example.test");
+    for id in [request, request + 1] {
+        tx.send(BackendEvent::SiteDiagnosis(SiteDiagnosis {
+            request: id,
+            domain: domain.clone(),
+            result: SiteResult::Http(if id == request { 405 } else { 502 }),
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.5);
+    let shown = texts_under_key(&rt, "dns-site-card").join("");
+    assert!(shown.contains("HTTP 405") && shown.contains("已收到网站响应"));
 }

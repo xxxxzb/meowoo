@@ -346,15 +346,11 @@ impl<
                             .store(false, Ordering::Release);
                         let full_bootstrap = self.streams.is_main_visible();
                         let emit_c = Arc::clone(&self.emit);
-                        let mixed_port = eff.mixed_port.get();
                         if full_bootstrap {
                             let cancel = self.streams.begin_bootstrap();
                             let done = Arc::clone(&self.streams.full_bootstrap_done);
                             tokio::spawn(async move {
-                                bootstrap_main_visible_state(
-                                    &c, mixed_port, &emit_c, true, cancel, done,
-                                )
-                                .await;
+                                bootstrap_main_visible_state(&c, &emit_c, true, cancel, done).await;
                             });
                         } else {
                             self.streams.cancel_bootstrap();

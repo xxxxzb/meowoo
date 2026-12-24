@@ -266,9 +266,13 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
 
     // Backend -> UI live event broadcast triggers waker and updates `AppState`.
     let wakes_before = wake_count.load(Ordering::SeqCst);
+    ev_tx.send(BackendEvent::ExitChecking(1)).unwrap();
     ev_tx
         .send(BackendEvent::ExitIp {
-            ip: "203.0.113.42".to_string(),
+            request: 1,
+            checked_at: 42,
+            country: None,
+            ip: Some("203.0.113.42".to_string()),
             location: Some("Tokyo".to_string()),
         })
         .unwrap();
@@ -1017,7 +1021,10 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
 
     // 5. Event arriving BEFORE `on_waker_ready` triggers an immediate wake upon registration (no lost wakeup).
     server.publish_event(BackendEvent::ExitIp {
-        ip: "198.51.100.7".to_string(),
+        request: 1,
+        checked_at: 42,
+        country: None,
+        ip: Some("198.51.100.7".to_string()),
         location: None,
     });
     assert!(

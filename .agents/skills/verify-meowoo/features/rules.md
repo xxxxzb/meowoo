@@ -4,6 +4,9 @@ Rules let a user inspect routing rules and rule providers, filter by target chip
 
 ## Sub-features
 
+- Open `rule-add-open` and verify `rule-position` shows the subscription scope and the first enabled catch-all. Successful saves locate the new row by its one-based `#` number. Invalid submissions restore the draft. Check that `rule-before-*` explicitly moves a shadowed rule while locked hosts stay at the top.
+- Verify `rule-load-more` on profiles with over 150 rules. Check both disabled MATCH and FINAL and change outbound mode before adding a rule.
+
 - `rules-filter-chip` / `rules-search`: target chips (`rule-chip-all`, `rule-chip-DIRECT`, `rule-chip-OpenAI`, `rule-chip-REJECT`, `rule-chip-节点选择`, etc.), `rule-search` (`Cmd+F`), and `rule-count-summary` / `rule-filtered-count`.
 - `rules-nomatch-reset`: distinguishes truly empty (`暂无规则`) from filtered no-match (`rules-nomatch`: `rule-empty-state` + `rule-clear-filter`).
 - `rules-toggle-and-reorder` / `rules-provider-refresh` / `rules-add-open`: row switches (`rule-sw-*`), move-up (`rule-up-*`; leading `/etc/hosts` `DIRECT` prefix rows are locked non-interactive at the top and the first managed rule moves down instead of crossing above them), wrapped provider card grid (`rp-cards-grid`, `rp-card-*`, `rp-refresh-all`, `rp-ref-*`), and add-rule form (`rule-add-open`, `add-rule-input`, `add-rule-submit`).
@@ -24,7 +27,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - Drive `--scene rules-nomatch --chrome` (assert `rule-empty-state`, `rule-clear-filter`, `rule-filtered-count` present and `rule-0` absent), then tap `rule-clear-filter` (`t=0.1`, `mark:end` at `t=0.65`) and assert `rule-0` returns while empty/filter keys disappear.
 - **Add-rule form & light input caret:** tap `rule-add-open` on `--scene rules` (inspect no clipping); on `--scene rules-light`, tap `rule-search` or `add-rule-input`, paste text, and `--crop` at focused and `Cmd+A` selected marks to verify caret/selection contrast.
 - **Two-round live restart persistence:** share `--run-id "$RUN_ID"` across two `live-e2e` runs:
-  1. Round 1: tap `nav-Rules`, `rule-add-open`, `add-rule-input`, paste `"DOMAIN-SUFFIX,persist-e2e.test,DIRECT"`, tap `add-rule-submit`, `rule-up-1`, `rule-sw-0`, switch to `nav-Settings`, scroll (`wheel dy: -600` twice) and tap `set-reload-cfg`, return to `nav-Rules` (`mark:end`). Query `GET /rules` on `/tmp/meowoo-verify-$RUN_ID/live-data/controller.sock`.
+  1. Round 1: tap `nav-Rules`, `rule-add-open`, `add-rule-input`, paste `"DOMAIN-SUFFIX,persist-e2e.test,DIRECT"`, tap `add-rule-submit`, verify the first row is the new rule, then tap `rule-sw-0`, switch to `nav-Settings`, scroll (`wheel dy: -600` twice) and tap `set-reload-cfg`, return to `nav-Rules` (`mark:end`). Query `GET /rules` on `/tmp/meowoo-verify-$RUN_ID/live-data/controller.sock`.
   2. Round 2 (restart): tap `nav-Rules` (`mark:end`), query `GET /rules`, and confirm identical order/disabled state and row `001` showing `已停用` with switch OFF in both PNGs.
 
 ## Gotchas

@@ -23,6 +23,24 @@ pub async fn lookup_exit_ip(mixed_port: u16) -> Option<ExitIpLookup> {
     fetch_exit_ip_from_url(&client, TRACE_URL).await
 }
 
+pub async fn check_site(mixed_port: u16, domain: &str) -> meowoo_model::diagnosis::SiteResult {
+    use meowoo_model::diagnosis::{SiteResult, hostname};
+    let Some(host) = hostname(domain) else {
+        return SiteResult::Unreachable;
+    };
+    let Some(client) = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
+        .ok()
+        .and_then(|proxy| build_exit_ip_client(Some(proxy)))
+    else {
+        return SiteResult::Unreachable;
+    };
+    match client.head(format!("https://{host}/")).send().await {
+        Ok(response) => SiteResult::Http(response.status().as_u16()),
+        Err(e) if e.is_timeout() => SiteResult::Timeout,
+        Err(_) => SiteResult::Unreachable,
+    }
+}
+
 fn build_exit_ip_client(proxy: Option<reqwest::Proxy>) -> Option<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -109,6 +127,35 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn site_check_connects_only_to_the_provided_proxy_and_never_sends_a_url() {
+        use meowoo_model::diagnosis::SiteResult;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(
+            check_site(port, "https://example.test/key").await,
+            SiteResult::Unreachable
+        );
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let len = stream.read(&mut buf).await.unwrap();
+            assert!(buf[..len].starts_with(b"CONNECT example.test:443 "));
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            check_site(port, "example.test").await,
+            SiteResult::Unreachable
+        );
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     #[test]
     fn parses_cloudflare_trace_and_validates_ip() {
