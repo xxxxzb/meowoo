@@ -6890,6 +6890,40 @@ fn stats_split_keeps_sampled_totals_after_close_and_marks_live_domain_scope() {
 }
 
 #[test]
+fn stats_domain_consent_is_explicit_and_follows_confirmed_ledger_state() {
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-rank-domain", 0.1);
+    assert!(
+        texts_under_key(&rt, "stats-domain-history")
+            .join("")
+            .contains("开启域名历史")
+    );
+    click_key(&mut rt, "stats-domain-history", 0.2);
+    assert!(
+        commands
+            .try_iter()
+            .any(|c| c == UiCommand::SetDomainHistory(true))
+    );
+    assert!(!rt.state.app.traffic_accounting.domain_history_enabled);
+    rt.update(|s, _| s.app.traffic_accounting.domain_history_enabled = true);
+    rt.frame(0.3);
+    assert!(
+        texts_under_key(&rt, "stats-domain-history")
+            .join("")
+            .contains("关闭并清空")
+    );
+    click_key(&mut rt, "stats-rank-live", 0.4);
+    click_key(&mut rt, "stats-rank-history", 0.5);
+    assert_eq!(rt.state.app.stats.rank_dim, StatsRankDimension::Domain);
+    click_key(&mut rt, "stats-domain-history", 0.6);
+    assert!(
+        commands
+            .try_iter()
+            .any(|c| c == UiCommand::SetDomainHistory(false))
+    );
+}
+
+#[test]
 fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
     use meowoo_model::{CivilDate, TrafficLedger};
     let (mut rt, commands) = make_runtime(Page::Stats);

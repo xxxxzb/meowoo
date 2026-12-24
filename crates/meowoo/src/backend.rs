@@ -1524,6 +1524,20 @@ impl<
                     });
                 }
             }
+            UiCommand::SetDomainHistory(enabled) => {
+                if !self.accounting.set_domain_history(enabled, unix_now()) {
+                    self.emit.toast(
+                        ToastLevel::Warning,
+                        if enabled {
+                            "无法保存设置，未开启域名历史"
+                        } else {
+                            "已停止记录，磁盘上的域名历史尚未清除"
+                        },
+                        Some("请检查数据目录权限与剩余空间，应用会重试写入。".into()),
+                    );
+                }
+                self.refresh_usage(UsageRefresh::Snapshot);
+            }
             UiCommand::RefreshExit => {
                 let token = self.shutdown.child_token();
                 if let Some(old) = self.streams.exit_probe.replace(token.clone()) {

@@ -8,6 +8,14 @@ use crate::TrayMenuSnapshot;
 fn running() -> AppState {
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.apply_event(BackendEvent::ActivePort(Port::DEV_MIXED));
+    app.apply_event(BackendEvent::ExitChecking(12));
+    app.apply_event(BackendEvent::ExitIp {
+        request: 12,
+        checked_at: 123,
+        ip: Some("203.0.113.24".into()),
+        country: None,
+        location: None,
+    });
     app
 }
 
@@ -190,6 +198,10 @@ fn exit_latency_distinguishes_no_measurement_running_test_and_failed_test() {
         .unwrap()
         .history
         .push(DelayHistoryEntry::default());
+    assert!(quick(&app).exit_line.contains("测速超时"));
+    let node = app.proxies.proxies.get_mut("东京 03").unwrap();
+    node.history.clear();
+    node.delay = Some(0);
     assert!(quick(&app).exit_line.contains("测速失败"));
 }
 

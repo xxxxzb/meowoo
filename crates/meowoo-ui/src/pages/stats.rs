@@ -416,13 +416,15 @@ fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El 
 fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
     let stats = &s.app.stats;
     let dim = stats.rank_dim;
-    let live = stats.rank_live || dim == StatsRankDimension::Domain;
+    let enabled = s.app.traffic_accounting.domain_history_enabled;
+    let live_only = dim == StatsRankDimension::Domain && !enabled;
+    let live = stats.rank_live || live_only;
     let dim_items = StatsRankDimension::ALL
         .into_iter()
         .map(|d| {
             seg_item(
                 format!("stats-rank-{}", d.slug()),
-                if d == StatsRankDimension::Domain {
+                if d == StatsRankDimension::Domain && !enabled {
                     "域名 · 实时"
                 } else {
                     d.label()
@@ -439,7 +441,9 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         vec![
             seg_item("stats-rank-history", "区间排行", !live, p, |st| {
                 st.app.stats.rank_live = false;
-                if st.app.stats.rank_dim == StatsRankDimension::Domain {
+                if st.app.stats.rank_dim == StatsRankDimension::Domain
+                    && !st.app.traffic_accounting.domain_history_enabled
+                {
                     st.app.stats.rank_dim = StatsRankDimension::App;
                 }
             }),
@@ -466,10 +470,10 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
             StatsRankDimension::App => Some(&period.apps),
             StatsRankDimension::Rule => Some(&period.rules),
             StatsRankDimension::Node => Some(&period.nodes),
-            StatsRankDimension::Domain => None,
+            StatsRankDimension::Domain => Some(&period.domains),
         });
     let (items, scope) = if live {
-        let note = if dim == StatsRankDimension::Domain {
+        let note = if live_only {
             "域名仅实时显示，不保存历史"
         } else {
             "不受日期筛选影响"
@@ -478,7 +482,7 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
             active.ranking(dim),
             format!("当前活跃连接 · 从建立至今的流量 · {note}"),
         )
-    } else if stats.active_split().is_some() {
+    } else if stats.active_split().is_some() && dim != StatsRankDimension::Domain {
         (
             split.ranking(dim),
             format!(
@@ -532,7 +536,7 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         col().w_full().children(rows)
     };
 
-    card(p)
+    let mut ranking = card(p)
         .key("stats-split-rank-card")
         .w_full()
         .child(
@@ -578,9 +582,46 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
                 .py(9.0)
                 .font(sans(11.0, 400.0))
                 .color(p.ink3),
-        )
-        .child(rows_el)
-        .into_el()
+        );
+    if dim == StatsRankDimension::Domain {
+        ranking = ranking.child(
+            row()
+                .px(16.0)
+                .pb(8.0)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(if enabled {
+                        "域名按日保存在本机，最长 90 天。关闭会清空域名历史。"
+                    } else {
+                        "开启后，访问的域名与流量会在本机保存最多 90 天。"
+                    })
+                    .font(sans(11.5, 400.0))
+                    .color(p.ink2)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                )
+                .child(button_tonal(
+                    "stats-domain-history",
+                    None,
+                    if enabled {
+                        "关闭并清空域名历史"
+                    } else {
+                        "开启域名历史"
+                    },
+                    p,
+                    move |st| {
+                        if st.dispatch(meowoo_model::UiCommand::SetDomainHistory(!enabled)) {
+                            st.app.stats.rank_live = false;
+                        }
+                    },
+                )),
+        );
+    }
+    ranking.child(rows_el).into_el()
 }
 
 fn split_rank_row(

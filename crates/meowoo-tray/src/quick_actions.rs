@@ -277,6 +277,7 @@ fn usage_line(usage: &ResolvedUsageView) -> String {
         let risk = match usage.budget_outlook() {
             Some(UsageOutlook::RunsOutIn(_)) => "预计超额",
             Some(UsageOutlook::EnoughUntilReset) => "预计够用",
+            None | Some(UsageOutlook::InsufficientHistory) => "暂无预测",
             _ if usage.alert_level != UsageAlertLevel::None => "余量偏低",
             _ => "暂无预测",
         };

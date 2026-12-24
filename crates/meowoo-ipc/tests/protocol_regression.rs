@@ -50,6 +50,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::TestGroupDelay { .. } => "TestGroupDelay",
         UiCommand::CloseConnection(_) => "CloseConnection",
         UiCommand::RefreshExit => "RefreshExit",
+        UiCommand::SetDomainHistory(_) => "SetDomainHistory",
         UiCommand::CloseConnections(_) => "CloseConnections",
         UiCommand::DiagnoseSite { .. } => "DiagnoseSite",
         UiCommand::CloseAllConnections => "CloseAllConnections",
@@ -244,6 +245,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         },
         UiCommand::CloseConnection("conn-42".into()),
         UiCommand::RefreshExit,
+        UiCommand::SetDomainHistory(true),
         UiCommand::CloseConnections(vec!["test-id".into()]),
         UiCommand::DiagnoseSite {
             request: 2,
@@ -346,7 +348,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 61, "expected all 61 UiCommand variants");
+    assert_eq!(seen_tags.len(), 62, "expected all 62 UiCommand variants");
 }
 
 #[test]
@@ -463,6 +465,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         hourly_bucket_count: 24,
         local_offset_seconds: 28_800,
         unclassified_by_day: vec![(20_427, 55)],
+        domain_history_enabled: true,
         sampled_rankings: BTreeMap::from([(
             meowoo_model::StatsRange::Days30,
             meowoo_model::traffic_ledger::PeriodRankings {

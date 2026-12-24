@@ -289,7 +289,7 @@ mod tests {
             )
             .expect("send shutdown");
             stream.flush().expect("flush server frames");
-            assert_eq!(PROTOCOL_VERSION, 2);
+            assert_eq!(PROTOCOL_VERSION, 3);
         });
 
         let conn = connect_ui_bridge_with_timeout(&sock_path, Duration::from_secs(2))

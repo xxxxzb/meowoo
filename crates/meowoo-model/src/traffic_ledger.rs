@@ -305,6 +305,7 @@ pub struct TrafficAccountingSummary {
     pub unclassified_by_day: Vec<(u64, u64)>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub sampled_rankings: BTreeMap<StatsRange, PeriodRankings>,
+    pub domain_history_enabled: bool,
     /// Today's accumulated proxy vs direct traffic in the system time zone.
     pub today: TrafficSplitBytes,
     /// Trailing 7-day accumulated proxy vs direct traffic (inclusive of today).
@@ -352,6 +353,7 @@ pub struct TrafficLedger {
     intervals: BTreeMap<u64, TrafficInterval>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     daily_ranks: BTreeMap<u64, SampleRanks>,
+    domain_history_enabled: bool,
     /// Per-subscription estimation config and calibration baseline/delta.
     pub subscription_usage: BTreeMap<String, SubscriptionUsageRecord>,
     /// Unix timestamp (seconds) of the last recorded sample or configuration mutation.
@@ -365,6 +367,7 @@ impl Default for TrafficLedger {
             hourly_buckets: BTreeMap::new(),
             intervals: BTreeMap::new(),
             daily_ranks: BTreeMap::new(),
+            domain_history_enabled: false,
             subscription_usage: BTreeMap::new(),
             updated_at_unix: 0,
         }
@@ -470,6 +473,20 @@ impl SubscriptionUsageRecord {
 }
 
 impl TrafficLedger {
+    #[must_use]
+    pub fn domain_history_enabled(&self) -> bool {
+        self.domain_history_enabled
+    }
+
+    pub fn set_domain_history(&mut self, enabled: bool) {
+        self.domain_history_enabled = enabled;
+        if !enabled {
+            for day in self.daily_ranks.values_mut() {
+                day.clear_domains();
+            }
+        }
+    }
+
     /// Resolves the effective billing reset day (`1..=31`) for `subscription_id`:
     /// explicit `settings.usage_estimates` entry wins over persisted `record.config.reset_day`,
     /// defaulting to `1` only when neither specifies a reset day.
@@ -561,8 +578,11 @@ impl TrafficLedger {
             split,
             proxy_weighted_bytes,
             unclassified_bytes,
-            ranks,
+            mut ranks,
         } = sample;
+        if !self.domain_history_enabled {
+            ranks.clear_domains();
+        }
         if split.is_zero() && proxy_weighted_bytes == 0 && unclassified_bytes == 0 {
             return pruned > 0;
         }
@@ -961,6 +981,7 @@ impl TrafficLedger {
             local_offset_seconds,
             unclassified_by_day: unclassified_by_day.into_iter().collect(),
             sampled_rankings: PeriodRankings::summarize(&self.daily_ranks, today_day),
+            domain_history_enabled: self.domain_history_enabled,
             daily_history,
             subscription_daily_history,
             active_subscription_usage,
@@ -1151,6 +1172,16 @@ impl TrafficSampler {
         mode: OutboundMode,
         usage_cfg: Option<&StatsUsageConfig>,
     ) -> WeightedConnectionSampleOutcome {
+        self.sample_with_history(snap, mode, usage_cfg, false)
+    }
+
+    pub fn sample_with_history(
+        &mut self,
+        snap: &ConnectionsSnapshot,
+        mode: OutboundMode,
+        usage_cfg: Option<&StatsUsageConfig>,
+        include_domains: bool,
+    ) -> WeightedConnectionSampleOutcome {
         if let Some((prev_u, prev_d)) = self.prev_totals
             && (snap.upload_total < prev_u || snap.download_total < prev_d)
         {
@@ -1202,7 +1233,13 @@ impl TrafficSampler {
                 None => (upload, download),
             };
             if du > 0 || dd > 0 {
-                ranks.observe(conn, category, leaf_node, du.saturating_add(dd));
+                ranks.observe(
+                    conn,
+                    category,
+                    leaf_node,
+                    du.saturating_add(dd),
+                    include_domains,
+                );
                 match category {
                     TrafficCategory::Proxy => {
                         base_delta.add_route(TrafficRoute::Proxy, du, dd);

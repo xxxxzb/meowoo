@@ -169,6 +169,7 @@ pub enum UiCommand {
     CloseAllConnections,
     CloseConnections(Vec<String>),
     RefreshExit,
+    SetDomainHistory(bool),
     DiagnoseSite {
         request: u64,
         domain: String,

@@ -190,10 +190,12 @@ impl TrafficAccountingRuntime {
             Some(settings.active_rule_scope_key())
         };
         let usage_cfg = settings.usage_estimate_for(active_subscription_id);
-        let sampled = match self
-            .sampler
-            .sample_connections_weighted(&snap, mode, Some(&usage_cfg))
-        {
+        let sampled = match self.sampler.sample_with_history(
+            &snap,
+            mode,
+            Some(&usage_cfg),
+            self.ledger.domain_history_enabled(),
+        ) {
             WeightedConnectionSampleOutcome::Complete(d) => d,
             WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
                 let stats = client.statistics().await.ok();
@@ -264,6 +266,19 @@ impl TrafficAccountingRuntime {
                 false
             }
         }
+    }
+
+    pub(crate) fn set_domain_history(&mut self, enabled: bool, now: u64) -> bool {
+        if self.ledger.domain_history_enabled() == enabled && !self.dirty {
+            return true;
+        }
+        self.ledger.set_domain_history(enabled);
+        self.dirty = true;
+        if self.flush_if_dirty(now) {
+            return true;
+        }
+        self.ledger.set_domain_history(false);
+        false
     }
 
     pub(crate) fn configure_subscription(
@@ -399,6 +414,7 @@ fn summaries_semantically_equal(
     a.local_offset_seconds == b.local_offset_seconds
         && a.local_day_epoch() == b.local_day_epoch()
         && a.unclassified_by_day == b.unclassified_by_day
+        && a.domain_history_enabled == b.domain_history_enabled
         && a.sampled_rankings == b.sampled_rankings
         && a.today == b.today
         && a.last_7d == b.last_7d
@@ -422,6 +438,84 @@ mod tests {
     use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    #[test]
+    fn domain_sampling_requires_consent_and_clears_only_hosts_on_disk() {
+        use meowoo_model::{ConnectionEntry, ConnectionsSnapshot, StatsRange};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        let sample = |rt: &mut TrafficAccountingRuntime, n: u64, host: &str| {
+            let mut conn = ConnectionEntry {
+                id: "cursor".into(),
+                download: n,
+                chains: vec!["DIRECT".into()],
+                ..Default::default()
+            };
+            conn.metadata.host = host.into();
+            conn.metadata.process = "Browser".into();
+            let snap = ConnectionsSnapshot {
+                connections: vec![conn],
+                download_total: n,
+                ..Default::default()
+            };
+            let WeightedConnectionSampleOutcome::Complete(sample) = rt.sampler.sample_with_history(
+                &snap,
+                OutboundMode::Rule,
+                None,
+                rt.ledger.domain_history_enabled(),
+            ) else {
+                panic!("unexpected fallback")
+            };
+            rt.dirty = rt
+                .ledger
+                .record_sample(now, sample, None, 1, Default::default(), 0);
+            assert!(rt.flush_if_dirty(now));
+        };
+        sample(&mut rt, 20, "private.example");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("private.example")
+        );
+        assert!(rt.set_domain_history(true, now));
+        sample(&mut rt, 40, "Private.Example.");
+        sample(&mut rt, 50, "example.test/?secret");
+        sample(&mut rt, 70, "127.0.0.1");
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        let summary = rt.ledger.summarize(now, &[], None);
+        assert!(summary.domain_history_enabled);
+        let rank = &summary.sampled_rankings[&StatsRange::Today].domains;
+        assert_eq!(rank.items.len(), 1);
+        assert_eq!(rank.items[0].name, "private.example");
+        assert_eq!(rank.sampled_bytes, 20);
+        assert!(rt.set_domain_history(false, now));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for secret in ["example", "127.0.0.1", "secret"] {
+            assert!(!raw.contains(secret));
+        }
+        let cleared = TrafficAccountingRuntime::load(path, now)
+            .ledger
+            .summarize(now, &[], None);
+        assert!(!cleared.domain_history_enabled);
+        assert_eq!(cleared.today.direct_down, 70);
+        assert!(
+            cleared.sampled_rankings[&StatsRange::Today]
+                .domains
+                .items
+                .is_empty()
+        );
+        assert_eq!(
+            cleared.sampled_rankings[&StatsRange::Today]
+                .apps
+                .sampled_bytes,
+            70
+        );
+        let mut unwritable = TrafficAccountingRuntime::load(tmp.path().into(), now);
+        assert!(!unwritable.set_domain_history(true, now));
+        assert!(!unwritable.ledger.domain_history_enabled());
+    }
 
     #[test]
     fn legacy_global_traffic_stays_unassigned_and_scoped_traffic_survives_reload() {
