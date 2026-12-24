@@ -4,6 +4,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 
 ## Sub-features
 
+- Profile parsing rejects duplicate YAML keys and nesting beyond 32 levels. YAML diagnostics omit source lines. Error messages hide node share payloads and subscription paths, including Unicode paths. Local profile input must be a regular file.
 - Subscription imports exclude quota and expiry notices from node counts and strategy groups. Regenerating the runtime config also filters cached profiles.
 - Subscription downloads and usage queries follow bounded redirects without sending a `Referer`. An HTTPS hop cannot redirect back to HTTP.
 
@@ -21,6 +22,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 
 ## Driving it with verify-meowoo
 
+- Run `cargo test -p meowoo-core-manager profile_parsing_bounds` and `cargo test -p meowoo-model redaction_covers` to check parser errors and URI redaction.
 - Run `cargo test -p meowoo-core-manager subscription_notices` for cached YAML and empty-group rejection. In `live-backend`, the URI import test loads a quota notice before JP Test and checks the core exposes only the real node from the pair.
 - Run `cargo test -p meowoo-core-manager subscription_redirects_` to check request headers at a second loopback origin and the HTTPS downgrade policy.
 

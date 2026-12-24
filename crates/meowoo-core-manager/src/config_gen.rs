@@ -15,8 +15,8 @@ use futures_util::StreamExt as _;
 use meowoo_helper_proto::config_policy::RESERVED_HOME_FILENAMES;
 use meowoo_helper_proto::{
     ALLOWED_LAN_SOURCES, MAX_HOSTS_ENTRIES, MAX_HOSTS_VALUES_PER_ENTRY, SAFE_SUBSCRIPTION_DNS_KEYS,
-    sanitize_hosts_map, sanitize_providers_section, validate_delay_probe_url, validate_dns_listen,
-    validate_proxy_entry,
+    parse_yaml_no_duplicate_keys, sanitize_hosts_map, sanitize_providers_section,
+    validate_delay_probe_url, validate_dns_listen, validate_proxy_entry,
 };
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
 use meowoo_model::{
@@ -58,7 +58,7 @@ pub enum DownloadErrorKind {
 
 #[derive(Debug, Error)]
 pub enum ConfigGenError {
-    #[error("YAML parse error: {0}")]
+    #[error("{0}")]
     YamlParse(String),
     #[error("YAML serialize error: {0}")]
     YamlSerialize(String),
@@ -280,7 +280,7 @@ pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>
     };
     let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
     let parsed: Value =
-        serde_saphyr::from_str(clean_yaml).map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
+        parse_yaml_no_duplicate_keys(clean_yaml).map_err(ConfigGenError::YamlParse)?;
     let Value::Object(map) = parsed else {
         return Err(ConfigGenError::NotAMapping);
     };
@@ -910,7 +910,7 @@ pub fn runtime_dialers(yaml: &str) -> BTreeMap<String, String> {
     if !yaml.contains("dialer-proxy") {
         return BTreeMap::new();
     }
-    let Ok(root) = serde_saphyr::from_str::<Value>(yaml) else {
+    let Ok(root) = parse_yaml_no_duplicate_keys(yaml) else {
         return BTreeMap::new();
     };
     root["proxies"]
@@ -937,8 +937,8 @@ fn render_config(
     let sub_map = match subscription_yaml {
         Some(raw_yaml) => {
             let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
-            let parsed: Value = serde_saphyr::from_str(clean_yaml)
-                .map_err(|e| ConfigGenError::YamlParse(e.to_string()))?;
+            let parsed: Value =
+                parse_yaml_no_duplicate_keys(clean_yaml).map_err(ConfigGenError::YamlParse)?;
             let Value::Object(map) = parsed else {
                 return Err(ConfigGenError::NotAMapping);
             };
@@ -1332,7 +1332,7 @@ impl SubscriptionFetcher {
 /// into a validated Clash YAML string and returns `(yaml, node_count)`.
 pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGenError> {
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    if let Ok(Value::Object(map)) = serde_saphyr::from_str::<Value>(clean) {
+    if let Ok(Value::Object(map)) = parse_yaml_no_duplicate_keys(clean) {
         let is_clash = map.contains_key("proxies")
             || map.contains_key("proxy-groups")
             || map.contains_key("proxy-providers")
@@ -1356,6 +1356,19 @@ pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_parsing_bounds_nesting_and_never_echoes_source_in_errors() {
+        let nested = format!("proxies: {}node{}", "[".repeat(40), "]".repeat(40));
+        assert!(normalize_profile_content(&nested).is_err());
+        assert!(extract_base_rules(Some(&nested)).is_err());
+        let invalid = "proxies:\n - {name: sample, password: confidential, password: repeated}\n";
+        assert!(normalize_profile_content(invalid).is_err());
+        let err = extract_base_rules(Some(invalid)).unwrap_err();
+        assert!(err.to_string().contains("YAML parse error"));
+        assert!(!format!("{err:?}").contains("confidential"));
+        assert!(!err.diagnostic_detail().contains("password"));
+    }
 
     #[test]
     fn chain_overrides_are_scoped_and_only_names_leave_the_profile() {

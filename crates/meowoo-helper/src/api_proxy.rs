@@ -43,7 +43,7 @@ const HTTP_FORWARD_TIMEOUT: Duration = Duration::from_secs(70);
 const WS_NON_101_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(75);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct InternalApiTarget {
     pub socket_path: PathBuf,
     pub secret: String,
@@ -253,7 +253,7 @@ async fn handle_client_connection(
         _ = cancel.cancelled() => return,
         res = tokio::time::timeout(
             UPSTREAM_CONNECT_TIMEOUT,
-            tokio::net::UnixStream::connect(&upstream_cfg.socket_path),
+            meowoo_core_client::connect_control_socket(&upstream_cfg.socket_path),
         ) => res,
     };
     let Ok(Ok(mut upstream)) = connect_res else {

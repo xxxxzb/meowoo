@@ -245,8 +245,16 @@ pub(super) async fn read_local_profile_bounded(
 }
 
 fn read_local_profile_bounded_sync(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let file = std::fs::File::open(path)?;
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = std::fs::File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "local profile must be a regular file",
+        ));
+    }
     if meta.len() > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

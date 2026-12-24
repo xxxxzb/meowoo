@@ -10,9 +10,8 @@ use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -232,8 +231,7 @@ pub fn connect_ui_session_with_timeout(
     socket_path: &Path,
     handshake_timeout: Duration,
 ) -> Result<IpcUiSession, IpcClientError> {
-    verify_owned_socket(socket_path)?;
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = connect_owned_socket(socket_path)?;
     stream.set_read_timeout(Some(handshake_timeout))?;
     stream.set_write_timeout(Some(handshake_timeout))?;
 
@@ -397,8 +395,7 @@ pub fn send_open_main_window(
     page: Option<Page>,
     timeout: Duration,
 ) -> Result<(), IpcClientError> {
-    verify_owned_socket(socket_path)?;
-    let mut stream = UnixStream::connect(socket_path)?;
+    let mut stream = connect_owned_socket(socket_path)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
@@ -435,7 +432,7 @@ pub fn send_open_main_window(
     }
 }
 
-fn verify_owned_socket(socket_path: &Path) -> Result<(), IpcClientError> {
+fn connect_owned_socket(socket_path: &Path) -> Result<UnixStream, IpcClientError> {
     let meta = fs::symlink_metadata(socket_path)?;
     if meta.file_type().is_symlink() {
         return Err(IpcClientError::UnsafeSocketPath {
@@ -449,7 +446,7 @@ fn verify_owned_socket(socket_path: &Path) -> Result<(), IpcClientError> {
             reason: "path is not a Unix domain socket".to_string(),
         });
     }
-    let expected_uid = cached_effective_uid()?;
+    let expected_uid = nix::unistd::geteuid().as_raw();
     if meta.uid() != expected_uid {
         return Err(IpcClientError::UnsafeSocketPath {
             path: socket_path.to_path_buf(),
@@ -459,35 +456,32 @@ fn verify_owned_socket(socket_path: &Path) -> Result<(), IpcClientError> {
             ),
         });
     }
-    Ok(())
+    let stream = UnixStream::connect(socket_path)?;
+    verify_server_uid(&stream, socket_path, expected_uid)?;
+    Ok(stream)
 }
 
-pub(crate) fn cached_effective_uid() -> io::Result<u32> {
-    static CACHED_UID: OnceLock<u32> = OnceLock::new();
-    if let Some(&uid) = CACHED_UID.get() {
-        return Ok(uid);
+fn verify_server_uid(
+    stream: &UnixStream,
+    path: &Path,
+    expected_uid: u32,
+) -> Result<(), IpcClientError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let uid = nix::sys::socket::getsockopt(stream, nix::sys::socket::sockopt::PeerCredentials)
+        .map_err(io::Error::from)?
+        .uid();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let uid = nix::unistd::getpeereid(stream)
+        .map_err(io::Error::from)?
+        .0
+        .as_raw();
+    if uid != expected_uid {
+        return Err(IpcClientError::UnsafeSocketPath {
+            path: path.to_path_buf(),
+            reason: format!("server uid {uid}, expected uid {expected_uid}"),
+        });
     }
-    let id_bin = if Path::new("/usr/bin/id").is_file() {
-        "/usr/bin/id"
-    } else {
-        "id"
-    };
-    let out = Command::new(id_bin)
-        .arg("-u")
-        .stdin(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    let uid = raw
-        .trim()
-        .parse::<u32>()
-        .map_err(|err| io::Error::other(format!("invalid uid: {err}")))?;
-    let _ = CACHED_UID.set(uid);
-    Ok(uid)
+    Ok(())
 }
 
 fn wake_ui(waker_state: &Mutex<WakerState>) {
@@ -511,6 +505,19 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     use super::*;
+
+    #[test]
+    fn connected_socket_must_have_the_expected_server_uid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ui.sock");
+        let _listener = UnixListener::bind(&path).unwrap();
+        let stream = connect_owned_socket(&path).unwrap();
+        let other = nix::unistd::geteuid().as_raw() ^ 1;
+        assert!(matches!(
+            verify_server_uid(&stream, &path, other),
+            Err(IpcClientError::UnsafeSocketPath { .. })
+        ));
+    }
 
     #[test]
     fn disconnect_and_join_does_not_deadlock_while_command_tx_clone_is_alive() {

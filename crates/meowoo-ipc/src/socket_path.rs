@@ -35,8 +35,7 @@ pub fn resolve_ui_socket_path(data_dir: &Path) -> PathBuf {
 ///
 /// Guarantees that on Unix the returned path is at most [`MAX_UNIX_SOCKET_PATH_BYTES`] (103 bytes)
 /// so `UnixListener::bind` never fails with `ENAMETOOLONG` under deep `MEOWOO_DATA_DIR` paths.
-/// Includes the current effective UID in the fallback filename so another local user cannot
-/// pre-occupy the same `/tmp` socket path.
+/// Includes the current effective UID in the fallback filename to prevent naming collisions between users.
 #[must_use]
 pub fn resolve_ui_socket_path_with_fallback_dir(data_dir: &Path, fallback_dir: &Path) -> PathBuf {
     resolve_ui_socket_path_for_uid(data_dir, fallback_dir, current_uid_prefix())
@@ -65,7 +64,7 @@ fn resolve_ui_socket_path_for_uid(
 
 #[cfg(unix)]
 fn current_uid_prefix() -> Option<u32> {
-    crate::client::cached_effective_uid().ok()
+    Some(nix::unistd::geteuid().as_raw())
 }
 
 #[cfg(not(unix))]

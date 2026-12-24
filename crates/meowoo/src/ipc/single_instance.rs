@@ -9,9 +9,9 @@
 //!   unreachable, removes the stale socket file safely (refusing symlinks/non-sockets), and takes
 //!   ownership.
 
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io::{self, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,10 +28,6 @@ const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const STALE_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 const PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_SINGLE_PROBE_ATTEMPT: Duration = Duration::from_millis(300);
-
-/// Darwin `O_NOFOLLOW` flag (`<sys/fcntl.h>`) so `open(2)` atomically refuses symlinks (`ELOOP`).
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
 
 /// Guard holding the exclusive `flock` for the primary resident Meowoo instance.
 ///
@@ -106,7 +102,7 @@ pub fn acquire_single_instance_with_socket(
     page: Option<Page>,
     probe_timeout: Duration,
 ) -> Result<SingleInstanceOutcome, SingleInstanceError> {
-    fs::create_dir_all(data_dir)?;
+    meowoo_core_manager::paths::ensure_owned_dir(data_dir)?;
     let lock_path = data_dir.join(LOCK_FILENAME);
     let lock_file = open_private_lock_file(&lock_path)?;
 
@@ -153,7 +149,8 @@ fn finalize_primary_lock(
                         error = %err,
                         "removing stale ui.sock left by previous crashed instance"
                     );
-                    if let Err(remove_err) = fs::remove_file(socket_path)
+                    if let Err(remove_err) =
+                        super::remove_same_socket(socket_path, (meta.dev(), meta.ino()))
                         && remove_err.kind() != io::ErrorKind::NotFound
                     {
                         return Err(SingleInstanceError::Io(remove_err));
@@ -251,27 +248,13 @@ fn notify_existing_or_takeover(
 }
 
 fn open_private_lock_file(path: &Path) -> Result<File, SingleInstanceError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(SingleInstanceError::SymlinkLockPath(path.to_path_buf()));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).read(true).write(true).mode(0o600);
-    #[cfg(target_os = "macos")]
-    opts.custom_flags(O_NOFOLLOW);
-
-    let file = opts.open(path).map_err(|err| {
-        #[cfg(target_os = "macos")]
-        if err.raw_os_error() == Some(62) {
-            // Darwin ELOOP when O_NOFOLLOW encounters a symlink race.
-            return SingleInstanceError::SymlinkLockPath(path.to_path_buf());
+    crate::private_file::open_lock(path).map_err(|err| {
+        if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
+            SingleInstanceError::SymlinkLockPath(path.to_path_buf())
+        } else {
+            SingleInstanceError::Io(err)
         }
-        SingleInstanceError::Io(err)
-    })?;
-    file.set_permissions(Permissions::from_mode(0o600))?;
-    Ok(file)
+    })
 }
 
 fn write_lock_pid(file: &mut File) {

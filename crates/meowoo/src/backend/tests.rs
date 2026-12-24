@@ -11342,6 +11342,10 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
 #[tokio::test]
 async fn read_local_profile_bounded_rejects_oversized_files_and_reads_valid_ones() {
     let tmp = tempfile::tempdir().unwrap();
+    let err = read_local_profile_bounded(tmp.path().into(), 64)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     let ok_path = tmp.path().join("ok.yaml");
     std::fs::write(&ok_path, "proxies: []\n").unwrap();
     assert_eq!(

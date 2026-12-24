@@ -451,6 +451,7 @@ fn main() {
             "meowoo: failed to initialize app data directory {}: {err}",
             dirs.root.display()
         );
+        std::process::exit(1);
     }
     init_tracing(Some(&dirs.logs_dir));
 

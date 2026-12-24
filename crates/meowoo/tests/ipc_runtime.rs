@@ -640,6 +640,39 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     assert_eq!(fs::read_to_string(&victim).unwrap(), "intact");
 }
 
+#[tokio::test]
+async fn ipc_shutdown_preserves_replacement_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ui.sock");
+    let (tx, _rx) = mpsc::sync_channel(1);
+    let server = spawn_ipc_server(
+        IpcServerConfig::new(path.clone()),
+        AppState::default(),
+        tx,
+        None,
+    )
+    .unwrap();
+    fs::rename(&path, tmp.path().join("old.sock")).unwrap();
+    let _replacement = StdUnixListener::bind(&path).unwrap();
+    server.shutdown().await;
+    assert!(StdUnixStream::connect(path).is_ok());
+}
+
+#[test]
+fn hard_linked_lock_is_refused_before_chmod_or_pid_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let original = tmp.path().join("original");
+    fs::write(&original, b"keep").unwrap();
+    fs::set_permissions(&original, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::hard_link(&original, tmp.path().join("meowoo.lock")).unwrap();
+    assert!(acquire_single_instance(tmp.path(), None).is_err());
+    assert_eq!(fs::read(&original).unwrap(), b"keep");
+    assert_eq!(
+        fs::metadata(original).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launcher_cannot_inject_backend_commands_and_server_shutdown_notifies_ui_client() {
     let tmp = tempfile::tempdir().expect("tempdir");

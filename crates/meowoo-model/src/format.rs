@@ -258,7 +258,9 @@ pub fn is_fake_ip(ip: &str) -> bool {
 #[must_use]
 pub fn redact_subscription_url(url: &str) -> String {
     let trimmed = url.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://") {
+    if let Some((scheme, rest)) = trimmed.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
         let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
         let host = authority.rsplit('@').next().unwrap_or(authority);
         if !host.is_empty() {
@@ -268,8 +270,7 @@ pub fn redact_subscription_url(url: &str) -> String {
     "订阅链接".into()
 }
 
-/// Redacts any embedded `http://` or `https://` URLs inside diagnostic text down to `scheme://host`,
-/// preventing subscription paths, query tokens, and embedded credentials from leaking.
+/// Keeps only the host of HTTP(S) URLs and hides node share payloads in diagnostics.
 #[must_use]
 pub fn redact_urls_in_text(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -277,7 +278,7 @@ pub fn redact_urls_in_text(input: &str) -> String {
     let mut pos = 0usize;
 
     while pos < bytes.len() {
-        let Some(rel_start) = find_http_scheme(&input[pos..]) else {
+        let Some((rel_start, scheme)) = find_url_scheme(&input[pos..]) else {
             out.push_str(&input[pos..]);
             break;
         };
@@ -286,8 +287,11 @@ pub fn redact_urls_in_text(input: &str) -> String {
 
         let url_end = scan_url_end(input, url_start);
         let raw_url = &input[url_start..url_end];
-        if raw_url.eq_ignore_ascii_case("http://") || raw_url.eq_ignore_ascii_case("https://") {
+        if raw_url.len() == scheme.len() {
             out.push_str(raw_url);
+        } else if crate::PROXY_URI_SCHEMES.contains(&scheme) {
+            out.push_str(scheme);
+            out.push('…');
         } else {
             out.push_str(&redact_subscription_url(raw_url));
         }
@@ -297,14 +301,20 @@ pub fn redact_urls_in_text(input: &str) -> String {
     out
 }
 
-fn find_http_scheme(haystack: &str) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes.len() - i >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://") {
-            return Some(i);
-        }
-        if bytes.len() - i >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
-            return Some(i);
+fn find_url_scheme(text: &str) -> Option<(usize, &'static str)> {
+    for (colon, _) in text.match_indices("://") {
+        let end = colon + 3;
+        let scheme = ["http://", "https://"]
+            .into_iter()
+            .chain(crate::PROXY_URI_SCHEMES.iter().copied())
+            .filter(|scheme| {
+                text[..end]
+                    .get(end.saturating_sub(scheme.len())..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(scheme))
+            })
+            .max_by_key(|scheme| scheme.len());
+        if let Some(scheme) = scheme {
+            return Some((end - scheme.len(), scheme));
         }
     }
     None
@@ -342,7 +352,6 @@ fn scan_url_end(input: &str, start: usize) -> usize {
                     | '‘'
                     | '’'
             )
-            || ('\u{4E00}'..='\u{9FFF}').contains(&ch)
         {
             break;
         }
@@ -646,6 +655,26 @@ mod tests {
             redact_urls_in_text("订阅链接需要以 http:// 或 https:// 开头"),
             "订阅链接需要以 http:// 或 https:// 开头"
         );
+    }
+
+    #[test]
+    fn redaction_covers_unicode_subscription_paths_and_every_node_scheme() {
+        assert_eq!(
+            redact_urls_in_text("错误 https://用户:凭据@sub.example/订阅?key=private，请重试"),
+            "错误 https://sub.example，请重试"
+        );
+        for scheme in crate::PROXY_URI_SCHEMES {
+            let uri = format!(
+                "{}private@example.test:443?token=test#节点",
+                scheme.to_ascii_uppercase()
+            );
+            assert_eq!(
+                redact_urls_in_text(&format!("无法解析 {uri} 详情")),
+                format!("无法解析 {scheme}… 详情")
+            );
+            assert_eq!(redact_subscription_url(&uri), "订阅链接");
+            assert_eq!(redact_urls_in_text(scheme), *scheme);
+        }
     }
 
     #[test]

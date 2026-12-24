@@ -299,7 +299,7 @@ where
         }
     };
     if let Some(secret) = client.secret() {
-        let header_val = match http::HeaderValue::from_str(&format!("Bearer {secret}")) {
+        let header_val = match crate::transport::bearer_header(secret) {
             Ok(val) => val,
             Err(e) => {
                 return StreamSessionOutcome {
@@ -316,7 +316,7 @@ where
         #[cfg(unix)]
         ControlEndpoint::Unix(sock) => {
             let stream =
-                match tokio::time::timeout(connect_timeout, tokio::net::UnixStream::connect(sock))
+                match tokio::time::timeout(connect_timeout, crate::connect_control_socket(sock))
                     .await
                 {
                     Ok(Ok(stream)) => stream,
@@ -336,24 +336,26 @@ where
             pump_ws(stream, req, connect_timeout, &mut on_text).await
         }
         ControlEndpoint::Tcp(addr) => {
-            let stream =
-                match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr))
-                    .await
-                {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(e)) => {
-                        return StreamSessionOutcome {
-                            connected_for: None,
-                            error: Some(ClientError::Connect(format!("{addr}: {e}"))),
-                        };
-                    }
-                    Err(_) => {
-                        return StreamSessionOutcome {
-                            connected_for: None,
-                            error: Some(ClientError::Timeout(connect_timeout)),
-                        };
-                    }
-                };
+            let stream = match tokio::time::timeout(
+                connect_timeout,
+                crate::transport::connect_loopback(addr),
+            )
+            .await
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(e)) => {
+                    return StreamSessionOutcome {
+                        connected_for: None,
+                        error: Some(ClientError::Connect(format!("{addr}: {e}"))),
+                    };
+                }
+                Err(_) => {
+                    return StreamSessionOutcome {
+                        connected_for: None,
+                        error: Some(ClientError::Timeout(connect_timeout)),
+                    };
+                }
+            };
             pump_ws(stream, req, connect_timeout, &mut on_text).await
         }
     }

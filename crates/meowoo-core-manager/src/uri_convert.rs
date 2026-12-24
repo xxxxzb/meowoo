@@ -10,16 +10,6 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde_json::{Map, Value, json};
 use url::Url;
 
-const SUPPORTED_SCHEMES: &[&str] = &[
-    "ss://",
-    "trojan://",
-    "vless://",
-    "vmess://",
-    "hysteria2://",
-    "hy2://",
-    "anytls://",
-];
-
 const RESERVED_PROXY_NAMES: &[&str] = &[
     "节点选择",
     "自动选择",
@@ -38,7 +28,9 @@ pub fn looks_like_proxy_uri(input: &str) -> bool {
         .trim_start_matches('\u{feff}')
         .trim()
         .to_ascii_lowercase();
-    SUPPORTED_SCHEMES.iter().any(|s| lower.starts_with(s))
+    meowoo_model::PROXY_URI_SCHEMES
+        .iter()
+        .any(|s| lower.starts_with(s))
 }
 
 /// Attempts to parse plaintext or Base64-encoded proxy URI lines into a Clash YAML profile.

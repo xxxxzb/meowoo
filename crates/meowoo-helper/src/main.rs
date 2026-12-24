@@ -167,6 +167,19 @@ fn restore_backup_link(backup: &Path, dest: &Path) -> io::Result<()> {
     result
 }
 
+fn trusted_core_file(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let trusted = |meta: &fs::Metadata| {
+        meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0
+    };
+    path.is_absolute()
+        && path
+            .parent()
+            .and_then(|dir| fs::symlink_metadata(dir).ok())
+            .is_some_and(|m| m.is_dir() && trusted(&m))
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && trusted(&m))
+}
+
 impl HelperDaemon {
     #[must_use]
     pub fn new(root: PathBuf, bundled_core: Option<PathBuf>) -> Self {
@@ -196,15 +209,6 @@ impl HelperDaemon {
             restart_count: 0,
             gave_up: false,
         }
-    }
-
-    #[cfg(unix)]
-    fn api_proxy_setup(&self) -> (PathBuf, PathBuf, Arc<RwLock<Option<InternalApiTarget>>>) {
-        (
-            self.run_dir.clone(),
-            self.api_socket_path.clone(),
-            Arc::clone(&self.api_target),
-        )
     }
 
     async fn refresh_running_state(&mut self) -> bool {
@@ -308,8 +312,8 @@ impl HelperDaemon {
         {
             let pointer = dir.join("current.previous.json");
             let previous = dir.join("meow.previous");
-            let has_pointer = fs::symlink_metadata(&pointer).is_ok_and(|m| m.is_file());
-            let has_previous = fs::symlink_metadata(&previous).is_ok_and(|m| m.is_file());
+            let has_pointer = trusted_core_file(&pointer);
+            let has_previous = trusted_core_file(&previous);
             if has_pointer || (has_previous && !self.dirs.current_json.exists()) {
                 if has_previous {
                     restore_backup_link(&previous, &target).map_err(|e| format!("{e}"))?;
@@ -336,16 +340,12 @@ impl HelperDaemon {
                 .store
                 .resolve_binary_for_version(&ptr.version)
                 .map_err(|e| e.to_string())?
-            && let Ok(meta) = fs::symlink_metadata(&p)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_file()
+            && trusted_core_file(&p)
         {
             return Ok(p);
         }
         if let Some(bundled) = &self.bundled_core
-            && let Ok(meta) = fs::symlink_metadata(bundled)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_file()
+            && trusted_core_file(bundled)
         {
             return Ok(bundled.clone());
         }
@@ -372,66 +372,27 @@ impl HelperDaemon {
         )
     }
 
+    fn ensure_runtime_directories(&self) -> io::Result<()> {
+        use meowoo_core_manager::paths::ensure_owned_dir;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for (dir, mode) in [
+            (&self.dirs.root, 0o755),
+            (&self.run_dir, 0o755),
+            (&self.internal_dir, 0o700),
+            (&self.dirs.home_dir, 0o700),
+            (&self.dirs.cores_dir, 0o700),
+            (&self.dirs.profiles_dir, 0o700),
+            (&self.dirs.logs_dir, 0o700),
+        ] {
+            ensure_owned_dir(dir)?.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    }
+
     fn ensure_helper_runtime_layout(&self) -> Result<String, String> {
-        let runtime_dirs = [
-            &self.dirs.root,
-            &self.run_dir,
-            &self.internal_dir,
-            &self.dirs.home_dir,
-            &self.dirs.cores_dir,
-            &self.dirs.profiles_dir,
-            &self.dirs.logs_dir,
-        ];
-        for dir in runtime_dirs {
-            match fs::symlink_metadata(dir) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
-                    return Err(format!(
-                        "refused symlink or non-directory runtime path {}",
-                        dir.display()
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("stat runtime dir {}: {e}", dir.display()));
-                }
-            }
-        }
-        self.dirs.ensure_layout().map_err(|e| e.to_string())?;
-        fs::create_dir_all(&self.internal_dir).map_err(|e| e.to_string())?;
-        fs::create_dir_all(&self.run_dir).map_err(|e| e.to_string())?;
-        for dir in runtime_dirs {
-            let meta = fs::symlink_metadata(dir)
-                .map_err(|e| format!("stat runtime dir {}: {e}", dir.display()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "refused symlink or non-directory runtime path {}",
-                    dir.display()
-                ));
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            // `0755` on root-owned `<root>` and `<root>/run/` allows `allow-uid` to traverse ONLY
-            // to the `0600` allowlisting API proxy socket `<root>/run/api.sock`, while forbidding
-            // non-root creation/renaming/symlinks. All sensitive subdirectories (`priv/`, `home/`,
-            // `cores/`, `profiles/`, `logs/`) stay strictly `0700` owner-only.
-            fs::set_permissions(&self.dirs.root, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-            fs::set_permissions(&self.run_dir, fs::Permissions::from_mode(0o755))
-                .map_err(|e| e.to_string())?;
-            for private_dir in [
-                &self.internal_dir,
-                &self.dirs.home_dir,
-                &self.dirs.cores_dir,
-                &self.dirs.profiles_dir,
-                &self.dirs.logs_dir,
-            ] {
-                fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700))
-                    .map_err(|e| e.to_string())?;
-            }
-        }
+        self.ensure_runtime_directories()
+            .map_err(|e| e.to_string())?;
         ensure_secret_file(&self.dirs).map_err(|e| e.to_string())
     }
 
@@ -1013,14 +974,7 @@ async fn wait_for_api_version(client: &CoreClient, timeout: Duration) -> Result<
 
 #[cfg(unix)]
 fn grant_socket_access(socket_path: &Path, allow_uid: Option<u32>) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
-    let meta = fs::symlink_metadata(socket_path)
-        .map_err(|e| format!("stat socket {}: {e}", socket_path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-        return Err(format!("refused non-socket path {}", socket_path.display()));
-    }
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod socket {}: {e}", socket_path.display()))?;
+    harden_internal_control_socket(socket_path)?;
     if let Some(uid) = allow_uid {
         match std::os::unix::fs::lchown(socket_path, Some(uid), None) {
             Ok(()) => {
@@ -1055,14 +1009,23 @@ fn grant_socket_access(_socket_path: &Path, _allow_uid: Option<u32>) -> Result<(
 
 #[cfg(unix)]
 fn harden_internal_control_socket(socket_path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
     let meta = fs::symlink_metadata(socket_path)
         .map_err(|e| format!("stat internal socket {}: {e}", socket_path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-        return Err(format!("refused non-socket path {}", socket_path.display()));
+    if !meta.file_type().is_socket() || meta.uid() != rustix::process::geteuid().as_raw() {
+        return Err(format!(
+            "refused untrusted socket path {}",
+            socket_path.display()
+        ));
     }
-    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod internal socket {}: {e}", socket_path.display()))
+    chmodat(
+        CWD,
+        socket_path,
+        Mode::RUSR | Mode::WUSR,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(|e| format!("chmod internal socket {}: {e}", socket_path.display()))
 }
 
 #[cfg(not(unix))]
@@ -1229,12 +1192,6 @@ fn err(code: &str, message: String) -> HelperResponse {
 }
 
 #[cfg(unix)]
-fn own_uid_from_socket(socket_path: &Path) -> Option<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-    fs::symlink_metadata(socket_path).ok().map(|m| m.uid())
-}
-
-#[cfg(unix)]
 async fn write_control_response<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     resp: &HelperResponse,
@@ -1354,25 +1311,23 @@ async fn serve_unix(
     allow_uid: Option<u32>,
     daemon: Arc<Mutex<HelperDaemon>>,
 ) -> io::Result<()> {
-    daemon.lock().await.reap_orphan_core_on_startup().await;
+    let (api_socket_path, api_target) = {
+        let mut daemon = daemon.lock().await;
+        daemon.ensure_runtime_directories()?;
+        daemon.reap_orphan_core_on_startup().await;
+        (
+            daemon.api_socket_path.clone(),
+            Arc::clone(&daemon.api_target),
+        )
+    };
 
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
     }
     remove_stale_socket_if_socket(&socket_path);
 
-    let (run_dir, api_socket_path, api_target) = { daemon.lock().await.api_proxy_setup() };
-    fs::create_dir_all(&run_dir)?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Some(root_dir) = run_dir.parent() {
-            let _ = fs::set_permissions(root_dir, fs::Permissions::from_mode(0o755));
-        }
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755))?;
-    }
-
     let listener = tokio::net::UnixListener::bind(&socket_path)?;
-    let own_uid = own_uid_from_socket(&socket_path);
+    let own_uid = Some(rustix::process::geteuid().as_raw());
     grant_socket_access(&socket_path, allow_uid).map_err(io::Error::other)?;
 
     let peer_auth = Arc::new(PeerAuthPolicy::new(allow_uid, own_uid));
@@ -2084,6 +2039,36 @@ mod tests {
         );
         let _ = unrelated.kill();
         let _ = unrelated.wait();
+    }
+
+    #[test]
+    fn runtime_directory_links_and_shared_writable_cores_are_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let external = tmp.path().join("outside");
+        fs::create_dir(&external).unwrap();
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o700)).unwrap();
+        let core = external.join("meow");
+        let daemon = HelperDaemon::new(root.clone(), Some(core.clone()));
+        symlink(&external, &root).unwrap();
+        assert!(daemon.ensure_runtime_directories().is_err());
+        assert!(!external.join("run").exists());
+        fs::remove_file(&root).unwrap();
+        fs::create_dir(&root).unwrap();
+        symlink(&external, &daemon.run_dir).unwrap();
+        assert!(daemon.ensure_runtime_directories().is_err());
+        assert_eq!(
+            fs::metadata(&external).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(&core, b"fixture").unwrap();
+        fs::set_permissions(&core, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(daemon.resolve_trusted_core().is_err());
+        fs::set_permissions(&core, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(daemon.resolve_trusted_core().unwrap(), core);
+        fs::set_permissions(&external, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(daemon.resolve_trusted_core().is_err());
     }
 
     #[tokio::test]

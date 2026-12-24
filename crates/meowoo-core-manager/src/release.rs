@@ -22,11 +22,17 @@ const ARCHIVE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const PROGRESS_EMIT_STEP_BYTES: u64 = 128 * 1024;
 /// Hard cap mirroring `app_update::manifest::MAX_ARCHIVE_BYTES` (512 MiB).
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_METADATA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHECKSUM_BYTES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum ReleaseError {
     #[error("HTTP error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
+    #[error("invalid or oversized release metadata")]
+    InvalidMetadata,
+    #[error("untrusted core release URL")]
+    InvalidUrl,
     #[error("no matching release asset found for platform {0}")]
     NoMatchingAsset(String),
     #[error("missing SHA-256 digest for release {0}")]
@@ -37,6 +43,12 @@ pub enum ReleaseError {
     InvalidTag(String),
     #[error("archive stream exceeded {limit} bytes")]
     ArchiveTooLarge { limit: u64 },
+}
+
+impl From<reqwest::Error> for ReleaseError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err.without_url())
+    }
 }
 
 impl ReleaseError {
@@ -65,6 +77,8 @@ impl ReleaseError {
                 }
                 _ => "请求内核更新信息失败，请检查网络连接后重试。".into(),
             },
+            Self::InvalidMetadata => "内核更新信息格式无效或体积过大，已停止下载。".into(),
+            Self::InvalidUrl => "内核下载地址不符合安全策略，已停止下载。".into(),
             Self::NoMatchingAsset(_) => "未找到适配当前系统架构的内核安装包。".into(),
             Self::MissingDigest(_) => "该内核版本缺少校验摘要信息，已取消下载以保障安全。".into(),
             Self::ChecksumMismatch { .. } => {
@@ -84,7 +98,9 @@ impl ReleaseError {
                 classify_reqwest_error(err),
                 format_reqwest_diagnostic(err)
             ),
-            Self::NoMatchingAsset(_)
+            Self::InvalidMetadata
+            | Self::InvalidUrl
+            | Self::NoMatchingAsset(_)
             | Self::MissingDigest(_)
             | Self::ChecksumMismatch { .. }
             | Self::InvalidTag(_) => redact_urls_in_text(&self.to_string()),
@@ -133,11 +149,61 @@ pub struct ReleaseClient {
     api_releases_url: String,
 }
 
+async fn read_metadata(
+    request: reqwest::RequestBuilder,
+    limit: usize,
+) -> Result<Vec<u8>, ReleaseError> {
+    let mut response = request.send().await?.error_for_status()?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|len| len > limit as u64)
+    {
+        return Err(ReleaseError::InvalidMetadata);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(ReleaseError::InvalidMetadata);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn allowed_redirect(url: &Url) -> bool {
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    match url.host_str() {
+        Some("github.com") => url.path().starts_with("/meow-rs/meow-rs/releases/"),
+        Some("api.github.com") => url.path() == "/repos/meow-rs/meow-rs/releases",
+        Some(
+            "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com",
+        ) => true,
+        _ => false,
+    }
+}
+
 impl ReleaseClient {
     /// Creates a release client routed through `127.0.0.1:<mixed_port>` (or direct if `None`).
     pub fn new(mixed_port: Option<u16>) -> Result<Self, ReleaseError> {
         let mut builder = reqwest::Client::builder()
             .https_only(true)
+            .referer(false)
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() < 5 && allowed_redirect(attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error("blocked core update redirect")
+                }
+            }))
             .timeout(Duration::from_secs(30))
             .user_agent(concat!("meowoo/", env!("CARGO_PKG_VERSION")));
         if let Some(port) = mixed_port {
@@ -196,26 +262,19 @@ impl ReleaseClient {
         let web_base = self.web_base.trim_end_matches('/');
         let tag = match channel {
             UpdateChannel::Stable => {
-                let latest: WebLatestRelease = self
+                let request = self
                     .client
                     .get(format!("{web_base}/releases/latest"))
-                    .header("Accept", "application/json")
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .json()
-                    .await?;
+                    .header("Accept", "application/json");
+                let body = read_metadata(request, MAX_METADATA_BYTES).await?;
+                let latest: WebLatestRelease =
+                    serde_json::from_slice(&body).map_err(|_| ReleaseError::InvalidMetadata)?;
                 latest.tag_name
             }
             UpdateChannel::Alpha => {
-                let xml = self
-                    .client
-                    .get(format!("{web_base}/releases.atom"))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .text()
-                    .await?;
+                let request = self.client.get(format!("{web_base}/releases.atom"));
+                let body = read_metadata(request, MAX_METADATA_BYTES).await?;
+                let xml = String::from_utf8(body).map_err(|_| ReleaseError::InvalidMetadata)?;
                 parse_atom_latest_tag(&xml)
                     .ok_or_else(|| ReleaseError::InvalidTag("empty releases.atom".into()))?
             }
@@ -223,32 +282,26 @@ impl ReleaseClient {
 
         validate_release_tag(&tag)?;
 
-        let html = self
+        let request = self
             .client
-            .get(format!("{web_base}/releases/expanded_assets/{tag}"))
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
-
+            .get(format!("{web_base}/releases/expanded_assets/{tag}"));
+        let body = read_metadata(request, MAX_METADATA_BYTES).await?;
+        let html = String::from_utf8(body).map_err(|_| ReleaseError::InvalidMetadata)?;
         let assets = parse_expanded_assets_html(&html, web_base, &tag);
-        select_release_asset(&tag, &assets, current_target_triple())
+        select_release_asset(web_base, &tag, &assets, current_target_triple())
     }
 
     async fn fetch_latest_asset_via_api(
         &self,
         channel: UpdateChannel,
     ) -> Result<ReleaseAsset, ReleaseError> {
-        let releases: Vec<GhRelease> = self
+        let request = self
             .client
             .get(&self.api_releases_url)
-            .header("Accept", "application/vnd.github+json")
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
+            .header("Accept", "application/vnd.github+json");
+        let body = read_metadata(request, MAX_METADATA_BYTES).await?;
+        let releases: Vec<GhRelease> =
+            serde_json::from_slice(&body).map_err(|_| ReleaseError::InvalidMetadata)?;
 
         let target = current_target_triple();
         let wanted = releases.into_iter().find(|r| {
@@ -262,18 +315,12 @@ impl ReleaseClient {
         });
 
         let rel = wanted.ok_or_else(|| ReleaseError::NoMatchingAsset(target.into()))?;
-        select_release_asset(&rel.tag_name, &rel.assets, target)
+        select_release_asset(&self.web_base, &rel.tag_name, &rel.assets, target)
     }
 
     async fn fetch_sha256_file(&self, url: &str) -> Result<Option<String>, ReleaseError> {
-        let text = self
-            .client
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .text()
-            .await?;
+        let body = read_metadata(self.client.get(url), MAX_CHECKSUM_BYTES).await?;
+        let text = std::str::from_utf8(&body).map_err(|_| ReleaseError::InvalidMetadata)?;
         Ok(text.split_whitespace().next().map(str::to_ascii_lowercase))
     }
 
@@ -378,8 +425,18 @@ impl ReleaseClient {
     where
         F: FnMut(u64, u64),
     {
+        validate_asset_urls(&self.web_base, asset)?;
+        if asset.size.is_some_and(|s| s > MAX_ARCHIVE_BYTES) {
+            return Err(ReleaseError::ArchiveTooLarge {
+                limit: MAX_ARCHIVE_BYTES,
+            });
+        }
         let expected_from_file = match &asset.sha256_url {
-            Some(url) => self.fetch_sha256_file(url).await?,
+            Some(url) => Some(
+                self.fetch_sha256_file(url)
+                    .await?
+                    .ok_or_else(|| ReleaseError::MissingDigest(asset.version.clone()))?,
+            ),
             None => None,
         };
 
@@ -411,6 +468,11 @@ impl ReleaseClient {
             .await?
             .error_for_status()?;
 
+        if resp.content_length().is_some_and(|s| s > MAX_ARCHIVE_BYTES) {
+            return Err(ReleaseError::ArchiveTooLarge {
+                limit: MAX_ARCHIVE_BYTES,
+            });
+        }
         let total_bytes = asset
             .size
             .filter(|&s| s > 0 && s <= MAX_ARCHIVE_BYTES)
@@ -490,13 +552,7 @@ fn choose_release_error(web_err: ReleaseError, api_err: ReleaseError) -> Release
 }
 
 fn validate_release_tag(tag: &str) -> Result<(), ReleaseError> {
-    if tag.is_empty()
-        || tag.contains('/')
-        || tag.contains("..")
-        || tag.contains('?')
-        || tag.contains('#')
-        || tag.chars().any(char::is_whitespace)
-    {
+    if !crate::store::is_safe_release_tag(tag) {
         return Err(ReleaseError::InvalidTag(tag.to_string()));
     }
     Ok(())
@@ -590,7 +646,7 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
             continue;
         }
 
-        matches.push((href_start, name.to_string(), resolved.to_string()));
+        matches.push((href_start, decode_tag_plus(name), resolved.to_string()));
     }
 
     matches
@@ -611,12 +667,40 @@ fn parse_expanded_assets_html(html: &str, web_base: &str, tag: &str) -> Vec<GhAs
         .collect()
 }
 
+fn validate_asset_urls(web_base: &str, asset: &ReleaseAsset) -> Result<String, ReleaseError> {
+    validate_release_tag(&asset.version)?;
+    let prefix = format!("{}/releases/download/", web_base.trim_end_matches('/'));
+    let download = decode_tag_plus(&asset.download_url);
+    let (tag, name) = download
+        .strip_prefix(&prefix)
+        .and_then(|path| path.split_once('/'))
+        .ok_or(ReleaseError::InvalidUrl)?;
+    if tag.strip_prefix('v').unwrap_or(tag) != asset.version
+        || name != asset.archive_name
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name.ends_with(".tar.gz")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        || asset
+            .sha256_url
+            .as_deref()
+            .is_some_and(|url| decode_tag_plus(url) != format!("{download}.sha256"))
+    {
+        return Err(ReleaseError::InvalidUrl);
+    }
+    Ok(tag.to_owned())
+}
+
 fn select_release_asset(
+    web_base: &str,
     tag_name: &str,
     assets: &[GhAsset],
     target: &str,
 ) -> Result<ReleaseAsset, ReleaseError> {
-    let version = tag_name.trim_start_matches('v').to_string();
+    validate_release_tag(tag_name)?;
+    let version = tag_name.strip_prefix('v').unwrap_or(tag_name).to_string();
     let archive_suffix = format!("{target}.tar.gz");
     let asset = assets
         .iter()
@@ -635,14 +719,18 @@ fn select_release_asset(
         .and_then(|d| d.strip_prefix("sha256:"))
         .map(str::to_string);
 
-    Ok(ReleaseAsset {
+    let selected = ReleaseAsset {
         version,
         archive_name: asset.name.clone(),
         download_url: asset.browser_download_url.clone(),
         sha256_url,
         github_digest,
         size: asset.size,
-    })
+    };
+    if validate_asset_urls(web_base, &selected)? != tag_name {
+        return Err(ReleaseError::InvalidUrl);
+    }
+    Ok(selected)
 }
 
 #[cfg(test)]
@@ -669,6 +757,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local mock listener");
+        serve_mock_routes(listener, routes)
+    }
+
+    fn serve_mock_routes(
+        listener: TcpListener,
+        routes: HashMap<String, MockResponse>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let addr = listener.local_addr().expect("listener local addr");
         let routes = Arc::new(routes);
 
@@ -719,6 +814,113 @@ mod tests {
         });
 
         (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn archive_and_checksum_must_match_the_same_release() {
+        let name = "meow-aarch64-apple-darwin.tar.gz";
+        let url = format!("{GITHUB_WEB_BASE}/releases/download/v1.2.3/{name}");
+        let mut assets = [
+            GhAsset {
+                name: name.into(),
+                browser_download_url: url.clone(),
+                digest: None,
+                size: None,
+            },
+            GhAsset {
+                name: format!("{name}.sha256"),
+                browser_download_url: format!("{url}.sha256"),
+                digest: None,
+                size: None,
+            },
+        ];
+        let select = |items: &[GhAsset]| {
+            select_release_asset(GITHUB_WEB_BASE, "v1.2.3", items, "aarch64-apple-darwin")
+        };
+        assert!(select(&assets).is_ok());
+        for invalid in [
+            url.replace("github.com", "example.invalid"),
+            url.replace("v1.2.3", "v1.2.2"),
+            url.replace("v1.2.3", "1.2.3"),
+            url.replace("meow-rs/meow-rs", "other/project"),
+            format!("{url}?query"),
+        ] {
+            assets[0].browser_download_url = invalid.clone();
+            assert!(matches!(select(&assets), Err(ReleaseError::InvalidUrl)));
+            assets[0].browser_download_url = url.clone();
+            assets[1].browser_download_url = format!("{invalid}.sha256");
+            assert!(matches!(select(&assets), Err(ReleaseError::InvalidUrl)));
+            assets[1].browser_download_url = format!("{url}.sha256");
+        }
+    }
+
+    #[test]
+    fn core_redirects_require_github_release_hosts_and_https() {
+        for url in [
+            "https://github.com/meow-rs/meow-rs/releases/tag/v1.0.0",
+            "https://release-assets.githubusercontent.com/path?signature=example",
+        ] {
+            assert!(allowed_redirect(&Url::parse(url).unwrap()));
+        }
+        for url in [
+            "http://github.com/meow-rs/meow-rs/releases/tag/v1",
+            "https://github.com/other/project/releases/tag/v1",
+            "https://objects.githubusercontent.com.example.invalid/file",
+            "https://user@release-assets.githubusercontent.com/file",
+            "https://release-assets.githubusercontent.com:8443/file",
+        ] {
+            assert!(!allowed_redirect(&Url::parse(url).unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn release_metadata_limits_apply_with_and_without_content_length() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for headers in ["Content-Length: 5\r\n", ""] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 1024]).await.unwrap();
+                let response =
+                    format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n12345");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+            let request = client.get(format!("http://{addr}/metadata"));
+            assert!(matches!(
+                read_metadata(request, 4).await,
+                Err(ReleaseError::InvalidMetadata)
+            ));
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn published_checksum_must_not_be_empty_even_with_a_github_digest() {
+        let path = "/releases/download/v1.0.0/meow.tar.gz";
+        let routes = HashMap::from([(
+            format!("{path}.sha256"),
+            MockResponse {
+                status: 200,
+                content_type: "text/plain",
+                body: b" \n".to_vec(),
+            },
+        )]);
+        let (base, server) = spawn_mock_http_server(routes).await;
+        let client = ReleaseClient::with_endpoints(&base, &base).unwrap();
+        let asset = ReleaseAsset {
+            version: "1.0.0".into(),
+            archive_name: "meow.tar.gz".into(),
+            download_url: format!("{base}{path}"),
+            sha256_url: Some(format!("{base}{path}.sha256")),
+            github_digest: Some("a".repeat(64)),
+            size: None,
+        };
+        assert!(matches!(
+            client.download_verified_archive(&asset).await,
+            Err(ReleaseError::MissingDigest(_))
+        ));
+        server.abort();
     }
 
     #[test]
@@ -1002,6 +1204,11 @@ mod tests {
         let target = current_target_triple();
         let archive_name = format!("meow-v0.31.0-{target}.tar.gz");
         let digest = "c".repeat(64);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!(
+            "http://{}/meow-rs/meow-rs/releases/download/v0.31.0",
+            listener.local_addr().unwrap()
+        );
 
         let mut routes = HashMap::new();
         routes.insert(
@@ -1025,12 +1232,12 @@ mod tests {
                         "assets": [
                             {
                                 "name": archive_name,
-                                "browser_download_url": format!("https://example.invalid/{archive_name}"),
+                                "browser_download_url": format!("{base}/{archive_name}"),
                                 "digest": format!("sha256:{digest}")
                             },
                             {
                                 "name": format!("{archive_name}.sha256"),
-                                "browser_download_url": format!("https://example.invalid/{archive_name}.sha256"),
+                                "browser_download_url": format!("{base}/{archive_name}.sha256"),
                                 "digest": null
                             }
                         ]
@@ -1041,7 +1248,7 @@ mod tests {
             },
         );
 
-        let (base_url, server) = spawn_mock_http_server(routes).await;
+        let (base_url, server) = serve_mock_routes(listener, routes);
         let client = ReleaseClient::with_endpoints(
             format!("{base_url}/meow-rs/meow-rs"),
             format!("{base_url}/repos/meow-rs/meow-rs/releases"),
@@ -1202,8 +1409,8 @@ mod tests {
             .await
             .expect_err("production ReleaseClient must reject http:// URL");
         assert!(
-            matches!(http_err, ReleaseError::Http(_)),
-            "expected reqwest https_only error, got {http_err:?}"
+            matches!(http_err, ReleaseError::InvalidUrl),
+            "expected source rejection, got {http_err:?}"
         );
 
         server.abort();
