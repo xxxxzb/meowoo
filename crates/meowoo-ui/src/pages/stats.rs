@@ -147,8 +147,9 @@ fn split_tab_view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let body = if split.is_empty() {
         body.child(split_empty_view(s.app.stats.range, p))
     } else {
+        let days = s.app.stats.range.days_per_bar(&s.app.traffic_accounting);
         body.child(split_kpi_row(&split, s.app.stats.range, p))
-            .child(split_charts_row(&split, p, content_w).enter_delay(0.025))
+            .child(split_charts_row(&split, days, p, content_w).enter_delay(0.025))
     };
     body.child(split_rank_card(s, &split, p, content_w).enter_delay(0.050))
 }
@@ -287,7 +288,12 @@ fn split_kpi_row(split: &SplitPeriodData, range: StatsRange, p: &Palette) -> El 
         ))
 }
 
-fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
+fn split_charts_row(split: &SplitPeriodData, days: u64, p: &Palette, content_w: f32) -> El {
+    let title = if days > 1 {
+        format!("流量趋势 · 每柱 {days} 天，标首日")
+    } else {
+        "代理 / 直连流量趋势".into()
+    };
     let legend = row()
         .items_center()
         .gap(12.0)
@@ -318,11 +324,7 @@ fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El 
                 .items_center()
                 .justify_between()
                 .gap(8.0)
-                .child(
-                    text("代理 / 直连流量趋势")
-                        .font(sans(12.5, 500.0))
-                        .color(p.ink2),
-                )
+                .child(text(title).font(sans(12.5, 500.0)).color(p.ink2))
                 .child(legend),
         )
         .child(split_stacked_bar_chart(&split.buckets, p))

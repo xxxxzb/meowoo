@@ -87,6 +87,31 @@ impl StatsRange {
             Self::Days90 => 90,
         }
     }
+
+    fn window(self, accounting: &TrafficAccountingSummary) -> std::ops::RangeInclusive<u64> {
+        let end = if accounting.as_of_unix > 0 {
+            accounting.local_day_epoch()
+        } else {
+            accounting.daily_history.last().map_or(0, |b| b.day_epoch)
+        };
+        end.saturating_sub(self.day_span() - 1)..=end
+    }
+
+    #[must_use]
+    pub fn days_per_bar(self, accounting: &TrafficAccountingSummary) -> u64 {
+        let window = self.window(accounting);
+        if self.day_span() <= 8
+            || accounting
+                .daily_history
+                .iter()
+                .filter(|day| window.contains(&day.day_epoch))
+                .nth(8)
+                .is_none()
+        {
+            return 1;
+        }
+        self.day_span() / 6
+    }
 }
 
 /// Ranking dimension inside the split-routing statistics tab.
@@ -267,12 +292,11 @@ pub fn build_split_period_from_accounting(
 
     let mut new_connections = 0u64;
     let mut blocked_connections = 0u64;
-    let last_day = accounting.local_day_epoch();
-    let first_day = last_day.saturating_sub(range.day_span() - 1);
+    let window = range.window(accounting);
     let unclassified_bytes = accounting
         .unclassified_by_day
         .iter()
-        .filter(|(day, _)| (first_day..=last_day).contains(day))
+        .filter(|(day, _)| window.contains(day))
         .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
 
     for conn in &connections.connections {
@@ -444,74 +468,48 @@ fn build_buckets_from_daily_history(
     fallback_proxy: u64,
     fallback_direct: u64,
 ) -> Vec<SplitBucket> {
-    if accounting.daily_history.is_empty() {
-        if fallback_proxy > 0 || fallback_direct > 0 {
-            return vec![SplitBucket {
-                label: range.label().into(),
-                proxy_bytes: fallback_proxy,
-                direct_bytes: fallback_direct,
-            }];
-        }
-        return Vec::new();
-    }
-
-    let latest_day = if accounting.as_of_unix > 0 {
-        accounting.local_day_epoch()
-    } else {
-        accounting.daily_history.last().map_or(0, |b| b.day_epoch)
-    };
-    let span = range.day_span();
-    let min_day = latest_day.saturating_sub(span.saturating_sub(1));
-
-    let filtered: Vec<&DailyTrafficBucket> = accounting
+    let window = range.window(accounting);
+    let mut filtered = accounting
         .daily_history
         .iter()
-        .filter(|b| b.day_epoch >= min_day && b.day_epoch <= latest_day)
-        .collect();
-
-    if filtered.is_empty() {
-        if fallback_proxy > 0 || fallback_direct > 0 {
-            return vec![SplitBucket {
+        .filter(|day| window.contains(&day.day_epoch))
+        .peekable();
+    if filtered.peek().is_none() {
+        return (fallback_proxy > 0 || fallback_direct > 0)
+            .then(|| SplitBucket {
                 label: range.label().into(),
                 proxy_bytes: fallback_proxy,
                 direct_bytes: fallback_direct,
-            }];
-        }
-        return Vec::new();
+            })
+            .into_iter()
+            .collect();
     }
 
-    // Group into at most 8 readable bars when spanning 30d/90d.
-    const MAX_BARS: usize = 8;
-    if filtered.len() <= MAX_BARS {
+    let days = range.days_per_bar(accounting);
+    if days == 1 {
         return filtered
-            .into_iter()
-            .map(|b| SplitBucket {
-                label: short_mm_dd(&b.date),
-                proxy_bytes: b.split.proxy_total(),
-                direct_bytes: b.split.direct_total(),
+            .map(|day| SplitBucket {
+                label: short_mm_dd(&day.date),
+                proxy_bytes: day.split.proxy_total(),
+                direct_bytes: day.split.direct_total(),
             })
             .collect();
     }
 
-    let chunk_size = filtered.len().div_ceil(MAX_BARS);
-    filtered
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let label = chunk
-                .first()
-                .map(|b| short_mm_dd(&b.date))
-                .unwrap_or_default();
-            let proxy_bytes = chunk
-                .iter()
-                .fold(0u64, |acc, b| acc.saturating_add(b.split.proxy_total()));
-            let direct_bytes = chunk
-                .iter()
-                .fold(0u64, |acc, b| acc.saturating_add(b.split.direct_total()));
-            SplitBucket {
-                label,
-                proxy_bytes,
-                direct_bytes,
+    window
+        .clone()
+        .step_by(days as usize)
+        .map(|start| {
+            let mut bar = SplitBucket {
+                label: format_civil_mm_dd(CivilDate::from_unix_days(start as i64)),
+                ..Default::default()
+            };
+            while let Some(day) = filtered.next_if(|day| day.day_epoch.saturating_sub(start) < days)
+            {
+                bar.proxy_bytes = bar.proxy_bytes.saturating_add(day.split.proxy_total());
+                bar.direct_bytes = bar.direct_bytes.saturating_add(day.split.direct_total());
             }
+            bar
         })
         .collect()
 }
@@ -1058,7 +1056,6 @@ pub fn resolve_usage_view_with_node_bytes(
         .unwrap_or_else(|| "默认配置".into());
     let expire_date = sub.and_then(|s| s.expire_date.clone());
 
-    let reset_day = cfg.reset_day.clamp(1, 31);
     let ledger_sub = accounting.and_then(|acc| {
         acc.subscription_usages.get(scope_key).or_else(|| {
             sub_id
@@ -1067,15 +1064,24 @@ pub fn resolve_usage_view_with_node_bytes(
                 .flatten()
         })
     });
+    let (reset_day, reset_offset) = ledger_sub.filter(|_| cfg.is_default_empty()).map_or(
+        (cfg.reset_day.clamp(1, 31), cfg.reset_offset),
+        |ls| {
+            (
+                ls.config.reset_day.unwrap_or(1).clamp(1, 31),
+                ls.config.reset_offset,
+            )
+        },
+    );
     let pending_clock = ledger_sub.is_some_and(|ls| {
-        ls.config.reset_offset != cfg.reset_offset
+        ls.config.reset_offset != reset_offset
             || ls.config.reset_day.is_some_and(|day| day != reset_day)
     });
     let accounting = accounting.filter(|_| !pending_clock);
     let ledger_sub = ledger_sub.filter(|_| !pending_clock);
 
     let cycle_window = if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
-        let today = cfg.reset_offset.date(acc.as_of_unix);
+        let today = reset_offset.date(acc.as_of_unix);
         let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
         let cycle_days = cycle.total_days().clamp(1, 366) as u16;
         let elapsed_days =
@@ -1205,14 +1211,12 @@ pub fn resolve_usage_view_with_node_bytes(
         sub.and_then(|s| s.userinfo_synced_at_unix)
             .is_some_and(|ts| {
                 accounting.is_some_and(|acc| acc.as_of_unix > 0)
-                    && cfg.reset_offset.cycle_key(ts, reset_day) != cycle_key
+                    && reset_offset.cycle_key(ts, reset_day) != cycle_key
             });
 
     let active_cfg_cal = cfg.calibration.as_ref().filter(|cal| {
         if as_of_unix > 0 && cal.anchored_at_unix > 0 {
-            cfg.reset_offset
-                .cycle_key(cal.anchored_at_unix.min(as_of_unix), reset_day)
-                == cycle_key
+            reset_offset.cycle_key(cal.anchored_at_unix.min(as_of_unix), reset_day) == cycle_key
         } else {
             cal.cycle_key == cycle_key
         }
@@ -1438,7 +1442,7 @@ pub fn resolve_usage_view_with_node_bytes(
         ledger_sub,
         curve_mode,
         used_bytes,
-        cfg.reset_offset,
+        reset_offset,
     );
     // Zero-filled days and a single provider snapshot are not independent samples.
     let mut nonzero_days = cycle_window
@@ -1481,7 +1485,7 @@ pub fn resolve_usage_view_with_node_bytes(
         elapsed_days,
         days_remaining,
         reset_day,
-        reset_offset: cfg.reset_offset,
+        reset_offset,
         used_bytes,
         quota_bytes,
         remaining_bytes,

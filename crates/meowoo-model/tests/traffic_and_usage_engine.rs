@@ -1592,3 +1592,55 @@ fn rollups_use_each_samples_system_offset_and_exactly_ninety_civil_days() {
     assert_eq!(summary.last_30d.direct_total(), 6);
     assert_eq!(summary.daily_history[1].date, "2026-03-07");
 }
+
+#[test]
+fn imported_settings_anchor_excludes_traffic_that_moves_into_the_cycle_before_calibration() {
+    use meowoo_model::{BillingOffset, TrafficSplitBytes, UsageCalibration};
+
+    let scope = AppSettings::rule_scope_key(None);
+    let anchor = local_ts(d(2027, 1, 1), 1, 32, 0) as u64;
+    let now = anchor + 86400;
+    let mut ledger = TrafficLedger::default();
+    for (ts, bytes) in [
+        (anchor - 5 * 3600, 80),
+        (anchor - 60, 15),
+        (anchor + 60, 3),
+        (now, 7),
+    ] {
+        ledger.record_delta(
+            ts,
+            TrafficSplitBytes {
+                proxy_down: bytes,
+                ..Default::default()
+            },
+            Some(scope),
+        );
+    }
+    let mut settings = AppSettings::default();
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.quota_bytes = Some(500);
+    cfg.calibration = Some(UsageCalibration {
+        cycle_key: "2027-01-01".into(),
+        calibrated_used_bytes: 50,
+        baseline_weighted_bytes: 15,
+        anchored_at_unix: anchor,
+        ..Default::default()
+    });
+    assert!(ledger.sync_subscription_clocks(&settings, now));
+    assert!(!ledger.sync_subscription_clocks(&settings, now));
+    for minutes in [480, 0, 345] {
+        let cfg = settings.usage_estimate_mut(None);
+        cfg.reset_offset = BillingOffset::from(minutes);
+        ledger.configure_subscription(scope, cfg.to_ledger_config(), now);
+        let summary = ledger.summarize_with_settings(now, &settings);
+        let view = resolve_usage_view(
+            None,
+            &settings.usage_estimate_for(None),
+            None,
+            Some(&summary),
+            None,
+        );
+        assert_eq!(view.post_anchor_delta_bytes, 10);
+        assert_eq!(view.curve.points, [Some(53), Some(60)]);
+    }
+}

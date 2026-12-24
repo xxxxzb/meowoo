@@ -6924,6 +6924,66 @@ fn stats_domain_consent_is_explicit_and_follows_confirmed_ledger_state() {
 }
 
 #[test]
+fn stats_dense_ranges_group_equal_local_day_spans_and_label_each_start() {
+    use meowoo_model::{CivilDate, TrafficLedger, TrafficSplitBytes};
+    let (mut rt, _) = make_runtime(Page::Stats);
+    let mut ledger = TrafficLedger::default();
+    let local = 8 * 3600;
+    let first = CivilDate::try_new(2026, 12, 2).unwrap().start_local_secs() as u64 - local + 60;
+    for day in [0, 1, 2, 3, 4, 5, 6, 7, 29] {
+        ledger.record_delta(
+            first + day * 86400,
+            TrafficSplitBytes {
+                direct_up: 2,
+                proxy_down: 1,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting =
+            ledger.summarize_with_local_time(first + 29 * 86400, &s.app.settings, |_| local as i32);
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "stats-range-30d", 0.2);
+    let period = rt.state.app.resolved_split_period();
+    assert_eq!(period.total_bytes, 27);
+    assert_eq!(
+        period
+            .buckets
+            .iter()
+            .map(|b| b.proxy_bytes)
+            .collect::<Vec<_>>(),
+        [5, 3, 0, 0, 0, 1]
+    );
+    assert_eq!(period.buckets[0].label, "12/02");
+    assert_eq!(period.buckets[5].label, "12/27");
+    assert!(
+        texts_under_key(&rt, "stats-split-bar-card")
+            .join("")
+            .contains("每柱 5 天，标首日")
+    );
+    click_key(&mut rt, "stats-range-90d", 0.3);
+    let period = rt.state.app.resolved_split_period();
+    assert_eq!(
+        period
+            .buckets
+            .iter()
+            .map(|b| b.direct_bytes)
+            .collect::<Vec<_>>(),
+        [0, 0, 0, 0, 16, 2]
+    );
+    assert_eq!(period.buckets[4].label, "12/02");
+    assert!(
+        texts_under_key(&rt, "stats-split-bar-card")
+            .join("")
+            .contains("每柱 15 天，标首日")
+    );
+}
+
+#[test]
 fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
     use meowoo_model::{CivilDate, TrafficLedger};
     let (mut rt, commands) = make_runtime(Page::Stats);

@@ -1,4 +1,4 @@
-//! Pure 90-day hourly traffic-split ledger, `/connections` delta sampler,
+//! Pure 90-day traffic-split ledger, `/connections` delta sampler,
 //! and per-subscription usage estimation/calibration state.
 
 mod ranks;
@@ -23,7 +23,7 @@ pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 2;
 
 const SLOT: u64 = 900;
 
-/// Number of calendar days retained in the local hourly traffic ledger.
+/// Number of calendar days retained in the local traffic ledger.
 pub const TRAFFIC_RETENTION_DAYS: u64 = 90;
 
 /// Retention window expressed in UTC hours (`90 * 24 = 2160`).
@@ -457,6 +457,33 @@ impl SubscriptionUsageRecord {
         cal
     }
 
+    fn restore_settings_anchor(&mut self, cfg: &StatsUsageConfig, now: u64) -> bool {
+        let Some(cal) = &cfg.calibration else {
+            return false;
+        };
+        let anchor = cal.anchored_at_unix;
+        if self.calibration.calibrated_at_unix > 0 || anchor == 0 || anchor > now {
+            return false;
+        }
+        // The saved baseline belongs to the clock in effect before migration.
+        let zone = self.config.reset_offset;
+        let day = self.config.reset_day.unwrap_or(cfg.reset_day);
+        let cycle = BillingCycle::for_monthly_reset(zone.date(anchor), day);
+        let through_slot = self
+            .samples(anchor)
+            .filter(|(ts, _)| cycle.contains_date(zone.date(*ts)))
+            .fold(0u64, |sum, (_, bucket)| sum.saturating_add(bucket.weighted));
+        self.anchor_slot_delta = Some(through_slot.saturating_sub(cal.baseline_weighted_bytes));
+        self.calibration = SubscriptionUsageCalibration {
+            baseline_used_bytes: cal.calibrated_used_bytes,
+            calibrated_at_unix: anchor,
+            source: LedgerCalibrationSource::Manual,
+            ..Default::default()
+        };
+        self.calibration = self.calibration_for(now, day, zone);
+        true
+    }
+
     fn update_clock(&mut self, reset_day: u8, zone: BillingOffset, now: u64) {
         let reset_day = reset_day.clamp(1, 31);
         if self.calibration.calibrated_at_unix > 0 {
@@ -506,7 +533,46 @@ impl TrafficLedger {
             .clamp(1, 31)
     }
 
-    /// Records a non-zero traffic delta into the UTC hour bucket containing `now_unix`,
+    #[must_use]
+    pub fn effective_reset_offset(
+        &self,
+        subscription_id: &str,
+        settings: &AppSettings,
+    ) -> BillingOffset {
+        let scope = AppSettings::rule_scope_key(Some(subscription_id));
+        settings
+            .usage_estimates
+            .get(scope)
+            .map(|cfg| cfg.reset_offset)
+            .or_else(|| {
+                self.subscription_usage
+                    .get(scope)
+                    .map(|rec| rec.config.reset_offset)
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn sync_subscription_clocks(&mut self, settings: &AppSettings, now_unix: u64) -> bool {
+        let mut changed = false;
+        for (id, cfg) in &settings.usage_estimates {
+            let reset_day = cfg.reset_day.clamp(1, 31);
+            let record = self.subscription_usage.entry(id.clone()).or_default();
+            changed |= record.restore_settings_anchor(cfg, now_unix);
+            if record.config.reset_day != Some(reset_day)
+                || record.config.reset_offset != cfg.reset_offset
+            {
+                record.update_clock(reset_day, cfg.reset_offset, now_unix);
+                changed = true;
+            }
+        }
+        if changed {
+            self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+            self.updated_at_unix = now_unix;
+        }
+        changed
+    }
+
+    /// Records a non-zero traffic delta into the UTC interval containing `now_unix`,
     /// updates the active subscription's post-calibration proxy delta when tracked, and
     /// prunes buckets exceeding 90 days. Returns `true` if the ledger changed.
     pub fn record_delta(
@@ -790,7 +856,7 @@ impl TrafficLedger {
         true
     }
 
-    /// Builds a compact UI-ready aggregation at `now_unix` over retained hourly buckets and subscription configs.
+    /// Builds a compact UI-ready aggregation at `now_unix` over retained intervals and subscription configs.
     #[must_use]
     pub fn summarize(
         &self,
@@ -907,6 +973,11 @@ impl TrafficLedger {
             .keys()
             .map(String::as_str)
             .chain(meta_by_id.keys().copied())
+            .chain(
+                usage_estimates
+                    .into_iter()
+                    .flat_map(|map| map.keys().map(String::as_str)),
+            )
             .collect::<std::collections::BTreeSet<_>>();
         for sub_id in ids {
             let record = self.subscription_usage.get(sub_id).unwrap_or(&empty);

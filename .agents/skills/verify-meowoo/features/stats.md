@@ -34,6 +34,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 ## Gotchas
 
 - Split totals follow the system calendar, including historical daylight saving offsets. New records use 15-minute buckets. Older hourly records use the hour start, so a fractional-hour midnight can only be approximated.
+- When more than eight dates have traffic, the 30-day and 90-day charts use six consecutive 5-day or 15-day groups. Each label gives the first date in its group. Sparse charts show individual dates with traffic.
 - Rankings use the local day at sampling time and retain up to 64 names per dimension per day for 90 days. Connections that close between samples can be absent. The ledger excludes process paths, rule payloads and connection IDs. Domain sampling is disabled by default. With consent it accepts hostnames only and excludes URLs, IP addresses and ports. Historical connection and block counts are unavailable.
 - Each subscription uses its own fixed UTC offset, defaulting to UTC. Supported values span UTC−12 to UTC+14 in 15-minute steps. Change the setting manually if the provider observes daylight saving time. Reset dates, calibration, provider freshness and alerts use this clock.
 

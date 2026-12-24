@@ -1744,7 +1744,8 @@ fn apply_local_usage(
     let mut ledger_cfg = settings
         .usage_estimate_for(Some(subscription_id))
         .to_ledger_config();
-    let zone = ledger_cfg.reset_offset;
+    let zone = accounting.effective_reset_offset(subscription_id, settings);
+    ledger_cfg.reset_offset = zone;
     let has_anchor =
         accounting.has_current_cycle_anchor(subscription_id, reset_day, zone, now_unix);
     ledger_cfg.enabled |= has_anchor;
