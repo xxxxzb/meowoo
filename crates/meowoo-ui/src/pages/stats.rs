@@ -1323,8 +1323,11 @@ fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
         Some(UsageOutlook::EnoughUntilReset) => {
             ("按本周期日均用量，预计够用到重置。".into(), p.good_ink)
         }
-        Some(UsageOutlook::RunsOutIn(0)) => {
+        Some(UsageOutlook::LessThanOneDay) => {
             ("按本周期日均用量，余量不足 1 天。".into(), p.warn_ink)
+        }
+        Some(UsageOutlook::JustShortOfReset) => {
+            ("按本周期日均用量，可能在重置前用完。".into(), p.warn_ink)
         }
         Some(UsageOutlook::RunsOutIn(days)) => {
             (format!("按本周期日均用量，约 {days} 天用完。"), p.warn_ink)
@@ -1337,22 +1340,26 @@ fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
         ));
     }
 
+    let provider_sync = usage.anchor_source == UsageAnchorSource::ProviderSync;
     let synced = s
         .app
         .stats_target_subscription()
         .and_then(|sub| sub.userinfo_synced_at_unix)
-        .filter(|&ts| ts > 0 && s.app.traffic_accounting.as_of_unix > 0);
-    let basis = if usage.is_sync_degraded() {
-        "同步失败，暂按本机估算"
-    } else {
-        "按本周期用量在本机估算"
+        .filter(|&ts| ts > 0)
+        .or(usage.anchor_updated_at_unix.filter(|_| provider_sync))
+        .filter(|_| s.app.traffic_accounting.as_of_unix > 0);
+    let basis = match (usage.sync_error.is_some(), usage.is_manual_calibrated()) {
+        (true, true) => "同步失败，按手动校准值和本机新增用量估算",
+        (true, false) => "同步失败，暂按本机估算",
+        (false, true) => "按手动校准值和本机新增用量估算",
+        (false, false) => "按本周期用量在本机估算",
     };
     let sync = if let Some(ts) = synced {
         format!(
             "上次同步 {} · ",
             format_relative_unix(ts, s.app.traffic_accounting.as_of_unix)
         )
-    } else if usage.anchor_source == UsageAnchorSource::ProviderSync {
+    } else if provider_sync {
         "同步时间未知 · ".into()
     } else {
         String::new()

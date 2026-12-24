@@ -809,6 +809,8 @@ pub enum UsageOutlook {
     ResetToday,
     InsufficientHistory,
     EnoughUntilReset,
+    LessThanOneDay,
+    JustShortOfReset,
     RunsOutIn(u16),
 }
 
@@ -858,6 +860,25 @@ pub struct ResolvedUsageView {
 }
 
 impl ResolvedUsageView {
+    pub fn take_usage_alert(&self, cfg: &mut StatsUsageConfig) -> Option<(u8, ToastNotice)> {
+        self.take_usage_alert_at(cfg, 0)
+    }
+
+    pub fn take_usage_alert_at(
+        &self,
+        cfg: &mut StatsUsageConfig,
+        as_of_unix: u64,
+    ) -> Option<(u8, ToastNotice)> {
+        take_usage_alert(
+            "流量提醒",
+            &self.cycle_key,
+            self.used_bytes,
+            self.quota_bytes,
+            cfg,
+            as_of_unix,
+        )
+    }
+
     #[must_use]
     pub fn budget_outlook(&self) -> Option<UsageOutlook> {
         let quota = self.quota_bytes.filter(|&q| q > 0)?;
@@ -884,12 +905,15 @@ impl ResolvedUsageView {
         if available >= used * u128::from(self.days_remaining) {
             return Some(UsageOutlook::EnoughUntilReset);
         }
-        let days = if available < used {
-            0
+        if available < used {
+            return Some(UsageOutlook::LessThanOneDay);
+        }
+        let days = (available + used / 2) / used;
+        if days == u128::from(self.days_remaining) {
+            Some(UsageOutlook::JustShortOfReset)
         } else {
-            (available + used / 2) / used
-        };
-        Some(UsageOutlook::RunsOutIn(days as u16))
+            Some(UsageOutlook::RunsOutIn(days as u16))
+        }
     }
 
     #[must_use]
@@ -920,7 +944,8 @@ impl ResolvedUsageView {
             UsageOutlook::ResetToday => "今日重置".into(),
             UsageOutlook::InsufficientHistory => "样本不足".into(),
             UsageOutlook::EnoughUntilReset => "预计够用".into(),
-            UsageOutlook::RunsOutIn(0) => "不足 1 天".into(),
+            UsageOutlook::LessThanOneDay => "不足 1 天".into(),
+            UsageOutlook::JustShortOfReset => "可能提前用完".into(),
             UsageOutlook::RunsOutIn(days) => format!("约 {days} 天用完"),
         };
         Some(format!("{pace} · {}/天", self.daily_budget_label()?))
@@ -1416,18 +1441,14 @@ pub fn resolve_usage_view_with_node_bytes(
         cfg.reset_offset,
     );
     // Zero-filled days and a single provider snapshot are not independent samples.
-    let mut previous = 0;
-    let has_usage_history = cycle_window
+    let mut nonzero_days = cycle_window
         .daily_curve
         .iter()
         .take(usize::from(elapsed_days))
-        .filter(|&&total| {
-            let increased = total > previous;
-            previous = total;
-            increased
-        })
-        .nth(1)
-        .is_some();
+        .filter(|&&total| total > 0);
+    let has_usage_history = nonzero_days
+        .next()
+        .is_some_and(|first| nonzero_days.any(|total| total > first));
 
     let cycle_daily_avg_bytes = if used_bytes == 0 || elapsed_days == 0 {
         0
@@ -1824,7 +1845,7 @@ pub fn evaluate_usage_alert_at(
     .map(|(_, notice)| notice)
 }
 
-pub fn take_usage_alert(
+fn take_usage_alert(
     subscription_name: &str,
     cycle_key: &str,
     used_bytes: u64,
@@ -1836,8 +1857,6 @@ pub fn take_usage_alert(
         return None;
     }
     let quota = quota_bytes.filter(|&q| q > 0)?;
-    let pct = (used_bytes as f64 / quota as f64) * 100.0;
-
     let mut thresholds: Vec<u8> = cfg
         .alert_thresholds_pct
         .iter()
@@ -1892,11 +1911,8 @@ pub fn take_usage_alert(
             format!("{subscription_name} 本周期用量已达 {highest}%"),
         )
     };
-    let summary = format!(
-        "当前累计 {} / {}（{pct:.1}%），每个计费周期内同一阈值仅提醒一次。",
-        format_bytes(used_bytes),
-        format_bytes(quota),
-    );
+    let summary =
+        "请在「统计 → 订阅用量」查看套餐余量和日预算。每个计费周期内同一阈值仅提醒一次。".into();
     Some((highest, ToastNotice::new(level, title, Some(summary), None)))
 }
 
@@ -3118,7 +3134,7 @@ mod tests {
         );
         assert_eq!(
             view(165 * GIB).budget_outlook(),
-            Some(UsageOutlook::RunsOutIn(0))
+            Some(UsageOutlook::LessThanOneDay)
         );
         assert_eq!(
             view(164 * GIB + 1).daily_budget_label().as_deref(),
@@ -3132,14 +3148,20 @@ mod tests {
         assert_eq!(view(164 * GIB).daily_budget_label(), None);
         assert_eq!(view(0).budget_label(), None);
         let break_even = (164 * GIB * 30).div_ceil(18);
+        assert!(
+            view(break_even - 1)
+                .budget_label()
+                .unwrap()
+                .starts_with("可能提前用完")
+        );
         assert_eq!(
             view(break_even).budget_outlook(),
             Some(UsageOutlook::EnoughUntilReset)
         );
-        assert!(matches!(
+        assert_eq!(
             view(break_even - 1).budget_outlook(),
-            Some(UsageOutlook::RunsOutIn(_))
-        ));
+            Some(UsageOutlook::JustShortOfReset)
+        );
         assert_eq!(
             view(u64::MAX).budget_outlook(),
             Some(UsageOutlook::EnoughUntilReset)

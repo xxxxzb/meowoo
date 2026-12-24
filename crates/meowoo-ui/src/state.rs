@@ -6,7 +6,6 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
-use meowoo_model::stats::evaluate_usage_alert;
 use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
     SubscriptionKind, SubscriptionMeta, SubscriptionPreview, SystemProxyState, ThemePreference,
@@ -1300,15 +1299,11 @@ impl UiState {
         if self.bridge.is_some() {
             return None;
         }
-        evaluate_usage_alert(
-            &usage.subscription_name,
-            &usage.cycle_key,
-            usage.used_bytes,
-            usage.quota_bytes,
-            self.app
-                .settings
-                .usage_estimate_mut(Some(&usage.subscription_id)),
-        )
+        let cfg = self
+            .app
+            .settings
+            .usage_estimate_mut(Some(&usage.subscription_id));
+        usage.take_usage_alert(cfg).map(|(_, toast)| toast)
     }
 
     pub fn open_stats_usage_modal(&mut self) {

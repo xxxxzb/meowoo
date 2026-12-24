@@ -8417,6 +8417,79 @@ rules:
         .expect("actor panic");
 }
 
+#[tokio::test]
+async fn usage_alerts_calibration_commands_keep_the_resident_thresholds_across_window_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    let (emit, events) = test_emitter();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("primary".into()),
+        subscriptions: ["primary", "backup"]
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                name: "Private plan".into(),
+                kind: SubscriptionKind::LocalFile,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let mut window = settings.clone();
+    let cfg = window.usage_estimate_mut(Some("backup"));
+    cfg.quota_bytes = Some(200 << 30);
+    cfg.system_notifications_enabled = true;
+    let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
+    cfg.fired_alerts_by_cycle.insert(cycle.clone(), vec![100]);
+    let calibrate = |gb: u64| UiCommand::CalibrateSubscriptionUsage {
+        subscription_id: "backup".into(),
+        used_bytes: gb << 30,
+    };
+    let mut jobs = CoreUpdateJobs::default();
+    let credentials = Arc::default();
+    for (cmd, expected) in [
+        (UiCommand::SaveSettings(window.clone()), None),
+        (calibrate(184), Some((ToastLevel::Warning, "90%"))),
+        (UiCommand::SaveSettings(window), None),
+        (calibrate(188), None),
+        (calibrate(206), Some((ToastLevel::Error, "超出"))),
+    ] {
+        dispatch_isolated(cmd, &dirs, &mut settings, &credentials, &mut jobs, &emit).await;
+        let toasts: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::Toast(notice) => Some(notice),
+                _ => None,
+            })
+            .collect();
+        if let Some((level, title)) = expected {
+            assert_eq!(toasts.len(), 1);
+            assert_eq!(toasts[0].level, level);
+            assert!(toasts[0].title.contains(title));
+            assert!(!toasts[0].title.contains("Private plan"));
+        } else {
+            assert!(toasts.is_empty(), "{toasts:?}");
+        }
+    }
+    assert_eq!(settings.active_subscription_id.as_deref(), Some("primary"));
+    assert!(!settings.usage_estimates.contains_key("primary"));
+    let backup = &settings.usage_estimates["backup"];
+    assert!(backup.system_notifications_enabled);
+    assert_eq!(backup.fired_alerts_by_cycle[&cycle], [80, 90, 100]);
+}
+
+#[test]
+fn legacy_usage_alerts_require_explicit_opt_in_for_system_notifications() {
+    let settings: AppSettings = serde_json::from_str(
+        r#"{"usage_estimates":{"sub-1":{"alerts_enabled":true,"alert_thresholds_pct":[75,95],"fired_alerts_by_cycle":{"2026-12-01":[75]}}}}"#,
+    )
+    .unwrap();
+    let cfg = &settings.usage_estimates["sub-1"];
+    assert!(cfg.alerts_enabled);
+    assert!(!cfg.system_notifications_enabled);
+    assert_eq!(cfg.alert_thresholds_pct, [75, 95]);
+    assert_eq!(cfg.fired_alerts_by_cycle["2026-12-01"], [75]);
+}
+
 #[test]
 fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns_upstream() {
     use std::collections::BTreeMap;

@@ -7116,6 +7116,25 @@ fn stats_usage_compares_same_name_plans_without_switching_the_active_subscriptio
         texts_under_key(&rt, "stats-plan-balance-backup-local"),
         ["剩余 36.00 GB"]
     );
+    assert_eq!(
+        rt.state
+            .app
+            .resolved_stats_usage()
+            .budget_label()
+            .as_deref(),
+        Some("约 4 天用完 · 3 GB/天")
+    );
+    assert_eq!(
+        rt.state
+            .app
+            .popover_snapshot()
+            .resolved_active_subscription_usage()
+            .budget_label(),
+        rt.state
+            .app
+            .resolved_active_subscription_usage()
+            .budget_label()
+    );
     let primary_bytes = rt
         .state
         .app
@@ -7536,14 +7555,10 @@ fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
     runtime.update(|s, _| {
         s.app.traffic_accounting = ledger.summarize_with_settings(1_796_390_401, &s.app.settings);
         let active = s.app.resolved_active_subscription_usage();
-        let notice = meowoo_model::evaluate_usage_alert(
-            &active.subscription_name,
-            &active.cycle_key,
-            active.used_bytes,
-            active.quota_bytes,
-            &mut s.app.settings.usage_estimate_for(Some("active")),
-        )
-        .expect("80% on the active plan");
+        let (threshold, notice) = active
+            .take_usage_alert(s.app.settings.usage_estimate_mut(Some("active")))
+            .expect("80% on the active plan");
+        assert_eq!(threshold, 80);
         s.app.apply_event(BackendEvent::Toast(notice));
     });
     assert!(
@@ -7654,13 +7669,8 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     let send_alert = |rt: &mut Runtime<UiState>| {
         let usage = rt.state.app.resolved_active_subscription_usage();
         let mut saved = rt.state.app.settings.clone();
-        if let Some(toast) = meowoo_model::evaluate_usage_alert(
-            &usage.subscription_name,
-            &usage.cycle_key,
-            usage.used_bytes,
-            usage.quota_bytes,
-            saved.usage_estimate_mut(Some("live-sub")),
-        ) {
+        if let Some((_, toast)) = usage.take_usage_alert(saved.usage_estimate_mut(Some("live-sub")))
+        {
             ev_tx.send(BackendEvent::Settings(Box::new(saved))).unwrap();
             ev_tx.send(BackendEvent::Toast(toast)).unwrap();
             rt.update(|s, _| assert!(s.drain_backend_events()));
@@ -11290,6 +11300,10 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     for key in [
         "stats-sub-second",
         "stats-sub-third",
+        "stats-plan-balance-second",
+        "stats-plan-active",
+        "stats-plan-viewing",
+        "stats-usage-view-hint",
         "stats-usage-settings-btn",
         "stats-usage-alert-badge",
         "stats-cycle-meta",
@@ -11305,6 +11319,18 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     let ([close_x, _, close_w, _], _) = rt.presented("stats-modal-close").expect("close");
     let ([modal_x, _, modal_w, _], _) = rt.presented("stats-usage-modal").expect("modal");
     assert!(close_x + close_w <= modal_x + modal_w);
+    click_key(&mut rt, "stats-modal-system-notifications", 0.5);
+    rt.update(|s, _| s.stats_modal_reset_edit.replace_text("32"));
+    rt.frame(0.55);
+    click_key(&mut rt, "stats-modal-save", 0.6);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
+    for key in ["stats-usage-modal", "stats-modal-error", "stats-modal-save"] {
+        let ([_, y, _, height], _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            y >= 46.0 && y + height <= 640.5,
+            "{key} at {y} height {height}"
+        );
+    }
 }
 
 #[test]
@@ -11364,6 +11390,11 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
     rt.frame(0.0);
 
     assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["手动校准"]);
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(
+        note.contains("同步失败") && note.contains("手动校准值") && note.contains("本机新增"),
+        "{note}"
+    );
     let cal_status = texts_under_key(&rt, "stats-calibrate-status").join(" ");
     assert!(
         cal_status.contains("手动校准已生效")

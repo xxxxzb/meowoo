@@ -1,8 +1,6 @@
 use std::collections::BTreeMap;
 
-use meowoo_model::{
-    StatsUsageConfig, TrafficAccountingSummary, resolve_usage_view, stats::take_usage_alert,
-};
+use meowoo_model::{StatsUsageConfig, TrafficAccountingSummary, resolve_usage_view};
 
 use super::*;
 
@@ -104,14 +102,8 @@ fn record(
             continue;
         }
         let usage = resolve_usage_view(sub, &cfg, None, Some(summary), None);
-        let Some((threshold, toast)) = take_usage_alert(
-            &usage.subscription_name,
-            &usage.cycle_key,
-            usage.used_bytes,
-            usage.quota_bytes,
-            &mut cfg,
-            summary.as_of_unix,
-        ) else {
+        let Some((threshold, toast)) = usage.take_usage_alert_at(&mut cfg, summary.as_of_unix)
+        else {
             continue;
         };
         pending.push(Alert {
@@ -316,7 +308,15 @@ mod tests {
             .collect();
         assert_eq!(toasts.len(), 1);
         assert_eq!(toasts[0].level, ToastLevel::Error);
-        assert!(toasts[0].title.contains("超出"));
+        assert_eq!(toasts[0].title, "流量提醒 已超出本周期套餐上限");
+        assert!(
+            !toasts[0]
+                .summary
+                .as_deref()
+                .unwrap()
+                .contains("Private plan")
+        );
+        assert!(!toasts[0].summary.as_deref().unwrap().contains("1001"));
         assert_eq!(
             read().usage_estimates["active"].fired_alerts_by_cycle[&cycle],
             [80, 90, 100]
