@@ -4192,6 +4192,56 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
             .iter()
             .any(|t| t == "主策略")
     );
+    rt.update(|s, _| s.go_to_proxy_group(Some("自动选择".into())));
+    rt.frame(1.1);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "主策略")
+    );
+    rt.update(|s, _| {
+        s.app.proxies.proxies.get_mut("节点选择").unwrap().now = Some("香港 01".into());
+    });
+    rt.frame(1.2);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "仅此服务")
+    );
+}
+
+#[test]
+fn proxies_jump_reveals_the_group_header_once_after_scrolling() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("content-scroll", 0.0, 520.0));
+    rt.frame(0.05);
+    rt.update(|s, _| s.go_to_proxy_group(Some("OpenAI".into())));
+    rt.frame(0.1);
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.15, tx);
+    });
+    rt.frame(0.15);
+    let header_y = |rt: &Runtime<UiState>| rt.presented("px-group-header").unwrap().0[1];
+    assert!(
+        header_y(&rt) >= TOOLBAR_HEIGHT,
+        "header offscreen at {}",
+        header_y(&rt)
+    );
+    rt.update(|_, tx| tx.scroll_to_instant("content-scroll", 0.0, 520.0));
+    rt.frame(0.2);
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.25, tx);
+    });
+    rt.frame(0.25);
+    assert!(header_y(&rt) < 0.0, "manual scroll must be preserved");
 }
 
 #[test]
@@ -4272,6 +4322,36 @@ fn proxies_favorites_recent_and_low_multiplier_filters_target_real_members_only(
     rt.update(|s, _| s.go_to_proxy_group(None));
     rt.frame(0.55);
     assert!(rt.find("node-节点选择-自动选择").is_some());
+    rt.update(|s, _| {
+        let id = s.app.settings.active_subscription_id.clone();
+        let cfg = s.app.settings.usage_estimate_mut(id.as_deref());
+        cfg.auto_parse_multiplier = false;
+        cfg.node_multiplier_overrides
+            .insert("香港 01".into(), meowoo_model::NodeMultiplier::ONE);
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.6);
+    assert!(rt.find("px-nodes-empty").is_some());
+    rt.update(|s, _| {
+        let id = s.app.settings.active_subscription_id.clone();
+        let cfg = s.app.settings.usage_estimate_mut(id.as_deref());
+        cfg.node_multiplier_overrides.insert(
+            "香港 01".into(),
+            meowoo_model::NodeMultiplier::from_milli(500),
+        );
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.65);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["节点选择"]);
+    assert!(
+        texts_under_key(&rt, "node-节点选择-香港 01")
+            .iter()
+            .any(|label| label == "倍率 0.5x")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
 }
 
 #[test]

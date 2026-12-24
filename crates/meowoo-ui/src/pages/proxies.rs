@@ -67,6 +67,7 @@ impl UiState {
 
     pub fn go_to_proxy_group(&mut self, group: Option<String>) {
         self.go(Page::Proxies);
+        self.focus_proxy_group = true;
         self.clear_proxy_filters();
         self.app.selected_group = group
             .filter(|name| self.app.proxy_page_group(name).is_some())
@@ -196,7 +197,7 @@ fn node_grid_version(
     s.app.proxy_sort.hash(&mut hasher);
     s.node_filter.hash(&mut hasher);
     s.proxy_names_expanded.hash(&mut hasher);
-    (crate::state::unix_now() / 60).hash(&mut hasher);
+    (s.app.uptime_secs / 60).hash(&mut hasher);
     (p.dark, p.translucent, p.appearance_matched).hash(&mut hasher);
     members.hash(&mut hasher);
     hasher.finish()
@@ -430,10 +431,19 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         OutboundMode::Global if active_group_name == "GLOBAL" => "全局出口",
         OutboundMode::Global => "分组策略",
         OutboundMode::Direct => "直连模式",
-        OutboundMode::Rule if s.app.primary_group_name().as_deref() == Some(active_group_name) => {
-            "主策略"
+        OutboundMode::Rule => {
+            if s.app.primary_group_name().is_some_and(|primary| {
+                s.app
+                    .proxies
+                    .resolve_chain(&primary)
+                    .iter()
+                    .any(|name| name == active_group_name)
+            }) {
+                "主策略"
+            } else {
+                "仅此服务"
+            }
         }
-        OutboundMode::Rule => "仅此服务",
     };
     let kind_label = match active_group.map(|g| g.proxy_type.as_str()) {
         Some("URLTest") => "延迟最低",

@@ -1318,6 +1318,10 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
         tx.scroll_center_in_instant("content-scroll", pages::settings::APP_UPDATE_ROW_KEY);
         changed = true;
     }
+    if std::mem::take(&mut s.focus_proxy_group) && s.app.page == Page::Proxies {
+        tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+        changed = true;
+    }
     if s.apply_scene_rate_ticks(clock, tx) {
         changed = true;
     }

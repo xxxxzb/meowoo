@@ -10,7 +10,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 
 - `proxies-groups-card-layout`: left strategy-group card (`px-groups-card`) tightly frames all `grp-*` rows at `1280x820` and `960x640` in dark and light modes.
 - `proxies-group-reorder`: dragging a `grp-*` row (`px-groups-reorder-hint`) reorders and persists per subscription without changing selection; plain tap selects.
-- `proxies-target-group` opens a requested policy or falls back to the primary policy. Global mode pins the selectable `grp-GLOBAL` above the draggable groups. The header distinguishes options from real nodes and the sidebar shows the active subscription.
+- `proxies-target-group` opens a requested policy or falls back to the primary policy. It reveals the header once and preserves subsequent scrolling. In rule mode, groups on the active primary path show `主策略`. Global mode pins the selectable `grp-GLOBAL` above the draggable groups. The header distinguishes options from real nodes and the sidebar shows the active subscription.
 - `proxies-node-preferences` combines region and search with favorites, recent selections or low multipliers. The active subscription owns its favorites and ten most recent distinct successful leaf selections.
 - `proxies-node-details` shows region, multiplier, delay and the last successful measurement. Expand names to read the complete policy, current selection, subscription and node names.
 - `proxies-empty-onboarding`: `px-empty` validates URLs on `pe-add-btn`, pastes via `pe-paste`, and opens local file import via `pe-import-file`.
