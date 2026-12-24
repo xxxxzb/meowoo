@@ -67,6 +67,9 @@ impl AppDirs {
             &self.profiles_dir,
             &self.logs_dir,
         ] {
+            #[cfg(unix)]
+            ensure_owned_dir(dir)?;
+            #[cfg(not(unix))]
             fs::create_dir_all(dir)?;
         }
         Ok(())
@@ -84,6 +87,31 @@ impl AppDirs {
         let safe = sanitize_profile_id(id);
         self.profiles_dir.join(format!("{safe}.source"))
     }
+}
+
+/// Opens an application-owned directory without following the final component.
+#[cfg(unix)]
+pub fn ensure_owned_dir(path: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = fs::File::from(open(path, flags, Mode::empty())?);
+    let meta = dir.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refused foreign or group/world-writable directory {}",
+                path.display()
+            ),
+        ));
+    }
+    Ok(dir)
 }
 
 fn sanitize_profile_id(id: &str) -> String {
@@ -133,40 +161,7 @@ pub(crate) fn atomic_write_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) 
     tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
     let tmp = PathBuf::from(tmp_name);
 
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(unix_mode);
-
-        let write_res = opts.open(&tmp).and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
-            file.sync_all()
-        });
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        use std::io::Write as _;
-        let _ = unix_mode;
-        let write_res = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .and_then(|mut file| {
-                file.write_all(bytes)?;
-                file.sync_all()
-            });
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(err);
-        }
-    }
+    write_new_file(&tmp, bytes, unix_mode)?;
 
     if let Err(err) = reject_symlink_destination(path) {
         let _ = fs::remove_file(&tmp);
@@ -177,6 +172,31 @@ pub(crate) fn atomic_write_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) 
         return Err(err);
     }
     Ok(())
+}
+
+fn write_new_file(tmp: &Path, bytes: &[u8], unix_mode: u32) -> io::Result<()> {
+    use std::io::Write as _;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(unix_mode);
+    #[cfg(not(unix))]
+    let _ = unix_mode;
+    let mut file = opts.open(tmp)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
+        file.sync_all()
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 fn resolve_platform_root(
@@ -278,6 +298,39 @@ mod tests {
             assert_eq!(mode, 0o600, "private source sidecar must be 0600");
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn temp_file_collision_preserves_existing_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("existing");
+        fs::write(&path, b"original").unwrap();
+        assert_eq!(
+            write_new_file(&path, b"new", 0o600).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(path).unwrap(), b"original");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layout_rejects_linked_and_shared_writable_directories() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().join("app"));
+        dirs.ensure_layout().unwrap();
+        assert_eq!(
+            fs::metadata(&dirs.root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::set_permissions(&dirs.home_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            dirs.ensure_layout().unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::remove_dir(&dirs.home_dir).unwrap();
+        symlink(tmp.path(), &dirs.home_dir).unwrap();
+        assert!(dirs.ensure_layout().is_err());
     }
 
     #[test]

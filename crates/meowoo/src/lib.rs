@@ -5,3 +5,4 @@
 //! single-instance lock.
 
 pub mod ipc;
+pub mod private_file;

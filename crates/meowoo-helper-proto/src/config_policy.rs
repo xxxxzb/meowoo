@@ -133,9 +133,17 @@ pub struct VerifiedPrivilegedConfig {
 pub fn parse_yaml_no_duplicate_keys(raw_yaml: &str) -> Result<Value, String> {
     let options = serde_saphyr::options! {
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::Error,
+        with_snippet: false,
     };
-    let wrapped: StrictYamlValue = serde_saphyr::from_str_with_options(raw_yaml, options)
-        .map_err(|e| format!("YAML parse error: {e}"))?;
+    let wrapped: StrictYamlValue =
+        serde_saphyr::from_str_with_options(raw_yaml, options).map_err(|e| match e.location() {
+            Some(loc) => format!(
+                "YAML parse error at line {}, column {}",
+                loc.line(),
+                loc.column()
+            ),
+            None => "YAML parse error".to_owned(),
+        })?;
     Ok(wrapped.0)
 }
 

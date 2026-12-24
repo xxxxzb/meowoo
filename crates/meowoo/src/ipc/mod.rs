@@ -13,6 +13,28 @@
 pub mod server;
 pub mod single_instance;
 
+fn remove_same_socket(path: &std::path::Path, identity: (u64, u64)) -> std::io::Result<()> {
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.file_type().is_socket()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || (meta.dev(), meta.ino()) != identity
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refused to remove a changed socket",
+        ));
+    }
+    fs::remove_file(path)
+}
+
 pub use meowoo_ipc::client::{
     IpcClientError, IpcClientHandle, IpcSessionThreads, IpcUiSession, WindowControlMessage,
     connect_ui_session, connect_ui_session_with_timeout, send_open_main_window,

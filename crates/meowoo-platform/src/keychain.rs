@@ -146,7 +146,7 @@ impl PlatformKeychain {
             KEYCHAIN_COMMAND_TIMEOUT,
         )
         .map_err(|e| KeychainError::Backend(e.to_string()))?;
-        parse_store_output(out.status.success(), out.status.code(), &out.stderr)
+        parse_store_output(out.status.success(), out.status.code())
     }
 
     fn load_from_keychain(
@@ -239,15 +239,12 @@ fn format_command_failure(code: Option<i32>, stderr: &[u8]) -> String {
     }
 }
 
-fn parse_store_output(
-    success: bool,
-    code: Option<i32>,
-    stderr: &[u8],
-) -> Result<(), KeychainError> {
+fn parse_store_output(success: bool, code: Option<i32>) -> Result<(), KeychainError> {
     if success {
         Ok(())
     } else {
-        Err(KeychainError::Backend(format_command_failure(code, stderr)))
+        // Interactive security(1) can echo its input on failure.
+        Err(KeychainError::Backend(format_command_failure(code, &[])))
     }
 }
 
@@ -301,9 +298,16 @@ impl CredentialStore for PlatformKeychain {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 pub struct InMemoryCredentialStore {
     inner: Mutex<HashMap<String, String>>,
+}
+
+impl std::fmt::Debug for InMemoryCredentialStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryCredentialStore")
+            .finish_non_exhaustive()
+    }
 }
 
 impl CredentialStore for InMemoryCredentialStore {
@@ -355,6 +359,17 @@ mod tests {
         assert!(format_security_add_stdin("app.meowoo", "bad\rline", secret, None).is_err());
         assert!(format_security_add_stdin("app.meowoo", "bad\0nul", secret, None).is_err());
         assert!(format_security_add_stdin("bad\nservice", "acct", secret, None).is_err());
+    }
+
+    #[test]
+    fn credential_diagnostics_omit_values() {
+        let store = InMemoryCredentialStore::default();
+        store.store("account", "private-test-value").unwrap();
+        assert!(!format!("{store:?}").contains("private-test-value"));
+        assert_eq!(
+            parse_store_output(false, Some(1)).unwrap_err().to_string(),
+            "keychain command failed: security exited with status 1"
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ use thiserror::Error;
 
 use crate::paths::{AppDirs, atomic_write_public, atomic_write_with_mode};
 
+const MAX_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,11 +65,19 @@ impl CoreStore {
     }
 
     pub fn read_pointer(&self) -> Result<Option<CurrentCorePointer>, StoreError> {
-        if !self.dirs.current_json.exists() {
-            return Ok(None);
+        let file = match open_store_file(&self.dirs.current_json) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let mut raw = Vec::new();
+        file.take(MAX_POINTER_BYTES + 1).read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_POINTER_BYTES {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidData, "oversized core pointer").into(),
+            );
         }
-        let raw = fs::read_to_string(&self.dirs.current_json)?;
-        Ok(Some(serde_json::from_str(&raw)?))
+        Ok(Some(serde_json::from_slice(&raw)?))
     }
 
     #[must_use]
@@ -434,16 +443,47 @@ pub fn compute_sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Computes lowercase hex SHA-256 of a regular file (rejecting symlinks via `symlink_metadata`).
-pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(StoreError::UnsafeArchiveEntry(format!(
-            "refused non-regular file {}",
-            path.display()
-        )));
+fn open_store_file(path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        File::from(open(path, flags, Mode::empty())?)
+    };
+    #[cfg(not(unix))]
+    let file = {
+        if fs::symlink_metadata(path)?.is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "linked core store file",
+            ));
+        }
+        File::open(path)?
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular core store file",
+        ));
     }
-    let mut file = File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted core store file",
+            ));
+        }
+    }
+    Ok(file)
+}
+
+/// Computes the lowercase SHA-256 digest of a regular file in the core store.
+pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
+    let mut file = open_store_file(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -518,7 +558,7 @@ fn is_safe_tag_base(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-fn is_safe_release_tag(tag: &str) -> bool {
+pub(crate) fn is_safe_release_tag(tag: &str) -> bool {
     match tag.split_once('+') {
         Some((base, build)) => {
             is_safe_tag_base(base) && CoreVersion::is_valid_build_metadata(build)
@@ -719,6 +759,32 @@ mod tests {
             builder.finish().unwrap();
         }
         enc.finish().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn core_pointer_accepts_installer_backups_but_refuses_untrusted_and_oversized_files() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let pointer = &store.dirs.current_json;
+        let backup = tmp.path().join("current.previous.json");
+        assert!(store.read_pointer().unwrap().is_none());
+        atomic_write_public(&backup, br#"{"version":"1.0.0","sha256":"test"}"#).unwrap();
+        symlink(&backup, pointer).unwrap();
+        assert!(store.read_pointer().is_err());
+        assert!(compute_plain_file_sha256(pointer).is_err());
+        fs::remove_file(pointer).unwrap();
+        fs::hard_link(&backup, pointer).unwrap();
+        assert_eq!(store.read_pointer().unwrap().unwrap().version, "1.0.0");
+        fs::set_permissions(pointer, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(store.read_pointer().is_err());
+        let mut large = fs::read(&backup).unwrap();
+        large.resize(MAX_POINTER_BYTES as usize + 1, b' ');
+        atomic_write_public(pointer, &large).unwrap();
+        assert!(
+            matches!(store.read_pointer(), Err(StoreError::Io(e)) if e.kind() == io::ErrorKind::InvalidData)
+        );
     }
 
     #[test]

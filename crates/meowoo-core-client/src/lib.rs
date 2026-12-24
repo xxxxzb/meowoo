@@ -27,6 +27,8 @@ use thiserror::Error;
 use tokio::sync::mpsc;
 
 pub use stream::StreamHandle;
+#[cfg(unix)]
+pub use transport::connect_control_socket;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
 const CONFIG_RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,11 +61,20 @@ pub enum ClientError {
     WebSocket(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CoreClient {
     endpoint: ControlEndpoint,
     secret: Option<String>,
     timeout: Duration,
+}
+
+impl std::fmt::Debug for CoreClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreClient")
+            .field("endpoint", &self.endpoint)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CoreClient {

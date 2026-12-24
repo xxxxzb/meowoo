@@ -1,9 +1,9 @@
 //! Local Unix domain socket (`ui.sock`) IPC server for the resident Meowoo backend process.
 
 use std::collections::HashMap;
-use std::fs::{self, Permissions};
+use std::fs;
 use std::io;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use meowoo_ipc::{
     encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
 };
 use meowoo_model::{AppState, BackendEvent, Page, ToastLevel, UiCommand, UpdateRestore};
-use meowoo_platform::helper::current_effective_uid;
+use rustix::process::geteuid;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
@@ -63,7 +63,7 @@ pub struct IpcServerConfig {
     /// Path to the Unix domain socket (`ui.sock` or short-hash fallback).
     pub socket_path: PathBuf,
     /// Expected peer UID verified via `peer_cred()` (`getpeereid` on macOS).
-    /// When `None`, defaults to the current process's effective UID (falling back to socket UID).
+    /// When `None`, defaults to the current process's effective UID.
     pub expected_uid: Option<u32>,
     /// Maximum encoded JSON payload size per frame in bytes.
     pub max_frame_bytes: usize,
@@ -575,35 +575,31 @@ impl SharedServer {
     }
 }
 
+#[derive(Clone)]
 struct SocketCleanupGuard {
     path: PathBuf,
+    identity: (u64, u64),
     cleaned_up: Arc<AtomicBool>,
 }
 
 impl SocketCleanupGuard {
-    fn cleanup_once(path: &Path, cleaned_up: &AtomicBool) {
-        if cleaned_up.swap(true, Ordering::AcqRel) {
+    fn cleanup_once(&self) {
+        if self.cleaned_up.swap(true, Ordering::AcqRel) {
             return;
         }
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-            && meta.file_type().is_socket()
-        {
-            let _ = fs::remove_file(path);
-        }
+        let _ = super::remove_same_socket(&self.path, self.identity);
     }
 }
 
 impl Drop for SocketCleanupGuard {
     fn drop(&mut self) {
-        Self::cleanup_once(&self.path, &self.cleaned_up);
+        self.cleanup_once();
     }
 }
 
 /// Control handle for a running `ui.sock` IPC server.
 pub struct IpcServerHandle {
-    socket_path: PathBuf,
-    socket_cleaned_up: Arc<AtomicBool>,
+    socket: SocketCleanupGuard,
     shared: Arc<SharedServer>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
@@ -613,7 +609,7 @@ impl IpcServerHandle {
     /// Returns the bound Unix domain socket path.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
-        &self.socket_path
+        &self.socket.path
     }
 
     /// Returns the peer UID enforced on accepted connections.
@@ -752,7 +748,7 @@ impl IpcServerHandle {
             handle.abort();
             let _ = handle.await;
         }
-        SocketCleanupGuard::cleanup_once(&self.socket_path, &self.socket_cleaned_up);
+        self.socket.cleanup_once();
     }
 }
 
@@ -764,7 +760,7 @@ impl Drop for IpcServerHandle {
         {
             handle.abort();
         }
-        SocketCleanupGuard::cleanup_once(&self.socket_path, &self.socket_cleaned_up);
+        self.socket.cleanup_once();
     }
 }
 
@@ -797,11 +793,8 @@ pub fn spawn_ipc_server_with_open_generation(
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
     on_open_main_window: Option<GenerationalOpenMainWindowHandler>,
 ) -> Result<IpcServerHandle, IpcServerError> {
-    let listener = bind_private_socket(&config.socket_path)?;
-    let socket_uid = fs::symlink_metadata(&config.socket_path)?.uid();
-    let expected_uid = config
-        .expected_uid
-        .unwrap_or_else(|| current_effective_uid().unwrap_or(socket_uid));
+    let (listener, socket) = bind_private_socket(&config.socket_path)?;
+    let expected_uid = config.expected_uid.unwrap_or_else(|| geteuid().as_raw());
 
     let shared = Arc::new(SharedServer {
         hub: Mutex::new(HubState {
@@ -830,25 +823,21 @@ pub fn spawn_ipc_server_with_open_generation(
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let accept_shared = Arc::clone(&shared);
-    let socket_path = config.socket_path;
-    let socket_cleaned_up = Arc::new(AtomicBool::new(false));
     let accept_task = tokio::spawn(run_accept_loop(
         listener,
-        socket_path.clone(),
-        Arc::clone(&socket_cleaned_up),
+        socket.clone(),
         accept_shared,
         shutdown_rx,
     ));
 
     info!(
-        socket = %socket_path.display(),
+        socket = %socket.path.display(),
         expected_uid,
         "meowoo ui.sock ipc server listening"
     );
 
     Ok(IpcServerHandle {
-        socket_path,
-        socket_cleaned_up,
+        socket,
         shared,
         shutdown_tx,
         accept_task: Mutex::new(Some(accept_task)),
@@ -874,7 +863,10 @@ pub fn spawn_std_event_pump(
         })
 }
 
-fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, IpcServerError> {
+fn bind_private_socket(
+    socket_path: &Path,
+) -> Result<(UnixListener, SocketCleanupGuard), IpcServerError> {
+    use rustix::fs::{AtFlags, CWD, Mode, chmodat};
     if let Some(parent) = socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -883,15 +875,21 @@ fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, IpcServerErro
 
     match fs::symlink_metadata(socket_path) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            if meta.uid() != geteuid().as_raw() || !meta.file_type().is_socket() {
                 return Err(IpcServerError::InvalidSocketPath(socket_path.to_path_buf()));
             }
-            if std::os::unix::net::UnixStream::connect(socket_path).is_ok() {
-                return Err(IpcServerError::SocketAlreadyInUse(
-                    socket_path.to_path_buf(),
-                ));
+            match std::os::unix::net::UnixStream::connect(socket_path) {
+                Ok(_) => {
+                    return Err(IpcServerError::SocketAlreadyInUse(
+                        socket_path.to_path_buf(),
+                    ));
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionRefused => {
+                    super::remove_same_socket(socket_path, (meta.dev(), meta.ino()))?;
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
             }
-            fs::remove_file(socket_path)?;
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(IpcServerError::Io(err)),
@@ -899,24 +897,30 @@ fn bind_private_socket(socket_path: &Path) -> Result<UnixListener, IpcServerErro
 
     let listener = UnixListener::bind(socket_path)?;
     let meta = fs::symlink_metadata(socket_path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+    if meta.uid() != geteuid().as_raw() || !meta.file_type().is_socket() {
         return Err(IpcServerError::InvalidSocketPath(socket_path.to_path_buf()));
     }
-    fs::set_permissions(socket_path, Permissions::from_mode(0o600))?;
-    Ok(listener)
+    let socket = SocketCleanupGuard {
+        path: socket_path.to_path_buf(),
+        identity: (meta.dev(), meta.ino()),
+        cleaned_up: Arc::new(AtomicBool::new(false)),
+    };
+    chmodat(
+        CWD,
+        socket_path,
+        Mode::RUSR | Mode::WUSR,
+        AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map_err(io::Error::from)?;
+    Ok((listener, socket))
 }
 
 async fn run_accept_loop(
     listener: UnixListener,
-    socket_path: PathBuf,
-    cleaned_up: Arc<AtomicBool>,
+    _cleanup: SocketCleanupGuard,
     shared: Arc<SharedServer>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let _cleanup = SocketCleanupGuard {
-        path: socket_path,
-        cleaned_up,
-    };
     let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     let mut client_tasks: JoinSet<()> = JoinSet::new();
 

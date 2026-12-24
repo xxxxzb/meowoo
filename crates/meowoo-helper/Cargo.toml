@@ -23,6 +23,9 @@ url = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 libproc = "0.15"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 base64 = { workspace = true }
 flate2 = { workspace = true }

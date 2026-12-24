@@ -1,20 +1,17 @@
 //! Private (`0600`), bounded rotating file writer for Meowoo application logs.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use meowoo::private_file::{append_log, create_log, enforce_private_mode};
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Maximum size of `meowoo.log` before rotating to `meowoo.log.1` (2 MiB).
 pub const MAX_APP_LOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const APP_LOG_FILE_NAME: &str = "meowoo.log";
 pub const APP_LOG_BACKUP_NAME: &str = "meowoo.log.1";
-
-/// Darwin `O_NOFOLLOW` flag (`<sys/fcntl.h>`) so `open(2)` atomically refuses symlinks (`ELOOP`).
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
 
 /// Synchronous bounded rotating writer used by `tracing_subscriber`.
 ///
@@ -40,7 +37,7 @@ impl RotatingLogWriter {
     }
 
     pub fn with_max_bytes(logs_dir: &Path, max_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(logs_dir)?;
+        meowoo_core_manager::paths::ensure_owned_dir(logs_dir)?;
         let path = logs_dir.join(APP_LOG_FILE_NAME);
         let backup_path = logs_dir.join(APP_LOG_BACKUP_NAME);
         let (file, current_size) = open_private_append(&path)?;
@@ -58,18 +55,30 @@ impl RotatingLogWriter {
 
 impl RotatingFileState {
     fn rotate(&mut self) -> io::Result<()> {
-        if let Some(mut f) = self.file.take() {
-            let _ = f.flush();
-            // Enforce `0600` on the open fd before closing/renaming so we never invoke
-            // path-based `set_permissions` on `backup_path` after rename (eliminating symlink TOCTOU).
-            enforce_private_mode_fd(&f)?;
-        }
-        refuse_symlink(&self.path)?;
+        use std::os::unix::fs::MetadataExt as _;
+
         refuse_symlink(&self.backup_path)?;
-        if fs::symlink_metadata(&self.path).is_ok() {
-            fs::rename(&self.path, &self.backup_path)?;
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) => {
+                let Some(file) = self.file.as_mut() else {
+                    return Err(io::Error::other("unexpected log file during rotation"));
+                };
+                let opened = file.metadata()?;
+                if !meta.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "active log path changed",
+                    ));
+                }
+                file.flush()?;
+                enforce_private_mode(file)?;
+                fs::rename(&self.path, &self.backup_path)?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let file = open_private_fresh(&self.path)?;
+        self.file = None;
+        let file = create_log(&self.path)?;
         self.file = Some(file);
         self.current_size = 0;
         Ok(())
@@ -153,47 +162,9 @@ fn refuse_symlink(path: &Path) -> io::Result<()> {
 }
 
 fn open_private_append(path: &Path) -> io::Result<(File, u64)> {
-    refuse_symlink(path)?;
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    enforce_private_mode_fd(&file)?;
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let file = append_log(path)?;
+    let size = file.metadata()?.len();
     Ok((file, size))
-}
-
-fn open_private_fresh(path: &Path) -> io::Result<File> {
-    refuse_symlink(path)?;
-    let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-        #[cfg(target_os = "macos")]
-        opts.custom_flags(O_NOFOLLOW);
-    }
-    let file = opts.open(path)?;
-    enforce_private_mode_fd(&file)?;
-    Ok(file)
-}
-
-#[cfg(unix)]
-fn enforce_private_mode_fd(file: &File) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn enforce_private_mode_fd(_file: &File) -> io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -267,6 +238,37 @@ mod tests {
             fs::read_to_string(&log_path).unwrap(),
             "third-entry-012345678901234567890123456789\n"
         );
+    }
+
+    #[test]
+    fn refuses_linked_logs_without_changing_data_or_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("original");
+        fs::write(&target, b"keep").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let log = tmp.path().join(APP_LOG_FILE_NAME);
+        fs::hard_link(&target, &log).unwrap();
+        assert!(RotatingLogWriter::new(tmp.path()).is_err());
+        assert!(create_log(&log).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(
+            fs::metadata(target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+    }
+
+    #[test]
+    fn rotation_preserves_a_replacement_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = RotatingLogWriter::with_max_bytes(tmp.path(), 4).unwrap();
+        writer.make_writer().write_all(b"1234").unwrap();
+        let path = tmp.path().join(APP_LOG_FILE_NAME);
+        fs::rename(&path, tmp.path().join("old")).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        assert!(writer.make_writer().write_all(b"5").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        assert!(!tmp.path().join(APP_LOG_BACKUP_NAME).exists());
     }
 
     #[cfg(unix)]
@@ -346,11 +348,11 @@ mod tests {
         //    even without the pre-check `refuse_symlink`.
         let direct_link = tmp.path().join("direct-link.log");
         std::os::unix::fs::symlink(&target, &direct_link).unwrap();
-        let err = OpenOptions::new()
+        let err = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
             .open(&direct_link)
             .expect_err("O_NOFOLLOW must reject symlink at kernel open(2)");
         assert_eq!(
@@ -364,7 +366,7 @@ mod tests {
             0o644
         );
 
-        // 2. Concurrent rename-swap TOCTOU race against open_private_append, open_private_fresh,
+        // 2. Concurrent rename-swap TOCTOU race against open_private_append, create_log,
         //    and RotatingLogWriter::rotate: external target must never be written, truncated, or chmod'd.
         let stop = Arc::new(AtomicBool::new(false));
         let stop_attacker = Arc::clone(&stop);
