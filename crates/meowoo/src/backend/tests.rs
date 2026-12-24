@@ -7432,6 +7432,7 @@ rules:
                 enabled: true,
                 quota_bytes: Some(100_000_000),
                 reset_day: Some(15),
+                reset_offset: Default::default(),
             },
         })
         .expect("send ConfigureSubscriptionUsage");
@@ -8323,6 +8324,7 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
         StatsUsageConfig {
             quota_bytes: Some(200 * 1024 * 1024 * 1024),
             reset_day: 15,
+            reset_offset: meowoo_model::BillingOffset::from(480),
             auto_parse_multiplier: false,
             node_multiplier_overrides: node_overrides,
             alerts_enabled: true,

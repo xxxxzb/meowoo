@@ -10,14 +10,13 @@ use crate::api::ConnectionsSnapshot;
 use crate::app_state::{ToastLevel, ToastNotice};
 use crate::format::{country_badge, format_bytes, format_relative_unix_opt};
 use crate::settings::{AppSettings, SubscriptionKind, SubscriptionMeta};
-use crate::subscription_usage::{BillingCycle, BillingCycleRule};
+use crate::subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 use crate::traffic_ledger::{
     DailyTrafficBucket, DailyWeightedBytes, LedgerCalibrationSource, SubscriptionUsageConfig,
-    SubscriptionUsageSummary, TrafficAccountingSummary, billing_cycle_key_utc,
+    SubscriptionUsageSummary, TrafficAccountingSummary,
 };
 use crate::traffic_stats::{
     CivilDate, NodeMultiplier, TrafficCategory, classify_chains, parse_node_multiplier,
-    utc_date_from_unix_u64,
 };
 
 /// Local split-routing history retention horizon in days.
@@ -152,6 +151,7 @@ pub struct SplitPeriodData {
     pub proxy_bytes: u64,
     pub direct_bytes: u64,
     pub unclassified_bytes: u64,
+    /// Live snapshot size. Never a historical count.
     pub new_connections: u64,
     pub blocked_connections: u64,
     pub buckets: Vec<SplitBucket>,
@@ -162,15 +162,13 @@ pub struct SplitPeriodData {
 }
 
 impl SplitPeriodData {
-    /// Returns true when no traffic, connection, or bucket data was recorded in this window.
+    /// Active connections do not establish that a historical window has data.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.total_bytes == 0
             && self.proxy_bytes == 0
             && self.direct_bytes == 0
             && self.unclassified_bytes == 0
-            && self.new_connections == 0
-            && self.blocked_connections == 0
             && self
                 .buckets
                 .iter()
@@ -217,7 +215,7 @@ impl SplitPeriodData {
         }
     }
 
-    /// Percentage of newly created connections that matched a reject/block rule.
+    /// Percentage of the current snapshot with a reject route.
     #[must_use]
     pub fn blocked_ratio_pct(&self) -> f64 {
         if self.new_connections == 0 {
@@ -269,7 +267,13 @@ pub fn build_split_period_from_accounting(
 
     let mut new_connections = 0u64;
     let mut blocked_connections = 0u64;
-    let mut unclassified_from_conns = 0u64;
+    let last_day = accounting.local_day_epoch();
+    let first_day = last_day.saturating_sub(range.day_span() - 1);
+    let unclassified_bytes = accounting
+        .unclassified_by_day
+        .iter()
+        .filter(|(day, _)| (first_day..=last_day).contains(day))
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
 
     for conn in &connections.connections {
         new_connections = new_connections.saturating_add(1);
@@ -282,10 +286,7 @@ pub fn build_split_period_from_accounting(
                 blocked_connections = blocked_connections.saturating_add(1);
                 (0, 0, 1)
             }
-            TrafficCategory::Unattributed => {
-                unclassified_from_conns = unclassified_from_conns.saturating_add(bytes);
-                (0, 0, 0)
-            }
+            TrafficCategory::Unattributed => (0, 0, 0),
         };
 
         let app_name = conn.metadata.display_process().to_string();
@@ -384,13 +385,13 @@ pub fn build_split_period_from_accounting(
         );
     }
 
-    let final_total = total_bytes.saturating_add(unclassified_from_conns);
+    let final_total = total_bytes.saturating_add(unclassified_bytes);
 
     SplitPeriodData {
         total_bytes: final_total,
         proxy_bytes,
         direct_bytes,
-        unclassified_bytes: unclassified_from_conns,
+        unclassified_bytes,
         new_connections,
         blocked_connections,
         buckets,
@@ -455,7 +456,7 @@ fn build_buckets_from_daily_history(
     }
 
     let latest_day = if accounting.as_of_unix > 0 {
-        accounting.as_of_unix / 86_400
+        accounting.local_day_epoch()
     } else {
         accounting.daily_history.last().map_or(0, |b| b.day_epoch)
     };
@@ -605,6 +606,8 @@ pub struct StatsUsageConfig {
     /// Billing reset day of month (`1..=31`).
     #[serde(default = "default_reset_day")]
     pub reset_day: u8,
+    #[serde(rename = "reset_offset_minutes")]
+    pub reset_offset: BillingOffset,
     /// Master switch enabling automatic node multiplier parsing from node names.
     #[serde(default = "default_true")]
     pub auto_parse_multiplier: bool,
@@ -630,6 +633,7 @@ impl Default for StatsUsageConfig {
         Self {
             quota_bytes: None,
             reset_day: default_reset_day(),
+            reset_offset: BillingOffset::default(),
             auto_parse_multiplier: true,
             node_multiplier_overrides: BTreeMap::new(),
             alerts_enabled: true,
@@ -646,6 +650,7 @@ impl StatsUsageConfig {
     pub fn is_default_empty(&self) -> bool {
         self.quota_bytes.is_none()
             && self.reset_day == default_reset_day()
+            && self.reset_offset == BillingOffset::default()
             && self.auto_parse_multiplier
             && self.node_multiplier_overrides.is_empty()
             && self.alerts_enabled
@@ -675,6 +680,7 @@ impl StatsUsageConfig {
             enabled: self.quota_bytes.is_some(),
             quota_bytes: self.quota_bytes,
             reset_day: Some(self.reset_day.clamp(1, 31)),
+            reset_offset: self.reset_offset,
         }
         .normalized()
     }
@@ -804,6 +810,7 @@ pub struct ResolvedUsageView {
     pub elapsed_days: u16,
     pub days_remaining: u16,
     pub reset_day: u8,
+    pub reset_offset: BillingOffset,
     pub used_bytes: u64,
     pub quota_bytes: Option<u64>,
     pub remaining_bytes: Option<u64>,
@@ -952,9 +959,15 @@ pub fn resolve_usage_view_with_node_bytes(
                 .flatten()
         })
     });
+    let pending_clock = ledger_sub.is_some_and(|ls| {
+        ls.config.reset_offset != cfg.reset_offset
+            || ls.config.reset_day.is_some_and(|day| day != reset_day)
+    });
+    let accounting = accounting.filter(|_| !pending_clock);
+    let ledger_sub = ledger_sub.filter(|_| !pending_clock);
 
     let cycle_window = if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
-        let today = utc_date_from_unix_u64(acc.as_of_unix);
+        let today = cfg.reset_offset.date(acc.as_of_unix);
         let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
         let cycle_days = cycle.total_days().clamp(1, 366) as u16;
         let elapsed_days =
@@ -1084,13 +1097,18 @@ pub fn resolve_usage_view_with_node_bytes(
         sub.and_then(|s| s.userinfo_synced_at_unix)
             .is_some_and(|ts| {
                 accounting.is_some_and(|acc| acc.as_of_unix > 0)
-                    && billing_cycle_key_utc(ts, reset_day) != cycle_key
+                    && cfg.reset_offset.cycle_key(ts, reset_day) != cycle_key
             });
 
-    let active_cfg_cal = cfg
-        .calibration
-        .as_ref()
-        .filter(|cal| cal.cycle_key == cycle_key);
+    let active_cfg_cal = cfg.calibration.as_ref().filter(|cal| {
+        if as_of_unix > 0 && cal.anchored_at_unix > 0 {
+            cfg.reset_offset
+                .cycle_key(cal.anchored_at_unix.min(as_of_unix), reset_day)
+                == cycle_key
+        } else {
+            cal.cycle_key == cycle_key
+        }
+    });
     let active_ledger_cal = ledger_sub.filter(|_| ledger_in_cycle);
 
     let use_cfg_cal = match (active_cfg_cal, active_ledger_cal) {
@@ -1307,7 +1325,13 @@ pub fn resolve_usage_view_with_node_bytes(
         },
         _ => CurveBuildMode::FullCycleHistory,
     };
-    let curve = build_usage_cumulative_curve(&cycle_window, ledger_sub, curve_mode, used_bytes);
+    let curve = build_usage_cumulative_curve(
+        &cycle_window,
+        ledger_sub,
+        curve_mode,
+        used_bytes,
+        cfg.reset_offset,
+    );
 
     let cycle_daily_avg_bytes = if used_bytes == 0 || elapsed_days == 0 {
         0
@@ -1340,6 +1364,7 @@ pub fn resolve_usage_view_with_node_bytes(
         elapsed_days,
         days_remaining,
         reset_day,
+        reset_offset: cfg.reset_offset,
         used_bytes,
         quota_bytes,
         remaining_bytes,
@@ -1478,6 +1503,7 @@ fn build_usage_cumulative_curve(
     ledger_sub: Option<&SubscriptionUsageSummary>,
     mode: CurveBuildMode,
     used_bytes: u64,
+    reset_offset: BillingOffset,
 ) -> UsageCurveSeries {
     let len = (cycle_window.elapsed_days as usize).max(1);
     let today_idx = len - 1;
@@ -1499,7 +1525,7 @@ fn build_usage_cumulative_curve(
     {
         let anchor_day_idx = match (cycle_window.cycle, anchored_at_unix) {
             (Some(cycle), Some(ts)) => {
-                let anchor_date = utc_date_from_unix_u64(ts);
+                let anchor_date = reset_offset.date(ts);
                 let offset = anchor_date
                     .to_unix_days()
                     .saturating_sub(cycle.start.to_unix_days());
@@ -1672,6 +1698,24 @@ pub fn evaluate_usage_alert(
     quota_bytes: Option<u64>,
     cfg: &mut StatsUsageConfig,
 ) -> Option<ToastNotice> {
+    evaluate_usage_alert_at(
+        subscription_name,
+        cycle_key,
+        used_bytes,
+        quota_bytes,
+        cfg,
+        0,
+    )
+}
+
+pub fn evaluate_usage_alert_at(
+    subscription_name: &str,
+    cycle_key: &str,
+    used_bytes: u64,
+    quota_bytes: Option<u64>,
+    cfg: &mut StatsUsageConfig,
+    as_of_unix: u64,
+) -> Option<ToastNotice> {
     if !cfg.alerts_enabled || cycle_key.is_empty() {
         return None;
     }
@@ -1687,8 +1731,13 @@ pub fn evaluate_usage_alert(
     thresholds.sort_unstable();
     thresholds.dedup();
 
-    cfg.fired_alerts_by_cycle
-        .retain(|k, v| k == cycle_key && !v.is_empty());
+    // Near midnight another selectable offset may still map to the adjacent cycle.
+    let adjacent = (as_of_unix > 0).then(|| {
+        [-720, 840].map(|offset| BillingOffset::from(offset).cycle_key(as_of_unix, cfg.reset_day))
+    });
+    cfg.fired_alerts_by_cycle.retain(|k, v| {
+        !v.is_empty() && (k == cycle_key || adjacent.as_ref().is_some_and(|keys| keys.contains(k)))
+    });
 
     let existing_fired = cfg
         .fired_alerts_by_cycle
@@ -1742,6 +1791,7 @@ pub struct StatsState {
     pub tab: StatsTab,
     pub range: StatsRange,
     pub rank_dim: StatsRankDimension,
+    pub rank_live: bool,
     pub selected_subscription_id: Option<String>,
     pub split_by_range: BTreeMap<StatsRange, SplitPeriodData>,
     pub usage_telemetry_by_sub: BTreeMap<String, UsageCycleTelemetry>,
@@ -1772,6 +1822,7 @@ impl StatsState {
             tab: StatsTab::Split,
             range: StatsRange::Days7,
             rank_dim: StatsRankDimension::App,
+            rank_live: false,
             selected_subscription_id: Some("nebula".into()),
             split_by_range,
             usage_telemetry_by_sub,

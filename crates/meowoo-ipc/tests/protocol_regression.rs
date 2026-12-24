@@ -202,6 +202,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         enabled: true,
         quota_bytes: Some(200 * 1_073_741_824),
         reset_day: Some(15),
+        reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
     };
 
     let samples = vec![
@@ -378,6 +379,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             enabled: true,
             quota_bytes: Some(100_000_000),
             reset_day: Some(1),
+            reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
         },
         calibration: SubscriptionUsageCalibration {
             baseline_used_bytes: 10_000_000,
@@ -434,6 +436,23 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             direct_down: 12_000,
         },
         hourly_bucket_count: 24,
+        local_offset_seconds: 28_800,
+        unclassified_by_day: vec![(20_427, 55)],
+        sampled_rankings: BTreeMap::from([(
+            meowoo_model::StatsRange::Days30,
+            meowoo_model::traffic_ledger::PeriodRankings {
+                apps: meowoo_model::traffic_ledger::SampledRanking {
+                    days: 1,
+                    sampled_bytes: 200,
+                    items: vec![meowoo_model::SplitRankItem {
+                        name: "Browser".into(),
+                        bytes: 200,
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            },
+        )]),
         daily_history: vec![DailyTrafficBucket {
             day_epoch: 20_427,
             date: "2026-12-06".into(),

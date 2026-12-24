@@ -4517,7 +4517,7 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                         "stats-kpi-total",
                         "stats-kpi-proxy",
                         "stats-kpi-direct",
-                        "stats-kpi-blocked",
+                        "stats-kpi-unclassified",
                     ];
                     let mut first_kpi_h: Option<f32> = None;
                     for key in kpi_keys {
@@ -6416,6 +6416,166 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
 }
 
 #[test]
+fn stats_split_keeps_sampled_totals_after_close_and_marks_live_domain_scope() {
+    use meowoo_model::{
+        CivilDate, ConnectionEntry, ConnectionsSnapshot, OutboundMode, TrafficLedger,
+        TrafficSampler, WeightedConnectionSampleOutcome,
+    };
+    let (mut rt, _) = make_runtime(Page::Stats);
+    let ts = CivilDate::try_new(2026, 12, 25).unwrap().start_local_secs() as u64 - 8 * 3600 + 60;
+    let mut conn = ConnectionEntry {
+        id: "open".into(),
+        chains: vec!["DIRECT".into()],
+        download: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    conn.metadata.process = "LocalBrowser".into();
+    conn.metadata.host = "active.example".into();
+    let snap = ConnectionsSnapshot {
+        download_total: conn.download,
+        connections: vec![
+            conn,
+            ConnectionEntry {
+                id: "block".into(),
+                chains: vec!["REJECT".into()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut sampler = TrafficSampler::new();
+    let WeightedConnectionSampleOutcome::Complete(sample) =
+        sampler.sample_connections_weighted(&snap, OutboundMode::Rule, None)
+    else {
+        panic!("sample should be attributable");
+    };
+    let mut ledger = TrafficLedger::default();
+    ledger.record_sample(ts, sample, None, 1, Default::default(), 8 * 3600);
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting =
+            ledger.summarize_with_local_time(ts, &s.app.settings, |_| 8 * 3600);
+        s.app.connections = snap;
+    });
+    rt.frame(0.1);
+    assert!(
+        texts_under_key(&rt, "stats-retention-note")
+            .join("")
+            .contains("UTC+08:00")
+    );
+    assert!(texts_under_key(&rt, "stats-split-bar-chart").contains(&"12/25".to_owned()));
+    let active = texts_under_key(&rt, "stats-active-connections").join("");
+    assert!(active.contains("当前活跃连接 2 条") && active.contains("拦截标记 1 条"));
+    assert!(active.contains("未记录"));
+    click_key(&mut rt, "stats-rank-domain", 0.2);
+    let title = texts_under_key(&rt, "stats-rank-scope").join("");
+    assert!(title.contains("域名仅实时显示"));
+    click_key(&mut rt, "stats-range-30d", 0.3);
+    assert_eq!(texts_under_key(&rt, "stats-rank-scope").join(""), title);
+    assert_eq!(
+        texts_under_key(&rt, "stats-active-connections").join(""),
+        active
+    );
+    assert!(texts_under_key(&rt, "stats-split-rank-card").contains(&"active.example".to_owned()));
+    let total = texts_under_key(&rt, "stats-kpi-total");
+    assert!(!total.join("").contains("新建"));
+    rt.update(|s, _| s.app.connections.connections.clear());
+    rt.frame(0.4);
+    assert_eq!(texts_under_key(&rt, "stats-kpi-total"), total);
+    assert!(
+        texts_under_key(&rt, "stats-rank-empty")
+            .join("")
+            .contains("没有活跃连接")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-split-rank-card")
+            .join("")
+            .contains("前 0 项")
+    );
+    click_key(&mut rt, "stats-rank-history", 0.5);
+    assert!(texts_under_key(&rt, "stats-rank-row-0").contains(&"LocalBrowser".to_owned()));
+    assert!(
+        texts_under_key(&rt, "stats-rank-scope")
+            .join("")
+            .contains("采样覆盖 1 个本地日")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-rank-row-0")
+            .join("")
+            .contains("连接")
+    );
+}
+
+#[test]
+fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
+    use meowoo_model::{CivilDate, TrafficLedger};
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.1);
+    click_key(&mut rt, "stats-sub-backup-local", 0.2);
+    click_key(&mut rt, "stats-usage-settings-btn", 0.3);
+    assert!(rt.find("stats-modal-zone-in").is_some());
+    assert_eq!(rt.state.stats_modal_zone_edit.text, "+00:00");
+    rt.update(|s, _| s.stats_modal_zone_edit.replace_text("+14:15"));
+    rt.frame(0.4);
+    click_key(&mut rt, "stats-modal-save", 0.5);
+    assert!(rt.state.stats_config_modal_open);
+    assert!(
+        texts_under_key(&rt, "stats-modal-error")
+            .join("")
+            .contains("时区")
+    );
+    assert!(commands.try_recv().is_err());
+    rt.update(|s, _| {
+        s.stats_modal_zone_edit.replace_text("+05:45");
+        s.stats_modal_reset_edit.replace_text("31");
+    });
+    rt.frame(0.6);
+    click_key(&mut rt, "stats-modal-save", 0.7);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("settings");
+    };
+    let cfg = saved.usage_estimate_for(Some("backup-local"));
+    assert_eq!(cfg.reset_offset.to_string(), "UTC+05:45");
+    assert_eq!(
+        saved
+            .usage_estimate_for(Some("nebula"))
+            .reset_offset
+            .to_string(),
+        "UTC+00:00"
+    );
+    let UiCommand::ConfigureSubscriptionUsage {
+        subscription_id,
+        config,
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("ledger config");
+    };
+    assert_eq!(subscription_id, "backup-local");
+    assert_eq!(config.reset_offset, cfg.reset_offset);
+    let now = CivilDate::try_new(2026, 2, 28).unwrap().start_local_secs() as u64 - 345 * 60 + 60;
+    rt.update(|s, _| {
+        s.app.stats.usage_telemetry_by_sub.clear();
+        s.app.traffic_accounting = TrafficLedger::default().summarize_with_settings(now, &saved);
+    });
+    rt.frame(0.8);
+    assert!(
+        texts_under_key(&rt, "stats-cycle-meta")
+            .join("")
+            .contains("UTC+05:45")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-today-axis"),
+        ["今天 02/28 · 第 1 天"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-range-axis")[1],
+        "下次重置 03/31 · UTC+05:45"
+    );
+    click_key(&mut rt, "stats-usage-settings-btn", 0.9);
+    assert_eq!(rt.state.stats_modal_zone_edit.text, "+05:45");
+}
+
+#[test]
 fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
 
@@ -6448,7 +6608,7 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
         "stats-kpi-total",
         "stats-kpi-proxy",
         "stats-kpi-direct",
-        "stats-kpi-blocked",
+        "stats-kpi-unclassified",
         "stats-split-bar-chart",
         "stats-split-donut-chart",
         "stats-donut-proxy",
@@ -6732,7 +6892,7 @@ fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overla
             for key in [
                 "page-Stats",
                 "stats-kpi-total",
-                "stats-kpi-blocked",
+                "stats-kpi-unclassified",
                 "stats-split-bar-card",
                 "stats-split-donut-card",
                 "stats-split-rank-card",
@@ -7385,6 +7545,7 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
             enabled: true,
             quota_bytes: Some(quota),
             reset_day: Some(1),
+            reset_offset: Default::default(),
         },
         calibration: SubscriptionUsageCalibration {
             baseline_used_bytes: baseline,
@@ -10484,7 +10645,7 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     );
     assert_eq!(
         texts_under_key(&rt, "stats-curve-range-axis")[1],
-        "下次重置 01/01"
+        "下次重置 01/01 · UTC+00:00"
     );
     for key in [
         "stats-sub-second",

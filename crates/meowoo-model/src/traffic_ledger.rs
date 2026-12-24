@@ -1,22 +1,27 @@
 //! Pure 90-day hourly traffic-split ledger, `/connections` delta sampler,
 //! and per-subscription usage estimation/calibration state.
 
-use std::collections::BTreeMap;
+mod ranks;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ranks::SampleRanks;
+pub use ranks::{PeriodRankings, SampledRanking};
 
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ConnectionEntry, ConnectionsSnapshot, StatisticsSnapshot};
 use crate::format::format_day_epoch_utc;
 use crate::settings::{AppSettings, SubscriptionMeta};
-use crate::stats::{StatsUsageConfig, resolve_node_multiplier};
-use crate::subscription_usage::BillingCycleRule;
-use crate::traffic_stats::{
-    NodeMultiplier, TrafficCategory, classify_chain_leaf, classify_chains, utc_date_from_unix_u64,
-};
+use crate::stats::{StatsRange, StatsUsageConfig, resolve_node_multiplier};
+use crate::subscription_usage::{BillingCycle, BillingOffset};
+use crate::traffic_stats::{NodeMultiplier, TrafficCategory, classify_chain_leaf, classify_chains};
 use crate::types::OutboundMode;
 
 /// Current serialized schema version of `traffic_ledger.json`.
-pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 1;
+pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 2;
+
+const SLOT: u64 = 900;
 
 /// Number of calendar days retained in the local hourly traffic ledger.
 pub const TRAFFIC_RETENTION_DAYS: u64 = 90;
@@ -142,6 +147,8 @@ pub struct SubscriptionUsageConfig {
     pub quota_bytes: Option<u64>,
     /// Optional monthly billing reset day (`1..=31`).
     pub reset_day: Option<u8>,
+    #[serde(rename = "reset_offset_minutes")]
+    pub reset_offset: BillingOffset,
 }
 
 impl SubscriptionUsageConfig {
@@ -150,6 +157,7 @@ impl SubscriptionUsageConfig {
     pub fn normalized(self) -> Self {
         Self {
             enabled: self.enabled,
+            reset_offset: self.reset_offset,
             quota_bytes: self.quota_bytes.filter(|&b| b > 0),
             reset_day: self.reset_day.filter(|&d| (1..=31).contains(&d)),
         }
@@ -171,22 +179,14 @@ pub enum LedgerCalibrationSource {
 /// Formats the UTC billing-cycle start date (`YYYY-MM-DD`) containing `unix_secs` for `reset_day`.
 #[must_use]
 pub fn billing_cycle_key_utc(unix_secs: u64, reset_day: u8) -> String {
-    let today = utc_date_from_unix_u64(unix_secs);
-    let cycle = BillingCycleRule::Monthly {
-        reset_day: reset_day.clamp(1, 31),
-    }
-    .cycle_for_date(today);
-    format!(
-        "{:04}-{:02}-{:02}",
-        cycle.start.year, cycle.start.month, cycle.start.day
-    )
+    BillingOffset::default().cycle_key(unix_secs, reset_day)
 }
 
-/// Per-UTC-day multiplier-weighted proxy byte total (sorted ascending by `day_epoch`).
+/// Per-billing-day multiplier-weighted proxy byte total (sorted ascending by `day_epoch`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailyWeightedBytes {
-    /// UTC day epoch (`unix_secs / 86_400`).
+    /// Civil days since 1970-01-01 in this series' time zone.
     pub day_epoch: u64,
     /// Multiplier-weighted proxy bytes recorded on `day_epoch`.
     pub weighted_bytes: u64,
@@ -229,7 +229,7 @@ pub struct SubscriptionUsageCalibration {
     /// Origin of this calibration baseline (`ProviderHeader` vs `Manual`).
     #[serde(default)]
     pub source: LedgerCalibrationSource,
-    /// Per-UTC-day multiplier-weighted proxy bytes accumulated strictly after
+    /// Per-billing-day multiplier-weighted proxy bytes accumulated strictly after
     /// `calibrated_at_unix` within the anchored billing cycle (sorted by `day_epoch`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub post_calibration_daily_weighted: Vec<DailyWeightedBytes>,
@@ -243,6 +243,10 @@ pub struct SubscriptionUsageRecord {
     pub calibration: SubscriptionUsageCalibration,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hourly: BTreeMap<u64, SubscriptionHour>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    intervals: BTreeMap<u64, SubscriptionHour>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    anchor_slot_delta: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -256,7 +260,7 @@ struct SubscriptionHour {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DailyTrafficBucket {
-    /// UTC day epoch (`unix_secs / 86_400`).
+    /// Civil days since 1970-01-01 in this series' time zone.
     pub day_epoch: u64,
     /// Calendar date formatted as `"YYYY-MM-DD"`.
     pub date: String,
@@ -282,7 +286,7 @@ pub struct SubscriptionUsageSummary {
     /// Multiplier-weighted proxy bytes accumulated in the current billing cycle.
     #[serde(default)]
     pub cycle_weighted_proxy_bytes: u64,
-    /// Per-UTC-day multiplier-weighted proxy bytes in the current cycle (sorted by `day_epoch`).
+    /// Per-billing-day multiplier-weighted proxy bytes in the current cycle (sorted by `day_epoch`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cycle_daily_weighted_bytes: Vec<DailyWeightedBytes>,
     /// `true` iff `calibration` has a non-zero timestamp belonging to `current_cycle_key`.
@@ -296,7 +300,12 @@ pub struct SubscriptionUsageSummary {
 pub struct TrafficAccountingSummary {
     /// Snapshot generation timestamp (Unix seconds).
     pub as_of_unix: u64,
-    /// Today's accumulated proxy vs direct traffic (UTC day containing `as_of_unix`).
+    pub local_offset_seconds: i32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unclassified_by_day: Vec<(u64, u64)>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sampled_rankings: BTreeMap<StatsRange, PeriodRankings>,
+    /// Today's accumulated proxy vs direct traffic in the system time zone.
     pub today: TrafficSplitBytes,
     /// Trailing 7-day accumulated proxy vs direct traffic (inclusive of today).
     pub last_7d: TrafficSplitBytes,
@@ -316,13 +325,33 @@ pub struct TrafficAccountingSummary {
     pub subscription_usages: BTreeMap<String, SubscriptionUsageSummary>,
 }
 
-/// Persistent 90-day hourly traffic ledger and subscription calibration store.
+impl TrafficAccountingSummary {
+    #[must_use]
+    pub fn local_day_epoch(&self) -> u64 {
+        self.as_of_unix
+            .saturating_add_signed(i64::from(self.local_offset_seconds))
+            / SECS_PER_DAY
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct TrafficInterval {
+    split: TrafficSplitBytes,
+    unclassified_bytes: u64,
+}
+
+/// The v1 UTC hours remain readable. New samples use UTC quarter-hours so
+/// offset changes can re-bin bytes without rewriting the original data.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrafficLedger {
     pub schema_version: u32,
     /// Hourly split-traffic buckets keyed by UTC hour epoch (`unix_secs / 3600`).
     pub hourly_buckets: BTreeMap<u64, TrafficSplitBytes>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    intervals: BTreeMap<u64, TrafficInterval>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    daily_ranks: BTreeMap<u64, SampleRanks>,
     /// Per-subscription estimation config and calibration baseline/delta.
     pub subscription_usage: BTreeMap<String, SubscriptionUsageRecord>,
     /// Unix timestamp (seconds) of the last recorded sample or configuration mutation.
@@ -334,9 +363,109 @@ impl Default for TrafficLedger {
         Self {
             schema_version: TRAFFIC_LEDGER_SCHEMA_VERSION,
             hourly_buckets: BTreeMap::new(),
+            intervals: BTreeMap::new(),
+            daily_ranks: BTreeMap::new(),
             subscription_usage: BTreeMap::new(),
             updated_at_unix: 0,
         }
+    }
+}
+
+fn prune_before<T>(items: &mut BTreeMap<u64, T>, cutoff: u64) -> usize {
+    let before = items.len();
+    while items.first_key_value().is_some_and(|(&ts, _)| ts < cutoff) {
+        items.pop_first();
+    }
+    before - items.len()
+}
+
+impl SubscriptionUsageRecord {
+    fn samples(&self, now: u64) -> impl Iterator<Item = (u64, &SubscriptionHour)> {
+        let start = now.saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY);
+        self.hourly
+            .range(start / SECS_PER_HOUR..=now / SECS_PER_HOUR)
+            .map(|(&h, bucket)| (h * SECS_PER_HOUR, bucket))
+            .chain(
+                self.intervals
+                    .range(start / SLOT..=now / SLOT)
+                    .map(|(&q, bucket)| (q * SLOT, bucket)),
+            )
+    }
+
+    // An anchor can split one bucket. Preserve its exact post-anchor part even
+    // when a different reset offset brings a previously expired anchor back.
+    fn anchor_remainder(&self, now: u64) -> u64 {
+        self.anchor_slot_delta.unwrap_or_else(|| {
+            let anchor = self.calibration.calibrated_at_unix;
+            let zone = self.config.reset_offset;
+            let cycle = BillingCycle::for_monthly_reset(
+                zone.date(anchor),
+                self.config.reset_day.unwrap_or(1),
+            );
+            let later = self
+                .samples(now)
+                .filter(|(ts, _)| ts / SLOT > anchor / SLOT && cycle.contains_date(zone.date(*ts)))
+                .fold(0u64, |sum, (_, b)| sum.saturating_add(b.weighted));
+            self.calibration
+                .delta_since_calibration_bytes
+                .saturating_sub(later)
+        })
+    }
+
+    fn calibration_for(
+        &self,
+        now: u64,
+        reset_day: u8,
+        zone: BillingOffset,
+    ) -> SubscriptionUsageCalibration {
+        let mut cal = self.calibration.clone();
+        let anchor = cal.calibrated_at_unix;
+        if anchor == 0 {
+            return SubscriptionUsageCalibration::default();
+        }
+        let cycle = BillingCycle::for_monthly_reset(zone.date(anchor), reset_day);
+        cal.cycle_key = Some(cycle.start.to_string());
+        cal.post_calibration_daily_weighted.clear();
+        if !cycle.contains_date(zone.date(now)) {
+            return cal;
+        }
+        let remainder = self.anchor_remainder(now);
+        cal.delta_since_calibration_bytes = remainder;
+        if self.anchor_slot_delta.is_some() {
+            add_daily_weighted(
+                &mut cal.post_calibration_daily_weighted,
+                zone.day_epoch(anchor),
+                remainder,
+            );
+        }
+        for (ts, bucket) in self
+            .samples(now)
+            .filter(|(ts, _)| ts / SLOT > anchor / SLOT)
+        {
+            cal.delta_since_calibration_bytes = cal
+                .delta_since_calibration_bytes
+                .saturating_add(bucket.weighted);
+            add_daily_weighted(
+                &mut cal.post_calibration_daily_weighted,
+                zone.day_epoch(ts),
+                bucket.weighted,
+            );
+        }
+        cal
+    }
+
+    fn update_clock(&mut self, reset_day: u8, zone: BillingOffset, now: u64) {
+        let reset_day = reset_day.clamp(1, 31);
+        if self.calibration.calibrated_at_unix > 0 {
+            if self.anchor_slot_delta.is_none() {
+                self.anchor_slot_delta = Some(self.anchor_remainder(now));
+            }
+            if self.config.reset_day != Some(reset_day) || self.config.reset_offset != zone {
+                self.calibration = self.calibration_for(now, reset_day, zone);
+            }
+        }
+        self.config.reset_day = Some(reset_day);
+        self.config.reset_offset = zone;
     }
 }
 
@@ -397,50 +526,92 @@ impl TrafficLedger {
         active_subscription_id: Option<&str>,
         reset_day: u8,
     ) -> bool {
+        let offset = active_subscription_id
+            .and_then(|id| {
+                self.subscription_usage
+                    .get(AppSettings::rule_scope_key(Some(id)))
+            })
+            .map(|record| record.config.reset_offset)
+            .unwrap_or_default();
+        self.record_sample(
+            now_unix,
+            SampledTrafficDelta {
+                split: delta,
+                proxy_weighted_bytes,
+                ..Default::default()
+            },
+            active_subscription_id,
+            reset_day,
+            offset,
+            0,
+        )
+    }
+
+    pub fn record_sample(
+        &mut self,
+        now_unix: u64,
+        sample: SampledTrafficDelta,
+        active_subscription_id: Option<&str>,
+        reset_day: u8,
+        reset_offset: BillingOffset,
+        local_offset_seconds: i32,
+    ) -> bool {
         let pruned = self.prune_older_than_retention(now_unix);
-        if delta.is_zero() && proxy_weighted_bytes == 0 {
+        let SampledTrafficDelta {
+            split,
+            proxy_weighted_bytes,
+            unclassified_bytes,
+            ranks,
+        } = sample;
+        if split.is_zero() && proxy_weighted_bytes == 0 && unclassified_bytes == 0 {
             return pruned > 0;
         }
-        let hour_epoch = now_unix / SECS_PER_HOUR;
-        if !delta.is_zero() {
-            self.hourly_buckets
-                .entry(hour_epoch)
-                .or_default()
-                .add_assign(delta);
+        let slot = now_unix / SLOT;
+        if !split.is_zero() || unclassified_bytes > 0 {
+            let bucket = self.intervals.entry(slot).or_default();
+            bucket.split.add_assign(split);
+            bucket.unclassified_bytes =
+                bucket.unclassified_bytes.saturating_add(unclassified_bytes);
         }
-
-        if (proxy_weighted_bytes > 0 || delta.proxy_total() > 0)
+        if !ranks.is_empty() {
+            let day =
+                now_unix.saturating_add_signed(i64::from(local_offset_seconds)) / SECS_PER_DAY;
+            self.daily_ranks
+                .entry(day)
+                .or_default()
+                .merge_sample(&ranks);
+        }
+        if (proxy_weighted_bytes > 0 || split.proxy_total() > 0)
             && let Some(raw_sub_id) = active_subscription_id
         {
             let scope = AppSettings::rule_scope_key(Some(raw_sub_id));
-            let effective_reset = reset_day.clamp(1, 31);
             let record = self.subscription_usage.entry(scope.to_owned()).or_default();
-            let bucket = record.hourly.entry(hour_epoch).or_default();
-            bucket.upload = bucket.upload.saturating_add(delta.proxy_up);
-            bucket.download = bucket.download.saturating_add(delta.proxy_down);
+            record.update_clock(reset_day, reset_offset, now_unix);
+            let bucket = record.intervals.entry(slot).or_default();
+            bucket.upload = bucket.upload.saturating_add(split.proxy_up);
+            bucket.download = bucket.download.saturating_add(split.proxy_down);
             bucket.weighted = bucket.weighted.saturating_add(proxy_weighted_bytes);
-            record.config.reset_day = Some(effective_reset);
-            if record.calibration.calibrated_at_unix > 0 {
-                let current_key = billing_cycle_key_utc(now_unix, effective_reset);
-                let anchor_key =
-                    billing_cycle_key_utc(record.calibration.calibrated_at_unix, effective_reset);
-                record.calibration.cycle_key = Some(anchor_key.clone());
-                if anchor_key == current_key {
-                    record.calibration.delta_since_calibration_bytes = record
-                        .calibration
-                        .delta_since_calibration_bytes
-                        .saturating_add(proxy_weighted_bytes);
-                    if proxy_weighted_bytes > 0 {
-                        add_daily_weighted(
-                            &mut record.calibration.post_calibration_daily_weighted,
-                            now_unix / SECS_PER_DAY,
-                            proxy_weighted_bytes,
-                        );
-                    }
+            let cal = &mut record.calibration;
+            let anchor = cal.calibrated_at_unix;
+            if anchor == 0 {
+                cal.delta_since_calibration_bytes = 0;
+                cal.post_calibration_daily_weighted.clear();
+            } else if now_unix >= anchor
+                && BillingCycle::for_monthly_reset(reset_offset.date(now_unix), reset_day)
+                    .contains_date(reset_offset.date(anchor))
+            {
+                if slot == anchor / SLOT {
+                    let delta = record.anchor_slot_delta.get_or_insert(0);
+                    *delta = delta.saturating_add(proxy_weighted_bytes);
                 }
-            } else {
-                record.calibration.delta_since_calibration_bytes = 0;
-                record.calibration.post_calibration_daily_weighted.clear();
+                cal.delta_since_calibration_bytes = cal
+                    .delta_since_calibration_bytes
+                    .saturating_add(proxy_weighted_bytes);
+                add_daily_weighted(
+                    &mut cal.post_calibration_daily_weighted,
+                    reset_offset.day_epoch(now_unix),
+                    proxy_weighted_bytes,
+                );
             }
         }
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
@@ -448,23 +619,19 @@ impl TrafficLedger {
         true
     }
 
-    /// Removes all hourly buckets strictly older than `TRAFFIC_RETENTION_DAYS` (90 days / 2160 hours)
-    /// relative to `now_unix`. Returns the number of pruned buckets.
     pub fn prune_older_than_retention(&mut self, now_unix: u64) -> usize {
-        let current_hour = now_unix / SECS_PER_HOUR;
-        let cutoff_hour = current_hour.saturating_sub(TRAFFIC_RETENTION_HOURS);
-        let before = self.hourly_buckets.len();
-        self.hourly_buckets.retain(|&hour, _| hour >= cutoff_hour);
-        let mut removed = before.saturating_sub(self.hourly_buckets.len());
+        let cutoff_hour = (now_unix / SECS_PER_HOUR).saturating_sub(TRAFFIC_RETENTION_HOURS);
+        let cutoff_slot =
+            (now_unix / SLOT).saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY / SLOT);
+        let mut removed = prune_before(&mut self.hourly_buckets, cutoff_hour);
+        removed += prune_before(&mut self.intervals, cutoff_slot);
+        removed += prune_before(
+            &mut self.daily_ranks,
+            (now_unix / SECS_PER_DAY).saturating_sub(TRAFFIC_RETENTION_DAYS),
+        );
         for record in self.subscription_usage.values_mut() {
-            while record
-                .hourly
-                .first_key_value()
-                .is_some_and(|(&hour, _)| hour < cutoff_hour)
-            {
-                record.hourly.pop_first();
-                removed += 1;
-            }
+            removed += prune_before(&mut record.hourly, cutoff_hour);
+            removed += prune_before(&mut record.intervals, cutoff_slot);
         }
         removed
     }
@@ -480,15 +647,12 @@ impl TrafficLedger {
             .subscription_usage
             .entry(subscription_id.to_string())
             .or_default();
-        record.config = config.normalized();
+        let config = config.normalized();
+        record.update_clock(config.reset_day.unwrap_or(1), config.reset_offset, now_unix);
+        record.config = config;
         if !record.config.enabled && record.calibration.source == LedgerCalibrationSource::Manual {
             record.calibration = SubscriptionUsageCalibration::default();
-        } else if record.calibration.calibrated_at_unix > 0 {
-            let reset_day = record.config.reset_day.unwrap_or(1);
-            record.calibration.cycle_key = Some(billing_cycle_key_utc(
-                record.calibration.calibrated_at_unix,
-                reset_day,
-            ));
+            record.anchor_slot_delta = None;
         }
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
@@ -509,11 +673,12 @@ impl TrafficLedger {
             .or_default();
         let reset_day = record.config.reset_day.unwrap_or(1);
         record.config.enabled = true;
+        record.anchor_slot_delta = Some(0);
         record.calibration = SubscriptionUsageCalibration {
             baseline_used_bytes: used_bytes,
             calibrated_at_unix: now_unix,
             delta_since_calibration_bytes: 0,
-            cycle_key: Some(billing_cycle_key_utc(now_unix, reset_day)),
+            cycle_key: Some(record.config.reset_offset.cycle_key(now_unix, reset_day)),
             source: LedgerCalibrationSource::Manual,
             post_calibration_daily_weighted: Vec::new(),
         };
@@ -539,11 +704,17 @@ impl TrafficLedger {
             .or_default();
         record.config.enabled = true;
         record.config.reset_day = Some(effective_reset);
+        record.anchor_slot_delta = Some(0);
         record.calibration = SubscriptionUsageCalibration {
             baseline_used_bytes: used_bytes,
             calibrated_at_unix: now_unix,
             delta_since_calibration_bytes: 0,
-            cycle_key: Some(billing_cycle_key_utc(now_unix, effective_reset)),
+            cycle_key: Some(
+                record
+                    .config
+                    .reset_offset
+                    .cycle_key(now_unix, effective_reset),
+            ),
             source: LedgerCalibrationSource::ProviderHeader,
             post_calibration_daily_weighted: Vec::new(),
         };
@@ -593,6 +764,7 @@ impl TrafficLedger {
             return false;
         };
         record.calibration = SubscriptionUsageCalibration::default();
+        record.anchor_slot_delta = None;
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
         true
@@ -606,7 +778,7 @@ impl TrafficLedger {
         subscriptions: &[SubscriptionMeta],
         active_subscription_id: Option<&str>,
     ) -> TrafficAccountingSummary {
-        self.summarize_inner(now_unix, subscriptions, active_subscription_id, None)
+        self.summarize_inner(now_unix, subscriptions, active_subscription_id, None, |_| 0)
     }
 
     /// Builds a compact UI-ready aggregation at `now_unix`, honoring per-subscription `reset_day`
@@ -617,53 +789,23 @@ impl TrafficLedger {
         now_unix: u64,
         settings: &AppSettings,
     ) -> TrafficAccountingSummary {
+        self.summarize_with_local_time(now_unix, settings, |_| 0)
+    }
+
+    #[must_use]
+    pub fn summarize_with_local_time(
+        &self,
+        now_unix: u64,
+        settings: &AppSettings,
+        offset_at: impl Fn(u64) -> i32,
+    ) -> TrafficAccountingSummary {
         self.summarize_inner(
             now_unix,
             &settings.subscriptions,
             settings.active_subscription_id.as_deref(),
             Some(&settings.usage_estimates),
+            offset_at,
         )
-    }
-
-    fn cycle_weighted_proxy_breakdown(
-        record: &SubscriptionUsageRecord,
-        now_unix: u64,
-        cutoff_hour: u64,
-        reset_day: u8,
-    ) -> CycleWeightedBreakdown {
-        let current_hour = now_unix / SECS_PER_HOUR;
-        let today = utc_date_from_unix_u64(now_unix);
-        let cycle = BillingCycleRule::Monthly {
-            reset_day: reset_day.clamp(1, 31),
-        }
-        .cycle_for_date(today);
-        let start_hour = (cycle.start_local_hour().max(0) as u64).max(cutoff_hour);
-        let end_hour_excl =
-            (cycle.end_local_hour().max(0) as u64).min(current_hour.saturating_add(1));
-        if start_hour >= end_hour_excl {
-            return CycleWeightedBreakdown::default();
-        }
-        let mut total_bytes = 0u64;
-        let mut daily_bytes = BTreeMap::new();
-        for (&hour, bucket) in record.hourly.range(start_hour..end_hour_excl) {
-            if bucket.weighted == 0 {
-                continue;
-            }
-            total_bytes = total_bytes.saturating_add(bucket.weighted);
-            let entry = daily_bytes.entry(hour / 24).or_insert(0u64);
-            *entry = entry.saturating_add(bucket.weighted);
-        }
-        let daily_bytes = daily_bytes
-            .into_iter()
-            .map(|(day_epoch, weighted_bytes)| DailyWeightedBytes {
-                day_epoch,
-                weighted_bytes,
-            })
-            .collect();
-        CycleWeightedBreakdown {
-            total_bytes,
-            daily_bytes,
-        }
     }
 
     fn summarize_inner(
@@ -672,10 +814,12 @@ impl TrafficLedger {
         subscriptions: &[SubscriptionMeta],
         active_subscription_id: Option<&str>,
         usage_estimates: Option<&BTreeMap<String, StatsUsageConfig>>,
+        offset_at: impl Fn(u64) -> i32,
     ) -> TrafficAccountingSummary {
-        let current_hour = now_unix / SECS_PER_HOUR;
-        let cutoff_hour = current_hour.saturating_sub(TRAFFIC_RETENTION_HOURS);
-        let today_day = now_unix / SECS_PER_DAY;
+        let cutoff = now_unix.saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY);
+        let local_offset_seconds = offset_at(now_unix);
+        let today_day =
+            now_unix.saturating_add_signed(i64::from(local_offset_seconds)) / SECS_PER_DAY;
         let day_7d_start = today_day.saturating_sub(6);
         let day_30d_start = today_day.saturating_sub(29);
 
@@ -684,18 +828,28 @@ impl TrafficLedger {
         let mut last_30d = TrafficSplitBytes::default();
         let mut last_90d = TrafficSplitBytes::default();
         let mut daily_map: BTreeMap<u64, TrafficSplitBytes> = BTreeMap::new();
-        let mut retained_hours = 0usize;
+        let mut retained_hours = BTreeSet::new();
+        let mut unclassified_by_day = BTreeMap::new();
+        let hourly = self
+            .hourly_buckets
+            .range(cutoff / SECS_PER_HOUR..=now_unix / SECS_PER_HOUR)
+            .map(|(&h, &split)| (h * SECS_PER_HOUR, split, 0));
+        let intervals = self
+            .intervals
+            .range(cutoff / SLOT..=now_unix / SLOT)
+            .map(|(&q, bucket)| (q * SLOT, bucket.split, bucket.unclassified_bytes));
 
-        for (&hour, &split) in &self.hourly_buckets {
-            if hour < cutoff_hour {
+        for (ts, split, unclassified) in hourly.chain(intervals) {
+            let day = ts.saturating_add_signed(i64::from(offset_at(ts))) / SECS_PER_DAY;
+            if day > today_day || day < today_day.saturating_sub(TRAFFIC_RETENTION_DAYS - 1) {
                 continue;
             }
-            retained_hours += 1;
+            retained_hours.insert(ts / SECS_PER_HOUR);
+            if unclassified > 0 {
+                let bytes = unclassified_by_day.entry(day).or_insert(0u64);
+                *bytes = bytes.saturating_add(unclassified);
+            }
             if split.is_zero() {
-                continue;
-            }
-            let day = hour / 24;
-            if day > today_day {
                 continue;
             }
             if day == today_day {
@@ -725,15 +879,6 @@ impl TrafficLedger {
             .map(|sub| (sub.id.as_str(), sub))
             .collect();
 
-        let resolve_reset_day = |sub_id: &str, record: &SubscriptionUsageRecord| -> u8 {
-            usage_estimates
-                .and_then(|map| map.get(sub_id))
-                .map(|c| c.reset_day)
-                .or(record.config.reset_day)
-                .unwrap_or(1)
-                .clamp(1, 31)
-        };
-
         let mut subscription_usages = BTreeMap::new();
         let mut subscription_daily_history = BTreeMap::new();
         let empty = SubscriptionUsageRecord::default();
@@ -746,25 +891,41 @@ impl TrafficLedger {
         for sub_id in ids {
             let record = self.subscription_usage.get(sub_id).unwrap_or(&empty);
             let meta = meta_by_id.get(sub_id).copied();
-            let reset_day = resolve_reset_day(sub_id, record);
-            let cycle_weighted =
-                Self::cycle_weighted_proxy_breakdown(record, now_unix, cutoff_hour, reset_day);
+            let cfg = usage_estimates.and_then(|map| map.get(sub_id));
+            let reset_day = cfg
+                .map(|c| c.reset_day)
+                .or(record.config.reset_day)
+                .unwrap_or(1)
+                .clamp(1, 31);
+            let zone = cfg.map_or(record.config.reset_offset, |c| c.reset_offset);
+            let sub_today = zone.day_epoch(now_unix);
+            let cycle = BillingCycle::for_monthly_reset(zone.date(now_unix), reset_day);
+            let start = cycle.start.to_unix_days().max(0) as u64;
+            let mut cycle_weighted = CycleWeightedBreakdown::default();
             let mut days = BTreeMap::<u64, TrafficSplitBytes>::new();
-            let mut first_day = today_day;
+            let mut first_day = sub_today;
             let mut weekly = 0u64;
-            for (&hour, bucket) in record.hourly.range(cutoff_hour..=current_hour) {
-                let day = hour / 24;
+            for (ts, bucket) in record.samples(now_unix) {
+                let day = zone.day_epoch(ts);
+                if day < sub_today.saturating_sub(TRAFFIC_RETENTION_DAYS - 1) {
+                    continue;
+                }
                 days.entry(day).or_default().add_route(
                     TrafficRoute::Proxy,
                     bucket.upload,
                     bucket.download,
                 );
-                if day >= day_7d_start {
+                if day >= start {
+                    cycle_weighted.total_bytes =
+                        cycle_weighted.total_bytes.saturating_add(bucket.weighted);
+                    add_daily_weighted(&mut cycle_weighted.daily_bytes, day, bucket.weighted);
+                }
+                if day >= sub_today.saturating_sub(6) {
                     first_day = first_day.min(day);
                     weekly = weekly.saturating_add(bucket.weighted);
                 }
             }
-            let avg_daily_proxy_bytes = weekly / (today_day - first_day + 1);
+            let avg_daily_proxy_bytes = weekly / (sub_today - first_day + 1);
             subscription_daily_history.insert(
                 sub_id.to_owned(),
                 days.into_iter()
@@ -781,7 +942,7 @@ impl TrafficLedger {
                 meta,
                 avg_daily_proxy_bytes,
                 now_unix,
-                reset_day,
+                (reset_day, zone),
                 cycle_weighted,
             );
             subscription_usages.insert(sub_id.to_owned(), summary);
@@ -796,7 +957,10 @@ impl TrafficLedger {
             last_7d,
             last_30d,
             last_90d,
-            hourly_bucket_count: retained_hours,
+            hourly_bucket_count: retained_hours.len(),
+            local_offset_seconds,
+            unclassified_by_day: unclassified_by_day.into_iter().collect(),
+            sampled_rankings: PeriodRankings::summarize(&self.daily_ranks, today_day),
             daily_history,
             subscription_daily_history,
             active_subscription_usage,
@@ -817,29 +981,19 @@ fn build_subscription_usage_summary(
     meta: Option<&SubscriptionMeta>,
     avg_daily_proxy_bytes: u64,
     now_unix: u64,
-    reset_day: u8,
+    (reset_day, zone): (u8, BillingOffset),
     cycle_weighted: CycleWeightedBreakdown,
 ) -> SubscriptionUsageSummary {
     let CycleWeightedBreakdown {
         total_bytes: cycle_weighted_proxy_bytes,
         daily_bytes: cycle_daily_weighted_bytes,
     } = cycle_weighted;
-    let config = record.config.clone().normalized();
-    let current_cycle_key = billing_cycle_key_utc(now_unix, reset_day);
-    let mut calibration = record.calibration.clone();
-    let calibration_in_current_cycle = if calibration.calibrated_at_unix > 0 {
-        let anchor_cycle_key = billing_cycle_key_utc(calibration.calibrated_at_unix, reset_day);
-        let in_cycle = anchor_cycle_key == current_cycle_key;
-        calibration.cycle_key = Some(anchor_cycle_key);
-        if !in_cycle {
-            calibration.post_calibration_daily_weighted.clear();
-        }
-        in_cycle
-    } else {
-        calibration.delta_since_calibration_bytes = 0;
-        calibration.post_calibration_daily_weighted.clear();
-        false
-    };
+    let mut config = record.config.clone().normalized();
+    config.reset_day = Some(reset_day);
+    config.reset_offset = zone;
+    let current_cycle_key = zone.cycle_key(now_unix, reset_day);
+    let calibration = record.calibration_for(now_unix, reset_day, zone);
+    let calibration_in_current_cycle = calibration.cycle_key.as_ref() == Some(&current_cycle_key);
 
     let effective_quota_bytes = config
         .quota_bytes
@@ -853,7 +1007,7 @@ fn build_subscription_usage_summary(
     } else {
         let meta_stale_cycle = meta
             .and_then(|m| m.userinfo_synced_at_unix)
-            .is_some_and(|ts| billing_cycle_key_utc(ts, reset_day) != current_cycle_key);
+            .is_some_and(|ts| zone.cycle_key(ts, reset_day) != current_cycle_key);
         if meta_stale_cycle {
             cycle_weighted_proxy_bytes
         } else {
@@ -907,21 +1061,23 @@ pub struct PendingStatisticsFallback {
 }
 
 /// Split traffic bytes paired with the multiplier-weighted proxy bytes for the same sample.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SampledTrafficDelta {
     pub split: TrafficSplitBytes,
     pub proxy_weighted_bytes: u64,
+    pub unclassified_bytes: u64,
+    ranks: SampleRanks,
 }
 
 /// Pending fallback carrying both raw split bytes and already-computed weighted proxy bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WeightedPendingStatisticsFallback {
     pending: PendingStatisticsFallback,
-    base_proxy_weighted_bytes: u64,
+    sampled: SampledTrafficDelta,
 }
 
 /// Weighted output of sampling one `/connections` snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WeightedConnectionSampleOutcome {
     Complete(SampledTrafficDelta),
     NeedsStatisticsFallback(WeightedPendingStatisticsFallback),
@@ -1005,7 +1161,7 @@ impl TrafficSampler {
         let total_du = snap.upload_total.saturating_sub(prev_total_u);
         let total_dd = snap.download_total.saturating_sub(prev_total_d);
 
-        let mut deduped: BTreeMap<&str, (&[String], u64, u64)> = BTreeMap::new();
+        let mut deduped: BTreeMap<&str, (&ConnectionEntry, u64, u64)> = BTreeMap::new();
         for conn in &snap.connections {
             let id = conn.id.trim();
             if id.is_empty() {
@@ -1013,14 +1169,14 @@ impl TrafficSampler {
             }
             deduped
                 .entry(id)
-                .and_modify(|(chains, up, down)| {
+                .and_modify(|(entry, up, down)| {
                     *up = (*up).max(conn.upload);
                     *down = (*down).max(conn.download);
-                    if chains.is_empty() && !conn.chains.is_empty() {
-                        *chains = conn.chains.as_slice();
+                    if entry.chains.is_empty() && !conn.chains.is_empty() {
+                        *entry = conn;
                     }
                 })
-                .or_insert((conn.chains.as_slice(), conn.upload, conn.download));
+                .or_insert((conn, conn.upload, conn.download));
         }
 
         let mut next_conns = BTreeMap::new();
@@ -1034,7 +1190,9 @@ impl TrafficSampler {
         let mut active_dns_down = 0u64;
         let mut active_routes = RouteAccumulator::default();
 
-        for (id, (chains, upload, download)) in deduped {
+        let mut ranks = SampleRanks::default();
+        for (id, (conn, upload, download)) in deduped {
+            let chains = conn.chains.as_slice();
             let (category, leaf_node) = classify_chains(chains);
             let (du, dd) = match self.prev_conns.get(id) {
                 Some(prev) if upload < prev.upload || download < prev.download => {
@@ -1044,6 +1202,7 @@ impl TrafficSampler {
                 None => (upload, download),
             };
             if du > 0 || dd > 0 {
+                ranks.observe(conn, category, leaf_node, du.saturating_add(dd));
                 match category {
                     TrafficCategory::Proxy => {
                         base_delta.add_route(TrafficRoute::Proxy, du, dd);
@@ -1131,16 +1290,21 @@ impl TrafficSampler {
         self.core_attributed_dns.0 = self.core_attributed_dns.0.saturating_add(active_dns_up);
         self.core_attributed_dns.1 = self.core_attributed_dns.1.saturating_add(active_dns_down);
 
+        let mut sampled = SampledTrafficDelta {
+            split: base_delta,
+            proxy_weighted_bytes: base_proxy_weighted_bytes,
+            unclassified_bytes: active_unattributed_up.saturating_add(active_unattributed_down),
+            ranks,
+        };
         if unattributed_up == 0 && unattributed_down == 0 {
-            return WeightedConnectionSampleOutcome::Complete(SampledTrafficDelta {
-                split: base_delta,
-                proxy_weighted_bytes: base_proxy_weighted_bytes,
-            });
+            return WeightedConnectionSampleOutcome::Complete(sampled);
         }
 
         match mode {
             OutboundMode::Direct => {
-                base_delta.add_route(TrafficRoute::Direct, unattributed_up, unattributed_down);
+                sampled
+                    .split
+                    .add_route(TrafficRoute::Direct, unattributed_up, unattributed_down);
                 self.core_attributed_direct.0 = self
                     .core_attributed_direct
                     .0
@@ -1149,18 +1313,15 @@ impl TrafficSampler {
                     .core_attributed_direct
                     .1
                     .saturating_add(unattributed_down);
-                WeightedConnectionSampleOutcome::Complete(SampledTrafficDelta {
-                    split: base_delta,
-                    proxy_weighted_bytes: base_proxy_weighted_bytes,
-                })
+                WeightedConnectionSampleOutcome::Complete(sampled)
             }
             OutboundMode::Global => {
-                base_delta.add_route(TrafficRoute::Proxy, unattributed_up, unattributed_down);
+                sampled
+                    .split
+                    .add_route(TrafficRoute::Proxy, unattributed_up, unattributed_down);
                 let extra = unattributed_up.saturating_add(unattributed_down);
-                WeightedConnectionSampleOutcome::Complete(SampledTrafficDelta {
-                    split: base_delta,
-                    proxy_weighted_bytes: base_proxy_weighted_bytes.saturating_add(extra),
-                })
+                sampled.proxy_weighted_bytes = base_proxy_weighted_bytes.saturating_add(extra);
+                WeightedConnectionSampleOutcome::Complete(sampled)
             }
             OutboundMode::Rule => {
                 let fallback_category = disappeared_routes
@@ -1175,7 +1336,7 @@ impl TrafficSampler {
                             unattributed_down,
                             fallback_category,
                         },
-                        base_proxy_weighted_bytes,
+                        sampled,
                     },
                 )
             }
@@ -1188,15 +1349,27 @@ impl TrafficSampler {
         pending: WeightedPendingStatisticsFallback,
         stats: Option<&StatisticsSnapshot>,
     ) -> SampledTrafficDelta {
-        let base_proxy_raw = pending.pending.base_delta.proxy_total();
-        let split = self.resolve_with_statistics(pending.pending, stats);
-        let extra_proxy_raw = split.proxy_total().saturating_sub(base_proxy_raw);
-        SampledTrafficDelta {
-            split,
-            proxy_weighted_bytes: pending
-                .base_proxy_weighted_bytes
-                .saturating_add(extra_proxy_raw),
-        }
+        let mut sample = pending.sampled;
+        let base_proxy_raw = sample.split.proxy_total();
+        let before = self.core_attributed_dns;
+        sample.split = self.resolve_with_statistics(pending.pending, stats);
+        let extra_proxy_raw = sample.split.proxy_total().saturating_sub(base_proxy_raw);
+        sample.proxy_weighted_bytes = sample.proxy_weighted_bytes.saturating_add(extra_proxy_raw);
+        let extra = if stats.is_none_or(|s| s.proxies.is_empty())
+            && pending.pending.fallback_category == TrafficCategory::Unattributed
+        {
+            pending
+                .pending
+                .unattributed_up
+                .saturating_add(pending.pending.unattributed_down)
+        } else {
+            self.core_attributed_dns
+                .0
+                .saturating_sub(before.0)
+                .saturating_add(self.core_attributed_dns.1.saturating_sub(before.1))
+        };
+        sample.unclassified_bytes = sample.unclassified_bytes.saturating_add(extra);
+        sample
     }
 
     /// Completes attribution for short-lived connections using an optional `/statistics` snapshot.
@@ -1604,6 +1777,7 @@ mod tests {
                 enabled: true,
                 quota_bytes: Some(100_000),
                 reset_day: Some(15),
+                reset_offset: Default::default(),
             },
             now_unix,
         );
@@ -1722,6 +1896,7 @@ mod tests {
                 enabled: true,
                 quota_bytes: Some(0),
                 reset_day: Some(32),
+                reset_offset: Default::default(),
             },
             1_800_000_060,
         );

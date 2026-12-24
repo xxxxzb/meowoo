@@ -59,7 +59,7 @@ pub use stats::{
     build_split_period_from_accounting, evaluate_usage_alert, resolve_node_multiplier,
     resolve_usage_view,
 };
-pub use subscription_usage::{BillingCycle, BillingCycleRule};
+pub use subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 pub use system_hosts::{
     MAX_SYSTEM_HOSTS_IPS_PER_HOST, MAX_SYSTEM_HOSTS_PARSED_ENTRIES,
     MAX_SYSTEM_HOSTS_ROUTING_DOMAINS, SystemHostsSnapshot, hosts_pattern_matches_domain,

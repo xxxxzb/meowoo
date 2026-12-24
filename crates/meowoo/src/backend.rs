@@ -858,8 +858,8 @@ async fn run_backend_with_deps_and_hosts<
                     }
                 }
             }
-            _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() => {
-                if let Some(c) = rt.client.as_ref() {
+            _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() || rt.streams.is_main_visible() => {
+                if rt.machine.has_live_core() && let Some(c) = rt.client.as_ref() {
                     let now = unix_now();
                     let _ = rt
                         .accounting
@@ -871,14 +871,14 @@ async fn run_backend_with_deps_and_hosts<
                             ACCOUNTING_RPC_TIMEOUT,
                         )
                         .await;
-                    emit_traffic_accounting(
-                        &mut rt.accounting,
-                        rt.streams.is_main_visible(),
-                        false,
-                        &rt.settings,
-                        &rt.emit,
-                    );
                 }
+                emit_traffic_accounting(
+                    &mut rt.accounting,
+                    rt.streams.is_main_visible(),
+                    false,
+                    &rt.settings,
+                    &rt.emit,
+                );
             }
             _ = accounting_flush_ticker.tick(), if rt.accounting.is_dirty() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());

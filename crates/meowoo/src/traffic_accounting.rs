@@ -4,13 +4,21 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use jiff::{Timestamp, tz::TimeZone};
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
 use meowoo_model::{
-    AppSettings, OutboundMode, SubscriptionUsageConfig, TrafficAccountingSummary, TrafficLedger,
-    TrafficSampler, WeightedConnectionSampleOutcome, billing_cycle_key_utc,
+    AppSettings, BillingOffset, OutboundMode, SubscriptionUsageConfig, TrafficAccountingSummary,
+    TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
 };
 use tracing::warn;
+
+fn offset_at(zone: &TimeZone, unix: u64) -> i32 {
+    i64::try_from(unix)
+        .ok()
+        .and_then(|s| Timestamp::from_second(s).ok())
+        .map_or(0, |ts| zone.to_offset(ts).seconds())
+}
 
 /// Maximum per-request timeout for background `/connections` and `/statistics` accounting polls.
 pub(crate) const ACCOUNTING_RPC_TIMEOUT: Duration = Duration::from_secs(2);
@@ -150,7 +158,7 @@ impl TrafficAccountingRuntime {
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
     /// closed between polls in `Rule` mode) and accumulates both raw split bytes and
-    /// multiplier-weighted proxy bytes into the current UTC hour bucket.
+    /// multiplier-weighted proxy bytes into the current UTC interval.
     ///
     /// Returns `true` when the ledger changed (non-zero delta or expired-bucket pruning).
     pub(crate) async fn sample_from_client(
@@ -199,12 +207,13 @@ impl TrafficAccountingRuntime {
         let reset_day = active_subscription_id
             .map(|id| self.ledger.effective_reset_day(id, settings))
             .unwrap_or(1);
-        let changed = self.ledger.record_delta_weighted(
+        let changed = self.ledger.record_sample(
             now_unix,
-            sampled.split,
-            sampled.proxy_weighted_bytes,
+            sampled,
             active_subscription_id,
             reset_day,
+            usage_cfg.reset_offset,
+            offset_at(&TimeZone::system(), now_unix),
         );
         if changed {
             self.dirty = true;
@@ -238,7 +247,7 @@ impl TrafficAccountingRuntime {
         if !self.dirty {
             return false;
         }
-        let bytes = match serde_json::to_vec_pretty(&self.ledger) {
+        let bytes = match serde_json::to_vec(&self.ledger) {
             Ok(b) => b,
             Err(err) => {
                 warn!(error = %err, "failed to serialize traffic ledger");
@@ -321,6 +330,7 @@ impl TrafficAccountingRuntime {
         &self,
         subscription_id: &str,
         reset_day: u8,
+        zone: BillingOffset,
         now_unix: u64,
     ) -> bool {
         let Some(rec) = self.ledger.subscription_usage.get(subscription_id) else {
@@ -329,8 +339,8 @@ impl TrafficAccountingRuntime {
         if rec.calibration.calibrated_at_unix == 0 {
             return false;
         }
-        let current_cycle = billing_cycle_key_utc(now_unix, reset_day);
-        billing_cycle_key_utc(rec.calibration.calibrated_at_unix, reset_day) == current_cycle
+        zone.cycle_key(rec.calibration.calibrated_at_unix, reset_day)
+            == zone.cycle_key(now_unix, reset_day)
     }
 
     pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {
@@ -362,7 +372,10 @@ impl TrafficAccountingRuntime {
         if !main_visible && !force {
             return None;
         }
-        let next = self.ledger.summarize_with_settings(now_unix, settings);
+        let zone = TimeZone::system();
+        let next = self
+            .ledger
+            .summarize_with_local_time(now_unix, settings, |ts| offset_at(&zone, ts));
         if !force
             && self
                 .last_emitted
@@ -383,7 +396,11 @@ fn summaries_semantically_equal(
     a: &TrafficAccountingSummary,
     b: &TrafficAccountingSummary,
 ) -> bool {
-    a.today == b.today
+    a.local_offset_seconds == b.local_offset_seconds
+        && a.local_day_epoch() == b.local_day_epoch()
+        && a.unclassified_by_day == b.unclassified_by_day
+        && a.sampled_rankings == b.sampled_rankings
+        && a.today == b.today
         && a.last_7d == b.last_7d
         && a.last_30d == b.last_30d
         && a.last_90d == b.last_90d
@@ -392,6 +409,10 @@ fn summaries_semantically_equal(
         && a.subscription_daily_history == b.subscription_daily_history
         && a.active_subscription_usage == b.active_subscription_usage
         && a.subscription_usages == b.subscription_usages
+        && a.subscription_usages.values().all(|sub| {
+            let zone = sub.config.reset_offset;
+            zone.day_epoch(a.as_of_unix) == zone.day_epoch(b.as_of_unix)
+        })
 }
 
 #[cfg(test)]

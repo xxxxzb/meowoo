@@ -6,11 +6,12 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
+use meowoo_model::stats::evaluate_usage_alert_at;
 use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
     SubscriptionKind, SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice,
     TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration,
-    UsageSourceState, evaluate_usage_alert, format_system_proxy_bypass_for_editor,
+    UsageSourceState, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -139,6 +140,7 @@ pub struct UiState {
     pub stats_modal_target_sub_id: Option<String>,
     pub stats_modal_quota_edit: TextEdit,
     pub stats_modal_reset_edit: TextEdit,
+    pub stats_modal_zone_edit: TextEdit,
     pub stats_modal_auto_mult: bool,
     pub stats_modal_alerts_enabled: bool,
     pub stats_modal_thresholds: Vec<u8>,
@@ -467,6 +469,7 @@ impl UiState {
             stats_modal_target_sub_id: None,
             stats_modal_quota_edit: TextEdit::new("200"),
             stats_modal_reset_edit: TextEdit::new("1"),
+            stats_modal_zone_edit: TextEdit::new("+00:00"),
             stats_modal_auto_mult: true,
             stats_modal_alerts_enabled: true,
             stats_modal_thresholds: USAGE_ALERT_THRESHOLDS.to_vec(),
@@ -1147,12 +1150,13 @@ impl UiState {
         let prev_settings = self.app.settings.clone();
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(target_id);
-            evaluate_usage_alert(
+            evaluate_usage_alert_at(
                 &resolved.subscription_name,
                 &resolved.cycle_key,
                 resolved.used_bytes,
                 resolved.quota_bytes,
                 cfg,
+                self.app.traffic_accounting.as_of_unix,
             )
         };
         if let Some(toast) = alert_toast {
@@ -1190,6 +1194,8 @@ impl UiState {
         self.stats_modal_quota_edit.replace_text(&quota_gb_str);
         self.stats_modal_reset_edit
             .replace_text(cfg.reset_day.clamp(1, 31).to_string());
+        self.stats_modal_zone_edit
+            .replace_text(cfg.reset_offset.to_string().trim_start_matches("UTC"));
         self.stats_modal_auto_mult = cfg.auto_parse_multiplier;
         self.stats_modal_alerts_enabled = cfg.alerts_enabled;
         self.stats_modal_thresholds = if cfg.alert_thresholds_pct.is_empty() {
@@ -1269,6 +1275,17 @@ impl UiState {
             self.stats_modal_error = Some("每月重置日需在 1 到 31 之间".into());
             return;
         }
+        let zone = match self
+            .stats_modal_zone_edit
+            .text
+            .parse::<meowoo_model::BillingOffset>()
+        {
+            Ok(offset) => offset,
+            Err(message) => {
+                self.stats_modal_error = Some(message.into());
+                return;
+            }
+        };
 
         let quota_bytes = (quota_gb * 1_073_741_824.0).round() as u64;
         let sub_id = target_id.as_deref();
@@ -1287,6 +1304,13 @@ impl UiState {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             cfg.quota_bytes = Some(quota_bytes);
             cfg.reset_day = reset_day;
+            cfg.reset_offset = zone;
+            let as_of = self.app.traffic_accounting.as_of_unix;
+            if as_of > 0
+                && let Some(cal) = cfg.calibration.as_mut().filter(|c| c.anchored_at_unix > 0)
+            {
+                cal.cycle_key = zone.cycle_key(cal.anchored_at_unix.min(as_of), reset_day);
+            }
             cfg.auto_parse_multiplier = self.stats_modal_auto_mult;
             cfg.alerts_enabled = self.stats_modal_alerts_enabled;
             cfg.alert_thresholds_pct = self.stats_modal_thresholds.clone();
@@ -1310,12 +1334,13 @@ impl UiState {
         let resolved = self.resolve_usage_for_target(sub_id);
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            evaluate_usage_alert(
+            evaluate_usage_alert_at(
                 &resolved.subscription_name,
                 &resolved.cycle_key,
                 resolved.used_bytes,
                 resolved.quota_bytes,
                 cfg,
+                self.app.traffic_accounting.as_of_unix,
             )
         };
 
@@ -1339,7 +1364,7 @@ impl UiState {
                 ToastLevel::Success,
                 "已保存用量预估设置",
                 Some(format!(
-                    "{} · 套餐 {} · 每月 {} 日重置",
+                    "{} · 套餐 {} · 每月 {} 日重置（{zone}）",
                     resolved.subscription_name,
                     format_bytes(quota_bytes),
                     reset_day
@@ -1454,12 +1479,13 @@ impl UiState {
         let resolved_after = self.resolve_usage_for_target(sub_id);
         let alert_toast = {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            evaluate_usage_alert(
+            evaluate_usage_alert_at(
                 &resolved_after.subscription_name,
                 &resolved_after.cycle_key,
                 resolved_after.used_bytes,
                 resolved_after.quota_bytes,
                 cfg,
+                self.app.traffic_accounting.as_of_unix,
             )
         };
 
