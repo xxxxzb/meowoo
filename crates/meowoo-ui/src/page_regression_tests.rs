@@ -6671,6 +6671,103 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
 }
 
 #[test]
+fn stats_usage_compares_same_name_plans_without_switching_the_active_subscription() {
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        for sub in &mut s.app.settings.subscriptions {
+            sub.name = "同名套餐".into();
+        }
+    });
+    rt.frame(0.01);
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    click_key(&mut rt, "stats-sub-backup-local", 0.10);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(rt.state.app.active_subscription().unwrap().id, "nebula");
+    assert_eq!(
+        rt.state.app.stats_target_subscription().unwrap().id,
+        "backup-local"
+    );
+    let active = texts_under_key(&rt, "stats-sub-nebula");
+    let backup = texts_under_key(&rt, "stats-sub-backup-local");
+    assert!(active.iter().any(|text| text == "#1 · 同名套餐"));
+    assert!(active.iter().any(|text| text == "使用中"));
+    assert!(!active.iter().any(|text| text == "正在查看"));
+    assert!(backup.iter().any(|text| text == "#2 · 同名套餐"));
+    assert!(backup.iter().any(|text| text == "正在查看"));
+    assert!(!backup.iter().any(|text| text == "使用中"));
+    assert_eq!(
+        texts_under_key(&rt, "stats-plan-balance-backup-local"),
+        ["剩余 36.00 GB"]
+    );
+    let primary_bytes = rt
+        .state
+        .app
+        .resolved_active_subscription_usage()
+        .remaining_bytes
+        .unwrap();
+    assert_eq!(
+        texts_under_key(&rt, "stats-plan-balance-nebula"),
+        [format!(
+            "剩余 {}",
+            meowoo_model::format::format_bytes(primary_bytes)
+        )]
+    );
+    let advice = texts_under_key(&rt, "stats-usage-budget").join("");
+    assert!(
+        advice.contains("约 4 天用完")
+            && advice.contains("余下 12 天")
+            && advice.contains("每天可用约 3 GB")
+    );
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(note.contains("本机估算") && note.contains("其他设备"));
+    click_key(&mut rt, "stats-usage-settings-btn", 0.2);
+    assert!(
+        texts_under_key(&rt, "stats-usage-modal")
+            .join("")
+            .contains("#2 · 同名套餐")
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn stats_demo_calibration_previews_each_crossing_only_once_without_a_backend() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.stats.selected_subscription_id = Some("backup-local".into());
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    for (i, (amount, level, message)) in [
+        ("184", ToastLevel::Warning, "90%"),
+        ("188", ToastLevel::Success, "已校准"),
+        ("206", ToastLevel::Error, "超出"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.update(|s, _| {
+            s.app.toast = None;
+            s.stats_calibrate_edit.replace_text(amount);
+        });
+        rt.frame(i as f64 + 0.1);
+        click_key(&mut rt, "stats-calibrate-btn", i as f64 + 0.2);
+        let notice = rt.state.app.toast.as_ref().expect("calibration notice");
+        assert_eq!(notice.level, level);
+        assert!(notice.title.contains(message));
+    }
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("已超额")
+    );
+}
+
+#[test]
 fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     let (mut rt, cmd_rx) = make_runtime(Page::Stats);
 
@@ -6729,28 +6826,37 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert!(rt.find("stats-calibrate-err").is_some());
     assert!(cmd_rx.try_recv().is_err());
 
-    // Valid calibration to 184 GB (92%) crosses 80% & 90% -> fires ONE Warning toast for 90%.
+    // Only the backend can claim thresholds when the window is connected.
     rt.update(|s, _| {
         s.stats_calibrate_edit.replace_text("184");
     });
     rt.frame(0.30);
     click_key(&mut rt, "stats-calibrate-btn", 0.35);
     assert!(rt.state.stats_calibrate_error.is_none());
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings after local calibration"),
-        UiCommand::SaveSettings(_)
-    ));
+    let UiCommand::SaveSettings(saved) = cmd_rx.try_recv().expect("SaveSettings after calibration")
+    else {
+        panic!("expected SaveSettings");
+    };
+    assert!(
+        saved
+            .usage_estimate_for(Some("backup-local"))
+            .fired_alerts_by_cycle
+            .is_empty()
+    );
     assert!(matches!(
         cmd_rx
             .try_recv()
             .expect("CalibrateSubscriptionUsage after local calibration"),
         UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "backup-local"
     ));
-    let first_toast = rt.state.app.toast.clone().expect("90% alert toast emitted");
-    assert_eq!(first_toast.level, ToastLevel::Warning);
-    assert!(first_toast.title.contains("90%"));
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().level,
+        ToastLevel::Success
+    );
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().alert_level,
+        UsageAlertLevel::Warning { threshold_pct: 90 }
+    );
 
     // Re-calibrating to 188 GB (94%) in the SAME cycle must NOT re-fire 80% or 90% alert toast.
     rt.update(|s, _| {
@@ -6771,7 +6877,7 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
         .expect("calibration success toast");
     assert_eq!(second_toast.level, ToastLevel::Success);
 
-    // Calibrating to 206 GB (103%) crosses 100% -> fires Critical Error toast once.
+    // A live calibration still highlights an overage immediately.
     rt.update(|s, _| {
         s.app.toast = None;
         s.stats_calibrate_edit.replace_text("206");
@@ -6782,9 +6888,15 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     let _ = cmd_rx
         .try_recv()
         .expect("CalibrateSubscriptionUsage dispatched");
-    let crit_toast = rt.state.app.toast.clone().expect("100% critical toast");
-    assert_eq!(crit_toast.level, ToastLevel::Error);
-    assert!(crit_toast.title.contains("超出"));
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().level,
+        ToastLevel::Success
+    );
+    assert!(
+        texts_under_key(&rt, "stats-usage-remaining")
+            .join("")
+            .contains("已超出")
+    );
     assert_eq!(
         rt.state.app.resolved_stats_usage().alert_level,
         UsageAlertLevel::Critical { threshold_pct: 100 }
@@ -6794,6 +6906,13 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     click_key(&mut rt, "stats-usage-settings-btn", 0.60);
     assert!(rt.state.stats_config_modal_open);
     assert!(rt.find("stats-usage-modal").is_some());
+    assert!(!switch_checked(&rt, "stats-modal-system-notifications"));
+    click_key(&mut rt, "stats-modal-system-notifications", 0.61);
+    click_key(&mut rt, "stats-thresh-80", 0.62);
+    click_key(&mut rt, "stats-modal-alerts", 0.63);
+    assert!(rt.find("stats-modal-system-notifications").is_none());
+    click_key(&mut rt, "stats-modal-alerts", 0.64);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
 
     // Invalid reset day shows inline modal error.
     rt.update(|s, _| {
@@ -6835,10 +6954,18 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert_eq!(saved_est.reset_day, 15);
     assert_eq!(saved_est.quota_bytes, Some(500 * 1_073_741_824));
     assert!(!saved_est.auto_parse_multiplier);
+    assert!(saved_est.system_notifications_enabled);
+    assert_eq!(saved_est.alert_thresholds_pct, vec![90, 100]);
+    assert!(
+        !saved_cfg
+            .usage_estimate_for(Some("nebula"))
+            .system_notifications_enabled
+    );
 
     // 4. Open modal again and dismiss via Escape; reopen and clear local config -> Unconfigured state.
     click_key(&mut rt, "stats-usage-settings-btn", 0.95);
     assert!(rt.state.stats_config_modal_open);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
     rt.update(|s, tx| {
         let handled = on_key(
             s,
@@ -6991,7 +7118,16 @@ fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
     ledger.calibrate_subscription("active", 900 * 1024 * 1024, 1_796_390_401);
     runtime.update(|s, _| {
         s.app.traffic_accounting = ledger.summarize_with_settings(1_796_390_401, &s.app.settings);
-        s.evaluate_live_usage_alerts();
+        let active = s.app.resolved_active_subscription_usage();
+        let notice = meowoo_model::evaluate_usage_alert(
+            &active.subscription_name,
+            &active.cycle_key,
+            active.used_bytes,
+            active.quota_bytes,
+            &mut s.app.settings.usage_estimate_for(Some("active")),
+        )
+        .expect("80% on the active plan");
+        s.app.apply_event(BackendEvent::Toast(notice));
     });
     assert!(
         runtime
@@ -7095,16 +7231,33 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     assert!(rt.find("stats-kpi-total").is_some());
     assert!(rt.find("stats-split-bar-chart").is_some());
 
-    // Live 80% threshold alert fired automatically and persisted SaveSettings.
+    // Only the resident claims thresholds. A raw snapshot never writes settings or replays a toast.
+    assert!(rt.state.app.toast.is_none());
+    assert!(cmd_rx.try_recv().is_err());
+    let send_alert = |rt: &mut Runtime<UiState>| {
+        let usage = rt.state.app.resolved_active_subscription_usage();
+        let mut saved = rt.state.app.settings.clone();
+        if let Some(toast) = meowoo_model::evaluate_usage_alert(
+            &usage.subscription_name,
+            &usage.cycle_key,
+            usage.used_bytes,
+            usage.quota_bytes,
+            saved.usage_estimate_mut(Some("live-sub")),
+        ) {
+            ev_tx.send(BackendEvent::Settings(Box::new(saved))).unwrap();
+            ev_tx.send(BackendEvent::Toast(toast)).unwrap();
+            rt.update(|s, _| assert!(s.drain_backend_events()));
+        }
+    };
+    send_alert(&mut rt);
     let t80 = rt.state.app.toast.clone().expect("80% live alert toast");
     assert_eq!(t80.level, ToastLevel::Warning);
     assert!(t80.title.contains("80%"));
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings persisted fired alert"),
-        UiCommand::SaveSettings(_)
-    ));
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(
+        rt.state.app.settings.usage_estimates["live-sub"].fired_alerts_by_cycle["2026-12-01"],
+        vec![80]
+    );
 
     // Real billing cycle computed from as_of_unix (Dec 18 / 31 days -> NOT hardcoded elapsed=1 30x blowup!).
     let usage = rt.state.app.resolved_stats_usage();
@@ -7130,6 +7283,7 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     rt.update(|s, _| {
         s.drain_backend_events();
     });
+    send_alert(&mut rt);
     assert!(rt.state.app.toast.is_none());
     assert!(cmd_rx.try_recv().is_err());
 
@@ -7156,6 +7310,9 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     rt.update(|s, _| {
         s.drain_backend_events();
     });
+    assert!(rt.state.app.toast.is_none());
+    send_alert(&mut rt);
+    assert!(cmd_rx.try_recv().is_err());
     let next_toast = rt
         .state
         .app
@@ -10583,7 +10740,15 @@ fn stats_today_marker_centers_the_label_and_clamps_at_cycle_edges() {
 
 #[test]
 fn stats_usage_distinguishes_full_quota_from_overage() {
-    let (mut rt, _commands) = make_runtime(Page::Stats);
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.15);
     rt.update(|s, _| s.stats_calibrate_edit.replace_text("200"));
@@ -10594,6 +10759,11 @@ fn stats_usage_distinguishes_full_quota_from_overage() {
         ["已达套餐上限"]
     );
     assert_eq!(texts_under_key(&rt, "stats-usage-remaining"), ["剩余 0 B"]);
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("已用完")
+    );
     assert!(
         rt.state
             .app
@@ -10633,12 +10803,27 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     assert_eq!(texts_under_key(&rt, "stats-usage-used-val"), vec!["185.00"]);
     assert!(rt.find("stats-usage-projection-badge").is_none());
     assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("等待计费周期数据")
+    );
+    assert!(
         texts_under_key(&rt, "stats-cycle-meta")
             .join("")
             .contains("等待周期数据")
     );
     rt.update(|s, _| s.app.traffic_accounting.as_of_unix = 1_798_718_400);
     rt.frame(0.2);
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("明日重置")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("每天")
+    );
     assert_eq!(
         texts_under_key(&rt, "stats-curve-today-axis"),
         vec!["今天 12/31 · 第 31 天"]
@@ -10662,6 +10847,51 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     }
     click_key(&mut rt, "stats-usage-settings-btn", 0.4);
     assert!(rt.state.stats_config_modal_open);
+    let ([close_x, _, close_w, _], _) = rt.presented("stats-modal-close").expect("close");
+    let ([modal_x, _, modal_w, _], _) = rt.presented("stats-usage-modal").expect("modal");
+    assert!(close_x + close_w <= modal_x + modal_w);
+}
+
+#[test]
+fn stats_usage_explains_sync_failure_and_sparse_history() {
+    let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+    let (_, load) = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == "stats-usage-degraded")
+        .unwrap();
+    load(&mut state);
+    let mut rt = Runtime::new(state, shell::view, (960.0, 640.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(
+        note.contains("同步失败") && note.contains("上次同步 昨天") && note.contains("本机估算"),
+        "{note}"
+    );
+    rt.update(|s, _| {
+        s.app
+            .traffic_accounting
+            .subscription_daily_history
+            .get_mut("nebula")
+            .unwrap()
+            .clear();
+        s.app
+            .traffic_accounting
+            .subscription_usages
+            .get_mut("nebula")
+            .unwrap()
+            .cycle_daily_weighted_bytes
+            .clear();
+    });
+    rt.frame(0.1);
+    let advice = texts_under_key(&rt, "stats-usage-budget").join("");
+    assert!(
+        advice.contains("样本不足") && advice.contains("每天可用") && !advice.contains("够用"),
+        "{advice}"
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-usage-projection-badge"),
+        ["样本不足"]
+    );
 }
 
 #[test]
@@ -10737,6 +10967,10 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
     );
 
     assert!(rt.find("stats-usage-details-panel").is_none());
+    let ([_, y, _, h], _) = rt
+        .presented("stats-usage-details-toggle")
+        .expect("details toggle");
+    assert!(y + h <= 820.0, "details toggle below viewport: {y} + {h}");
     click_key(&mut rt, "stats-usage-details-toggle", 0.10);
     assert!(rt.find("stats-usage-details-panel").is_some());
     assert!(

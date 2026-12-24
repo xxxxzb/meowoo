@@ -8328,6 +8328,7 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
             auto_parse_multiplier: false,
             node_multiplier_overrides: node_overrides,
             alerts_enabled: true,
+            system_notifications_enabled: true,
             alert_thresholds_pct: vec![75, 95, 100],
             calibration: Some(UsageCalibration {
                 cycle_key: "2026-12".into(),

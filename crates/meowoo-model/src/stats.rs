@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::ConnectionsSnapshot;
 use crate::app_state::{ToastLevel, ToastNotice};
-use crate::format::{country_badge, format_bytes, format_relative_unix_opt};
+use crate::format::{country_badge, format_bytes, format_bytes_parts, format_relative_unix_opt};
 use crate::settings::{AppSettings, SubscriptionKind, SubscriptionMeta};
 use crate::subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 use crate::traffic_ledger::{
@@ -617,6 +617,7 @@ pub struct StatsUsageConfig {
     /// Whether in-app Toast and card highlight alerts are enabled for quota thresholds.
     #[serde(default = "default_true")]
     pub alerts_enabled: bool,
+    pub system_notifications_enabled: bool,
     /// Sorted unique alert thresholds in percent (default `[80, 90, 100]`).
     #[serde(default = "default_alert_thresholds")]
     pub alert_thresholds_pct: Vec<u8>,
@@ -637,6 +638,7 @@ impl Default for StatsUsageConfig {
             auto_parse_multiplier: true,
             node_multiplier_overrides: BTreeMap::new(),
             alerts_enabled: true,
+            system_notifications_enabled: false,
             alert_thresholds_pct: default_alert_thresholds(),
             calibration: None,
             fired_alerts_by_cycle: BTreeMap::new(),
@@ -654,6 +656,7 @@ impl StatsUsageConfig {
             && self.auto_parse_multiplier
             && self.node_multiplier_overrides.is_empty()
             && self.alerts_enabled
+            && !self.system_notifications_enabled
             && self.alert_thresholds_pct == USAGE_ALERT_THRESHOLDS
             && self.calibration.is_none()
             && self.fired_alerts_by_cycle.is_empty()
@@ -798,6 +801,17 @@ impl UsageCurveSeries {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageOutlook {
+    OverQuota,
+    Exhausted,
+    LastDay,
+    ResetToday,
+    InsufficientHistory,
+    EnoughUntilReset,
+    RunsOutIn(u16),
+}
+
 /// Fully resolved view model for the Subscription Usage tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedUsageView {
@@ -816,6 +830,7 @@ pub struct ResolvedUsageView {
     pub remaining_bytes: Option<u64>,
     pub usage_pct: Option<f64>,
     pub cycle_daily_avg_bytes: u64,
+    pub has_usage_history: bool,
     pub projected_end_bytes: u64,
     pub projected_overage_bytes: u64,
     pub curve: UsageCurveSeries,
@@ -843,6 +858,74 @@ pub struct ResolvedUsageView {
 }
 
 impl ResolvedUsageView {
+    #[must_use]
+    pub fn budget_outlook(&self) -> Option<UsageOutlook> {
+        let quota = self.quota_bytes.filter(|&q| q > 0)?;
+        if self.used_bytes > quota {
+            return Some(UsageOutlook::OverQuota);
+        }
+        if self.used_bytes == quota {
+            return Some(UsageOutlook::Exhausted);
+        }
+        if self.elapsed_days == 0 || self.cycle_key.is_empty() {
+            return None;
+        }
+        if self.days_remaining == 0 {
+            return Some(UsageOutlook::LastDay);
+        }
+        if self.elapsed_days == 1 {
+            return Some(UsageOutlook::ResetToday);
+        }
+        if !self.has_usage_history || self.used_bytes == 0 {
+            return Some(UsageOutlook::InsufficientHistory);
+        }
+        let available = u128::from(quota - self.used_bytes) * u128::from(self.elapsed_days);
+        let used = u128::from(self.used_bytes);
+        if available >= used * u128::from(self.days_remaining) {
+            return Some(UsageOutlook::EnoughUntilReset);
+        }
+        let days = if available < used {
+            0
+        } else {
+            (available + used / 2) / used
+        };
+        Some(UsageOutlook::RunsOutIn(days as u16))
+    }
+
+    #[must_use]
+    pub fn daily_budget_label(&self) -> Option<String> {
+        if self.elapsed_days == 0 || self.cycle_key.is_empty() {
+            return None;
+        }
+        let remaining = self.remaining_bytes.filter(|&r| r > 0)?;
+        let daily = remaining.checked_div(u64::from(self.days_remaining))?;
+        if daily == 0 {
+            return Some("不足 1 B".into());
+        }
+        let (value, unit) = format_bytes_parts(daily);
+        let value = if value.contains('.') {
+            value.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &value
+        };
+        Some(format!("{value} {unit}"))
+    }
+
+    #[must_use]
+    pub fn budget_label(&self) -> Option<String> {
+        let pace = match self.budget_outlook()? {
+            UsageOutlook::OverQuota => return Some("已超额".into()),
+            UsageOutlook::Exhausted => return Some("已用完".into()),
+            UsageOutlook::LastDay => return Some("明日重置".into()),
+            UsageOutlook::ResetToday => "今日重置".into(),
+            UsageOutlook::InsufficientHistory => "样本不足".into(),
+            UsageOutlook::EnoughUntilReset => "预计够用".into(),
+            UsageOutlook::RunsOutIn(0) => "不足 1 天".into(),
+            UsageOutlook::RunsOutIn(days) => format!("约 {days} 天用完"),
+        };
+        Some(format!("{pace} · {}/天", self.daily_budget_label()?))
+    }
+
     /// Returns `true` when the active baseline in the current cycle came from manual calibration.
     #[must_use]
     pub fn is_manual_calibrated(&self) -> bool {
@@ -1332,6 +1415,19 @@ pub fn resolve_usage_view_with_node_bytes(
         used_bytes,
         cfg.reset_offset,
     );
+    // Zero-filled days and a single provider snapshot are not independent samples.
+    let mut previous = 0;
+    let has_usage_history = cycle_window
+        .daily_curve
+        .iter()
+        .take(usize::from(elapsed_days))
+        .filter(|&&total| {
+            let increased = total > previous;
+            previous = total;
+            increased
+        })
+        .nth(1)
+        .is_some();
 
     let cycle_daily_avg_bytes = if used_bytes == 0 || elapsed_days == 0 {
         0
@@ -1370,6 +1466,7 @@ pub fn resolve_usage_view_with_node_bytes(
         remaining_bytes,
         usage_pct,
         cycle_daily_avg_bytes,
+        has_usage_history,
         projected_end_bytes,
         projected_overage_bytes,
         curve,
@@ -1708,14 +1805,18 @@ pub fn evaluate_usage_alert(
     )
 }
 
-pub fn evaluate_usage_alert_at(
+pub fn evaluate_usage_alert_at(subscription_name:&str,cycle_key:&str,used_bytes:u64,quota_bytes:Option<u64>,cfg:&mut StatsUsageConfig,as_of_unix:u64)->Option<ToastNotice>{
+    take_usage_alert(subscription_name,cycle_key,used_bytes,quota_bytes,cfg,as_of_unix).map(|(_,notice)|notice)
+}
+
+pub fn take_usage_alert(
     subscription_name: &str,
     cycle_key: &str,
     used_bytes: u64,
     quota_bytes: Option<u64>,
     cfg: &mut StatsUsageConfig,
     as_of_unix: u64,
-) -> Option<ToastNotice> {
+) -> Option<(u8, ToastNotice)> {
     if !cfg.alerts_enabled || cycle_key.is_empty() {
         return None;
     }
@@ -1781,7 +1882,7 @@ pub fn evaluate_usage_alert_at(
         format_bytes(used_bytes),
         format_bytes(quota),
     );
-    Some(ToastNotice::new(level, title, Some(summary), None))
+    Some((highest, ToastNotice::new(level, title, Some(summary), None)))
 }
 
 /// Holds UI selection state and optional fixture datasets inside [`crate::AppState`].
@@ -2977,6 +3078,120 @@ mod tests {
                 MultiplierSource::ManualOverride
             )
         );
+    }
+
+    #[test]
+    fn usage_budget_gives_a_daily_allowance_and_compares_exact_pace_to_reset() {
+        let telemetry = demo_usage_telemetry_backup();
+        let view = |quota| {
+            resolve_usage_view(
+                None,
+                &StatsUsageConfig {
+                    quota_bytes: Some(quota),
+                    ..Default::default()
+                },
+                Some(&telemetry),
+                None,
+                None,
+            )
+        };
+        let typical = view(200 * GIB);
+        assert_eq!(typical.days_remaining, 12);
+        assert_eq!(
+            typical.budget_label().as_deref(),
+            Some("约 4 天用完 · 3 GB/天")
+        );
+        assert_eq!(
+            view(165 * GIB).budget_outlook(),
+            Some(UsageOutlook::RunsOutIn(0))
+        );
+        assert_eq!(
+            view(164 * GIB + 1).daily_budget_label().as_deref(),
+            Some("不足 1 B")
+        );
+        assert_eq!(view(164 * GIB).budget_label().as_deref(), Some("已用完"));
+        assert_eq!(
+            view(164 * GIB - 1).budget_label().as_deref(),
+            Some("已超额")
+        );
+        assert_eq!(view(164 * GIB).daily_budget_label(), None);
+        assert_eq!(view(0).budget_label(), None);
+        let break_even = (164 * GIB * 30).div_ceil(18);
+        assert_eq!(
+            view(break_even).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+        assert!(matches!(
+            view(break_even - 1).budget_outlook(),
+            Some(UsageOutlook::RunsOutIn(_))
+        ));
+        assert_eq!(
+            view(u64::MAX).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+    }
+
+    #[test]
+    fn usage_budget_does_not_extrapolate_padded_days_or_confuse_last_day_with_reset() {
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(120 * GIB),
+            reset_day: 31,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_usage_view(None, &cfg, None, None, None).budget_label(),
+            None
+        );
+        let mut ledger = crate::TrafficLedger::default();
+        let day = |d| {
+            CivilDate::try_new(2026, 2, d)
+                .expect("February")
+                .to_unix_days() as u64
+                * SECS_PER_DAY
+        };
+        let resolve = |ledger: &crate::TrafficLedger, d| {
+            let accounting = ledger.summarize(day(d), &[], None);
+            resolve_usage_view(None, &cfg, None, Some(&accounting), None)
+        };
+        let empty = resolve(&ledger, 17);
+        assert_eq!(
+            empty.budget_outlook(),
+            Some(UsageOutlook::InsufficientHistory)
+        );
+        assert!(empty.daily_budget_label().is_some());
+        ledger.record_delta(
+            day(18),
+            TrafficSplitBytes {
+                proxy_down: 30 * GIB,
+                ..Default::default()
+            },
+            None,
+        );
+        let one = resolve(&ledger, 19);
+        assert_eq!(
+            one.budget_outlook(),
+            Some(UsageOutlook::InsufficientHistory)
+        );
+        assert_eq!(one.daily_budget_label().as_deref(), Some("11.25 GB"));
+        ledger.record_delta(
+            day(20),
+            TrafficSplitBytes {
+                proxy_down: GIB,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            resolve(&ledger, 20).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+        let last = resolve(&ledger, 27);
+        assert_eq!(last.budget_label().as_deref(), Some("明日重置"));
+        assert_eq!(last.daily_budget_label(), None);
+        let first = resolve(&ledger, 28);
+        assert_eq!(first.budget_outlook(), Some(UsageOutlook::ResetToday));
+        assert_eq!(first.used_bytes, 0);
+        assert_eq!(first.daily_budget_label().as_deref(), Some("4 GB"));
     }
 
     #[test]

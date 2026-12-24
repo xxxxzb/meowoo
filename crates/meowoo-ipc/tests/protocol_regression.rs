@@ -180,6 +180,14 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         auto_check_app_update: false,
         update_channel: UpdateChannel::Alpha,
         active_subscription_id: Some("sub-1".into()),
+        usage_estimates: BTreeMap::from([(
+            "sub-1".into(),
+            meowoo_model::StatsUsageConfig {
+                system_notifications_enabled: true,
+                fired_alerts_by_cycle: BTreeMap::from([("2026-12-01".into(), vec![80])]),
+                ..Default::default()
+            },
+        )]),
         subscriptions: vec![SubscriptionMeta {
             id: "sub-1".into(),
             name: "示例订阅".into(),

@@ -70,6 +70,7 @@ mod streams;
 mod subscriptions;
 mod supervisor;
 mod sysproxy;
+mod usage_alerts;
 
 use app_update::*;
 use core_update::*;
@@ -79,6 +80,7 @@ use streams::*;
 use subscriptions::*;
 use supervisor::*;
 use sysproxy::*;
+use usage_alerts::UsageRefresh;
 
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5000;
@@ -582,8 +584,8 @@ async fn run_backend_with_deps_and_hosts<
     } else {
         rt.handle_core_event(CoreEvent::StartRequested).await;
     }
+    rt.refresh_usage(UsageRefresh::Sample);
     if rt.streams.is_main_visible() {
-        emit_traffic_accounting(&mut rt.accounting, true, false, &rt.settings, &rt.emit);
         sample_and_emit_memory(
             rt.machine.has_live_core(),
             active_core_pid(rt.managed_core.as_ref(), &rt.helper),
@@ -714,6 +716,7 @@ async fn run_backend_with_deps_and_hosts<
                 if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
                     rt.streams.cancel_bootstrap();
                     rt.finish_subscription(download).await;
+                    rt.refresh_usage(UsageRefresh::AfterSync);
                 }
             }
             Some(result) = rt.core_updates.checks.join_next() => {
@@ -872,13 +875,7 @@ async fn run_backend_with_deps_and_hosts<
                         )
                         .await;
                 }
-                emit_traffic_accounting(
-                    &mut rt.accounting,
-                    rt.streams.is_main_visible(),
-                    false,
-                    &rt.settings,
-                    &rt.emit,
-                );
+                rt.refresh_usage(UsageRefresh::Sample);
             }
             _ = accounting_flush_ticker.tick(), if rt.accounting.is_dirty() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
@@ -1024,6 +1021,18 @@ impl<
             self.machine.has_live_core(),
             self.settings.log_level,
             &self.emit,
+        );
+    }
+
+    fn refresh_usage(&mut self, reason: UsageRefresh) {
+        usage_alerts::refresh(
+            &self.dirs,
+            &mut self.settings,
+            &mut self.accounting,
+            self.streams.is_main_visible(),
+            reason,
+            &self.emit,
+            usage_alerts::notify,
         );
     }
 
@@ -2635,13 +2644,7 @@ impl<
                 }
                 self.accounting
                     .configure_subscription(sub_id, config, unix_now());
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    true,
-                    true,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::CalibrateSubscriptionUsage {
                 subscription_id,
@@ -2685,13 +2688,7 @@ impl<
                 self.subscriptions.cancel_usage(sub_id);
                 self.accounting
                     .calibrate_subscription(sub_id, used_bytes, now);
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    true,
-                    true,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::SyncSubscriptionUsage(id) => {
                 let sub_id = id.trim().to_string();
@@ -2836,7 +2833,7 @@ impl<
                     new.privacy_mode = next.privacy_mode;
                     new.manual_exit_check = next.manual_exit_check;
                     new.window_material = next.window_material;
-                    new.usage_estimates = next.usage_estimates;
+                    usage_alerts::apply_preferences(new, next.usage_estimates);
                     new.proxy_group_orders = next.proxy_group_orders;
                     new.prune_orphaned_subscription_state();
                 });
@@ -2884,13 +2881,7 @@ impl<
                             .await;
                         });
                     }
-                    emit_traffic_accounting(
-                        &mut self.accounting,
-                        true,
-                        true,
-                        &self.settings,
-                        &self.emit,
-                    );
+                    self.refresh_usage(UsageRefresh::Snapshot);
                 } else if transition.popover_became_visible_alone
                     && core_live
                     && let Some(c) = self.client.clone()

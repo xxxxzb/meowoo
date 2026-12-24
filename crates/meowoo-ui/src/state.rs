@@ -6,7 +6,6 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
-use meowoo_model::stats::evaluate_usage_alert_at;
 use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
     SubscriptionKind, SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice,
@@ -143,6 +142,7 @@ pub struct UiState {
     pub stats_modal_zone_edit: TextEdit,
     pub stats_modal_auto_mult: bool,
     pub stats_modal_alerts_enabled: bool,
+    pub stats_modal_system_notifications: bool,
     pub stats_modal_thresholds: Vec<u8>,
     pub stats_modal_error: Option<String>,
     pub stats_calibrate_edit: TextEdit,
@@ -472,6 +472,7 @@ impl UiState {
             stats_modal_zone_edit: TextEdit::new("+00:00"),
             stats_modal_auto_mult: true,
             stats_modal_alerts_enabled: true,
+            stats_modal_system_notifications: false,
             stats_modal_thresholds: USAGE_ALERT_THRESHOLDS.to_vec(),
             stats_modal_error: None,
             stats_calibrate_edit: TextEdit::new(""),
@@ -843,7 +844,6 @@ impl UiState {
 
     pub fn drain_backend_events(&mut self) -> bool {
         let mut changed = false;
-        let mut check_usage_alert = false;
         let mut events = Vec::new();
         let mut disconnected = false;
         if let Some(bridge) = &self.bridge {
@@ -884,12 +884,6 @@ impl UiState {
                 &ev,
                 BackendEvent::SubscriptionImportFinished { ok: true, .. }
             );
-            if matches!(
-                &ev,
-                BackendEvent::TrafficAccounting(_) | BackendEvent::Subscriptions(..)
-            ) {
-                check_usage_alert = true;
-            }
             if clears_usage_sync {
                 self.stats_syncing_sub_id = None;
             }
@@ -1034,9 +1028,6 @@ impl UiState {
         }) {
             self.group_drag = None;
         }
-        if check_usage_alert {
-            self.evaluate_live_usage_alerts();
-        }
         changed
     }
 
@@ -1130,48 +1121,21 @@ impl UiState {
         self.sub_edit_error_field = None;
     }
 
-    /// Evaluates quota threshold alerts on live `BackendEvent::TrafficAccounting` / `Subscriptions`
-    /// updates and persists `fired_alerts_by_cycle` whenever a new threshold fires.
-    pub fn evaluate_live_usage_alerts(&mut self) {
-        let active = self.app.resolved_active_subscription_usage();
-        let selected = self.app.stats.selected_subscription_id.as_deref();
-        let check_selected = selected.is_some_and(|id| id != active.subscription_id);
-        if !self.show_new_usage_alert(&active) && check_selected {
-            self.show_new_usage_alert(&self.app.resolved_stats_usage());
+    fn preview_usage_alert(&mut self, usage: &ResolvedUsageView) -> Option<ToastNotice> {
+        if self.bridge.is_some() {
+            return None;
         }
+        evaluate_usage_alert(
+            &usage.subscription_name,
+            &usage.cycle_key,
+            usage.used_bytes,
+            usage.quota_bytes,
+            self.app
+                .settings
+                .usage_estimate_mut(Some(&usage.subscription_id)),
+        )
     }
 
-    fn show_new_usage_alert(&mut self, resolved: &ResolvedUsageView) -> bool {
-        let target_id = if resolved.subscription_id.is_empty() {
-            None
-        } else {
-            Some(resolved.subscription_id.as_str())
-        };
-        let prev_settings = self.app.settings.clone();
-        let alert_toast = {
-            let cfg = self.app.settings.usage_estimate_mut(target_id);
-            evaluate_usage_alert_at(
-                &resolved.subscription_name,
-                &resolved.cycle_key,
-                resolved.used_bytes,
-                resolved.quota_bytes,
-                cfg,
-                self.app.traffic_accounting.as_of_unix,
-            )
-        };
-        if let Some(toast) = alert_toast {
-            let settings = self.app.settings.clone();
-            if self.dispatch(UiCommand::SaveSettings(settings)) {
-                self.show_toast(toast.level, toast.title, toast.summary);
-                return true;
-            } else {
-                self.app.settings = prev_settings;
-            }
-        }
-        false
-    }
-
-    /// Opens the usage estimation configuration modal prefilled with the active subscription's config.
     pub fn open_stats_usage_modal(&mut self) {
         let sub = self.app.stats_target_subscription();
         let sub_id_owned = sub.map(|s| s.id.clone());
@@ -1198,6 +1162,7 @@ impl UiState {
             .replace_text(cfg.reset_offset.to_string().trim_start_matches("UTC"));
         self.stats_modal_auto_mult = cfg.auto_parse_multiplier;
         self.stats_modal_alerts_enabled = cfg.alerts_enabled;
+        self.stats_modal_system_notifications = cfg.system_notifications_enabled;
         self.stats_modal_thresholds = if cfg.alert_thresholds_pct.is_empty() {
             USAGE_ALERT_THRESHOLDS.to_vec()
         } else {
@@ -1313,6 +1278,7 @@ impl UiState {
             }
             cfg.auto_parse_multiplier = self.stats_modal_auto_mult;
             cfg.alerts_enabled = self.stats_modal_alerts_enabled;
+            cfg.system_notifications_enabled = self.stats_modal_system_notifications;
             cfg.alert_thresholds_pct = self.stats_modal_thresholds.clone();
             cfg.normalize_thresholds();
             cfg.clamp_reset_day();
@@ -1332,18 +1298,6 @@ impl UiState {
         }
 
         let resolved = self.resolve_usage_for_target(sub_id);
-        let alert_toast = {
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            evaluate_usage_alert_at(
-                &resolved.subscription_name,
-                &resolved.cycle_key,
-                resolved.used_bytes,
-                resolved.quota_bytes,
-                cfg,
-                self.app.traffic_accounting.as_of_unix,
-            )
-        };
-
         let settings = self.app.settings.clone();
         if !self.dispatch(UiCommand::SaveSettings(settings)) {
             self.app.settings = prev_settings;
@@ -1357,7 +1311,7 @@ impl UiState {
         self.stats_modal_error = None;
         self.stats_calibrate_error = None;
 
-        if let Some(toast) = alert_toast {
+        if let Some(toast) = self.preview_usage_alert(&resolved) {
             self.show_toast(toast.level, toast.title, toast.summary);
         } else {
             self.show_toast(
@@ -1477,18 +1431,6 @@ impl UiState {
         }
 
         let resolved_after = self.resolve_usage_for_target(sub_id);
-        let alert_toast = {
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            evaluate_usage_alert_at(
-                &resolved_after.subscription_name,
-                &resolved_after.cycle_key,
-                resolved_after.used_bytes,
-                resolved_after.quota_bytes,
-                cfg,
-                self.app.traffic_accounting.as_of_unix,
-            )
-        };
-
         let settings = self.app.settings.clone();
         if !self.dispatch(UiCommand::SaveSettings(settings)) {
             self.app.settings = prev_settings;
@@ -1505,7 +1447,7 @@ impl UiState {
         self.stats_calibrate_error = None;
         self.stats_calibrate_edit.clear();
 
-        if let Some(toast) = alert_toast {
+        if let Some(toast) = self.preview_usage_alert(&resolved_after) {
             self.show_toast(toast.level, toast.title, toast.summary);
         } else {
             self.show_toast(
