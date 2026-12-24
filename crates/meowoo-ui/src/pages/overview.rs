@@ -1056,12 +1056,15 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
 
     let details: El = if let Some(quota) = usage.quota_bytes {
         let mut title_row = row().w_full().items_center().gap(8.0).child(
-            text(&usage.subscription_name)
-                .key("ov-usage-sub-name")
-                .font(sans(14.0, 600.0))
-                .color(p.ink)
-                .truncate()
-                .min_w(0.0),
+            text(s.app.active_subscription().map_or_else(
+                || usage.subscription_name.clone(),
+                |sub| s.app.settings.subscription_label(sub),
+            ))
+            .key("ov-usage-sub-name")
+            .font(sans(14.0, 600.0))
+            .color(p.ink)
+            .truncate()
+            .min_w(0.0),
         );
         match usage.alert_level {
             UsageAlertLevel::Warning { threshold_pct } => {
@@ -1207,12 +1210,15 @@ fn subscription_usage_card(s: &UiState, p: &Palette) -> El {
             .min_w(0.0)
             .gap(7.0)
             .child(
-                text(&usage.subscription_name)
-                    .key("ov-usage-sub-name")
-                    .font(sans(14.0, 600.0))
-                    .color(p.ink)
-                    .truncate()
-                    .min_w(0.0),
+                text(s.app.active_subscription().map_or_else(
+                    || usage.subscription_name.clone(),
+                    |sub| s.app.settings.subscription_label(sub),
+                ))
+                .key("ov-usage-sub-name")
+                .font(sans(14.0, 600.0))
+                .color(p.ink)
+                .truncate()
+                .min_w(0.0),
             )
             .child(
                 text(sub_hint)

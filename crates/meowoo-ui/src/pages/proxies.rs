@@ -208,7 +208,7 @@ fn expandable_name(label: El, expanded: bool) -> El {
     if expanded {
         label.wrap_anywhere().shrink()
     } else {
-        label.truncate()
+        label.truncate_middle()
     }
 }
 
@@ -387,9 +387,10 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 .px(10.0)
                 .py(6.0)
                 .gap(3.0)
-                .child(text("当前订阅").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(text("使用中").font(sans(11.0, 400.0)).color(p.ink3))
                 .child(expandable_name(
-                    text(&sub.name)
+                    text(s.app.settings.subscription_label(sub))
+                        .key("px-active-subscription")
                         .w_full()
                         .font(sans(13.0, 500.0))
                         .color(p.ink),
@@ -715,17 +716,6 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
             col()
                 .w(if narrow { 196.0 } else { 248.0 })
                 .gap(12.0)
-                .child(
-                    text(format!(
-                        "使用中 · {}",
-                        super::subscription_import::current_name(s)
-                    ))
-                    .key("px-active-subscription")
-                    .w_full()
-                    .truncate()
-                    .font(sans(12.0, 500.0))
-                    .color(p.ink2),
-                )
                 .child(groups_card)
                 .child(
                     crate::widgets::button_tonal(

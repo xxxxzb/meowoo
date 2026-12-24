@@ -7166,10 +7166,10 @@ fn stats_usage_compares_same_name_plans_without_switching_the_active_subscriptio
     );
     let active = texts_under_key(&rt, "stats-sub-nebula");
     let backup = texts_under_key(&rt, "stats-sub-backup-local");
-    assert!(active.iter().any(|text| text == "#1 · 同名套餐"));
+    assert!(active.iter().any(|text| text == "同名套餐 · 1"));
     assert!(active.iter().any(|text| text == "使用中"));
     assert!(!active.iter().any(|text| text == "正在查看"));
-    assert!(backup.iter().any(|text| text == "#2 · 同名套餐"));
+    assert!(backup.iter().any(|text| text == "同名套餐 · 2"));
     assert!(backup.iter().any(|text| text == "正在查看"));
     assert!(!backup.iter().any(|text| text == "使用中"));
     assert_eq!(
@@ -7220,7 +7220,7 @@ fn stats_usage_compares_same_name_plans_without_switching_the_active_subscriptio
     assert!(
         texts_under_key(&rt, "stats-usage-modal")
             .join("")
-            .contains("#2 · 同名套餐")
+            .contains("同名套餐 · 2")
     );
     assert!(commands.try_recv().is_err());
 }

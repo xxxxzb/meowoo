@@ -150,7 +150,7 @@ fn subscriptions(app: &AppState, privacy: bool) -> TrayChoiceMenu {
             let label = if privacy || sub.name.trim().is_empty() {
                 format!("订阅 {}", idx + 1)
             } else {
-                menu_name(&sub.name)
+                menu_name(&app.settings.subscription_label(sub))
             };
             let selected = active.is_some_and(|s| s.id == sub.id);
             if selected {
@@ -275,7 +275,11 @@ fn usage_line(usage: &ResolvedUsageView) -> String {
         "套餐已用尽".into()
     } else {
         let risk = match usage.budget_outlook() {
-            Some(UsageOutlook::RunsOutIn(_)) => "预计超额",
+            Some(
+                UsageOutlook::RunsOutIn(_)
+                | UsageOutlook::LessThanOneDay
+                | UsageOutlook::JustShortOfReset,
+            ) => "预计超额",
             Some(UsageOutlook::EnoughUntilReset) => "预计够用",
             None | Some(UsageOutlook::InsufficientHistory) => "暂无预测",
             _ if usage.alert_level != UsageAlertLevel::None => "余量偏低",

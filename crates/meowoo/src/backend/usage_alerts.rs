@@ -35,18 +35,12 @@ pub(super) fn refresh(
     emit: &Emitter,
     mut notify_system: impl FnMut(u8),
 ) {
-    let force = !visible || !matches!(reason, UsageRefresh::Sample);
-    let Some(summary) = accounting.next_summary_to_emit(visible, force, unix_now(), settings)
-    else {
+    let force = !matches!(reason, UsageRefresh::Sample);
+    let Some(summary) = accounting.next_summary_to_emit(true, force, unix_now(), settings) else {
         return;
     };
     let result = record(dirs, settings, &summary);
-    let publish = match reason {
-        UsageRefresh::Sample => visible || result.as_ref().is_ok_and(|alerts| !alerts.is_empty()),
-        UsageRefresh::Snapshot => true,
-        UsageRefresh::AfterSync => false, // Subscription jobs already published the updated ledger.
-    };
-    if publish
+    if !matches!(reason, UsageRefresh::AfterSync)
         && emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
         && result.is_ok()
     {
@@ -217,6 +211,9 @@ mod tests {
             &emit,
             |_| panic!("below threshold"),
         );
+        assert!(
+            matches!(rx.try_recv(),Ok(BackendEvent::TrafficAccounting(snapshot)) if snapshot.subscription_usages["active"].estimated_used_bytes==799)
+        );
         assert!(rx.try_recv().is_err());
         assert!(!dirs.settings_json.exists());
 
@@ -270,6 +267,9 @@ mod tests {
             UsageRefresh::Sample,
             &emit,
             |_| panic!("replayed after restart"),
+        );
+        assert!(
+            matches!(rx.try_recv(),Ok(BackendEvent::TrafficAccounting(snapshot)) if snapshot.subscription_usages["active"].estimated_used_bytes==920)
         );
         assert!(rx.try_recv().is_err());
         refresh(

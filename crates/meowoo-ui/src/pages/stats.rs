@@ -468,11 +468,11 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         .traffic_accounting
         .sampled_rankings
         .get(&stats.range)
-        .and_then(|period| match dim {
-            StatsRankDimension::App => Some(&period.apps),
-            StatsRankDimension::Rule => Some(&period.rules),
-            StatsRankDimension::Node => Some(&period.nodes),
-            StatsRankDimension::Domain => Some(&period.domains),
+        .map(|period| match dim {
+            StatsRankDimension::App => &period.apps,
+            StatsRankDimension::Rule => &period.rules,
+            StatsRankDimension::Node => &period.nodes,
+            StatsRankDimension::Domain => &period.domains,
         });
     let (items, scope) = if live {
         let note = if live_only {
@@ -750,13 +750,15 @@ fn usage_tab_view(s: &UiState, p: &Palette, _content_w: f32) -> El {
 }
 
 fn usage_plan_name(s: &UiState, id: &str, name: &str) -> String {
-    let plans = &s.app.settings.subscriptions;
-    if plans.iter().any(|plan| plan.id != id && plan.name == name)
-        && let Some(index) = plans.iter().position(|plan| plan.id == id)
-    {
-        return format!("#{} · {name}", index + 1);
-    }
-    name.into()
+    s.app
+        .settings
+        .subscriptions
+        .iter()
+        .find(|sub| sub.id == id)
+        .map_or_else(
+            || name.to_owned(),
+            |sub| s.app.settings.subscription_label(sub),
+        )
 }
 
 fn usage_plan_comparison(s: &UiState, selected: &ResolvedUsageView, p: &Palette) -> El {
@@ -787,10 +789,11 @@ fn usage_plan_comparison(s: &UiState, selected: &ResolvedUsageView, p: &Palette)
         };
         let mut title = row().w_full().items_center().gap(6.0).child(
             text(&name)
+                .key(format!("stats-sub-name-{}", sub.id))
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate()
+                .truncate_middle()
                 .font(sans(12.0, 500.0))
                 .color(p.ink),
         );
@@ -935,6 +938,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
                 &resolved.subscription_id,
                 &resolved.subscription_name,
             ))
+            .key("stats-usage-subscription-name")
             .font(sans(14.0, 600.0))
             .color(p.ink)
             .shrink()
@@ -1388,7 +1392,13 @@ fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
     if s.app.settings.active_subscription_id.as_deref() == Some(usage.subscription_id.as_str())
         && matches!(
             usage.budget_outlook(),
-            Some(UsageOutlook::RunsOutIn(_) | UsageOutlook::Exhausted | UsageOutlook::OverQuota)
+            Some(
+                UsageOutlook::RunsOutIn(_)
+                    | UsageOutlook::LessThanOneDay
+                    | UsageOutlook::JustShortOfReset
+                    | UsageOutlook::Exhausted
+                    | UsageOutlook::OverQuota
+            )
         )
     {
         details.child(button_ghost(

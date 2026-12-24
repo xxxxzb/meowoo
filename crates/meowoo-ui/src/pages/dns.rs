@@ -584,6 +584,29 @@ fn site_card(s: &UiState, p: &Palette) -> El {
         } else {
             "未捕获实际连接，无法确定策略".into()
         };
+        let target = if s.app.mode == OutboundMode::Rule {
+            report
+                .chains
+                .iter()
+                .rev()
+                .find(|name| {
+                    s.app
+                        .proxy_page_group(name)
+                        .is_some_and(|g| g.is_selectable())
+                })
+                .cloned()
+                .or_else(|| {
+                    if report.rule.is_some() {
+                        return None;
+                    }
+                    let (rule, false) = preview_rule(&report.domain, &s.app.rules.rules)? else {
+                        return None;
+                    };
+                    s.app.proxy_page_group(&rule.proxy).map(|g| g.name.clone())
+                })
+        } else {
+            None
+        };
         panel = panel
             .child(
                 text(format!(
@@ -614,9 +637,17 @@ fn site_card(s: &UiState, p: &Palette) -> El {
                             .min_w(0.0)
                             .wrap(),
                     )
-                    .child(button_tonal("dns-switch", None, "切换节点", p, |st| {
-                        st.go_to_proxy_group(st.app.primary_group_name())
-                    })),
+                    .child(button_tonal(
+                        "dns-switch",
+                        None,
+                        "切换节点",
+                        p,
+                        move |st| {
+                            st.go_to_proxy_group(
+                                target.clone().or_else(|| st.app.primary_group_name()),
+                            )
+                        },
+                    )),
             );
     }
     panel.into_el()
