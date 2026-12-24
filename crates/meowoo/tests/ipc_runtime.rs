@@ -1074,6 +1074,68 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tray_menu_reads_live_backend_events_without_a_window() {
+    use meowoo_model::{SubscriptionMeta, TrafficAccountingSummary};
+    use meowoo_tray::TrayCopy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel(8);
+    let server = spawn_ipc_server(
+        IpcServerConfig::for_data_dir(tmp.path()),
+        AppState::default(),
+        cmd_tx,
+        Some(Arc::new(|_| panic!("tray refresh opened a window"))),
+    )
+    .unwrap();
+    server.publish_event(BackendEvent::CoreStatus(CoreStatus::Running {
+        version: "0.30.0".into(),
+        pid: Some(1234),
+        started_at_unix: 1_700_000_000,
+        under_helper: false,
+    }));
+    server.publish_event(BackendEvent::ActivePort(Port::DEV_MIXED));
+    server.publish_event(BackendEvent::Proxies(sample_proxies_snapshot()));
+    server.publish_event(BackendEvent::Subscriptions(
+        vec![SubscriptionMeta {
+            id: "active".into(),
+            name: "测试订阅".into(),
+            used_bytes: Some(10 << 30),
+            total_bytes: Some(100 << 30),
+            ..Default::default()
+        }],
+        Some("active".into()),
+    ));
+    let initial = server.tray_menu_snapshot().unwrap().quick;
+    assert!(initial.subscriptions.title.contains("测试订阅"));
+    assert!(initial.exit_line.contains("JP-01"));
+    assert!(initial.usage_line.contains("余 90.00 GB"));
+    assert_eq!(initial.copy_port, Some(Port::DEV_MIXED));
+    assert!(initial.budget.is_none());
+
+    server.publish_event(BackendEvent::TrafficAccounting(Box::new(
+        TrafficAccountingSummary {
+            as_of_unix: 1_700_000_000,
+            ..Default::default()
+        },
+    )));
+    server.publish_event(BackendEvent::ExitIp {
+        ip: "203.0.113.58".into(),
+        location: None,
+    });
+    server.publish_event(BackendEvent::ActivePort(Port::try_new(28732).unwrap()));
+    let next = server.tray_menu_snapshot().unwrap().quick;
+    assert!(next.budget.is_some());
+    assert!(next.check_title.contains("203.0.113.58"));
+    assert_eq!(
+        TrayCopy::Address.text(next.copy_port.unwrap()),
+        "http://127.0.0.1:28732"
+    );
+    assert_eq!(server.connected_ui_count(), 0);
+    assert!(cmd_rx.try_recv().is_err());
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disconnect_preserves_live_rates_while_taking_over_and_zeros_when_hibernating() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let sock = tmp.path().join("ui.sock");

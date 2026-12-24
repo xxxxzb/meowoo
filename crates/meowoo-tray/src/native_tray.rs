@@ -1,9 +1,13 @@
 //! Thin platform adapter owning the native macOS `NSStatusItem` (`tray-icon 0.27`) and its
 //! unified left/right-click `muda` `NSMenu` on the AppKit main thread.
 
-use meowoo_model::{AppState, OutboundMode};
+use meowoo_model::{AppState, OutboundMode, Port};
 
+use crate::quick_actions::{TrayCopy, TraySelection};
 use crate::tray_logic::{DisplayBounds, RawTrayRect, StatusBarPresentation};
+
+#[cfg(target_os = "macos")]
+mod quick;
 
 /// Actions routed from the native macOS menu bar icon and extended `NSMenu` back into the app.
 pub enum NativeTrayEvent {
@@ -12,7 +16,9 @@ pub enum NativeTrayEvent {
     ToggleSystemProxy,
     ToggleTun,
     SetMode(OutboundMode),
-    SelectProxy { group: String, node: String },
+    Select(TraySelection),
+    Copy(TrayCopy),
+    RefreshExit,
     AppUpdateAction,
     OpenMain,
     Quit,
@@ -37,6 +43,10 @@ mod imp {
     };
 
     use super::NativeTrayEvent;
+    use super::quick::{
+        MENU_CHECK_EXIT_ID, MENU_COPY_ADDRESS_ID, MENU_COPY_TERMINAL_ID, QuickMenu,
+    };
+    use crate::quick_actions::{TrayCopy, TraySelection};
     use crate::tray_logic::{
         AppKitScreenFrame, DisplayBounds, ProxyMenuSyncAction, RawTrayRect, STATUS_ICON_SCALE,
         StatusBarPresentation, TrayAppUpdateItem, TrayMenuChecks, TrayProxyGroupsSnapshot,
@@ -70,6 +80,7 @@ mod imp {
     struct NativeTray {
         tray: TrayIcon,
         status_item: MenuItem,
+        quick: QuickMenu,
         sysproxy_item: CheckMenuItem,
         tun_item: CheckMenuItem,
         mode_rule_item: CheckMenuItem,
@@ -141,6 +152,12 @@ mod imp {
                     emit(NativeTrayEvent::SetMode(OutboundMode::Global));
                 } else if *id == MenuId::new(MENU_MODE_DIRECT_ID) {
                     emit(NativeTrayEvent::SetMode(OutboundMode::Direct));
+                } else if *id == MenuId::new(MENU_CHECK_EXIT_ID) {
+                    emit(NativeTrayEvent::RefreshExit);
+                } else if *id == MenuId::new(MENU_COPY_ADDRESS_ID) {
+                    emit(NativeTrayEvent::Copy(TrayCopy::Address));
+                } else if *id == MenuId::new(MENU_COPY_TERMINAL_ID) {
+                    emit(NativeTrayEvent::Copy(TrayCopy::Terminal));
                 } else if *id == MenuId::new(MENU_APP_UPDATE_ID) {
                     emit(NativeTrayEvent::AppUpdateAction);
                 } else if *id == MenuId::new(MENU_OPEN_ID) {
@@ -153,8 +170,15 @@ mod imp {
                         .ok()
                         .and_then(|map| map.get(id.as_ref()).cloned());
                     if let Some((group, node)) = target {
-                        emit(NativeTrayEvent::SelectProxy { group, node });
+                        emit(NativeTrayEvent::Select(TraySelection::SelectProxy {
+                            group,
+                            node,
+                        }));
                     }
+                } else if let Some(target) =
+                    TRAY_SLOT.with(|slot| slot.try_borrow().ok()?.as_ref()?.quick.selection(id))
+                {
+                    emit(NativeTrayEvent::Select(target));
                 }
             })));
         });
@@ -314,8 +338,9 @@ mod imp {
             let quit_item = MenuItem::with_id(MENU_QUIT_ID, "退出 Meowoo", true, None);
 
             let menu = Menu::new();
+            let _ = menu.append(&status_item);
+            let quick = QuickMenu::install(&menu, snapshot.quick);
             let _ = menu.append_items(&[
-                &status_item,
                 &sep_top,
                 &sysproxy_item,
                 &tun_item,
@@ -347,6 +372,7 @@ mod imp {
                 *slot = Some(NativeTray {
                     tray,
                     status_item,
+                    quick,
                     sysproxy_item,
                     tun_item,
                     mode_rule_item,
@@ -391,6 +417,7 @@ mod imp {
                 let Some(menu) = menu else {
                     return;
                 };
+                native.quick.sync(menu.quick, force_checks);
                 let status_line = menu.status_line;
                 if status_line != native.last_status_line {
                     native.status_item.set_text(&status_line.title);
@@ -517,6 +544,25 @@ mod imp {
     }
 
     pub fn teardown() {}
+}
+
+#[must_use]
+pub fn copy_proxy(kind: TrayCopy, port: Port) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSPasteboard;
+        use objc2_foundation::{NSString, ns_string};
+
+        let text = NSString::from_str(&kind.text(port));
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.setString_forType(&text, ns_string!("public.utf8-plain-text"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (kind, port);
+        false
+    }
 }
 
 /// Registers the persistent system menu bar status item on the main thread.
