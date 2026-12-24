@@ -126,8 +126,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
     let multiline = s.sub_source_edit.text.contains('\n');
     if !multiline {
         source = source.single_line();
-    }
-    if multiline {
+    } else {
         source = source.max_h(if s.sub_source_edit.is_revealed() {
             64.0
         } else {
@@ -178,7 +177,9 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                         .placeholder("名称（自动命名）", p.ink3)
                         .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
                         .on_input_paste(move |st: &mut UiState, clip, tx| {
-                            if clip.text().contains("://") || clip.text().trim().contains('\n') {
+                            if meowoo_model::settings::subscription_name_contains_source(
+                                clip.text(),
+                            ) {
                                 st.set_import_source(clip.text());
                                 tx.focus(input_key, false);
                                 return true;
@@ -233,7 +234,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
     let mut actions = row().w_full().items_center().gap(4.0);
     if let Some(preview) = &s.sub_preview {
         let name = s.sub_name_edit.text.trim();
-        let label = if name.contains("://") {
+        let label = if meowoo_model::settings::subscription_name_contains_source(name) {
             "请修改名称".to_owned()
         } else {
             s.app.settings.unique_subscription_name(if name.is_empty() {
@@ -271,7 +272,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                                 .key("sub-preview-name")
                                 .grow(1.0)
                                 .min_w(0.0)
-                                .truncate()
+                                .truncate_middle()
                                 .font(sans(13.0, 600.0))
                                 .color(p.ink),
                         )
@@ -286,7 +287,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                     text(origin)
                         .key("sub-preview-source")
                         .w_full()
-                        .truncate()
+                        .truncate_middle()
                         .font(sans(12.0, 400.0))
                         .color(p.ink2),
                 )
@@ -445,7 +446,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
                     "TUN 已接管匹配的网络流量，无需额外开启系统代理。"
                 }
                 _ if s.app.system_proxy.is_ours() => {
-                    "遵循系统代理的应用会交给 Meowoo 按当前模式处理。"
+                    "遵循系统代理的应用已将流量交给 Meowoo 按当前模式处理。"
                 }
                 _ => "开启后，遵循系统代理的应用会将流量交给 Meowoo，按当前模式分流。",
             });
@@ -502,7 +503,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
             text(title)
                 .key("sub-success-title")
                 .w_full()
-                .truncate()
+                .truncate_middle()
                 .font(sans(13.0, 600.0))
                 .color(p.good_ink),
         )

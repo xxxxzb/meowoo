@@ -132,6 +132,45 @@ async fn preview_cancellation_retry_and_import_only_leave_current_profile_intact
 }
 
 #[tokio::test]
+async fn a_credential_repeated_in_a_node_alias_or_pasted_as_a_name_stays_out_of_public_metadata() {
+    let (_temp, mut rt, events) = fixture();
+    let node = "trojan://demo-password@node.invalid:443#Tokyo-demo-password";
+    let info = preview(&mut rt, &events, 7, node).await.unwrap();
+    assert!(!info.suggested_name.contains("demo-password"));
+    rt.handle_command(UiCommand::ConfirmSubscription {
+        request_id: 7,
+        name: "proxies: [{password: demo-password}]".into(),
+        activate: false,
+    })
+    .await;
+    assert!(drain_events(&events).iter().any(|ev| matches!(
+        ev,
+        BackendEvent::SubscriptionImportResult {
+            request_id: 7,
+            result: Err(_)
+        }
+    )));
+    assert!(rt.settings.subscriptions.is_empty());
+    let id = confirm(&mut rt, &events, 7, false).await.unwrap();
+    rt.handle_command(UiCommand::EditSubscription {
+        id,
+        name: node.into(),
+        source: None,
+    })
+    .await;
+    assert!(
+        drain_events(&events)
+            .iter()
+            .any(|ev| matches!(ev, BackendEvent::SubscriptionEditFinished { ok: false, .. }))
+    );
+    assert!(
+        !std::fs::read_to_string(&rt.dirs.settings_json)
+            .unwrap()
+            .contains("demo-password")
+    );
+}
+
+#[tokio::test]
 async fn linked_file_uses_previewed_bytes_and_delete_reports_actual_fallback() {
     let (temp, mut rt, events) = fixture();
     let file = temp.path().join("Office Profile.yml");

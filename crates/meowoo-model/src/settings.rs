@@ -62,6 +62,8 @@ pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
         Kind::RemoteUrl
     } else if PROXY_URI_SCHEMES.iter().any(|scheme| starts(scheme)) {
         Kind::ProxyLinks
+    } else if !raw.contains('\n') && raw.trim_matches(['\'', '"']).starts_with(['/', '~', '.']) {
+        Kind::LocalPath
     } else if raw.contains('\n')
         || raw.starts_with('{')
         || first.contains(": ")
@@ -73,11 +75,28 @@ pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
     }
 }
 
+#[must_use]
+pub fn subscription_name_contains_source(name: &str) -> bool {
+    let name = name.trim().trim_start_matches('\u{feff}').trim();
+    name.contains("://")
+        || name.contains(['\n', '\r'])
+        || (name.starts_with('{') && name.contains(':'))
+        || name.split_once(':').is_some_and(|(key, _)| {
+            matches!(
+                key.trim_matches([' ', '"', '\'']),
+                "proxies" | "proxy-providers" | "proxy-groups" | "rules" | "password"
+            )
+        })
+}
+
 pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputKind, &'static str> {
     use SubscriptionSourceInputKind as Kind;
     let raw = raw.trim().trim_start_matches('\u{feff}').trim();
     if raw.is_empty() {
         return Err("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径");
+    }
+    if raw.len() > 2 * 1024 * 1024 {
+        return Err("内容较大，请保存为文件后使用「选择文件」。");
     }
     let kind = classify_subscription_source(raw);
     match kind {
@@ -1094,6 +1113,7 @@ mod tests {
             ("---\nproxy-providers:\n  host: {}", Kind::Yaml),
             ("{rules: ['MATCH,DIRECT']}", Kind::Yaml),
             ("~/Downloads/Office Profile.yaml", Kind::LocalPath),
+            ("./Office: Home Profile.yaml", Kind::LocalPath),
             ("'./新配置.yml'", Kind::LocalPath),
         ] {
             assert_eq!(validate_subscription_input(raw), Ok(kind));
@@ -1112,6 +1132,22 @@ mod tests {
             "https://one\nhttps://two",
         ] {
             assert!(validate_subscription_input(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_import_blocks_profile_contents_in_names() {
+        for name in [
+            "proxies: [{password: example}]",
+            "{proxies: []}",
+            "https://user@example.invalid",
+            "Office\nHome",
+            "trojan://pw@node.invalid",
+        ] {
+            assert!(subscription_name_contains_source(name));
+        }
+        for name in ["", "Office: Home", "Tokyo 01", "proxy.example:443"] {
+            assert!(!subscription_name_contains_source(name));
         }
     }
 

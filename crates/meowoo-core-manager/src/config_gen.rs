@@ -1336,10 +1336,16 @@ pub fn single_node_name(yaml: &str) -> Option<String> {
         .as_array()?
         .iter()
         .filter(|node| !is_notice_entry(node));
-    let name = nodes.next()?.get("name")?.as_str()?.trim();
+    let node = nodes.next()?;
+    let name = node.get("name")?.as_str()?.trim();
     if nodes.next().is_some()
         || name.is_empty()
-        || name.contains("://")
+        || meowoo_model::settings::subscription_name_contains_source(name)
+        || ["password", "uuid", "auth", "token"].iter().any(|key| {
+            node.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|secret| !secret.is_empty() && name.contains(secret))
+        })
         || name.contains(['@', '?', '#', '\n', '\r'])
     {
         return None;

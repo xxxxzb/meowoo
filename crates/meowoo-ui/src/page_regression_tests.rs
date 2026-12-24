@@ -4,6 +4,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod subscription_import;
+
 use std::sync::mpsc;
 
 use meowoo_model::{
@@ -33,6 +35,17 @@ fn make_event_runtime(
     mpsc::Receiver<UiCommand>,
     mpsc::SyncSender<BackendEvent>,
 ) {
+    make_sized_event_runtime(page, (1280.0, 820.0))
+}
+
+fn make_sized_event_runtime(
+    page: Page,
+    size: (f32, f32),
+) -> (
+    Runtime<UiState>,
+    mpsc::Receiver<UiCommand>,
+    mpsc::SyncSender<BackendEvent>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
     let bridge = UiBridge {
@@ -47,7 +60,7 @@ fn make_event_runtime(
     let mut rt = Runtime::new(
         UiState::new(app, Some(bridge)),
         shell::view,
-        (1280.0, 820.0),
+        size,
         Env::new(true, 2.0),
     );
     rt.frame(0.0);

@@ -485,8 +485,8 @@ impl<
         } else {
             name.trim()
         };
-        if name.contains("://") || name.contains(['\r', '\n']) {
-            return Err("请使用不含链接的订阅名称。".into());
+        if meowoo_model::settings::subscription_name_contains_source(name) {
+            return Err("请使用不含链接或配置的订阅名称。".into());
         }
         let prefix = match import.source {
             ImportSource::Remote(..) => "sub",

@@ -35,8 +35,7 @@ use meowoo_model::{
     ProcessMemorySnapshot, RulePlacement, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
-    classify_subscription_source, merge_effective_system_proxy_bypass,
-    validate_system_proxy_bypass_entries,
+    merge_effective_system_proxy_bypass, validate_system_proxy_bypass_entries,
 };
 use meowoo_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
@@ -2203,17 +2202,24 @@ impl<
                     return;
                 };
                 let new_name = name.trim().to_string();
-                if new_name.is_empty() {
-                    self.emit.toast(ToastLevel::Error, "请输入订阅名称", None);
+                if new_name.is_empty()
+                    || meowoo_model::settings::subscription_name_contains_source(&new_name)
+                {
+                    let message = if new_name.is_empty() {
+                        "请输入订阅名称"
+                    } else {
+                        "请使用不含链接或配置的订阅名称。"
+                    };
+                    self.emit.toast(ToastLevel::Error, message, None);
                     self.emit.send(BackendEvent::SubscriptionEditFinished {
                         id,
                         ok: false,
-                        error: Some("请输入订阅名称".into()),
+                        error: Some(message.into()),
                     });
                     return;
                 }
                 let new_source = source
-                    .map(|s| s.trim().to_string())
+                    .map(|s| s.trim().trim_start_matches('\u{feff}').trim().to_string())
                     .filter(|s| !s.is_empty());
 
                 self.subscriptions.cancel_edit(&id, &self.emit);
@@ -2259,11 +2265,22 @@ impl<
                     return;
                 };
 
+                let kind = match meowoo_model::validate_subscription_input(&src) {
+                    Ok(kind) => kind,
+                    Err(message) => {
+                        self.emit.send(BackendEvent::SubscriptionEditFinished {
+                            id,
+                            ok: false,
+                            error: Some(message.into()),
+                        });
+                        return;
+                    }
+                };
                 self.subscriptions.cancel_refresh(&id);
                 self.subscriptions.cancel_usage(&id);
 
                 let prev_was_remote = existing.kind == SubscriptionKind::Remote;
-                match classify_subscription_source(&src) {
+                match kind {
                     SubscriptionSourceInputKind::RemoteUrl => {
                         let fetcher = match SubscriptionFetcher::new() {
                             Ok(f) => f,

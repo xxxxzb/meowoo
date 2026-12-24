@@ -901,6 +901,10 @@ impl UiState {
                 BackendEvent::CoreStatus(_) | BackendEvent::CoreUpgradeStage(_)
             );
             let is_toast = matches!(&ev, BackendEvent::Toast(_));
+            let subscriptions_changed = matches!(
+                &ev,
+                BackendEvent::Settings(_) | BackendEvent::Subscriptions(..)
+            );
             let clears_usage_sync = match &ev {
                 BackendEvent::Subscriptions(..) => true,
                 BackendEvent::Toast(notice) => is_usage_sync_toast(notice),
@@ -1043,16 +1047,17 @@ impl UiState {
             {
                 self.close_subscription_edit();
             }
-            for opened in [
-                &mut self.sub_delete_id,
-                &mut self.sub_more_id,
-                &mut self.imported_sub_id,
-            ] {
-                if opened
-                    .as_ref()
-                    .is_some_and(|id| !self.app.settings.subscriptions.iter().any(|s| &s.id == id))
-                {
-                    *opened = None;
+            if subscriptions_changed {
+                for opened in [
+                    &mut self.sub_delete_id,
+                    &mut self.sub_more_id,
+                    &mut self.imported_sub_id,
+                ] {
+                    if opened.as_ref().is_some_and(|id| {
+                        !self.app.settings.subscriptions.iter().any(|s| &s.id == id)
+                    }) {
+                        *opened = None;
+                    }
                 }
             }
             if status_changed && !self.app.core_is_serving() {
@@ -1211,20 +1216,16 @@ impl UiState {
         if self.app.sub_importing || self.sub_preview.is_some() {
             return;
         }
+        self.sub_source_edit.set_revealed(false);
         let source = self.sub_source_edit.text.trim();
         if let Err(msg) = meowoo_model::validate_subscription_input(source) {
             self.app.empty_sub_error = Some(msg.into());
-            return;
-        }
-        if source.len() > 2 * 1024 * 1024 {
-            self.app.empty_sub_error = Some("内容较大，请保存为文件后使用「选择文件」。".into());
             return;
         }
         static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         let request_id = (u64::from(std::process::id()) << 32)
             | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let source = source.to_owned();
-        self.sub_source_edit.set_revealed(false);
         if self.dispatch(UiCommand::PreviewSubscription { request_id, source }) {
             self.app.sub_importing = true;
             self.app.empty_sub_error = None;
@@ -1241,12 +1242,12 @@ impl UiState {
         if self.app.sub_importing || self.sub_preview.is_none() {
             return;
         }
+        self.sub_source_edit.set_revealed(false);
         let name = self.sub_name_edit.text.trim().to_owned();
-        if name.contains("://") {
-            self.app.empty_sub_error = Some("请将链接粘贴到来源输入框。".into());
+        if meowoo_model::settings::subscription_name_contains_source(&name) {
+            self.app.empty_sub_error = Some("请将链接或配置粘贴到来源输入框。".into());
             return;
         }
-        self.sub_source_edit.set_revealed(false);
         if self.dispatch(UiCommand::ConfirmSubscription {
             request_id,
             name,

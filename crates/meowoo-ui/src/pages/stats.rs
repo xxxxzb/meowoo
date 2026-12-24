@@ -729,7 +729,10 @@ fn split_rank_row(
 }
 
 fn usage_tab_view(s: &UiState, p: &Palette, _content_w: f32) -> El {
-    let resolved = s.app.resolved_stats_usage();
+    let mut resolved = s.app.resolved_stats_usage();
+    if let Some(sub) = s.app.stats_target_subscription() {
+        resolved.subscription_name = s.app.settings.subscription_label(sub);
+    }
 
     let mut view = col().key("stats-usage-view").w_full().gap(12.0);
     if s.app.settings.subscriptions.len() > 1 {
@@ -749,18 +752,6 @@ fn usage_tab_view(s: &UiState, p: &Palette, _content_w: f32) -> El {
     }
 }
 
-fn usage_plan_name(s: &UiState, id: &str, name: &str) -> String {
-    s.app
-        .settings
-        .subscriptions
-        .iter()
-        .find(|sub| sub.id == id)
-        .map_or_else(
-            || name.to_owned(),
-            |sub| s.app.settings.subscription_label(sub),
-        )
-}
-
 fn usage_plan_comparison(s: &UiState, selected: &ResolvedUsageView, p: &Palette) -> El {
     let active = s.app.active_subscription().map(|sub| sub.id.as_str());
     let mut plans = row().key("stats-usage-plans").w_full().flex_wrap().gap(8.0);
@@ -774,7 +765,7 @@ fn usage_plan_comparison(s: &UiState, selected: &ResolvedUsageView, p: &Palette)
             other = s.app.resolve_subscription_usage_view(Some(sub));
             &other
         };
-        let name = usage_plan_name(s, &sub.id, &sub.name);
+        let name = s.app.settings.subscription_label(sub);
         let (balance, color) = match usage.quota_bytes {
             Some(quota) if usage.used_bytes > quota => (
                 format!("超出 {}", format_bytes(usage.used_bytes - quota)),
@@ -933,16 +924,12 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
         .items_center()
         .gap(8.0)
         .child(
-            text(usage_plan_name(
-                s,
-                &resolved.subscription_id,
-                &resolved.subscription_name,
-            ))
-            .key("stats-usage-subscription-name")
-            .font(sans(14.0, 600.0))
-            .color(p.ink)
-            .shrink()
-            .truncate(),
+            text(&resolved.subscription_name)
+                .key("stats-usage-subscription-name")
+                .font(sans(14.0, 600.0))
+                .color(p.ink)
+                .shrink()
+                .truncate_middle(),
         )
         .child(el().key("stats-source-badge").child(pill(
             resolved.source_badge_label(),
@@ -2018,7 +2005,7 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
         .and_then(|id| s.app.settings.subscriptions.iter().find(|sub| sub.id == id))
         .or_else(|| s.app.stats_target_subscription());
     let target_name = target_sub
-        .map(|sub| usage_plan_name(s, &sub.id, &sub.name))
+        .map(|sub| s.app.settings.subscription_label(sub))
         .unwrap_or_else(|| "默认配置".into());
     let has_saved_quota = s
         .app

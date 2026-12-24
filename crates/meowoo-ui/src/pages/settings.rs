@@ -313,7 +313,7 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
                 .placeholder("订阅名称", p.ink3)
                 .on_edit(spec.name_accessor)
                 .on_input_paste(|st: &mut UiState, clip, _| {
-                    if clip.text().contains("://") || clip.text().trim().contains('\n') {
+                    if meowoo_model::settings::subscription_name_contains_source(clip.text()) {
                         st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
                         st.sub_edit_error = Some("请将链接或配置粘贴到来源输入框。".into());
                         return true;
@@ -531,7 +531,7 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                         .font(sans(13.0, 500.0))
                         .color(p.ink)
                         .min_w(0.0)
-                        .truncate(),
+                        .truncate_middle(),
                 );
             if active {
                 l1 = l1.child(pill("使用中", p.good_ink, p.good_soft, false));
@@ -868,7 +868,7 @@ fn submit_subscription_edit(st: &mut UiState) {
         st.sub_edit_error = Some("请输入订阅名称".into());
         return;
     }
-    if name.contains("://") {
+    if meowoo_model::settings::subscription_name_contains_source(&name) {
         st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
         st.sub_edit_error = Some("请使用不含链接的订阅名称。".into());
         return;
@@ -882,6 +882,13 @@ fn submit_subscription_edit(st: &mut UiState) {
             Some(raw_src)
         };
 
+    if let Some(source) = &source_change
+        && let Err(message) = meowoo_model::validate_subscription_input(source)
+    {
+        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Source);
+        st.sub_edit_error = Some(message.into());
+        return;
+    }
     if source_change.is_none() && name == existing.name {
         st.close_subscription_edit();
         return;

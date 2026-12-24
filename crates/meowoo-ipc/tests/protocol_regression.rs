@@ -822,6 +822,22 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             expected: 2,
         }),
     ];
+    for kind in [
+        meowoo_model::SubscriptionSourceInputKind::RemoteUrl,
+        meowoo_model::SubscriptionSourceInputKind::LocalPath,
+        meowoo_model::SubscriptionSourceInputKind::ProxyLinks,
+    ] {
+        let msg = IpcMessage::event(BackendEvent::SubscriptionPreview {
+            request_id: u64::MAX,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind,
+                source_label: "demo".into(),
+                suggested_name: "测试订阅".into(),
+                node_count: 1,
+            }),
+        });
+        assert_eq!(roundtrip_message(&msg), msg);
+    }
     for ev in extra_events {
         let msg = IpcMessage::event(ev);
         assert_eq!(roundtrip_message(&msg), msg);

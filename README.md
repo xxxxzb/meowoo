@@ -252,7 +252,7 @@ Meowoo.app/Contents/MacOS/
 │   │   └── helper.sock (版本化 IPC)            ──▶ meowoo-helper (按需 TUN 特权助手)
 │   └── ui.sock (0600 + getpeereid 同 UID 校验 + flock 单实例锁 meowoo.lock)
 │         ▲
-│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=2)
+│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=3)
 │         ▼
 └── meowoo-window   (按需 GPU 渲染窗口进程 · 关闭窗口后退出)
     └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + 统一深浅双模主题)
