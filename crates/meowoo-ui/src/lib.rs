@@ -135,12 +135,12 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("proxies-empty-error", |s| {
         load_empty_proxies_scene(s, ThemePreference::Light);
-        s.empty_sub_url_edit.replace_text("sub.nebula.cloud/abc");
+        s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
         s.app.empty_sub_error = Some("订阅链接需要以 http:// 或 https:// 开头".into());
     }),
     ("proxies-empty-busy", |s| {
         load_empty_proxies_scene(s, ThemePreference::Dark);
-        s.empty_sub_url_edit
+        s.sub_source_edit
             .replace_text("https://sub.nebula.cloud/api/v1/client?token=demo");
         s.app.sub_importing = true;
     }),
@@ -796,7 +796,7 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.stats_calibrate_error = None;
     s.stats_calibrate_edit.clear();
     s.port_error = None;
-    s.sub_form_error = None;
+    s.cancel_subscription_import();
     s.dns_query_edit.replace_text(&s.app.dns_query_draft);
     s.port_edit.replace_text(&s.app.port_draft);
     s.bump_overview_rev();
@@ -1142,7 +1142,7 @@ fn load_empty_proxies_scene(s: &mut UiState, theme: ThemePreference) {
     s.app.selected_group = None;
     s.app.settings.subscriptions.clear();
     s.app.settings.active_subscription_id = None;
-    s.empty_sub_url_edit.clear();
+    s.sub_source_edit.clear();
     s.app.empty_sub_error = None;
     s.app.sub_importing = false;
 }
@@ -1357,6 +1357,40 @@ fn on_window_quit(s: &mut UiState, _tx: &mut Tx) {
     }
 }
 
+fn on_drop_files(st: &mut UiState, files: &[std::path::PathBuf], tx: &mut Tx) {
+    if st.saving_subscription()
+        || st.sub_delete_id.is_some()
+        || st.stats_config_modal_open
+        || st.app.sysproxy_takeover.is_some()
+        || st.sub_edit_saving
+    {
+        return;
+    }
+    let [file] = files else {
+        st.show_toast(
+            meowoo_model::ToastLevel::Warning,
+            "请每次拖入一份订阅配置。",
+            None,
+        );
+        return;
+    };
+    if st.app.page != Page::Proxies || st.app.proxies.leaf_node_count() > 0 {
+        if st.editing_sub_id.is_some() {
+            st.show_toast(
+                meowoo_model::ToastLevel::Info,
+                "请先保存或取消正在编辑的订阅。",
+                None,
+            );
+            return;
+        }
+        st.go(Page::Settings);
+        st.app.add_sub_open = true;
+        st.sub_more_id = None;
+        tx.scroll_center_in_instant("content-scroll", "sub-add-form");
+    }
+    pages::subscription_import::import_file(st, file);
+}
+
 fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.app.settings.privacy_mode {
         return false;
@@ -1422,6 +1456,9 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     if matches!(ev.key, Key::Escape) {
+        if s.sub_delete_id.take().is_some() || s.sub_more_id.take().is_some() {
+            return true;
+        }
         if s.chain_editor.take().is_some() {
             return true;
         }
@@ -1434,6 +1471,23 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.confirm_connections.take().is_some() {
+            return true;
+        }
+        if s.app.page == Page::Settings && s.editing_sub_id.is_some() {
+            s.close_subscription_edit();
+            return true;
+        }
+        if (s.app.page == Page::Settings && s.app.add_sub_open)
+            || (s.app.page == Page::Proxies
+                && s.app.proxies.leaf_node_count() == 0
+                && !s.sub_source_edit.text.is_empty())
+        {
+            s.cancel_subscription_import();
+            return true;
+        }
+        if matches!(s.app.page, Page::Settings | Page::Proxies)
+            && s.imported_sub_id.take().is_some()
+        {
             return true;
         }
         if s.app.selected_conn_id.is_some() {
@@ -1516,13 +1570,13 @@ mod tests {
         rt.frame(0.05);
         assert_eq!(
             rt.state.app.empty_sub_error.as_deref(),
-            Some("先粘贴一个订阅链接")
+            Some("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径")
         );
         assert!(cmd_rx.try_recv().is_err());
 
         // 2. Non-http(s) URL triggers format error.
         rt.update(|s, _| {
-            s.empty_sub_url_edit.replace_text("sub.nebula.cloud/abc");
+            s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
         });
         rt.frame(0.10);
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
@@ -1542,30 +1596,30 @@ mod tests {
         rt.frame(0.20);
         rt.frame(0.25);
         assert_eq!(
-            rt.state.empty_sub_url_edit.text,
+            rt.state.sub_source_edit.text,
             "https://sub.nebula.cloud/api/v1/client?token=demo"
         );
         assert!(rt.state.app.empty_sub_error.is_none());
 
-        // 4. Valid submit enters busy state and dispatches AddRemoteSubscription.
+        // 4. The first submit only requests a preview.
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
         rt.frame(0.30);
         assert!(rt.state.app.sub_importing);
-        assert_eq!(
-            cmd_rx.try_recv().expect("AddRemoteSubscription dispatched"),
-            UiCommand::AddRemoteSubscription {
-                name: "sub.nebula.cloud".into(),
-                url: "https://sub.nebula.cloud/api/v1/client?token=demo".into(),
-            }
-        );
+        let UiCommand::PreviewSubscription { request_id, source } =
+            cmd_rx.try_recv().expect("preview")
+        else {
+            panic!("expected preview");
+        };
+        assert_eq!(source, "https://sub.nebula.cloud/api/v1/client?token=demo");
+        assert!(rt.state.sub_source_edit.is_secure());
+        assert!(!rt.state.sub_source_edit.is_revealed());
 
-        // 5. Failed import clears busy state and surfaces inline error; then local file import works.
         ev_tx
-            .send(BackendEvent::SubscriptionImportFinished {
-                ok: false,
-                error: Some("拉取订阅失败".into()),
+            .send(BackendEvent::SubscriptionPreview {
+                request_id,
+                result: Err("拉取订阅失败".into()),
             })
             .expect("send failure");
         rt.update(|s, _| {
@@ -1588,33 +1642,61 @@ mod tests {
             .expect("resolve dialog");
         rt.frame(0.45);
         assert!(rt.state.app.sub_importing);
+        let UiCommand::PreviewSubscription { request_id, source } =
+            cmd_rx.try_recv().expect("preview")
+        else {
+            panic!("expected local file preview");
+        };
+        assert_eq!(source, "/tmp/office.yaml");
+        ev_tx
+            .send(BackendEvent::SubscriptionPreview {
+                request_id,
+                result: Ok(meowoo_model::SubscriptionPreview {
+                    kind: meowoo_model::SubscriptionSourceInputKind::LocalPath,
+                    source_label: "office.yaml".into(),
+                    suggested_name: "office".into(),
+                    node_count: 2,
+                }),
+            })
+            .unwrap();
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        rt.frame(0.46);
+        assert!(rt.find("sub-preview").is_some());
+        assert!(cmd_rx.try_recv().is_err());
+        let (x, y) = rt.find("sub-import-activate").expect("confirm");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.48);
         assert_eq!(
-            cmd_rx.try_recv().expect("AddLocalProfile dispatched"),
-            UiCommand::AddLocalProfile {
-                name: "office".into(),
-                path: "/tmp/office.yaml".into(),
+            cmd_rx.try_recv().unwrap(),
+            UiCommand::ConfirmSubscription {
+                request_id,
+                activate: true,
+                name: String::new(),
             }
         );
+        assert_eq!(rt.state.sub_source_edit.text, "/tmp/office.yaml");
 
-        // 6. Successful import with real proxies transitions to populated Proxies page.
         let populated = AppState::demo_fixture(ThemePreference::Dark, false).proxies;
+        ev_tx.send(BackendEvent::Proxies(populated)).unwrap();
         ev_tx
-            .send(BackendEvent::Proxies(populated))
-            .expect("send proxies");
-        ev_tx
-            .send(BackendEvent::SubscriptionImportFinished {
-                ok: true,
-                error: None,
+            .send(BackendEvent::SubscriptionImportResult {
+                request_id,
+                result: Ok("nebula".into()),
             })
-            .expect("send finish");
+            .unwrap();
         rt.update(|s, _| {
             s.drain_backend_events();
         });
         rt.frame(0.50);
         assert!(!rt.state.app.sub_importing);
-        assert!(rt.state.empty_sub_url_edit.text.is_empty());
+        assert!(rt.state.sub_source_edit.text.is_empty());
         assert!(rt.find("px-empty").is_none());
         assert!(rt.find("px-search").is_some());
+        assert!(rt.find("sub-pick-node").is_some());
+        assert!(rt.find("sub-success").is_some());
     }
 
     #[test]

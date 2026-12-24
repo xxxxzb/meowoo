@@ -9,9 +9,9 @@ use meowoo_model::format::format_bytes;
 use meowoo_model::stats::evaluate_usage_alert;
 use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
-    SubscriptionKind, SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice,
-    TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration,
-    UsageSourceState, format_system_proxy_bypass_for_editor,
+    SubscriptionKind, SubscriptionMeta, SubscriptionPreview, SystemProxyState, ThemePreference,
+    ToastLevel, ToastNotice, TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand,
+    UsageCalibration, UsageSourceState, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -121,8 +121,13 @@ pub struct UiState {
     pub sysproxy_bypass_error: Option<String>,
     pub sub_name_edit: TextEdit,
     pub sub_source_edit: TextEdit,
-    /// Inline validation error for the Settings add-subscription form (`sub-add-form`).
-    pub sub_form_error: Option<String>,
+    sub_request: Option<u64>,
+    pub(crate) sub_preview: Option<SubscriptionPreview>,
+    pub(crate) imported_sub_id: Option<String>,
+    pub(crate) sub_switch_pending: bool,
+    pub(crate) sub_proxy_pending: bool,
+    pub(crate) sub_more_id: Option<String>,
+    pub(crate) sub_delete_id: Option<String>,
     pub editing_sub_id: Option<String>,
     pub sub_edit_name_edit: TextEdit,
     pub sub_edit_source_edit: TextEdit,
@@ -134,7 +139,6 @@ pub struct UiState {
     pub sub_edit_session: u64,
     pub sub_edit_active_session: Option<u64>,
     pub sub_edit_inflight: VecDeque<(String, u64)>,
-    pub empty_sub_url_edit: TextEdit,
 
     // Stats subscription usage estimation modal & inline calibration state.
     pub stats_config_modal_open: bool,
@@ -326,6 +330,8 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::AppUpdateStatus(_)
         | BackendEvent::UpdateRestore(_)
         | BackendEvent::RequestAppQuitForUpdate
+        | BackendEvent::SubscriptionPreview { .. }
+        | BackendEvent::SubscriptionImportResult { .. }
         | BackendEvent::SubscriptionImportFinished { .. }
         | BackendEvent::SubscriptionSourceLoaded { .. }
         | BackendEvent::SubscriptionEditFinished { .. }
@@ -456,11 +462,17 @@ impl UiState {
             sysproxy_bypass_edit,
             sysproxy_bypass_error: None,
             sub_name_edit: TextEdit::new(""),
-            sub_source_edit: TextEdit::new(""),
-            sub_form_error: None,
+            sub_source_edit: TextEdit::new("").secure(),
+            sub_request: None,
+            sub_preview: None,
+            imported_sub_id: None,
+            sub_switch_pending: false,
+            sub_proxy_pending: false,
+            sub_more_id: None,
+            sub_delete_id: None,
             editing_sub_id: None,
             sub_edit_name_edit: TextEdit::new(""),
-            sub_edit_source_edit: TextEdit::new(""),
+            sub_edit_source_edit: TextEdit::new("").secure(),
             sub_edit_loaded_source: None,
             sub_edit_source_dirty: false,
             sub_edit_saving: false,
@@ -469,7 +481,6 @@ impl UiState {
             sub_edit_session: 0,
             sub_edit_active_session: None,
             sub_edit_inflight: VecDeque::new(),
-            empty_sub_url_edit: TextEdit::new(""),
             stats_config_modal_open: false,
             stats_modal_target_sub_id: None,
             stats_modal_quota_edit: TextEdit::new("200"),
@@ -636,6 +647,15 @@ impl UiState {
         }
         if cancels_sync {
             self.stats_syncing_sub_id = None;
+        }
+        if has_bridge && self.imported_sub_id.is_some() {
+            match &optimistic {
+                UiCommand::SwitchSubscription(_) => self.sub_switch_pending = true,
+                UiCommand::ToggleSystemProxy | UiCommand::ForceTakeoverSystemProxy => {
+                    self.sub_proxy_pending = self.app.core_status.is_running();
+                }
+                _ => {}
+            }
         }
         apply_optimistic_command(&mut self.app, &optimistic);
         self.bump_overview_rev();
@@ -885,10 +905,45 @@ impl UiState {
                 BackendEvent::Toast(notice) => is_usage_sync_toast(notice),
                 _ => false,
             };
-            let import_succeeded = matches!(
-                &ev,
-                BackendEvent::SubscriptionImportFinished { ok: true, .. }
-            );
+            match ev {
+                BackendEvent::SubscriptionPreview { request_id, result } => {
+                    if self.sub_request == Some(request_id) && self.sub_preview.is_none() {
+                        self.app.sub_importing = false;
+                        match result {
+                            Ok(preview) => self.sub_preview = Some(preview),
+                            Err(error) => {
+                                self.sub_request = None;
+                                self.app.empty_sub_error = Some(error);
+                            }
+                        }
+                        changed = true;
+                    }
+                    continue;
+                }
+                BackendEvent::SubscriptionImportResult { request_id, result } => {
+                    if self.sub_request == Some(request_id) && self.saving_subscription() {
+                        self.app.sub_importing = false;
+                        match result {
+                            Ok(id) => {
+                                self.sub_request = None;
+                                self.cancel_subscription_import();
+                                self.imported_sub_id = Some(id);
+                            }
+                            Err(error) => self.app.empty_sub_error = Some(error),
+                        }
+                        changed = true;
+                    }
+                    continue;
+                }
+                BackendEvent::SubscriptionImportFinished { .. } if self.sub_request.is_some() => {
+                    continue;
+                }
+                BackendEvent::Subscriptions(..) => self.sub_switch_pending = false,
+                BackendEvent::SystemProxy(_) | BackendEvent::SystemProxyTakeoverRequired(_) => {
+                    self.sub_proxy_pending = false;
+                }
+                _ => {}
+            }
             if clears_usage_sync {
                 self.stats_syncing_sub_id = None;
             }
@@ -987,7 +1042,20 @@ impl UiState {
             {
                 self.close_subscription_edit();
             }
+            for opened in [
+                &mut self.sub_delete_id,
+                &mut self.sub_more_id,
+                &mut self.imported_sub_id,
+            ] {
+                if opened
+                    .as_ref()
+                    .is_some_and(|id| !self.app.settings.subscriptions.iter().any(|s| &s.id == id))
+                {
+                    *opened = None;
+                }
+            }
             if status_changed && !self.app.core_is_serving() {
+                self.sub_proxy_pending = false;
                 self.app.testing_group = None;
             }
             if is_running_status {
@@ -996,9 +1064,6 @@ impl UiState {
             if sync_port && !self.port_edit.focused {
                 self.port_edit.replace_text(&self.app.port_draft);
                 self.port_error = None;
-            }
-            if import_succeeded {
-                self.empty_sub_url_edit.clear();
             }
             if is_toast {
                 self.toast_shown_at = Some(Instant::now());
@@ -1063,6 +1128,7 @@ impl UiState {
             }
         }
         self.chain_editor = None;
+        self.sub_source_edit.set_revealed(false);
         if page == Page::Overview {
             self.bump_overview_rev();
         }
@@ -1075,7 +1141,8 @@ impl UiState {
         if page != Page::Settings {
             self.port_error = None;
             self.close_sysproxy_bypass_edit();
-            self.sub_form_error = None;
+            self.sub_more_id = None;
+            self.sub_delete_id = None;
             self.close_subscription_edit();
         }
         if page != Page::Stats {
@@ -1100,9 +1167,105 @@ impl UiState {
         self.sysproxy_bypass_error = None;
     }
 
-    pub fn begin_subscription_edit(&mut self, sub: &SubscriptionMeta) {
+    pub(crate) fn saving_subscription(&self) -> bool {
+        self.app.sub_importing && self.sub_preview.is_some()
+    }
+
+    pub(crate) fn invalidate_subscription_preview(&mut self) {
+        if self.saving_subscription() {
+            return;
+        }
+        if let Some(id) = self.sub_request.take() {
+            self.dispatch(UiCommand::DiscardSubscriptionPreview(id));
+        }
+        self.sub_preview = None;
+        self.app.sub_importing = false;
+        self.app.empty_sub_error = None;
+        self.imported_sub_id = None;
+        self.sub_switch_pending = false;
+        self.sub_proxy_pending = false;
+    }
+
+    pub(crate) fn cancel_subscription_import(&mut self) {
+        if self.saving_subscription() {
+            return;
+        }
+        self.invalidate_subscription_preview();
         self.app.add_sub_open = false;
-        self.sub_form_error = None;
+        self.sub_source_edit.set_revealed(false);
+        self.sub_source_edit.clear();
+        self.sub_name_edit.clear();
+    }
+
+    pub(crate) fn set_import_source(&mut self, source: &str) {
+        if self.saving_subscription() {
+            return;
+        }
+        self.invalidate_subscription_preview();
+        self.sub_source_edit.set_revealed(false);
+        self.sub_source_edit.replace_text(source.trim());
+    }
+
+    pub(crate) fn preview_subscription(&mut self) {
+        if self.app.sub_importing || self.sub_preview.is_some() {
+            return;
+        }
+        let source = self.sub_source_edit.text.trim();
+        if let Err(msg) = meowoo_model::validate_subscription_input(source) {
+            self.app.empty_sub_error = Some(msg.into());
+            return;
+        }
+        if source.len() > 2 * 1024 * 1024 {
+            self.app.empty_sub_error = Some("内容较大，请保存为文件后使用「选择文件」。".into());
+            return;
+        }
+        static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let request_id = (u64::from(std::process::id()) << 32)
+            | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let source = source.to_owned();
+        self.sub_source_edit.set_revealed(false);
+        if self.dispatch(UiCommand::PreviewSubscription { request_id, source }) {
+            self.app.sub_importing = true;
+            self.app.empty_sub_error = None;
+            self.sub_request = Some(request_id);
+        } else {
+            self.app.empty_sub_error = Some("无法连接后台，请重试。".into());
+        }
+    }
+
+    pub(crate) fn confirm_subscription(&mut self, activate: bool) {
+        let Some(request_id) = self.sub_request else {
+            return;
+        };
+        if self.app.sub_importing || self.sub_preview.is_none() {
+            return;
+        }
+        let name = self.sub_name_edit.text.trim().to_owned();
+        if name.contains("://") {
+            self.app.empty_sub_error = Some("请将链接粘贴到来源输入框。".into());
+            return;
+        }
+        self.sub_source_edit.set_revealed(false);
+        if self.dispatch(UiCommand::ConfirmSubscription {
+            request_id,
+            name,
+            activate,
+        }) {
+            self.app.empty_sub_error = None;
+            self.app.sub_importing = true;
+        } else {
+            self.app.empty_sub_error = Some("无法连接后台，请重试。".into());
+        }
+    }
+
+    pub fn begin_subscription_edit(&mut self, sub: &SubscriptionMeta) {
+        if self.saving_subscription() {
+            return;
+        }
+        self.app.add_sub_open = false;
+        self.sub_source_edit.set_revealed(false);
+        self.sub_more_id = None;
+        self.sub_edit_source_edit.set_revealed(false);
         self.sub_edit_session = self.sub_edit_session.wrapping_add(1);
         self.sub_edit_active_session = Some(self.sub_edit_session);
         self.editing_sub_id = Some(sub.id.clone());
@@ -1121,6 +1284,7 @@ impl UiState {
     pub fn close_subscription_edit(&mut self) {
         self.editing_sub_id = None;
         self.sub_edit_active_session = None;
+        self.sub_edit_source_edit.set_revealed(false);
         self.sub_edit_name_edit.clear();
         self.sub_edit_source_edit.clear();
         self.sub_edit_loaded_source = None;

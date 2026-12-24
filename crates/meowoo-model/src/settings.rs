@@ -18,11 +18,20 @@ pub enum SubscriptionKind {
     LocalFile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubscriptionSourceInputKind {
     RemoteUrl,
     ProxyLinks,
+    Yaml,
     LocalPath,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionPreview {
+    pub kind: SubscriptionSourceInputKind,
+    pub source_label: String,
+    pub suggested_name: String,
+    pub node_count: usize,
 }
 
 pub const PROXY_URI_SCHEMES: &[&str] = &[
@@ -37,16 +46,64 @@ pub const PROXY_URI_SCHEMES: &[&str] = &[
 
 #[must_use]
 pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        SubscriptionSourceInputKind::RemoteUrl
-    } else if PROXY_URI_SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
+    use SubscriptionSourceInputKind as Kind;
+    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("");
+    let starts = |scheme: &str| {
+        first
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    };
+    if starts("http://") || starts("https://") {
+        Kind::RemoteUrl
+    } else if PROXY_URI_SCHEMES.iter().any(|scheme| starts(scheme)) {
+        Kind::ProxyLinks
+    } else if raw.contains('\n')
+        || raw.starts_with('{')
+        || first.contains(": ")
+        || first.ends_with(':')
     {
-        SubscriptionSourceInputKind::ProxyLinks
+        Kind::Yaml
     } else {
-        SubscriptionSourceInputKind::LocalPath
+        Kind::LocalPath
+    }
+}
+
+pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputKind, &'static str> {
+    use SubscriptionSourceInputKind as Kind;
+    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    if raw.is_empty() {
+        return Err("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径");
+    }
+    let kind = classify_subscription_source(raw);
+    match kind {
+        Kind::RemoteUrl
+            if raw.contains(char::is_whitespace)
+                || !raw.split_once("://").is_some_and(|(_, rest)| {
+                    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+                }) =>
+        {
+            Err("请检查订阅链接，每次只能导入一个 HTTP(S) 地址")
+        }
+        Kind::LocalPath => {
+            let path = raw.trim_matches(['\'', '"']);
+            if path.contains("://") {
+                return Err("不支持此链接，请使用 HTTP(S) 订阅或节点分享链接");
+            }
+            if !path.starts_with(['/', '~', '.'])
+                && ![".yaml", ".yml", ".txt", ".conf"]
+                    .iter()
+                    .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+            {
+                return Err("订阅链接需要以 http:// 或 https:// 开头");
+            }
+            Ok(kind)
+        }
+        _ => Ok(kind),
     }
 }
 
@@ -680,6 +737,42 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    #[must_use]
+    pub fn subscription_label(&self, sub: &SubscriptionMeta) -> String {
+        let mut matches = self.subscriptions.iter().filter(|s| s.name == sub.name);
+        let Some(index) = matches.position(|s| s.id == sub.id) else {
+            return sub.name.clone();
+        };
+        if index > 0 || matches.next().is_some() {
+            format!("{} · {}", sub.name, index + 1)
+        } else {
+            sub.name.clone()
+        }
+    }
+
+    #[must_use]
+    pub fn unique_subscription_name(&self, base: &str) -> String {
+        let mut name = base.to_owned();
+        let mut number = 1;
+        while self.subscriptions.iter().any(|sub| sub.name == name) {
+            number += 1;
+            name = format!("{base} ({number})");
+        }
+        name
+    }
+
+    #[must_use]
+    pub fn subscription_after_deletion(&self, id: &str) -> Option<&SubscriptionMeta> {
+        let active = self.active_subscription_id.as_deref()?;
+        self.subscriptions.iter().find(|s| {
+            if active == id {
+                s.id != id
+            } else {
+                s.id == active
+            }
+        })
+    }
+
     /// Returns the persisted outbound mode, defaulting to [`OutboundMode::Rule`] for legacy
     /// `settings.json` files that predate `last_session_outbound_mode`.
     #[must_use]
@@ -987,6 +1080,77 @@ impl HelperServiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_import_recognizes_links_profiles_and_paths_before_dispatch() {
+        use SubscriptionSourceInputKind as Kind;
+        for (raw, kind) in [
+            ("HTTPs://user:pw@site.invalid/once", Kind::RemoteUrl),
+            (
+                " # notice\ntrOjan://pw@site.invalid:443#Tokyo\n",
+                Kind::ProxyLinks,
+            ),
+            ("\u{feff}proxies: []", Kind::Yaml),
+            ("---\nproxy-providers:\n  host: {}", Kind::Yaml),
+            ("{rules: ['MATCH,DIRECT']}", Kind::Yaml),
+            ("~/Downloads/Office Profile.yaml", Kind::LocalPath),
+            ("'./新配置.yml'", Kind::LocalPath),
+        ] {
+            assert_eq!(validate_subscription_input(raw), Ok(kind));
+        }
+        for scheme in PROXY_URI_SCHEMES {
+            assert_eq!(
+                validate_subscription_input(&format!("{scheme}demo")),
+                Ok(Kind::ProxyLinks)
+            );
+        }
+        for bad in [
+            "",
+            "https://",
+            "site.invalid/path",
+            "ftp://site.invalid",
+            "https://one\nhttps://two",
+        ] {
+            assert!(validate_subscription_input(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_import_disambiguates_names_without_rewriting_existing_settings() {
+        let cfg = AppSettings {
+            subscriptions: ["A", "A", "A (2)"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| SubscriptionMeta {
+                    id: i.to_string(),
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), "A · 1");
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "A · 2");
+        assert_eq!(cfg.unique_subscription_name("A"), "A (3)");
+        assert_eq!(cfg.subscriptions[0].name, "A");
+        let mut state = crate::AppState::default();
+        state.settings = cfg;
+        assert!(state.active_subscription().is_none());
+        assert_eq!(
+            state.stats_target_subscription(),
+            state.settings.subscriptions.first()
+        );
+        assert!(state.settings.subscription_after_deletion("0").is_none());
+        state.settings.active_subscription_id = Some("1".into());
+        assert_eq!(
+            state.settings.subscription_after_deletion("1"),
+            state.settings.subscriptions.first()
+        );
+        assert_eq!(
+            state.settings.subscription_after_deletion("0"),
+            state.active_subscription()
+        );
+    }
 
     #[test]
     fn proxy_group_order_is_scoped_to_the_active_subscription() {

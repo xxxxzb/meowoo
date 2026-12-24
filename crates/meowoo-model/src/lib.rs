@@ -45,10 +45,11 @@ pub use settings::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DEFAULT_SYSTEM_PROXY_BYPASS, DnsConfigStrategy,
     HelperServiceState, MAX_SYSTEM_PROXY_BYPASS_ENTRIES, MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN,
     PAC_AUTO_CONFIG_ENDPOINT, PROXY_URI_SCHEMES, SubscriptionKind, SubscriptionMeta,
-    SubscriptionSourceInputKind, SystemProxyBypassError, SystemProxyConflictKind, SystemProxyState,
-    SystemProxyTakeoverPrompt, TunStatus, classify_subscription_source,
-    default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
-    parse_system_proxy_bypass_input, summarize_system_proxy_bypass,
+    SubscriptionPreview, SubscriptionSourceInputKind, SystemProxyBypassError,
+    SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
+    classify_subscription_source, default_system_proxy_bypass,
+    format_system_proxy_bypass_for_editor, parse_system_proxy_bypass_input,
+    summarize_system_proxy_bypass, validate_subscription_input,
     validate_system_proxy_bypass_entries, validate_system_proxy_bypass_entry,
 };
 pub use stats::{

@@ -1328,6 +1328,25 @@ impl SubscriptionFetcher {
     }
 }
 
+#[must_use]
+pub fn single_node_name(yaml: &str) -> Option<String> {
+    let profile = serde_saphyr::from_str::<Value>(yaml).ok()?;
+    let mut nodes = profile
+        .get("proxies")?
+        .as_array()?
+        .iter()
+        .filter(|node| !is_notice_entry(node));
+    let name = nodes.next()?.get("name")?.as_str()?.trim();
+    if nodes.next().is_some()
+        || name.is_empty()
+        || name.contains("://")
+        || name.contains(['@', '?', '#', '\n', '\r'])
+    {
+        return None;
+    }
+    Some(name.chars().take(64).collect())
+}
+
 /// Normalizes a Clash YAML profile, plaintext node-URI list, or Base64 subscription body
 /// into a validated Clash YAML string and returns `(yaml, node_count)`.
 pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGenError> {

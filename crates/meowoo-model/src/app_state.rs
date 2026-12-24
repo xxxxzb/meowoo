@@ -209,6 +209,16 @@ pub enum UiCommand {
         channel: UpdateChannel,
     },
     ReloadConfig,
+    PreviewSubscription {
+        request_id: u64,
+        source: String,
+    },
+    ConfirmSubscription {
+        request_id: u64,
+        name: String,
+        activate: bool,
+    },
+    DiscardSubscriptionPreview(u64),
     AddRemoteSubscription {
         name: String,
         url: String,
@@ -328,6 +338,14 @@ pub enum BackendEvent {
     UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
+    SubscriptionPreview {
+        request_id: u64,
+        result: Result<crate::settings::SubscriptionPreview, String>,
+    },
+    SubscriptionImportResult {
+        request_id: u64,
+        result: Result<String, String>,
+    },
     SubscriptionImportFinished {
         ok: bool,
         error: Option<String>,
@@ -857,7 +875,9 @@ impl AppState {
                     self.empty_sub_error = error;
                 }
             }
-            BackendEvent::SubscriptionSourceLoaded { .. }
+            BackendEvent::SubscriptionPreview { .. }
+            | BackendEvent::SubscriptionImportResult { .. }
+            | BackendEvent::SubscriptionSourceLoaded { .. }
             | BackendEvent::SubscriptionEditFinished { .. } => {}
             BackendEvent::ConfigPath(path) => {
                 self.config_path_display = path;
@@ -968,15 +988,10 @@ impl AppState {
         (total_bps, 0)
     }
 
-    /// Returns the currently active subscription (explicit `active_subscription_id`, or first).
     #[must_use]
     pub fn active_subscription(&self) -> Option<&SubscriptionMeta> {
-        if let Some(id) = self.settings.active_subscription_id.as_deref()
-            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
-        {
-            return Some(sub);
-        }
-        self.settings.subscriptions.first()
+        let id = self.settings.active_subscription_id.as_deref()?;
+        self.settings.subscriptions.iter().find(|s| s.id == id)
     }
 
     /// Returns the subscription currently targeted on the Subscription Usage tab.
@@ -988,6 +1003,7 @@ impl AppState {
             return Some(sub);
         }
         self.active_subscription()
+            .or_else(|| self.settings.subscriptions.first())
     }
 
     /// Resolves the split-routing dataset for the active window, preferring explicit fixture data

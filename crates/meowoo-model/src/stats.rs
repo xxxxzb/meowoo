@@ -1805,8 +1805,23 @@ pub fn evaluate_usage_alert(
     )
 }
 
-pub fn evaluate_usage_alert_at(subscription_name:&str,cycle_key:&str,used_bytes:u64,quota_bytes:Option<u64>,cfg:&mut StatsUsageConfig,as_of_unix:u64)->Option<ToastNotice>{
-    take_usage_alert(subscription_name,cycle_key,used_bytes,quota_bytes,cfg,as_of_unix).map(|(_,notice)|notice)
+pub fn evaluate_usage_alert_at(
+    subscription_name: &str,
+    cycle_key: &str,
+    used_bytes: u64,
+    quota_bytes: Option<u64>,
+    cfg: &mut StatsUsageConfig,
+    as_of_unix: u64,
+) -> Option<ToastNotice> {
+    take_usage_alert(
+        subscription_name,
+        cycle_key,
+        used_bytes,
+        quota_bytes,
+        cfg,
+        as_of_unix,
+    )
+    .map(|(_, notice)| notice)
 }
 
 pub fn take_usage_alert(

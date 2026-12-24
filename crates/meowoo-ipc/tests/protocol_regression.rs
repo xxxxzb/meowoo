@@ -78,6 +78,9 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::CheckCoreUpdate => "CheckCoreUpdate",
         UiCommand::StartCoreUpgrade { .. } => "StartCoreUpgrade",
         UiCommand::ReloadConfig => "ReloadConfig",
+        UiCommand::PreviewSubscription { .. } => "PreviewSubscription",
+        UiCommand::ConfirmSubscription { .. } => "ConfirmSubscription",
+        UiCommand::DiscardSubscriptionPreview(_) => "DiscardSubscriptionPreview",
         UiCommand::AddRemoteSubscription { .. } => "AddRemoteSubscription",
         UiCommand::AddLocalProfile { .. } => "AddLocalProfile",
         UiCommand::AddProxyLinks { .. } => "AddProxyLinks",
@@ -136,6 +139,8 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::AppUpdateStatus(_) => "AppUpdateStatus",
         BackendEvent::RequestAppQuitForUpdate => "RequestAppQuitForUpdate",
         BackendEvent::Subscriptions(_, _) => "Subscriptions",
+        BackendEvent::SubscriptionPreview { .. } => "SubscriptionPreview",
+        BackendEvent::SubscriptionImportResult { .. } => "SubscriptionImportResult",
         BackendEvent::SubscriptionImportFinished { .. } => "SubscriptionImportFinished",
         BackendEvent::SubscriptionSourceLoaded { .. } => "SubscriptionSourceLoaded",
         BackendEvent::SubscriptionEditFinished { .. } => "SubscriptionEditFinished",
@@ -278,6 +283,16 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             channel: UpdateChannel::Stable,
         },
         UiCommand::ReloadConfig,
+        UiCommand::PreviewSubscription {
+            request_id: 42,
+            source: "proxies: []".into(),
+        },
+        UiCommand::ConfirmSubscription {
+            request_id: 42,
+            name: "demo".into(),
+            activate: false,
+        },
+        UiCommand::DiscardSubscriptionPreview(42),
         UiCommand::AddRemoteSubscription {
             name: "主订阅".into(),
             url: "https://example.invalid/feed.yaml".into(),
@@ -331,7 +346,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 58, "expected all 58 UiCommand variants");
+    assert_eq!(seen_tags.len(), 61, "expected all 61 UiCommand variants");
 }
 
 #[test]
@@ -672,6 +687,19 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             }],
             Some("sub-1".into()),
         ),
+        BackendEvent::SubscriptionPreview {
+            request_id: 42,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind: meowoo_model::SubscriptionSourceInputKind::Yaml,
+                source_label: "YAML".into(),
+                suggested_name: "demo".into(),
+                node_count: 3,
+            }),
+        },
+        BackendEvent::SubscriptionImportResult {
+            request_id: 42,
+            result: Ok("sub-2".into()),
+        },
         BackendEvent::SubscriptionImportFinished {
             ok: false,
             error: Some("订阅下载超时".into()),
@@ -706,10 +734,18 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 40, "expected all 40 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 42, "expected all 42 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
+        BackendEvent::SubscriptionPreview {
+            request_id: 42,
+            result: Err("读取失败".into()),
+        },
+        BackendEvent::SubscriptionImportResult {
+            request_id: 42,
+            result: Err("保存失败".into()),
+        },
         BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort),
         BackendEvent::UpdateRestore(UpdateRestore::Reconnecting),
         BackendEvent::UpdateRestore(UpdateRestore::Idle),

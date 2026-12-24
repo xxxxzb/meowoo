@@ -3,20 +3,14 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
 
 use meowoo_model::api::DelayStatus;
-use meowoo_model::format::{
-    classify_region, country_badge, format_relative_time, redact_subscription_url,
-};
+use meowoo_model::format::{classify_region, country_badge, format_relative_time};
 use meowoo_model::{
-    MultiplierSource, NodeMultiplier, OutboundMode, PROXY_URI_SCHEMES, Page, ProxyNode, ProxySort,
-    RegionFilter, StatsUsageConfig, ToastLevel, UiCommand, resolve_node_multiplier,
+    MultiplierSource, NodeMultiplier, OutboundMode, Page, ProxyNode, ProxySort, RegionFilter,
+    StatsUsageConfig, UiCommand, resolve_node_multiplier,
 };
-use rune::{
-    Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LoopSpec, Phase, Shadow, Span, Tx, col,
-    el, icon, memo, row, text,
-};
+use rune::{Anim, Cursor, Drag, El, Phase, Shadow, Span, Tx, col, el, icon, memo, row, text};
 
 #[cfg(test)]
 thread_local! {
@@ -35,10 +29,10 @@ pub(crate) fn proxy_grid_build_count() -> usize {
 
 use crate::icons;
 use crate::state::{GroupDrag, UiState};
-use crate::theme::{Palette, R_LG, R_MD, mono, motion, sans};
+use crate::theme::{Palette, R_LG, mono, motion, sans};
 use crate::widgets::{
     button_ghost, button_primary_busy, button_tonal, card, chip, contains_ascii_case_insensitive,
-    country_badge_box, latency_meter, search_box, shimmer_bar, tag, themed_text_input,
+    country_badge_box, latency_meter, search_box, shimmer_bar, tag,
 };
 
 const GROUP_ROW_GAP: f32 = 2.0;
@@ -703,7 +697,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     }
     let right_panel = right_panel.child(node_grid);
 
-    row()
+    let panels = row()
         .w_full()
         .items_start()
         .gap(16.0)
@@ -711,6 +705,17 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
             col()
                 .w(if narrow { 196.0 } else { 248.0 })
                 .gap(12.0)
+                .child(
+                    text(format!(
+                        "使用中 · {}",
+                        super::subscription_import::current_name(s)
+                    ))
+                    .key("px-active-subscription")
+                    .w_full()
+                    .truncate()
+                    .font(sans(12.0, 500.0))
+                    .color(p.ink2),
+                )
                 .child(groups_card)
                 .child(
                     crate::widgets::button_tonal(
@@ -725,7 +730,12 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         } else {
             groups_card
         })
-        .child(right_panel)
+        .child(right_panel);
+    if let Some(success) = super::subscription_import::success(s, p) {
+        col().w_full().gap(14.0).child(success).child(panels)
+    } else {
+        panels
+    }
 }
 
 fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
@@ -808,260 +818,40 @@ fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) ->
         .center()
         .child(icon(&icons::PROXIES_LG, 26.0).color(p.accent));
 
-    let has_err = s.app.empty_sub_error.is_some();
-    let busy = s.app.sub_importing;
-
-    let mut url_field = row()
-        .key("pe-field")
-        .grow(1.0)
-        .shrink()
-        .h(40.0)
-        .px(14.0)
-        .radius(10.0)
-        .continuous_corners()
-        .fill(p.field_bg)
-        .border(1.0, if has_err { p.bad } else { p.field_line })
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-        .items_center()
-        .gap(10.0)
-        .child(icon(&icons::LINK, 15.0).color(p.ink3))
-        .child(
-            themed_text_input(&s.empty_sub_url_edit, mono(13.0, 400.0), p)
-                .key("pe-url-in")
-                .single_line()
-                .grow(1.0)
-                .shrink()
-                .placeholder("粘贴订阅链接 https://…", p.ink3)
-                .on_edit(|st: &mut UiState| &mut st.empty_sub_url_edit)
-                .on_input_change(|st: &mut UiState, _| {
-                    st.app.empty_sub_error = None;
-                })
-                .on_submit(|st, _| submit_empty_subscription(st)),
-        );
-    if has_err {
-        url_field = url_field.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: p.bad_soft,
-            inset: false,
-        });
-    } else if !p.dark {
-        url_field = url_field.box_shadow(Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 2.0,
-            spread: 0.0,
-            color: p.shadow_color(0.06),
-            inset: true,
-        });
-    }
-
-    let mut add_btn = el()
-        .key("pe-add-btn")
-        .h(40.0)
-        .px(18.0)
-        .radius(10.0)
-        .fill(p.accent_fill)
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 0.0,
-            spread: 0.0,
-            color: Color::WHITE.alpha(0.35),
-            inset: true,
-        })
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 2.0,
-            blur: 8.0,
-            spread: -2.0,
-            color: p.accent_fill.alpha(if p.dark { 0.40 } else { 0.45 }),
-            inset: false,
-        })
-        .center()
-        .continuous_corners()
-        .press_scale(0.97)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .child(
-            row()
-                .items_center()
-                .gap(6.0)
-                .child({
-                    let mut ic = icon(if busy { &icons::REFRESH } else { &icons::PLUS }, 14.0)
-                        .color(p.accent_ink);
-                    if busy {
-                        ic = ic.looping(LoopSpec::rotation(0.95));
-                    }
-                    ic
-                })
-                .child(
-                    text(if busy {
-                        "正在拉取…"
-                    } else {
-                        "添加订阅"
-                    })
-                    .font(sans(13.0, 500.0))
-                    .color(p.accent_ink),
-                ),
-        );
-    if busy {
-        add_btn = add_btn.opacity(0.75);
+    let mut body = col().w(556.0_f32.min(inner_w)).items_center().gap(14.0);
+    if let Some(success) = super::subscription_import::success(s, p) {
+        body = body.child(success);
     } else {
-        add_btn = add_btn
-            .hover(p.accent_2)
-            .cursor(Cursor::Pointer)
-            .on_press(submit_empty_subscription);
-    }
-
-    let input_row = row()
-        .w_full()
-        .mt(28.0)
-        .gap(10.0)
-        .items_center()
-        .child(url_field)
-        .child(add_btn);
-
-    let mut msg_row = row().key("pe-msg").w_full().min_h(16.0).mt(6.0).pl(4.0);
-    if busy {
-        msg_row = msg_row.child(shimmer_bar("pe-import-shimmer", p));
-    } else if let Some(msg) = &s.app.empty_sub_error {
-        msg_row = msg_row.child(
-            text(msg)
-                .font(sans(11.0, 400.0).lh(16.0))
-                .color(p.bad_ink)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
-    }
-
-    let alt_row = row()
-        .mt(2.0)
-        .items_center()
-        .gap(4.0)
-        .child(text("或者").font(sans(12.0, 400.0)).color(p.ink3))
-        .child(empty_alt_button(
-            "pe-import-file",
-            &icons::FILE,
-            "导入配置文件",
-            busy,
-            p,
-            |_, tx| {
-                let opts = FileDialogOptions {
-                    title: "选择配置文件".into(),
-                    ..Default::default()
-                }
-                .filter("YAML 配置文件", &["yaml", "yml", "txt", "conf"]);
-                tx.open_file(opts, |st: &mut UiState, result, _| match result {
-                    Ok(Some(path)) => import_local_config_file(st, &path),
-                    Ok(None) => {}
-                    Err(err) => {
-                        st.show_toast_with_detail(
-                            ToastLevel::Error,
-                            "无法打开文件选择器",
-                            Some("请检查系统文件访问权限后重试。".into()),
-                            Some(err.to_string()),
-                        );
-                    }
-                });
-            },
-        ))
-        .child(empty_alt_button(
-            "pe-paste",
-            &icons::CLIPBOARD,
-            "从剪贴板粘贴",
-            busy,
-            p,
-            |_, tx| {
-                tx.read_clipboard(|st: &mut UiState, content, tx| {
-                    handle_clipboard_paste(st, content.text(), tx);
-                });
-            },
-        ));
-
-    let body = col()
-        .w(520.0_f32.min(inner_w))
-        .items_center()
-        .child(hero_icon)
-        .child(
-            text("还没有节点")
-                .font(sans(28.0, 600.0).lh(34.0))
-                .color(p.ink)
-                .mt(24.0),
-        )
-        .child(
-            col()
-                .mt(10.0)
-                .items_center()
-                .child(
-                    text("添加订阅或导入配置文件后，策略组和节点会显示在这里。")
-                        .font(sans(13.0, 400.0).lh(22.0))
-                        .color(p.ink2),
-                )
-                .child(
-                    text("在那之前，所有流量都直接连接，不经过任何代理。")
-                        .font(sans(13.0, 400.0).lh(22.0))
-                        .color(p.ink2),
-                ),
-        )
-        .child(input_row)
-        .child(msg_row)
-        .child(alt_row);
-
-    let step_item = |num: &str, label: &str, active: bool| {
-        let badge = if active {
-            el().size(18.0, 18.0)
-                .radius(9.0)
-                .fill(p.accent_fill)
-                .center()
-                .child(text(num).font(mono(10.0, 500.0)).color(p.accent_ink))
+        let hint = if s.app.settings.subscriptions.is_empty() {
+            "粘贴订阅或节点分享链接，也可以选择或拖入 Clash / mihomo 配置文件。".to_owned()
         } else {
-            el().size(18.0, 18.0)
-                .radius(9.0)
-                .border(1.0, p.step_line)
-                .center()
-                .child(text(num).font(mono(10.0, 400.0)).color(p.ink3))
+            format!(
+                "正在使用「{}」 · 可在设置中启用其他订阅，或在这里导入。",
+                super::subscription_import::current_name(s)
+            )
         };
-        row()
-            .items_center()
-            .gap(8.0)
-            .child(badge)
-            .child(text(label).font(sans(12.0, 400.0)).color(p.ink2))
-    };
-    let step_link = || el().size(20.0, 1.0).fill(p.step_line);
-
-    let mut steps_card = row()
-        .mt(40.0)
-        .px(18.0)
-        .py(12.0)
-        .gap(14.0)
-        .radius(R_MD)
-        .gradient(p.card_top, p.card_bot)
-        .border(1.0, p.line)
-        .items_center()
-        .child(step_item("1", "添加订阅", true))
-        .child(step_link())
-        .child(step_item("2", "自动拉取节点并测速", false))
-        .child(step_link())
-        .child(step_item("3", "在这里选择出口", false));
-    if let Some(sh) = p.card_shadow {
-        steps_card = steps_card.box_shadow(sh);
+        body = body
+            .child(hero_icon)
+            .child(
+                text("还没有节点")
+                    .font(sans(26.0, 600.0).lh(34.0))
+                    .color(p.ink),
+            )
+            .child(
+                text(hint)
+                    .max_w(500.0)
+                    .max_lines(2)
+                    .font(sans(13.0, 400.0).lh(20.0))
+                    .color(p.ink2),
+            )
+            .child(super::subscription_import::form(s, p, true));
+        if !s.app.settings.subscriptions.is_empty() {
+            body = body.child(button_tonal("pe-manage", None, "管理订阅", p, |st| {
+                st.go(meowoo_model::Page::Settings)
+            }));
+        }
     }
-
-    let note = text("支持 Clash / mihomo 格式的订阅链接和 YAML 配置文件")
-        .font(sans(11.0, 400.0))
-        .color(p.ink3)
-        .mt(16.0);
-
-    let foreground = el().w_full().h_full().center().child(
-        col()
-            .items_center()
-            .child(body)
-            .child(steps_card)
-            .child(note),
-    );
+    let foreground = el().w_full().h_full().center().child(body);
 
     el().key("px-empty")
         .w_full()
@@ -1069,32 +859,6 @@ fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) ->
         .child(ghost_layer)
         .child(radial_scrim)
         .child(foreground)
-}
-
-fn empty_alt_button(
-    key: &'static str,
-    ic: &'static Icon,
-    label: &'static str,
-    disabled: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState, &mut Tx) + 'static,
-) -> El {
-    let mut b = el().key(key).h(28.0).px(10.0).radius(7.0).center().child(
-        row()
-            .items_center()
-            .gap(6.0)
-            .child(icon(ic, 14.0).color(p.ink2))
-            .child(text(label).font(sans(12.0, 500.0)).color(p.ink2)),
-    );
-    if disabled {
-        b = b.opacity(0.6);
-    } else {
-        b = b
-            .hover(p.nav_hover)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(on_press);
-    }
-    b
 }
 
 fn nodes_empty_box(s: &UiState, p: &Palette) -> El {
@@ -1149,92 +913,6 @@ fn nodes_empty_box(s: &UiState, p: &Palette) -> El {
         .border_dash(4.0, 3.0)
         .center()
         .child(content)
-}
-
-fn submit_empty_subscription(st: &mut UiState) {
-    if st.app.sub_importing {
-        return;
-    }
-    let raw = st.empty_sub_url_edit.text.trim().to_string();
-    if raw.is_empty() {
-        st.app.empty_sub_error = Some("先粘贴一个订阅链接".into());
-        return;
-    }
-    let lower = raw.to_ascii_lowercase();
-    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        st.app.empty_sub_error = Some("订阅链接需要以 http:// 或 https:// 开头".into());
-        return;
-    }
-    st.app.empty_sub_error = None;
-    let name = subscription_name_from_url(&raw);
-    if st.dispatch(UiCommand::AddRemoteSubscription { name, url: raw }) {
-        st.app.sub_importing = true;
-    }
-}
-
-fn import_local_config_file(st: &mut UiState, path: &Path) {
-    if st.app.sub_importing {
-        return;
-    }
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("本地配置")
-        .to_string();
-    st.app.empty_sub_error = None;
-    if st.dispatch(UiCommand::AddLocalProfile {
-        name,
-        path: path.to_string_lossy().into_owned(),
-    }) {
-        st.app.sub_importing = true;
-    }
-}
-
-fn handle_clipboard_paste(st: &mut UiState, raw: &str, tx: &mut Tx) {
-    if st.app.sub_importing {
-        return;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        st.app.empty_sub_error = Some("剪贴板里没有内容".into());
-        tx.focus("pe-url-in", false);
-        return;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let is_proxy_uri = PROXY_URI_SCHEMES.iter().any(|s| lower.starts_with(s));
-    let is_clash_yaml = trimmed.contains('\n')
-        && (trimmed.contains("proxies:")
-            || trimmed.contains("proxy-groups:")
-            || trimmed.contains("proxy-providers:"));
-    if is_proxy_uri || is_clash_yaml {
-        st.app.empty_sub_error = None;
-        if st.dispatch(UiCommand::AddProxyLinks {
-            name: "剪贴板导入".into(),
-            content: trimmed.to_string(),
-        }) {
-            st.app.sub_importing = true;
-        }
-        return;
-    }
-    st.empty_sub_url_edit.replace_text(trimmed);
-    st.app.empty_sub_error = None;
-    tx.focus("pe-url-in", false);
-}
-
-fn subscription_name_from_url(url: &str) -> String {
-    let redacted = redact_subscription_url(url);
-    let host = redacted
-        .strip_prefix("https://")
-        .or_else(|| redacted.strip_prefix("http://"))
-        .unwrap_or(&redacted)
-        .trim();
-    if host.is_empty() {
-        "订阅".into()
-    } else {
-        host.to_string()
-    }
 }
 
 fn node_card(

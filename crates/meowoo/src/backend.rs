@@ -2000,144 +2000,41 @@ impl<
                     self.system_hosts_fingerprint = prev_fp;
                 }
             }
-            UiCommand::AddRemoteSubscription { name, url } => {
-                let fetcher = match SubscriptionFetcher::new() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let formatted = format_config_gen_error(&e);
-                        let inline_err = formatted.summary.clone();
-                        self.emit
-                            .toast_formatted_error("初始化下载器失败", formatted);
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
+            UiCommand::PreviewSubscription { request_id, source } => {
+                self.subscriptions.discard_preview(None);
+                let source = source.trim().trim_start_matches('\u{feff}').trim();
+                match meowoo_model::validate_subscription_input(source) {
+                    Ok(kind) => {
+                        self.start_import(kind, source.to_owned(), String::new(), Some(request_id))
+                            .await
                     }
-                };
-                self.subscriptions
-                    .start(SubscriptionRequest::Import, async move {
-                        let result = fetcher.fetch(&url).await;
-                        Download::Import { name, url, result }
-                    });
+                    Err(error) => self.emit.send(BackendEvent::SubscriptionPreview {
+                        request_id,
+                        result: Err(error.into()),
+                    }),
+                }
+            }
+            UiCommand::ConfirmSubscription {
+                request_id,
+                name,
+                activate,
+            } => {
+                self.confirm_import(request_id, &name, activate).await;
+            }
+            UiCommand::DiscardSubscriptionPreview(id) => {
+                self.subscriptions.discard_preview(Some(id))
+            }
+            UiCommand::AddRemoteSubscription { name, url } => {
+                self.start_import(SubscriptionSourceInputKind::RemoteUrl, url, name, None)
+                    .await;
             }
             UiCommand::AddLocalProfile { name, path } => {
-                let (src, file_name, normalized, node_count) = match self
-                    .read_and_validate_local_profile(&path, None, "本地配置校验失败（未保存）")
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(inline_err) => {
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
-                    }
-                };
-                let id = next_subscription_id("local", &self.settings.subscriptions);
-                let profile_path = self.dirs.profile_path(&id);
-                if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                    let formatted = format_io_error("保存本地配置文件", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("保存本地配置失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                if let Err(e) = write_local_profile_source(&self.dirs, &id, &src) {
-                    let _ = std::fs::remove_file(&profile_path);
-                    let formatted = format_io_error("记录本地源文件路径", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("记录本地源文件路径失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                let meta = SubscriptionMeta {
-                    id,
-                    name,
-                    kind: SubscriptionKind::LocalFile,
-                    source_label: file_name,
-                    has_local_source: true,
-                    node_count,
-                    used_bytes: None,
-                    total_bytes: None,
-                    expire_date: None,
-                    updated_label: Some("刚刚导入".into()),
-                    updated_at_unix: Some(unix_now()),
-                    userinfo_synced_at_unix: None,
-                    usage_sync_error: None,
-                };
-                if self.commit_new_subscription(meta, true).await {
-                    self.subscriptions.preserve_selection();
-                }
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.start_import(SubscriptionSourceInputKind::LocalPath, path, name, None)
+                    .await;
             }
             UiCommand::AddProxyLinks { name, content } => {
-                let (normalized, node_count) = match self
-                    .parse_and_validate_proxy_links(&content, None, "节点配置校验失败（未保存）")
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(inline_err) => {
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
-                    }
-                };
-                let id = next_subscription_id("links", &self.settings.subscriptions);
-                let profile_path = self.dirs.profile_path(&id);
-                if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                    let formatted = format_io_error("保存节点配置", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("保存节点配置失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                let meta = SubscriptionMeta {
-                    id,
-                    name,
-                    kind: SubscriptionKind::LocalFile,
-                    source_label: format!("{node_count} 个导入节点"),
-                    has_local_source: false,
-                    node_count,
-                    used_bytes: None,
-                    total_bytes: None,
-                    expire_date: None,
-                    updated_label: Some("本地导入".into()),
-                    updated_at_unix: Some(unix_now()),
-                    userinfo_synced_at_unix: None,
-                    usage_sync_error: None,
-                };
-                if self.commit_new_subscription(meta, true).await {
-                    self.subscriptions.preserve_selection();
-                }
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.start_import(SubscriptionSourceInputKind::ProxyLinks, content, name, None)
+                    .await;
             }
             UiCommand::SwitchSubscription(id) => {
                 let prev_active = self.settings.active_subscription_id.clone();
@@ -2382,7 +2279,7 @@ impl<
                             },
                         );
                     }
-                    SubscriptionSourceInputKind::ProxyLinks => {
+                    SubscriptionSourceInputKind::ProxyLinks | SubscriptionSourceInputKind::Yaml => {
                         let (normalized, node_count) = match self
                             .parse_and_validate_proxy_links(
                                 &src,
@@ -2576,7 +2473,10 @@ impl<
                 next.subscriptions.retain(|s| s.id != id);
                 next.remove_subscription_state(&id);
                 let committed = if was_active {
-                    next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
+                    next.active_subscription_id = self
+                        .settings
+                        .subscription_after_deletion(&id)
+                        .map(|s| s.id.clone());
                     self.apply_settings_change_inner(&next, self.streams.visibility(), true)
                         .await
                         .is_some()
@@ -2630,14 +2530,24 @@ impl<
                     &self.settings,
                     &self.emit,
                 );
+                let current = self
+                    .settings
+                    .active_subscription_id
+                    .as_ref()
+                    .and_then(|id| self.settings.subscriptions.iter().find(|sub| &sub.id == id))
+                    .map_or_else(
+                        || "默认配置".into(),
+                        |sub| self.settings.subscription_label(sub),
+                    );
+                let summary = Some(format!("正在使用「{current}」"));
                 if cleanup_failed {
                     self.emit.toast(
                         ToastLevel::Warning,
                         "订阅已移除，部分本地文件或钥匙串记录未能清理",
-                        None,
+                        summary,
                     );
                 } else {
-                    self.emit.toast(ToastLevel::Success, "已删除订阅", None);
+                    self.emit.toast(ToastLevel::Success, "已删除订阅", summary);
                 }
             }
             UiCommand::ConfigureSubscriptionUsage {
@@ -2850,6 +2760,9 @@ impl<
                 main_visible,
                 popover_visible,
             } => {
+                if !main_visible {
+                    self.subscriptions.discard_preview(None);
+                }
                 let core_live = self.machine.has_live_core();
                 let transition = self.streams.set_visibility(
                     UiVisibility {

@@ -212,7 +212,12 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    root
+    if s.app.page == Page::Settings
+        && let Some(dialog) = pages::settings::delete_confirmation(s, &p)
+    {
+        root = root.child(dialog);
+    }
+    root.on_drop_files(crate::on_drop_files)
 }
 
 const NAV_ITEM_HEIGHT: f32 = 34.0;

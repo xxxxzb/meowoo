@@ -22,8 +22,19 @@ use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT};
 use crate::{UiBridge, UiState, on_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
+    let (rt, commands, _) = make_event_runtime(page);
+    (rt, commands)
+}
+
+fn make_event_runtime(
+    page: Page,
+) -> (
+    Runtime<UiState>,
+    mpsc::Receiver<UiCommand>,
+    mpsc::SyncSender<BackendEvent>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
-    let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
     let bridge = UiBridge {
         command_tx: cmd_tx,
         event_rx: ev_rx,
@@ -40,7 +51,7 @@ fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    (rt, cmd_rx)
+    (rt, cmd_rx, ev_tx)
 }
 
 fn click_key(rt: &mut Runtime<UiState>, key: &str, t: f64) {
@@ -5070,20 +5081,15 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
 
     // 1. User enters an unreachable URL on empty Proxies onboarding page and clicks add.
     rt.update(|s, _| {
-        s.empty_sub_url_edit
+        s.sub_source_edit
             .replace_text("http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42");
     });
     rt.frame(0.02);
     click_key(&mut rt, "pe-add-btn", 0.04);
-    assert_eq!(
-        cmd_rx
-            .try_recv()
-            .expect("initial AddRemoteSubscription dispatched"),
-        UiCommand::AddRemoteSubscription {
-            name: "127.0.0.1:19999".into(),
-            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
-        }
-    );
+    let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
+        panic!("expected URL preview");
+    };
+    assert_eq!(source, rt.state.sub_source_edit.text);
 
     // 2. Backend returns structured Chinese summary + redacted raw diagnostic detail.
     let summary =
@@ -5098,9 +5104,9 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
         )))
         .expect("send toast");
     ev_tx
-        .send(BackendEvent::SubscriptionImportFinished {
-            ok: false,
-            error: Some(summary.into()),
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Err(summary.into()),
         })
         .expect("send import finished");
     rt.update(|s, _| {
@@ -5144,15 +5150,16 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     click_key(&mut rt, "toast-more", 0.24);
     assert!(rt.state.app.toast_details_open);
     click_key(&mut rt, "pe-add-btn", 0.28);
-    assert_eq!(
-        cmd_rx
-            .try_recv()
-            .expect("retry AddRemoteSubscription dispatched while toast visible"),
-        UiCommand::AddRemoteSubscription {
-            name: "127.0.0.1:19999".into(),
-            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
-        }
-    );
+    let UiCommand::PreviewSubscription {
+        request_id: retry,
+        source: retry_source,
+    } = cmd_rx.try_recv().unwrap()
+    else {
+        panic!("expected retry while toast visible");
+    };
+    assert_ne!(request_id, retry);
+    assert_eq!(retry_source, source);
+    let request_id = retry;
     ev_tx
         .send(BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Error,
@@ -5162,9 +5169,9 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
         )))
         .expect("send retry toast");
     ev_tx
-        .send(BackendEvent::SubscriptionImportFinished {
-            ok: false,
-            error: Some(summary.into()),
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Err(summary.into()),
         })
         .expect("send retry finished");
     rt.update(|s, _| {
@@ -5808,7 +5815,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         app.page = Page::Proxies;
         app.proxies = ProxiesSnapshot::default();
         let mut ui = UiState::new(app, None);
-        ui.empty_sub_url_edit
+        ui.sub_source_edit
             .replace_text("https://sub.example.com/demo");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
@@ -9055,7 +9062,7 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
         },
     };
 
-    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+    let (mut rt, cmd_rx, events) = make_event_runtime(Page::Settings);
     click_key(&mut rt, "sub-add-btn", 0.05);
     click_key(&mut rt, "sub-name-in", 0.08);
     rt.key(KeyEvent {
@@ -9091,7 +9098,11 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
 
     rt.key(cmd_z.clone());
     rt.frame(0.17);
-    assert_eq!(rt.state.sub_source_edit.text, "https://secret.example");
+    assert!(rt.state.sub_source_edit.is_secure());
+    assert_eq!(
+        rt.state.sub_source_edit.text, "https://secret.example/sub?token=topsecret",
+        "secure editors have no undo history"
+    );
     rt.key(cmd_shift_z.clone());
     rt.frame(0.18);
     assert_eq!(
@@ -9100,10 +9111,44 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     );
 
     click_key(&mut rt, "sub-save", 0.20);
-    assert!(matches!(
-        cmd_rx.try_recv().expect("AddRemoteSubscription"),
-        UiCommand::AddRemoteSubscription { .. }
-    ));
+    let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
+        panic!("expected URL preview");
+    };
+    assert_eq!(source, rt.state.sub_source_edit.text);
+    events
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind: meowoo_model::SubscriptionSourceInputKind::RemoteUrl,
+                source_label: "https://secret.example".into(),
+                suggested_name: "secret.example".into(),
+                node_count: 10,
+            }),
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.21);
+    click_key(&mut rt, "sub-import-activate", 0.22);
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::ConfirmSubscription {
+            request_id,
+            name: "Corp VPN".into(),
+            activate: true,
+        }
+    );
+    events
+        .send(BackendEvent::SubscriptionImportResult {
+            request_id,
+            result: Ok("corp".into()),
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.23);
     assert!(rt.state.sub_name_edit.text.is_empty());
     assert!(rt.state.sub_source_edit.text.is_empty());
 

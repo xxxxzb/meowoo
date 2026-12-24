@@ -8,6 +8,7 @@ use meowoo_model::{CoreStatus, PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind
 use meowoo_platform::{OsProxySnapshot, ProxyEndpoint};
 
 mod recovery;
+mod subscription_import;
 
 struct MockSystemProxy {
     snapshot: Mutex<OsProxySnapshot>,
@@ -168,13 +169,36 @@ async fn dispatch_isolated_with_client(
     emit: &Arc<Emitter>,
     client: Option<CoreClient>,
 ) {
+    let mut rt = isolated_runtime(dirs, settings, credentials, emit);
+    rt.client = client;
+    rt.core_updates = std::mem::take(jobs);
+    rt.handle_command(cmd).await;
+    while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
+        if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
+            rt.finish_subscription(download).await;
+        }
+    }
+    *settings = rt.settings;
+    *jobs = rt.core_updates;
+}
+
+fn isolated_runtime(
+    dirs: &AppDirs,
+    settings: &AppSettings,
+    credentials: &Arc<meowoo_platform::InMemoryCredentialStore>,
+    emit: &Arc<Emitter>,
+) -> BackendRuntime<
+    meowoo_platform::InMemorySystemProxy,
+    MacHelperInstaller,
+    meowoo_platform::InMemoryCredentialStore,
+> {
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
     let (tx, _rx) = async_mpsc::channel(8);
     let service = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let mut rt = BackendRuntime {
+    BackendRuntime {
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
@@ -190,27 +214,19 @@ async fn dispatch_isolated_with_client(
         pending_under_helper: false,
         pending_core_version: None,
         helper: isolated_helper(),
-        client,
+        client: None,
         streams: StreamSupervisor::new(),
         accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
         delay_test: None,
         backoff_deadline: None,
         internal_tx: tx,
         app_updater: AppUpdateRuntime::new(dirs, false, false, emit),
-        core_updates: std::mem::take(jobs),
+        core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
         rule_provider_refresh: None,
         shutdown: CancellationToken::new(),
         emit: Arc::clone(emit),
-    };
-    rt.handle_command(cmd).await;
-    while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
-        if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
-            rt.finish_subscription(download).await;
-        }
     }
-    *settings = rt.settings;
-    *jobs = rt.core_updates;
 }
 
 #[tokio::test]

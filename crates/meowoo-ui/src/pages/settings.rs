@@ -3,10 +3,9 @@
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, CoreStatus, DnsConfigStrategy, DnsMode,
-    HelperServiceState, LogLevel, Port, SubscriptionKind, SubscriptionMeta,
-    SubscriptionSourceInputKind, SystemProxyState, ThemePreference, TunStatus, UiCommand,
-    UpdateChannel, UpgradeStage, UsageSourceState, WindowMaterial, classify_subscription_source,
-    default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
+    HelperServiceState, LogLevel, Port, SubscriptionKind, SubscriptionMeta, SystemProxyState,
+    ThemePreference, TunStatus, UiCommand, UpdateChannel, UpgradeStage, UsageSourceState,
+    WindowMaterial, default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
     parse_system_proxy_bypass_input, summarize_system_proxy_bypass,
 };
 use rune::{Cursor, El, Shadow, TextEdit, Transition, col, el, icon, row, text};
@@ -313,6 +312,14 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
                 .min_w(0.0)
                 .placeholder("订阅名称", p.ink3)
                 .on_edit(spec.name_accessor)
+                .on_input_paste(|st: &mut UiState, clip, _| {
+                    if clip.text().contains("://") || clip.text().trim().contains('\n') {
+                        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
+                        st.sub_edit_error = Some("请将链接或配置粘贴到来源输入框。".into());
+                        return true;
+                    }
+                    false
+                })
                 .on_input_change(move |st: &mut UiState, _| on_name_change(st))
                 .on_submit(move |st: &mut UiState, _| on_submit(st)),
         );
@@ -337,22 +344,39 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
         .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .items_center()
         .child(
-            el().w_full()
+            row()
+                .w_full()
                 .h_full()
-                .px(10.0)
+                .pl(10.0)
+                .pr(2.0)
                 .clip_rounded(6.0)
                 .items_center()
                 .child(
                     themed_text_input(spec.source_edit, mono(12.0, 400.0), p)
                         .key(spec.url_key)
                         .single_line()
-                        .w_full()
+                        .grow(1.0)
                         .min_w(0.0)
                         .placeholder(spec.source_placeholder, p.ink3)
                         .on_edit(spec.source_accessor)
+                        .on_input_paste(|st: &mut UiState, content, _| {
+                            if !content.text().contains('\n') {
+                                return false;
+                            }
+                            st.sub_edit_source_edit.set_revealed(false);
+                            st.sub_edit_source_edit.replace_text(content.text().trim());
+                            st.sub_edit_source_dirty = true;
+                            st.sub_edit_error = None;
+                            true
+                        })
                         .on_input_change(move |st: &mut UiState, _| on_source_change(st))
                         .on_submit(move |st: &mut UiState, _| on_submit(st)),
-                ),
+                )
+                .child(super::subscription_import::reveal_button(
+                    spec.source_edit,
+                    true,
+                    p,
+                )),
         );
     if url_has_err {
         sub_url_box = sub_url_box.box_shadow(Shadow {
@@ -462,48 +486,24 @@ fn edit_source_placeholder(sub: &SubscriptionMeta) -> String {
 
 fn subscriptions_section(s: &UiState, p: &Palette) -> El {
     let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
-        st.app.add_sub_open = !st.app.add_sub_open;
         if st.app.add_sub_open {
-            st.close_subscription_edit();
+            st.cancel_subscription_import();
         } else {
-            st.sub_form_error = None;
+            st.close_subscription_edit();
+            st.sub_more_id = None;
+            st.imported_sub_id = None;
+            st.app.add_sub_open = true;
         }
     });
 
     let mut cards_col = card(p).key("set-subscriptions-card").w_full();
     if s.app.add_sub_open {
-        let form = subscription_form_row(
-            SubscriptionFormSpec {
-                form_key: "sub-add-form",
-                name_key: "sub-name-in",
-                url_key: "sub-url-in",
-                save_key: "sub-save",
-                cancel_key: "sub-cancel",
-                error_key: "sub-add-error",
-                name_edit: &s.sub_name_edit,
-                source_edit: &s.sub_source_edit,
-                source_placeholder: "订阅链接、节点链接 (vless/ss/trojan/hy2) 或本地 YAML 路径",
-                error: s.sub_form_error.as_deref(),
-                error_field: Some(SubscriptionFormErrorField::Source),
-                saving: false,
-                top_divider: false,
-                bottom_divider: true,
-                name_accessor: |st| &mut st.sub_name_edit,
-                source_accessor: |st| &mut st.sub_source_edit,
-                on_name_change: |st| st.sub_form_error = None,
-                on_source_change: |st| st.sub_form_error = None,
-                on_submit: submit_subscription,
-                on_cancel: |st| {
-                    st.app.add_sub_open = false;
-                    st.sub_form_error = None;
-                },
-            },
-            p,
-        );
-        cards_col = cards_col.child(form);
+        cards_col = cards_col.child(super::subscription_import::form(s, p, false));
+    } else if let Some(success) = super::subscription_import::success(s, p) {
+        cards_col = cards_col.child(success);
     }
 
-    if s.app.settings.subscriptions.is_empty() {
+    if s.app.settings.subscriptions.is_empty() && !s.app.add_sub_open {
         cards_col = cards_col.child(
             el().key("sub-empty").w_full().px(18.0).py(20.0).child(
                 text("尚未添加订阅。当前使用内置默认配置运行，点击右上角「添加订阅」导入链接或本地 YAML。")
@@ -526,12 +526,25 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                 .flex_wrap()
                 .items_center()
                 .gap(8.0)
-                .child(text(&sub.name).font(sans(13.0, 500.0)).color(p.ink));
+                .child(
+                    text(s.app.settings.subscription_label(sub))
+                        .font(sans(13.0, 500.0))
+                        .color(p.ink)
+                        .min_w(0.0)
+                        .truncate(),
+                );
             if active {
                 l1 = l1.child(pill("使用中", p.good_ink, p.good_soft, false));
             }
             if sub.kind == SubscriptionKind::LocalFile {
-                l1 = l1.child(tag("本地文件", p));
+                l1 = l1.child(tag(
+                    if sub.has_local_source {
+                        "本地文件"
+                    } else {
+                        "本地快照"
+                    },
+                    p,
+                ));
             }
 
             let usage = s.app.resolve_subscription_usage_view(Some(sub));
@@ -609,7 +622,8 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                     .child(text(upd).font(sans(11.0, 400.0)).color(p.ink3));
             }
 
-            let del_id = sub.id.clone();
+            let more_id = sub.id.clone();
+            let more_open = s.sub_more_id.as_ref() == Some(&sub.id);
             let editing_this = s.editing_sub_id.as_deref() == Some(sub.id.as_str());
             let sub_for_edit = sub.clone();
             let mut actions = row()
@@ -656,22 +670,17 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                     }
                 },
             );
-            let delete_btn = button_ghost(
-                format!("sub-del-{}", sub.id),
+            actions = actions.child(edit_btn).child(button_ghost(
+                format!("sub-more-{}", sub.id),
                 None,
-                "删除",
+                "更多",
+                more_open,
                 false,
-                true,
                 p,
                 move |st| {
-                    if st.dispatch(UiCommand::DeleteSubscription(del_id.clone()))
-                        && st.editing_sub_id.as_deref() == Some(del_id.as_str())
-                    {
-                        st.close_subscription_edit();
-                    }
+                    st.sub_more_id = (!more_open).then(|| more_id.clone());
                 },
-            );
-            actions = actions.child(edit_btn).child(delete_btn);
+            ));
 
             let mut row_el = row()
                 .key(format!("sub-row-{}", sub.id))
@@ -694,10 +703,34 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                 )
                 .child(col().grow(1.0).min_w(0.0).gap(7.0).child(l1).child(l2))
                 .child(actions);
-            if !editing_this && i + 1 < len {
+            if !editing_this && !more_open && i + 1 < len {
                 row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
             }
             cards_col = cards_col.child(row_el);
+            if more_open {
+                let id = sub.id.clone();
+                cards_col = cards_col.child(
+                    row()
+                        .key(format!("sub-actions-{id}"))
+                        .w_full()
+                        .px(18.0)
+                        .pb(8.0)
+                        .justify_end()
+                        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+                        .child(button_ghost(
+                            format!("sub-del-{id}"),
+                            None,
+                            "删除订阅…",
+                            false,
+                            true,
+                            p,
+                            move |st| {
+                                st.sub_more_id = None;
+                                st.sub_delete_id = Some(id.clone());
+                            },
+                        )),
+                );
+            }
             if editing_this {
                 let placeholder = edit_source_placeholder(sub);
                 let edit_form = subscription_form_row(
@@ -740,38 +773,75 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
     section("订阅", Some(add_btn), cards_col.into_el(), p)
 }
 
-fn submit_subscription(st: &mut UiState) {
-    let name = st.sub_name_edit.text.trim().to_string();
-    let src = st.sub_source_edit.text.trim().to_string();
-    if src.is_empty() {
-        st.sub_form_error = Some("请输入订阅链接、节点链接或本地 YAML 路径".into());
-        return;
-    }
-    st.sub_form_error = None;
-    let label = if name.is_empty() {
-        "自定义订阅".into()
+pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
+    let id = s.sub_delete_id.as_deref()?;
+    let settings = &s.app.settings;
+    let sub = settings.subscriptions.iter().find(|sub| sub.id == id)?;
+    let name = settings.subscription_label(sub);
+    let next = settings.subscription_after_deletion(id);
+    let target = next.map_or_else(|| "默认配置".into(), |sub| settings.subscription_label(sub));
+    let change = if settings.active_subscription_id.as_deref() != Some(id) {
+        format!("删除后继续使用「{target}」")
+    } else if next.is_some() {
+        format!("删除后切换到「{target}」")
     } else {
-        name
+        "删除后回到默认配置".to_owned()
     };
-    let dispatched = match classify_subscription_source(&src) {
-        SubscriptionSourceInputKind::RemoteUrl => st.dispatch(UiCommand::AddRemoteSubscription {
-            name: label,
-            url: src,
-        }),
-        SubscriptionSourceInputKind::ProxyLinks => st.dispatch(UiCommand::AddProxyLinks {
-            name: label,
-            content: src,
-        }),
-        SubscriptionSourceInputKind::LocalPath => st.dispatch(UiCommand::AddLocalProfile {
-            name: label,
-            path: src,
-        }),
+    let source = if sub.has_local_source {
+        "原始 YAML 文件会保留。"
+    } else if sub.kind == SubscriptionKind::Remote {
+        "钥匙串中的订阅链接也会移除，请先确认可以重新获取。"
+    } else {
+        "请先保留原始链接或配置，删除后无法撤销。"
     };
-    if dispatched {
-        st.sub_name_edit.clear();
-        st.sub_source_edit.clear();
-        st.app.add_sub_open = false;
-    }
+    let cancel = button_tonal("sub-delete-cancel", None, "取消", p, |st| {
+        st.sub_delete_id = None
+    })
+    .focusable(true)
+    .autofocus()
+    .default_button();
+    let confirm = button_ghost(
+        "sub-delete-confirm",
+        None,
+        "确认删除",
+        false,
+        true,
+        p,
+        |st| {
+            let Some(id) = st.sub_delete_id.take() else {
+                return;
+            };
+            if st.dispatch(UiCommand::DeleteSubscription(id.clone())) {
+                if st.editing_sub_id.as_ref() == Some(&id) {
+                    st.close_subscription_edit();
+                }
+                if st.imported_sub_id.as_ref() == Some(&id) {
+                    st.imported_sub_id = None;
+                }
+            } else {
+                st.show_toast(
+                    meowoo_model::ToastLevel::Error,
+                    "无法连接后台，订阅未删除。",
+                    None,
+                );
+            }
+        },
+    )
+    .fill(p.bad_soft)
+    .focusable(true);
+    let dialog = card(p).key("sub-delete-dialog").w(446.0).padding(22.0).gap(12.0)
+        .child(text(format!("删除「{name}」？")).key("sub-delete-name").font(sans(16.0, 600.0)).color(p.ink).w_full().max_lines(3))
+        .child(text(format!("将移除本地副本（{} 个节点）、规则调整、用量校准与设置、策略组排序和链式代理覆盖。{source}", sub.node_count))
+            .key("sub-delete-impact").font(sans(13.0, 400.0).lh(21.0)).color(p.ink2).w_full().wrap())
+        .child(text(change).key("sub-delete-target").font(sans(13.0, 500.0)).color(p.ink).w_full().max_lines(3))
+        .child(row().w_full().justify_end().gap(8.0).pt(6.0).child(cancel).child(confirm))
+        .into_el().modal(true, |st: &mut UiState| st.sub_delete_id = None).focus_return(format!("sub-more-{id}"));
+    Some(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(p.shadow_color(if p.dark { 0.48 } else { 0.22 }))
+            .center()
+            .child(dialog),
+    )
 }
 
 fn submit_subscription_edit(st: &mut UiState) {
@@ -798,6 +868,12 @@ fn submit_subscription_edit(st: &mut UiState) {
         st.sub_edit_error = Some("请输入订阅名称".into());
         return;
     }
+    if name.contains("://") {
+        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
+        st.sub_edit_error = Some("请使用不含链接的订阅名称。".into());
+        return;
+    }
+    st.sub_edit_source_edit.set_revealed(false);
     let raw_src = st.sub_edit_source_edit.text.trim().to_string();
     let source_change =
         if raw_src.is_empty() || st.sub_edit_loaded_source.as_deref() == Some(raw_src.as_str()) {
