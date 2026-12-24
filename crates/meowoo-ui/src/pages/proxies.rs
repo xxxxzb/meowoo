@@ -5,8 +5,14 @@ use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use meowoo_model::format::{classify_region, country_badge, redact_subscription_url};
-use meowoo_model::{PROXY_URI_SCHEMES, ProxySort, RegionFilter, ToastLevel, UiCommand};
+use meowoo_model::api::DelayStatus;
+use meowoo_model::format::{
+    classify_region, country_badge, format_relative_time, redact_subscription_url,
+};
+use meowoo_model::{
+    MultiplierSource, NodeMultiplier, OutboundMode, PROXY_URI_SCHEMES, Page, ProxyNode, ProxySort,
+    RegionFilter, StatsUsageConfig, ToastLevel, UiCommand, resolve_node_multiplier,
+};
 use rune::{
     Anim, Color, Cursor, Drag, El, FileDialogOptions, Icon, LoopSpec, Phase, Shadow, Span, Tx, col,
     el, icon, memo, row, text,
@@ -37,11 +43,151 @@ use crate::widgets::{
 
 const GROUP_ROW_GAP: f32 = 2.0;
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum NodeFilter {
+    #[default]
+    All,
+    Favorites,
+    Recent,
+    LowMultiplier,
+}
+
+impl NodeFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Favorites => "收藏",
+            Self::Recent => "最近使用",
+            Self::LowMultiplier => "低倍率 <1x",
+        }
+    }
+}
+
+impl UiState {
+    pub(crate) fn clear_proxy_filters(&mut self) {
+        self.node_filter = NodeFilter::All;
+        self.app.proxy_region = RegionFilter::All;
+        self.app.proxy_search.clear();
+        self.proxy_search_edit.clear();
+    }
+
+    pub fn go_to_proxy_group(&mut self, group: Option<String>) {
+        self.go(Page::Proxies);
+        self.clear_proxy_filters();
+        self.app.selected_group = group
+            .filter(|name| self.app.proxy_page_group(name).is_some())
+            .or_else(|| self.app.default_proxy_group().map(|g| g.name.clone()));
+    }
+
+    pub fn go_to_low_multiplier_nodes(&mut self) {
+        let cfg = self
+            .app
+            .settings
+            .usage_estimate_for(self.app.settings.active_subscription_id.as_deref());
+        let target = self
+            .app
+            .default_proxy_group()
+            .into_iter()
+            .chain(self.app.ordered_groups())
+            .find(|group| {
+                group.is_selectable()
+                    && group.all.iter().flatten().any(|name| {
+                        self.app
+                            .proxies
+                            .proxies
+                            .get(name)
+                            .is_some_and(ProxyNode::is_leaf_node)
+                            && multiplier(name, &cfg).is_some_and(|m| m < NodeMultiplier::ONE)
+                    })
+            })
+            .map(|group| group.name.clone());
+        self.go_to_proxy_group(target);
+        self.node_filter = NodeFilter::LowMultiplier;
+    }
+}
+
+fn multiplier(name: &str, cfg: &StatsUsageConfig) -> Option<NodeMultiplier> {
+    let (value, source) = resolve_node_multiplier(name, cfg);
+    matches!(
+        source,
+        MultiplierSource::ManualOverride | MultiplierSource::AutoParsed
+    )
+    .then_some(value)
+}
+
+#[derive(Hash)]
+struct Member<'a> {
+    name: &'a str,
+    kind: &'a str,
+    leaf: bool,
+    favorite: bool,
+    multiplier: Option<NodeMultiplier>,
+    delay: DelayStatus,
+    last_success: Option<&'a str>,
+}
+
+fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Member<'a>> {
+    let settings = &s.app.settings;
+    let default_cfg = StatsUsageConfig::default();
+    let cfg = settings
+        .usage_estimates
+        .get(settings.active_rule_scope_key())
+        .unwrap_or(&default_cfg);
+    let search = s.app.proxy_search.trim();
+    let recent = settings.recent_nodes();
+    let mut members: Vec<_> = group
+        .into_iter()
+        .flat_map(|g| g.all.iter().flatten())
+        .filter_map(|name| {
+            let info = s.app.proxies.proxies.get(name);
+            let leaf = info.is_some_and(ProxyNode::is_leaf_node);
+            let kind = info.map_or("未知", |n| n.proxy_type.as_str());
+            if let RegionFilter::Region(region) = s.app.proxy_region
+                && (!leaf || classify_region(name) != region)
+            {
+                return None;
+            }
+            if !search.is_empty()
+                && !contains_ascii_case_insensitive(name, search)
+                && !contains_ascii_case_insensitive(kind, search)
+            {
+                return None;
+            }
+            let favorite = leaf && settings.favorite_nodes().contains(name);
+            let multiplier = if leaf { multiplier(name, cfg) } else { None };
+            let matches = match s.node_filter {
+                NodeFilter::All => true,
+                NodeFilter::Favorites => favorite,
+                NodeFilter::Recent => leaf && recent.contains(name),
+                NodeFilter::LowMultiplier => multiplier.is_some_and(|m| m < NodeMultiplier::ONE),
+            };
+            matches.then(|| Member {
+                name,
+                kind,
+                leaf,
+                favorite,
+                multiplier,
+                delay: info.map_or(DelayStatus::Untested, |n| n.delay_status(false)),
+                last_success: info.and_then(ProxyNode::last_success_time),
+            })
+        })
+        .collect();
+    if s.app.proxy_sort == ProxySort::DelayAsc {
+        members.sort_by_key(|m| match m.delay {
+            DelayStatus::Success(ms) => u32::from(ms),
+            _ => u32::MAX,
+        });
+    } else if s.node_filter == NodeFilter::Recent {
+        members.sort_by_key(|m| recent.iter().position(|name| name == m.name));
+    }
+    members
+}
+
 fn node_grid_version(
     s: &UiState,
     group_name: &str,
     current_now: &str,
-    members: &[&str],
+    members: &[Member<'_>],
     testing: bool,
     cols: usize,
     p: &Palette,
@@ -54,16 +200,21 @@ fn node_grid_version(
     s.app.proxy_region.hash(&mut hasher);
     s.app.proxy_search.trim().hash(&mut hasher);
     s.app.proxy_sort.hash(&mut hasher);
+    s.node_filter.hash(&mut hasher);
+    s.proxy_names_expanded.hash(&mut hasher);
+    (crate::state::unix_now() / 60).hash(&mut hasher);
     (p.dark, p.translucent, p.appearance_matched).hash(&mut hasher);
-    members.len().hash(&mut hasher);
-    for &name in members {
-        name.hash(&mut hasher);
-        if let Some(info) = s.app.proxies.proxies.get(name) {
-            info.proxy_type.hash(&mut hasher);
-            info.latest_delay_ms().hash(&mut hasher);
-        }
-    }
+    members.hash(&mut hasher);
     hasher.finish()
+}
+
+fn expandable_name(label: El, expanded: bool) -> El {
+    let label = label.min_w(0.0);
+    if expanded {
+        label.wrap_anywhere().shrink()
+    } else {
+        label.truncate()
+    }
 }
 
 pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
@@ -77,21 +228,22 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     let narrow = content_w < 860.0;
     let groups = s.app.ordered_groups();
     let group_count = groups.len();
+    let global = s.app.global_proxy_group();
+    let pinned = usize::from(global.is_some());
     let group_drag = s.group_drag.filter(|d| d.dragging);
-    let active_group_name = s
-        .app
-        .selected_group
-        .clone()
-        .or_else(|| groups.first().map(|g| g.name.clone()))
-        .unwrap_or_else(|| "节点选择".into());
+    let active_group = s.app.selected_proxy_group();
+    let active_group_name = active_group.map_or("暂无策略组", |g| g.name.as_str());
 
-    let group_rows: Vec<El> = groups
-        .iter()
+    let group_rows: Vec<El> = global
+        .into_iter()
+        .chain(groups)
         .enumerate()
-        .map(|(index, g)| {
+        .map(|(position, g)| {
+            let index = position.checked_sub(pinned);
             let selected = g.name == active_group_name;
             let name_clone = g.name.clone();
             let grp_icon = match g.proxy_type.as_str() {
+                _ if index.is_none() => &icons::PROXIES,
                 "URLTest" => &icons::BOLT,
                 "Fallback" => &icons::SHIELD,
                 _ => &icons::ARROW_RIGHT,
@@ -147,38 +299,50 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                                 .truncate(),
                         ),
                 )
-                .child(text(&g.proxy_type).font(mono(10.0, 400.0)).color(p.ink3))
-                .position_in_set(index + 1, group_count)
-                .offset(0.0, group_drag.map_or(0.0, |d| d.shift(index)))
-                .on_drag(
-                    move |st: &mut UiState, d: &mut Drag, tx: &mut Tx| match d.phase {
-                        Phase::Down => {
-                            st.group_drop_swallows_press = false;
-                            st.group_drag = Some(GroupDrag::press(index));
-                        }
-                        Phase::Move => {
-                            if let Some(drag) = st.group_drag.as_mut() {
-                                tx.animated();
-                                drag.follow(group_count, d.dy, d.h, GROUP_ROW_GAP);
+                .child(
+                    text(if index.is_none() {
+                        "全局出口"
+                    } else {
+                        &g.proxy_type
+                    })
+                    .font(sans(10.0, 400.0))
+                    .color(p.ink3),
+                )
+                .position_in_set(position + 1, group_count + pinned);
+            if let Some(index) = index {
+                item = item
+                    .offset(0.0, group_drag.map_or(0.0, |d| d.shift(index)))
+                    .on_drag(
+                        move |st: &mut UiState, d: &mut Drag, tx: &mut Tx| match d.phase {
+                            Phase::Down => {
+                                st.group_drop_swallows_press = false;
+                                st.group_drag = Some(GroupDrag::press(index));
                             }
-                        }
-                        Phase::Up => {
-                            let drop = st.group_drag.take().filter(|drag| drag.dragging);
-                            // Rune queues this release's `on_press` only when it lands inside
-                            // the row, so only then is there a press to swallow.
-                            let inside = (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
-                            st.group_drop_swallows_press =
-                                drop.is_some() && !d.cancelled() && inside;
-                            if let Some(drag) = drop
-                                && !d.cancelled()
-                            {
-                                st.move_proxy_group(drag.from, drag.to);
+                            Phase::Move => {
+                                if let Some(drag) = st.group_drag.as_mut() {
+                                    tx.animated();
+                                    drag.follow(group_count, d.dy, d.h, GROUP_ROW_GAP);
+                                }
                             }
-                        }
-                    },
-                );
+                            Phase::Up => {
+                                let drop = st.group_drag.take().filter(|drag| drag.dragging);
+                                // Rune queues this release's `on_press` only when it lands inside
+                                // the row, so only then is there a press to swallow.
+                                let inside =
+                                    (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
+                                st.group_drop_swallows_press =
+                                    drop.is_some() && !d.cancelled() && inside;
+                                if let Some(drag) = drop
+                                    && !d.cancelled()
+                                {
+                                    st.move_proxy_group(drag.from, drag.to);
+                                }
+                            }
+                        },
+                    );
+            }
 
-            let lifted = group_drag.is_some_and(|d| d.from == index);
+            let lifted = group_drag.is_some_and(|d| Some(d.from) == index);
             if lifted {
                 // Follows the pointer exactly and paints over the rows it passes.
                 item = item
@@ -214,11 +378,31 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         })
         .collect();
 
-    let groups_card = card(p)
+    let mut groups_card = card(p)
         .key("px-groups-card")
         .w(if narrow { 196.0 } else { 248.0 })
         .padding(8.0)
-        .gap(GROUP_ROW_GAP)
+        .gap(GROUP_ROW_GAP);
+    if let Some(sub) = s.app.active_subscription() {
+        groups_card = groups_card.child(
+            col()
+                .key("px-subscription")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(3.0)
+                .child(text("当前订阅").font(sans(11.0, 400.0)).color(p.ink3))
+                .child(expandable_name(
+                    text(&sub.name)
+                        .w_full()
+                        .font(sans(13.0, 500.0))
+                        .color(p.ink),
+                    s.proxy_names_expanded,
+                )),
+        );
+    }
+    let groups_card = groups_card
         .child(
             row()
                 .w_full()
@@ -240,7 +424,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                         .color(p.ink3.alpha(0.75)),
                 )
                 .child(
-                    text(groups.len().to_string())
+                    text((group_count + pinned).to_string())
                         .font(mono(11.0, 400.0))
                         .color(p.ink3),
                 ),
@@ -248,133 +432,149 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         .children(group_rows)
         .into_el();
 
-    let active_group = s.app.proxies.proxies.get(&active_group_name);
+    let scope = match s.app.mode {
+        OutboundMode::Global if active_group_name == "GLOBAL" => "全局出口",
+        OutboundMode::Global => "分组策略",
+        OutboundMode::Direct => "直连模式",
+        OutboundMode::Rule if s.app.primary_group_name().as_deref() == Some(active_group_name) => {
+            "主策略"
+        }
+        OutboundMode::Rule => "仅此服务",
+    };
     let kind_label = match active_group.map(|g| g.proxy_type.as_str()) {
         Some("URLTest") => "延迟最低",
         Some("Fallback") => "故障转移",
         _ => "手动选择",
     };
-    let current_now = active_group
-        .and_then(|g| g.now.as_deref())
-        .unwrap_or("—")
-        .to_string();
+    let current_now = active_group.and_then(|g| g.now.as_deref()).unwrap_or("—");
 
-    // Build filtered and sorted member list before the header so the node count reflects active filters.
-    let trimmed_search = s.app.proxy_search.trim();
-    let mut members: Vec<&str> = active_group
-        .and_then(|g| g.all.as_deref())
-        .unwrap_or(&[])
-        .iter()
-        .map(String::as_str)
-        .filter(|&name| {
-            let region_ok = match s.app.proxy_region {
-                RegionFilter::All => true,
-                RegionFilter::Region(rc) => classify_region(name) == rc,
-            };
-            let query_ok = trimmed_search.is_empty()
-                || contains_ascii_case_insensitive(name, trimmed_search)
-                || s.app.proxies.proxies.get(name).is_some_and(|n| {
-                    contains_ascii_case_insensitive(&n.proxy_type, trimmed_search)
-                });
-            region_ok && query_ok
-        })
-        .collect();
-
-    if s.app.proxy_sort == ProxySort::DelayAsc {
-        members.sort_by_key(|&name| {
-            s.app
-                .proxies
-                .proxies
-                .get(name)
-                .and_then(|n| n.latest_delay_ms())
-                .unwrap_or(u16::MAX)
-        });
-    }
-
+    let members = filtered_members(s, active_group);
     let visible_members = members.len();
-    let testing = s.app.testing_group.as_deref() == Some(active_group_name.as_str());
+    let visible_nodes = members.iter().filter(|member| member.leaf).count();
+    let testing = s.app.testing_group.as_deref() == Some(active_group_name);
     let core_running = s.app.core_status.is_running();
-    let test_group_name = active_group_name.clone();
+    let test_group_name = active_group_name.to_owned();
     let sort_active = s.app.proxy_sort == ProxySort::DelayAsc;
 
     let head = row()
+        .key("px-group-header")
         .w_full()
-        .items_end()
-        .justify_between()
+        .min_w(0.0)
+        .items_start()
+        .gap(8.0)
         .px(4.0)
         .child(
             col()
-                .gap(8.0)
-                .child(
-                    text(&active_group_name)
-                        .font(sans(28.0, 600.0).lh(30.0))
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(6.0)
+                .child(expandable_name(
+                    text(active_group_name)
+                        .key("px-group-title")
+                        .w_full()
+                        .font(sans(24.0, 600.0).lh(29.0))
                         .color(p.ink),
+                    s.proxy_names_expanded,
+                ))
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(6.0)
+                        .child(tag(scope, p))
+                        .child(tag(kind_label, p))
+                        .child(
+                            text(format!("{visible_members} 个选项 · {visible_nodes} 个节点"))
+                                .key("px-member-count")
+                                .font(sans(12.0, 400.0))
+                                .color(p.ink3),
+                        ),
                 )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .items_start()
+                        .child(text("当前使用").font(sans(12.0, 400.0)).color(p.ink3))
+                        .child(expandable_name(
+                            text(current_now)
+                                .key("px-current-member")
+                                .grow(1.0)
+                                .font(sans(12.0, 500.0))
+                                .color(p.ink2),
+                            s.proxy_names_expanded,
+                        )),
+                ),
+        )
+        .child(
+            col()
+                .gap(6.0)
+                .items_end()
                 .child(
                     row()
                         .items_center()
                         .gap(8.0)
-                        .child(tag(kind_label, p))
-                        .child(text("当前使用").font(sans(12.0, 400.0)).color(p.ink3))
-                        .child(text(&current_now).font(sans(12.0, 500.0)).color(p.ink2))
-                        .child(text("·").font(sans(12.0, 400.0)).color(p.ink3))
-                        .child(
-                            text(format!("{visible_members} 个节点"))
-                                .font(sans(12.0, 400.0))
-                                .color(p.ink3),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .items_center()
-                .gap(8.0)
+                        .child(button_ghost(
+                            "px-sort",
+                            Some(&icons::SORT),
+                            "按延迟排序",
+                            sort_active,
+                            false,
+                            p,
+                            |st| {
+                                st.app.proxy_sort = match st.app.proxy_sort {
+                                    ProxySort::ConfigOrder => ProxySort::DelayAsc,
+                                    ProxySort::DelayAsc => ProxySort::ConfigOrder,
+                                };
+                            },
+                        ))
+                        .child(button_primary_busy(
+                            "px-test",
+                            if testing {
+                                &icons::REFRESH
+                            } else {
+                                &icons::BOLT
+                            },
+                            if testing { "测速中" } else { "测速" },
+                            testing,
+                            !core_running,
+                            p,
+                            move |st| {
+                                if st.app.testing_group.as_deref() == Some(test_group_name.as_str())
+                                    || !st.app.core_status.is_running()
+                                {
+                                    return;
+                                }
+                                let has_nodes = st
+                                    .app
+                                    .proxies
+                                    .proxies
+                                    .get(&test_group_name)
+                                    .and_then(|g| g.all.as_ref())
+                                    .is_some_and(|a| !a.is_empty());
+                                if has_nodes
+                                    && st.dispatch(UiCommand::TestGroupDelay {
+                                        group: test_group_name.clone(),
+                                    })
+                                {
+                                    st.app.testing_group = Some(test_group_name.clone());
+                                }
+                            },
+                        )),
+                )
                 .child(button_ghost(
-                    "px-sort",
-                    Some(&icons::SORT),
-                    "按延迟排序",
-                    sort_active,
+                    "px-expand-names",
+                    None,
+                    if s.proxy_names_expanded {
+                        "收起名称"
+                    } else {
+                        "展开名称"
+                    },
+                    s.proxy_names_expanded,
                     false,
                     p,
-                    |st| {
-                        st.app.proxy_sort = match st.app.proxy_sort {
-                            ProxySort::ConfigOrder => ProxySort::DelayAsc,
-                            ProxySort::DelayAsc => ProxySort::ConfigOrder,
-                        };
-                    },
-                ))
-                .child(button_primary_busy(
-                    "px-test",
-                    if testing {
-                        &icons::REFRESH
-                    } else {
-                        &icons::BOLT
-                    },
-                    if testing { "测速中" } else { "测速" },
-                    testing,
-                    !core_running,
-                    p,
-                    move |st| {
-                        if st.app.testing_group.as_deref() == Some(test_group_name.as_str())
-                            || !st.app.core_status.is_running()
-                        {
-                            return;
-                        }
-                        let has_nodes = st
-                            .app
-                            .proxies
-                            .proxies
-                            .get(&test_group_name)
-                            .and_then(|g| g.all.as_ref())
-                            .is_some_and(|a| !a.is_empty());
-                        if has_nodes
-                            && st.dispatch(UiCommand::TestGroupDelay {
-                                group: test_group_name.clone(),
-                            })
-                        {
-                            st.app.testing_group = Some(test_group_name.clone());
-                        }
-                    },
+                    |st| st.proxy_names_expanded = !st.proxy_names_expanded,
                 )),
         );
 
@@ -398,36 +598,64 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         })
         .collect();
 
-    let tools = row()
+    let filters = [
+        ("px-favorites", NodeFilter::Favorites),
+        ("px-recent", NodeFilter::Recent),
+        ("px-low-multiplier", NodeFilter::LowMultiplier),
+    ]
+    .into_iter()
+    .map(|(key, filter)| {
+        chip(
+            key,
+            filter.label(),
+            None,
+            s.node_filter == filter,
+            p,
+            move |st| {
+                st.node_filter = if st.node_filter == filter {
+                    NodeFilter::All
+                } else {
+                    filter
+                };
+            },
+        )
+    });
+    let tools = col()
         .w_full()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(10.0)
+        .gap(8.0)
+        .child(row().w_full().flex_wrap().gap(6.0).children(chips))
         .child(
             row()
-                .grow(1.0)
-                .min_w(0.0)
+                .w_full()
                 .flex_wrap()
-                .gap(6.0)
-                .children(chips),
-        )
-        .child(search_box(
-            "px-search",
-            &s.proxy_search_edit,
-            "搜索节点",
-            if narrow { 176.0 } else { 200.0 },
-            p,
-            |st| &mut st.proxy_search_edit,
-            |st, _| st.app.proxy_search = st.proxy_search_edit.text.clone(),
-        ));
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .child(
+                    row()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .flex_wrap()
+                        .gap(6.0)
+                        .children(filters),
+                )
+                .child(search_box(
+                    "px-search",
+                    &s.proxy_search_edit,
+                    "搜索节点",
+                    if narrow { 176.0 } else { 200.0 },
+                    p,
+                    |st| &mut st.proxy_search_edit,
+                    |st, _| st.app.proxy_search = st.proxy_search_edit.text.clone(),
+                )),
+        );
 
     // Adapt grid columns cleanly: 2 columns at min-size (960x640), 3 columns on wider windows.
-    let cols = if narrow { 2 } else { 3 };
+    let cols = if content_w < 960.0 { 2 } else { 3 };
     let grid_ver = node_grid_version(
         s,
-        &active_group_name,
-        &current_now,
+        active_group_name,
+        current_now,
         &members,
         testing,
         cols,
@@ -439,12 +667,12 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         let mut grid_rows = Vec::new();
         for chunk in members.chunks(cols) {
             let mut r = row().w_full().gap(10.0);
-            for &name in chunk {
+            for member in chunk {
                 r = r.child(node_card(
                     s,
-                    &active_group_name,
-                    name,
-                    name == current_now.as_str(),
+                    active_group_name,
+                    member,
+                    member.name == current_now,
                     testing,
                     p,
                 ));
@@ -455,7 +683,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
             grid_rows.push(r);
         }
         if grid_rows.is_empty() {
-            grid_rows.push(nodes_empty_box(s.app.proxy_region, trimmed_search, p));
+            grid_rows.push(nodes_empty_box(s, p));
         }
         col()
             .key("px-node-grid")
@@ -869,11 +1097,15 @@ fn empty_alt_button(
     b
 }
 
-fn nodes_empty_box(region: RegionFilter, trimmed_search: &str, p: &Palette) -> El {
+fn nodes_empty_box(s: &UiState, p: &Palette) -> El {
     let mut parts = Vec::new();
-    if let RegionFilter::Region(code) = region {
+    if s.node_filter != NodeFilter::All {
+        parts.push(s.node_filter.label().to_owned());
+    }
+    if let RegionFilter::Region(code) = s.app.proxy_region {
         parts.push(code.label().to_string());
     }
+    let trimmed_search = s.app.proxy_search.trim();
     if !trimmed_search.is_empty() {
         parts.push(format!("「{trimmed_search}」"));
     }
@@ -905,11 +1137,7 @@ fn nodes_empty_box(region: RegionFilter, trimmed_search: &str, p: &Palette) -> E
                 None,
                 "清除筛选",
                 p,
-                |st| {
-                    st.app.proxy_region = RegionFilter::All;
-                    st.app.proxy_search.clear();
-                    st.proxy_search_edit.clear();
-                },
+                UiState::clear_proxy_filters,
             ))
     };
 
@@ -1012,32 +1240,31 @@ fn subscription_name_from_url(url: &str) -> String {
 fn node_card(
     s: &UiState,
     group_name: &str,
-    node_name: &str,
+    member: &Member<'_>,
     selected: bool,
     testing: bool,
     p: &Palette,
 ) -> El {
-    let info = s.app.proxies.proxies.get(node_name);
-    let proto = info.map_or("Direct", |n| n.proxy_type.as_str());
-    let delay = info.and_then(|n| n.latest_delay_ms());
-    let badge = country_badge(node_name);
-
+    let node_name = member.name;
     let g = group_name.to_string();
     let n = node_name.to_string();
 
     let mut top = row()
         .w_full()
         .items_center()
-        .gap(8.0)
-        .child(country_badge_box(badge, false, false, p))
-        .child(
+        .gap(6.0)
+        .child(if member.leaf {
+            country_badge_box(country_badge(node_name), selected, false, p)
+        } else {
+            icon(&icons::ARROW_RIGHT, 16.0).color(p.ink2)
+        })
+        .child(expandable_name(
             text(node_name)
                 .font(sans(13.0, 500.0))
                 .color(p.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+                .grow(1.0),
+            s.proxy_names_expanded,
+        ));
     if selected {
         top = top.child(
             el().key(format!("px-check-badge-{group_name}"))
@@ -1051,21 +1278,66 @@ fn node_card(
         );
     }
 
-    let bottom = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .child(tag(proto, p))
-        .child(latency_meter(delay, testing, p));
+    if member.leaf {
+        let name = node_name.to_owned();
+        let action = if member.favorite {
+            "取消收藏"
+        } else {
+            "收藏"
+        };
+        top = top.child(
+            el().key(format!("px-favorite-{node_name}"))
+                .role("button")
+                .label(format!("{action} {node_name}"))
+                .size(24.0, 24.0)
+                .radius(6.0)
+                .center()
+                .cursor(Cursor::Pointer)
+                .hover(p.nav_hover)
+                .on_press(move |st: &mut UiState| {
+                    let mut settings = st.app.settings.clone();
+                    settings.toggle_favorite_node(&name);
+                    st.dispatch(UiCommand::SaveSettings(settings));
+                })
+                .child(
+                    text(if member.favorite { "★" } else { "☆" })
+                        .font(sans(17.0, 500.0))
+                        .color(if member.favorite {
+                            p.accent_text
+                        } else {
+                            p.ink2
+                        }),
+                ),
+        );
+    }
+
+    let mut bottom = row().w_full().items_center().gap(6.0).child(
+        text(member.kind)
+            .font(sans(11.5, 400.0))
+            .color(p.ink2)
+            .min_w(0.0)
+            .grow(1.0)
+            .truncate(),
+    );
+    if member.leaf || member.delay != DelayStatus::Untested {
+        bottom = bottom.child(latency_meter(
+            if testing {
+                DelayStatus::Testing
+            } else {
+                member.delay
+            },
+            p,
+        ));
+    }
 
     let mut tile = col()
         .key(format!("node-{group_name}-{node_name}"))
         .grow(1.0)
         .min_w(0.0)
-        .px(14.0)
-        .pt(14.0)
+        .px(12.0)
+        .pt(10.0)
         .pb(12.0)
-        .gap(14.0)
+        .gap(7.0)
         .radius(12.0)
         .continuous_corners()
         .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
@@ -1079,6 +1351,34 @@ fn node_card(
         })
         .child(top)
         .child(bottom);
+
+    if member.leaf {
+        let mut meta = row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .flex_wrap()
+            .child(tag(classify_region(node_name).label(), p))
+            .child(tag(
+                member
+                    .multiplier
+                    .map_or_else(|| "倍率 —".to_owned(), |m| format!("倍率 {m}")),
+                p,
+            ));
+        if let Some(time) = member.last_success {
+            let ago = format_relative_time(time, crate::state::unix_now() as i64);
+            if ago != "—" {
+                meta = meta.child(
+                    text(format!("最近成功 {ago}"))
+                        .font(sans(10.5, 400.0))
+                        .color(p.ink3)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            }
+        }
+        tile = tile.child(meta);
+    }
 
     if selected {
         tile = tile

@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use meowoo_model::{ResolvedUsageView, ToastLevel, UsageSourceState};
+use meowoo_model::{ResolvedUsageView, ToastLevel, UsageSourceState, api::DelayStatus};
 use rune::{
     Color, Cursor, Easing, El, Icon, ImageCache, LoopSpec, Pixels, Shadow, Span, TextEdit,
     TextStyle, Transition, col, el, icon, row, text, text_input,
@@ -684,20 +684,23 @@ pub fn table_empty_state(
 }
 
 /// Four-bar signal strength meter + colored latency readout (`<100ms` good, `<180ms` warn, else bad).
-pub fn latency_meter(delay_ms: Option<u16>, testing: bool, p: &Palette) -> El {
-    let (label, text_color, bar_color, lit_bars) = if testing {
-        ("测速中".into(), p.ink3, p.ink3, 2usize)
-    } else if let Some(ms) = delay_ms {
-        let (tc, bc, bars) = if ms < 100 {
-            (p.good_ink, p.good, 4)
-        } else if ms < 180 {
-            (p.warn_ink, p.warn, 3)
-        } else {
-            (p.bad_ink, p.bad, 2)
-        };
-        (format!("{ms} ms"), tc, bc, bars)
-    } else {
-        ("超时".into(), p.ink3, p.ink3, 0)
+pub fn latency_meter(status: DelayStatus, p: &Palette) -> El {
+    let testing = status == DelayStatus::Testing;
+    let (label, text_color, bar_color, lit_bars) = match status {
+        DelayStatus::Untested => ("未测".into(), p.ink3, p.ink3, 0usize),
+        DelayStatus::Testing => ("测速中".into(), p.ink2, p.accent_fill, 2),
+        DelayStatus::Failed => ("失败".into(), p.bad_ink, p.bad, 0),
+        DelayStatus::Timeout => ("超时".into(), p.warn_ink, p.warn, 0),
+        DelayStatus::Success(ms) => {
+            let (tc, bc, bars) = if ms < 100 {
+                (p.good_ink, p.good, 4)
+            } else if ms < 180 {
+                (p.warn_ink, p.warn, 3)
+            } else {
+                (p.bad_ink, p.bad, 2)
+            };
+            (format!("{ms} ms"), tc, bc, bars)
+        }
     };
 
     let bars: Vec<El> = [4.0, 6.0, 8.0, 10.0]

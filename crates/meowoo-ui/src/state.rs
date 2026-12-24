@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
+use meowoo_model::stats::evaluate_usage_alert;
 use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
     SubscriptionKind, SubscriptionMeta, SystemProxyState, ThemePreference, ToastLevel, ToastNotice,
@@ -95,6 +96,8 @@ pub struct UiState {
 
     // Rune text-edit controllers synchronized with `app` filter/input fields.
     pub proxy_search_edit: TextEdit,
+    pub(crate) node_filter: crate::pages::proxies::NodeFilter,
+    pub(crate) proxy_names_expanded: bool,
     pub conn_search_edit: TextEdit,
     pub rule_search_edit: TextEdit,
     pub add_rule_edit: TextEdit,
@@ -167,7 +170,7 @@ pub struct UiState {
 /// Applies optimistic local UI updates immediately on user command dispatch.
 fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     match cmd {
-        UiCommand::SetMode(m) => app.mode = *m,
+        UiCommand::SetMode(m) => app.set_proxy_mode(*m),
         UiCommand::ToggleSystemProxy => {
             app.sysproxy_takeover = None;
             app.system_proxy = if app.system_proxy.is_ours() {
@@ -431,6 +434,8 @@ impl UiState {
             chain_editor: None,
             chain_search: TextEdit::new(""),
             proxy_search_edit: TextEdit::new(""),
+            node_filter: Default::default(),
+            proxy_names_expanded: false,
             conn_search_edit: TextEdit::new(""),
             rule_search_edit: TextEdit::new(""),
             add_rule_edit: TextEdit::new(""),
@@ -1048,6 +1053,10 @@ impl UiState {
     pub fn go(&mut self, page: Page) {
         self.confirm_connections = None;
         if self.app.page != page {
+            if page == Page::Proxies && self.app.global_proxy_group().is_some() {
+                self.app.selected_group = Some("GLOBAL".into());
+                self.clear_proxy_filters();
+            }
             self.app.page = page;
             if self.window_control_rx.is_some() {
                 self.report_page();
@@ -1642,12 +1651,20 @@ mod tests {
         app.settings
             .proxy_group_orders
             .insert(target_id.clone(), vec!["节点选择".into()]);
+        app.settings
+            .node_favorites
+            .insert(target_id.clone(), vec!["香港 01".into()]);
+        app.settings
+            .node_recents
+            .insert(target_id.clone(), vec!["日本 01".into()]);
 
         apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription(target_id.clone()));
 
         assert!(!app.settings.rule_overlays.contains_key(&target_id));
         assert!(!app.settings.usage_estimates.contains_key(&target_id));
         assert!(!app.settings.proxy_group_orders.contains_key(&target_id));
+        assert!(!app.settings.node_favorites.contains_key(&target_id));
+        assert!(!app.settings.node_recents.contains_key(&target_id));
     }
 
     #[test]

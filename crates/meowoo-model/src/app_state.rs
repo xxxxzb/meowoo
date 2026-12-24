@@ -625,16 +625,7 @@ impl AppState {
                 self.proxy_dialers = dialers;
             }
             BackendEvent::Proxies(snap) => {
-                if self
-                    .selected_group
-                    .as_deref()
-                    .is_none_or(|g| !snap.proxies.contains_key(g))
-                {
-                    self.selected_group = snap
-                        .visible_groups_in(self.settings.proxy_group_order())
-                        .first()
-                        .map(|g| g.name.clone());
-                }
+                let had_global = self.global_proxy_group().is_some();
                 if snap.leaf_node_count() > 0 {
                     self.empty_sub_error = None;
                 }
@@ -654,6 +645,16 @@ impl AppState {
                     self.invalidate_exit();
                 }
                 self.proxies = snap;
+                if !had_global && self.global_proxy_group().is_some() {
+                    self.selected_group = Some("GLOBAL".into());
+                } else if self
+                    .selected_group
+                    .as_deref()
+                    .and_then(|name| self.proxy_page_group(name))
+                    .is_none()
+                {
+                    self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
+                }
             }
             BackendEvent::GroupDelayTesting { group, testing } => {
                 if testing {
@@ -719,7 +720,7 @@ impl AppState {
                 {
                     self.invalidate_exit();
                 }
-                self.mode = mode;
+                self.set_proxy_mode(mode);
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
                     self.active_port = Some(port);
                     self.port_draft = port.to_string();
@@ -1401,6 +1402,50 @@ impl AppState {
             .visible_groups_in(self.settings.proxy_group_order())
     }
 
+    pub fn set_proxy_mode(&mut self, mode: OutboundMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            if mode == OutboundMode::Global || self.selected_group.as_deref() == Some("GLOBAL") {
+                self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
+                self.proxy_region = RegionFilter::All;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn global_proxy_group(&self) -> Option<&ProxyNode> {
+        self.proxies
+            .proxies
+            .get("GLOBAL")
+            .filter(|g| self.mode == OutboundMode::Global && g.is_selectable())
+    }
+
+    #[must_use]
+    pub fn proxy_page_group(&self, name: &str) -> Option<&ProxyNode> {
+        if name == "GLOBAL" {
+            return self.global_proxy_group();
+        }
+        self.proxies
+            .proxies
+            .get(name)
+            .filter(|g| g.is_group() && !g.hidden.unwrap_or(false))
+    }
+
+    #[must_use]
+    pub fn default_proxy_group(&self) -> Option<&ProxyNode> {
+        self.primary_group_name()
+            .and_then(|name| self.proxy_page_group(&name))
+            .or_else(|| self.ordered_groups().into_iter().next())
+    }
+
+    #[must_use]
+    pub fn selected_proxy_group(&self) -> Option<&ProxyNode> {
+        self.selected_group
+            .as_deref()
+            .and_then(|name| self.proxy_page_group(name))
+            .or_else(|| self.default_proxy_group())
+    }
+
     /// Returns the top 5 fastest/preferred options inside the primary selector group for the menubar flyout.
     #[must_use]
     pub fn quick_switch_nodes(&self) -> Vec<QuickSwitchNode> {
@@ -1689,17 +1734,19 @@ impl AppState {
     /// Region counts for the currently selected group's members.
     #[must_use]
     pub fn selected_group_region_counts(&self) -> Vec<(RegionFilter, usize)> {
-        let Some(group_name) = &self.selected_group else {
-            return Vec::new();
-        };
-        let Some(group) = self.proxies.proxies.get(group_name) else {
-            return Vec::new();
-        };
-        let Some(all) = &group.all else {
+        let Some(all) = self.selected_proxy_group().and_then(|g| g.all.as_deref()) else {
             return Vec::new();
         };
         let mut by_region = [0usize; crate::types::RegionCode::ORDER.len()];
         for name in all {
+            if !self
+                .proxies
+                .proxies
+                .get(name)
+                .is_some_and(ProxyNode::is_leaf_node)
+            {
+                continue;
+            }
             match classify_region(name) {
                 crate::types::RegionCode::Hk => by_region[0] += 1,
                 crate::types::RegionCode::Jp => by_region[1] += 1,
@@ -2469,6 +2516,45 @@ mod tests {
         assert_eq!(state.client_memory_bytes, Some(94_162_125));
         assert_eq!(state.core_memory_bytes, Some(9_227_469));
         assert_eq!(state.memory_peak_bytes, 94_162_125 + 9_227_469);
+    }
+
+    #[test]
+    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode_and_snapshots() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
+        let mut snapshot = state.proxies.clone();
+        let global = ProxyNode {
+            name: "GLOBAL".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["自动选择".into(), "DIRECT".into(), "香港 02".into()]),
+            now: Some("自动选择".into()),
+            ..Default::default()
+        };
+        snapshot.proxies.insert("GLOBAL".into(), global);
+        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        assert!(state.global_proxy_group().is_none());
+        state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
+            mode: "global".into(),
+            ..Default::default()
+        }));
+        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        assert!(state.ordered_groups().iter().all(|g| g.name != "GLOBAL"));
+        assert_eq!(
+            state.selected_group_region_counts(),
+            [
+                (RegionFilter::All, 3),
+                (RegionFilter::Region(crate::RegionCode::Hk), 1),
+            ]
+        );
+        state.selected_group = Some("OpenAI".into());
+        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        assert_eq!(state.selected_group.as_deref(), Some("OpenAI"));
+        snapshot.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
+        state.apply_event(BackendEvent::Proxies(snapshot));
+        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        state.set_proxy_mode(OutboundMode::Rule);
+        assert_eq!(state.selected_group.as_deref(), Some("节点选择"));
+        assert!(state.proxy_page_group("GLOBAL").is_none());
+        assert!(state.proxy_page_group("香港 02").is_none());
     }
 
     #[test]

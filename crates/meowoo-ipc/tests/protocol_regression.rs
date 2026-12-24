@@ -167,7 +167,7 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 
 #[test]
 fn all_ui_command_variants_roundtrip_through_ipc_framing() {
-    let custom_settings = AppSettings {
+    let mut custom_settings = AppSettings {
         theme: ThemePreference::Light,
         mixed_port: Port::try_new(17890).unwrap(),
         allow_lan: true,
@@ -206,6 +206,8 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         ..AppSettings::default()
     };
 
+    custom_settings.toggle_favorite_node("香港 01");
+    custom_settings.record_recent_node("日本 02");
     let usage_cfg = SubscriptionUsageConfig {
         enabled: true,
         quota_bytes: Some(200 * 1_073_741_824),

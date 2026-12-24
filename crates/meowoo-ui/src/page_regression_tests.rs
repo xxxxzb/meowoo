@@ -4090,6 +4090,302 @@ fn assert_card_bounds_invariant(
 }
 
 #[test]
+fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order() {
+    let (mut rt, commands) = make_runtime(Page::Overview);
+    rt.update(|s, _| {
+        s.app.proxies.proxies.insert(
+            "GLOBAL".into(),
+            ProxyNode {
+                name: "GLOBAL".into(),
+                proxy_type: "Selector".into(),
+                all: Some(vec!["自动选择".into(), "DIRECT".into(), "东京 01".into()]),
+                now: Some("DIRECT".into()),
+                ..Default::default()
+            },
+        );
+        s.app.mode = OutboundMode::Global;
+        s.app.proxy_search = "旧搜索".into();
+        s.proxy_search_edit.replace_text("旧搜索");
+        s.app.proxy_region = meowoo_model::RegionFilter::Region(meowoo_model::RegionCode::Us);
+        s.go_to_proxy_group(None);
+    });
+    for i in 1..=30 {
+        rt.frame(f64::from(i) / 60.0);
+    }
+    assert_eq!(rt.state.app.page, Page::Proxies);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    assert!(rt.state.proxy_search_edit.text.is_empty());
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["3 个选项 · 1 个节点"]
+    );
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "全局出口")
+    );
+    assert!(rt.find("px-favorite-DIRECT").is_none());
+    assert!(rt.find("px-favorite-自动选择").is_none());
+    let global_y = rt.find("grp-GLOBAL").unwrap().1;
+    let before: Vec<_> = rt
+        .state
+        .app
+        .ordered_groups()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    let (x, y) = rt.find(&format!("grp-{}", before[0])).unwrap();
+    assert!(global_y < y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 54.0);
+    rt.frame(0.55);
+    rt.pointer_up(x, y + 54.0);
+    rt.frame(0.60);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("expected group order")
+    };
+    let mut expected = before;
+    expected.swap(0, 1);
+    assert_eq!(saved.proxy_group_order(), expected);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    click_key(&mut rt, "node-GLOBAL-东京 01", 0.65);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            group: "GLOBAL".into(),
+            node: "东京 01".into()
+        }
+    );
+    assert!(rt.state.app.settings.recent_nodes().is_empty());
+    click_key(&mut rt, "grp-OpenAI", 0.75);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("OpenAI"));
+    click_key(&mut rt, "grp-GLOBAL", 0.8);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    rt.update(|s, _| {
+        s.app.set_proxy_mode(OutboundMode::Rule);
+        s.go_to_proxy_group(Some("OpenAI".into()));
+    });
+    rt.frame(0.9);
+    assert!(rt.find("grp-GLOBAL").is_none());
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["OpenAI"]);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "仅此服务")
+    );
+    rt.update(|s, _| s.go_to_proxy_group(Some("不存在".into())));
+    rt.frame(1.0);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["节点选择"]);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "主策略")
+    );
+}
+
+#[test]
+fn proxies_favorites_recent_and_low_multiplier_filters_target_real_members_only() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    let subscription = rt.state.app.active_subscription().unwrap().name.clone();
+    assert!(texts_under_key(&rt, "px-subscription").contains(&subscription));
+    click_key(&mut rt, "px-favorite-香港 01", 0.05);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("expected favorite save")
+    };
+    assert_eq!(saved.favorite_nodes(), ["香港 01"]);
+    assert!(
+        commands.try_recv().is_err(),
+        "favoriting must not switch nodes"
+    );
+    click_key(&mut rt, "px-favorites", 0.1);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
+    assert!(rt.find("node-自动选择-香港 01").is_some());
+    click_key(&mut rt, "px-favorite-香港 01", 0.15);
+    assert!(rt.state.app.settings.favorite_nodes().is_empty());
+    assert!(rt.find("px-nodes-empty").is_some());
+    click_key(&mut rt, "px-clear-filter", 0.2);
+    assert!(rt.find("node-自动选择-香港 02").is_some());
+    rt.update(|s, _| {
+        for name in ["香港 01", "东京 01", "DIRECT", "已移除"] {
+            s.app.settings.record_recent_node(name);
+        }
+    });
+    rt.frame(0.25);
+    click_key(&mut rt, "px-recent", 0.3);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["2 个选项 · 2 个节点"]
+    );
+    assert!(
+        rt.find("node-自动选择-东京 01").unwrap().0 < rt.find("node-自动选择-香港 01").unwrap().0
+    );
+    click_key(&mut rt, "region-香港", 0.35);
+    assert!(rt.find("node-自动选择-东京 01").is_none());
+
+    rt.update(|s, _| {
+        let name = "香港 低倍率 [0.2x]";
+        let nodes = &mut s.app.proxies.proxies;
+        nodes.insert(
+            name.into(),
+            ProxyNode {
+                name: name.into(),
+                proxy_type: "Trojan".into(),
+                ..Default::default()
+            },
+        );
+        nodes
+            .get_mut("OpenAI")
+            .unwrap()
+            .all
+            .as_mut()
+            .unwrap()
+            .push(name.into());
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.4);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["OpenAI"]);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
+    let card = texts_under_key(&rt, "node-OpenAI-香港 低倍率 [0.2x]");
+    for label in ["香港", "倍率 0.2x", "未测"] {
+        assert!(card.iter().any(|t| t == label), "{card:?}");
+    }
+    click_key(&mut rt, "px-low-multiplier", 0.45);
+    assert!(rt.find("node-OpenAI-香港 01").is_some());
+    click_key(&mut rt, "px-low-multiplier", 0.5);
+    rt.update(|s, _| s.go_to_proxy_group(None));
+    rt.frame(0.55);
+    assert!(rt.find("node-节点选择-自动选择").is_some());
+}
+
+#[test]
+fn proxies_long_names_expand_within_cards_and_leave_controls_reachable() {
+    let group = "与其他策略组同名的超长服务选择器-日本节点-东京线路".repeat(3);
+    let name = "TokyoServerWithAnUnbrokenLongIdentifier".repeat(3);
+    let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+    app.page = Page::Proxies;
+    app.settings.subscriptions[0].name = "长订阅名称".repeat(12);
+    app.proxies.proxies.insert(
+        group.clone(),
+        ProxyNode {
+            name: group.clone(),
+            proxy_type: "Selector".into(),
+            all: Some(vec![name.clone()]),
+            now: Some(name.clone()),
+            ..Default::default()
+        },
+    );
+    app.proxies.proxies.insert(
+        name.clone(),
+        ProxyNode {
+            name: name.clone(),
+            proxy_type: "Shadowsocks".into(),
+            ..Default::default()
+        },
+    );
+    app.selected_group = Some(group.clone());
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    for i in 0..=60 {
+        rt.frame(f64::from(i) / 60.0);
+    }
+    let node_key = format!("node-{group}-{name}");
+    let height = |rt: &Runtime<UiState>, key: &str| rt.presented(key).unwrap().0[3];
+    let title_h = height(&rt, "px-group-title");
+    let node_h = height(&rt, &node_key);
+    for expanded in [false, true] {
+        assert_eq!(rt.state.proxy_names_expanded, expanded);
+        assert_card_bounds_invariant(&rt, "px-groups-card", "long names");
+        for key in ["px-group-header", &node_key, "px-subscription"] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap();
+            assert!(x + w <= 960.0 - 23.5, "{key} outside viewport");
+            for el in rt
+                .elements()
+                .iter()
+                .filter(|el| !el.exiting && el.path.contains(&format!("/{key}/")))
+            {
+                let [left, _, width, _] = el.rect;
+                assert!(
+                    left >= x - 0.5 && left + width <= x + w + 0.5,
+                    "{} outside {key} [{x}, {w}] at [{left}, {width}]",
+                    el.path
+                );
+            }
+        }
+        assert!(rt.find("px-test").is_some());
+        assert!(rt.find("px-sort").is_some());
+        if !expanded {
+            click_key(&mut rt, "px-expand-names", 1.05);
+            for i in 1..=60 {
+                rt.frame(1.05 + f64::from(i) / 60.0);
+            }
+        }
+    }
+    assert!(height(&rt, "px-group-title") > title_h);
+    assert!(height(&rt, &node_key) > node_h);
+    click_key(&mut rt, "px-expand-names", 2.1);
+    for i in 1..=60 {
+        rt.frame(2.1 + f64::from(i) / 60.0);
+    }
+    assert_eq!(height(&rt, &node_key), node_h);
+}
+
+#[test]
+fn proxies_latency_uses_real_samples_and_retains_last_success_during_retests() {
+    let (mut rt, _) = make_runtime(Page::Proxies);
+    let key = "node-自动选择-香港 01";
+    rt.update(|s, _| {
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.history.clear();
+        node.delay = None;
+        node.alive = false;
+    });
+    rt.frame(0.05);
+    let labels = texts_under_key(&rt, key);
+    assert!(labels.iter().any(|t| t == "未测"));
+    assert!(!labels.iter().any(|t| t == "超时" || t.contains("最近成功")));
+    rt.update(|s, _| s.app.proxies.proxies.get_mut("香港 01").unwrap().delay = Some(0));
+    rt.frame(0.1);
+    assert!(texts_under_key(&rt, key).iter().any(|t| t == "失败"));
+    rt.update(|s, _| {
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.delay = None;
+        node.history.push(DelayHistoryEntry {
+            time: "2020-03-03T08:45:00Z".into(),
+            delay: 24,
+        });
+    });
+    rt.frame(0.15);
+    assert!(texts_under_key(&rt, key).iter().any(|t| t == "24 ms"));
+    rt.update(|s, _| s.app.testing_group = Some("自动选择".into()));
+    rt.frame(0.2);
+    let testing = texts_under_key(&rt, key);
+    assert!(testing.iter().any(|t| t == "测速中"));
+    assert!(testing.iter().any(|t| t == "最近成功 2020-03-03"));
+    rt.update(|s, _| {
+        s.app.testing_group = None;
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.history.push(DelayHistoryEntry {
+            time: "2020-03-04T08:45:00Z".into(),
+            delay: 0,
+        });
+    });
+    rt.frame(0.25);
+    let timeout = texts_under_key(&rt, key);
+    assert!(timeout.iter().any(|t| t == "超时"));
+    assert!(timeout.iter().any(|t| t == "最近成功 2020-03-03"));
+}
+
+#[test]
 fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
     let (mut rt, cmd_rx) = make_runtime(Page::Proxies);
     let before: Vec<String> = rt

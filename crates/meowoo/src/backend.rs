@@ -1242,6 +1242,13 @@ impl<
                         }
                     } else {
                         if let Ok(p) = c.proxies().await {
+                            if p.proxies.get(&node).is_some_and(|n| n.is_leaf_node())
+                                && self.settings.recent_nodes().first() != Some(&node)
+                            {
+                                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                                    next.record_recent_node(&node);
+                                });
+                            }
                             self.emit.send(BackendEvent::Proxies(p));
                         }
                     }
@@ -2835,6 +2842,7 @@ impl<
                     new.window_material = next.window_material;
                     usage_alerts::apply_preferences(new, next.usage_estimates);
                     new.proxy_group_orders = next.proxy_group_orders;
+                    new.node_favorites = next.node_favorites;
                     new.prune_orphaned_subscription_state();
                 });
             }

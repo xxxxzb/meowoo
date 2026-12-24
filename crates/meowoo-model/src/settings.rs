@@ -423,6 +423,10 @@ pub struct AppSettings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proxy_group_orders: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_recents: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -554,6 +558,10 @@ struct RawAppSettings {
     #[serde(default)]
     proxy_group_orders: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    node_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    node_recents: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -584,6 +592,8 @@ impl Default for RawAppSettings {
             rule_overlays: d.rule_overlays,
             usage_estimates: d.usage_estimates,
             proxy_group_orders: d.proxy_group_orders,
+            node_favorites: d.node_favorites,
+            node_recents: d.node_recents,
             dialer_overrides: d.dialer_overrides,
         }
     }
@@ -629,6 +639,8 @@ impl<'de> Deserialize<'de> for AppSettings {
             rule_overlays: raw.rule_overlays,
             usage_estimates: raw.usage_estimates,
             proxy_group_orders: raw.proxy_group_orders,
+            node_favorites: raw.node_favorites,
+            node_recents: raw.node_recents,
             dialer_overrides: raw.dialer_overrides,
         })
     }
@@ -660,6 +672,8 @@ impl Default for AppSettings {
             rule_overlays: BTreeMap::new(),
             usage_estimates: BTreeMap::new(),
             proxy_group_orders: BTreeMap::new(),
+            node_favorites: BTreeMap::new(),
+            node_recents: BTreeMap::new(),
             dialer_overrides: BTreeMap::new(),
         }
     }
@@ -717,6 +731,42 @@ impl AppSettings {
         }
     }
 
+    #[must_use]
+    pub fn favorite_nodes(&self) -> &[String] {
+        self.node_favorites
+            .get(self.active_rule_scope_key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn toggle_favorite_node(&mut self, name: &str) {
+        let key = self.active_rule_scope_key().to_owned();
+        let nodes = self.node_favorites.entry(key.clone()).or_default();
+        if let Some(index) = nodes.iter().position(|node| node == name) {
+            nodes.remove(index);
+            if nodes.is_empty() {
+                self.node_favorites.remove(&key);
+            }
+        } else {
+            nodes.push(name.to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn recent_nodes(&self) -> &[String] {
+        self.node_recents
+            .get(self.active_rule_scope_key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn record_recent_node(&mut self, name: &str) {
+        const LIMIT: usize = 10;
+        let key = self.active_rule_scope_key().to_owned();
+        let nodes = self.node_recents.entry(key).or_default();
+        nodes.retain(|node| node != name);
+        nodes.insert(0, name.to_owned());
+        nodes.truncate(LIMIT);
+    }
+
     pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
         let key = self.active_rule_scope_key().to_string();
         self.rule_overlays.entry(key).or_default()
@@ -760,6 +810,8 @@ impl AppSettings {
         self.rule_overlays.remove(subscription_id);
         self.usage_estimates.remove(subscription_id);
         self.proxy_group_orders.remove(subscription_id);
+        self.node_favorites.remove(subscription_id);
+        self.node_recents.remove(subscription_id);
         self.dialer_overrides.remove(subscription_id);
     }
 
@@ -776,6 +828,8 @@ impl AppSettings {
         self.rule_overlays.retain(|k, _| is_live(k));
         self.usage_estimates.retain(|k, _| is_live(k));
         self.proxy_group_orders.retain(|k, _| is_live(k));
+        self.node_favorites.retain(|k, _| is_live(k));
+        self.node_recents.retain(|k, _| is_live(k));
         self.dialer_overrides.retain(|k, _| is_live(k));
     }
 }
@@ -1344,6 +1398,36 @@ mod tests {
     }
 
     #[test]
+    fn node_preferences_follow_the_subscription_and_recent_selection_order() {
+        let mut settings = AppSettings::default();
+        settings.toggle_favorite_node("bootstrap");
+        settings.active_subscription_id = Some("a".into());
+        assert!(settings.favorite_nodes().is_empty());
+        settings.toggle_favorite_node("日本 01");
+        settings.toggle_favorite_node("日本 02");
+        settings.toggle_favorite_node("日本 01");
+        assert_eq!(settings.favorite_nodes(), ["日本 02"]);
+        for i in 0..12 {
+            settings.record_recent_node(&i.to_string());
+        }
+        settings.record_recent_node("8");
+        assert_eq!(
+            settings.recent_nodes(),
+            ["8", "11", "10", "9", "7", "6", "5", "4", "3", "2"]
+        );
+        settings.active_subscription_id = Some("b".into());
+        assert!(settings.favorite_nodes().is_empty());
+        assert!(settings.recent_nodes().is_empty());
+        settings.active_subscription_id = Some("a".into());
+        settings.toggle_favorite_node("日本 02");
+        assert!(!settings.node_favorites.contains_key("a"));
+        assert_eq!(
+            settings.recent_nodes().first().map(String::as_str),
+            Some("8")
+        );
+    }
+
+    #[test]
     fn per_subscription_map_cleanup_and_orphan_pruning_cover_every_map_field() {
         let violations = find_uncleaned_subscription_maps(include_str!("settings.rs"));
         assert!(
@@ -1380,12 +1464,20 @@ mod tests {
             settings
                 .proxy_group_orders
                 .insert(scope.into(), vec!["节点选择".into()]);
+            settings
+                .node_favorites
+                .insert(scope.into(), vec!["日本".into()]);
+            settings
+                .node_recents
+                .insert(scope.into(), vec!["日本".into()]);
         }
 
         settings.remove_subscription_state("sub-gone");
         assert!(!settings.rule_overlays.contains_key("sub-gone"));
         assert!(!settings.usage_estimates.contains_key("sub-gone"));
         assert!(!settings.proxy_group_orders.contains_key("sub-gone"));
+        assert!(!settings.node_favorites.contains_key("sub-gone"));
+        assert!(!settings.node_recents.contains_key("sub-gone"));
         assert!(!settings.dialer_overrides.contains_key("sub-gone"));
         assert!(settings.proxy_group_orders.contains_key("sub-stale"));
 
@@ -1395,12 +1487,16 @@ mod tests {
             assert!(settings.rule_overlays.contains_key(scope));
             assert!(settings.usage_estimates.contains_key(scope));
             assert!(settings.proxy_group_orders.contains_key(scope));
+            assert!(settings.node_favorites.contains_key(scope));
+            assert!(settings.node_recents.contains_key(scope));
             assert!(settings.dialer_overrides.contains_key(scope));
         }
         for orphan in ["sub-gone", "sub-stale"] {
             assert!(!settings.rule_overlays.contains_key(orphan));
             assert!(!settings.usage_estimates.contains_key(orphan));
             assert!(!settings.proxy_group_orders.contains_key(orphan));
+            assert!(!settings.node_favorites.contains_key(orphan));
+            assert!(!settings.node_recents.contains_key(orphan));
             assert!(!settings.dialer_overrides.contains_key(orphan));
         }
 

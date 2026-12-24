@@ -156,6 +156,18 @@ async fn dispatch_isolated(
     jobs: &mut CoreUpdateJobs,
     emit: &Arc<Emitter>,
 ) {
+    dispatch_isolated_with_client(cmd, dirs, settings, credentials, jobs, emit, None).await;
+}
+
+async fn dispatch_isolated_with_client(
+    cmd: UiCommand,
+    dirs: &AppDirs,
+    settings: &mut AppSettings,
+    credentials: &Arc<meowoo_platform::InMemoryCredentialStore>,
+    jobs: &mut CoreUpdateJobs,
+    emit: &Arc<Emitter>,
+    client: Option<CoreClient>,
+) {
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
     let (tx, _rx) = async_mpsc::channel(8);
@@ -178,7 +190,7 @@ async fn dispatch_isolated(
         pending_under_helper: false,
         pending_core_version: None,
         helper: isolated_helper(),
-        client: None,
+        client,
         streams: StreamSupervisor::new(),
         accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
         delay_test: None,
@@ -199,6 +211,98 @@ async fn dispatch_isolated(
     }
     *settings = rt.settings;
     *jobs = rt.core_updates;
+}
+
+#[tokio::test]
+async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_stale_saves() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let server = tokio::spawn(async move {
+        for status in [
+            "204 No Content",
+            "400 Bad Request",
+            "204 No Content",
+            "204 No Content",
+        ] {
+            for (path, code, body) in [
+                ("PUT /proxies/GLOBAL ", status, ""),
+                (
+                    "GET /proxies ",
+                    "200 OK",
+                    r#"{"proxies":{"A":{"name":"A","type":"Trojan"},"B":{"name":"B","type":"Trojan"},"Auto":{"name":"Auto","type":"URLTest","all":["A","B"]},"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 2048];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(String::from_utf8_lossy(&buffer[..count]).starts_with(path));
+                let response = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let (emit, events) = test_emitter();
+    let proxy_sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("a".into()),
+        mixed_port: Port::try_new(proxy_sink.local_addr().unwrap().port()).unwrap(),
+        ..Default::default()
+    };
+    let mut stale = settings.clone();
+    for node in ["A", "B", "Auto", "DIRECT"] {
+        dispatch_isolated_with_client(
+            UiCommand::SelectProxy {
+                group: "GLOBAL".into(),
+                node: node.into(),
+            },
+            &dirs,
+            &mut settings,
+            &Default::default(),
+            &mut CoreUpdateJobs::default(),
+            &emit,
+            Some(client.clone()),
+        )
+        .await;
+        assert_eq!(settings.recent_nodes(), ["A"]);
+    }
+    server.await.unwrap();
+    let events = drain_events(&events);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, BackendEvent::Toast(t) if t.title == "切换节点失败"))
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, BackendEvent::Settings(cfg) if cfg.recent_nodes() == ["A"])
+        )
+    );
+    stale.toggle_favorite_node("B");
+    stale
+        .node_favorites
+        .insert("deleted".into(), vec!["A".into()]);
+    dispatch_isolated(
+        UiCommand::SaveSettings(stale),
+        &dirs,
+        &mut settings,
+        &Default::default(),
+        &mut CoreUpdateJobs::default(),
+        &emit,
+    )
+    .await;
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(saved.recent_nodes(), ["A"]);
+    assert_eq!(saved.favorite_nodes(), ["B"]);
+    assert!(!saved.node_favorites.contains_key("deleted"));
 }
 
 #[tokio::test]
