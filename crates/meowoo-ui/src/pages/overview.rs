@@ -146,9 +146,7 @@ fn route_bar(s: &UiState, p: &Palette) -> El {
             false,
             p,
             |st| {
-                let mut cfg = st.app.settings.clone();
-                cfg.privacy_mode = true;
-                st.dispatch(meowoo_model::UiCommand::SaveSettings(cfg));
+                st.dispatch(meowoo_model::UiCommand::SetPrivacyMode(true));
             },
         ))
 }

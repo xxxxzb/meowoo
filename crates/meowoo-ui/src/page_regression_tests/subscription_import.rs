@@ -287,6 +287,7 @@ fn import_only_retries_and_waits_for_explicit_activation_and_proxy_confirmation(
         BackendEvent::Subscriptions(subs, Some("new".into())),
         0.65,
     );
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::RefreshExit);
     assert!(texts_under_key(&rt, "sub-takeover-status")[0].contains("尚未接管"));
     assert!(texts_under_key(&rt, "sub-takeover-hint")[0].contains("遵循系统代理的应用"));
     click_key(&mut rt, "sub-pick-node", 0.7);

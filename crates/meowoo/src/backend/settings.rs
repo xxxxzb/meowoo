@@ -73,6 +73,7 @@ impl<
         let result = self.commit_rule_edit(&core, &before, edit).await;
         match result {
             Ok((live, index)) => {
+                self.invalidate_route(false);
                 self.emit.send(BackendEvent::Rules(live));
                 if let Some(i) = index {
                     self.emit.toast(
@@ -409,6 +410,13 @@ impl<
         ));
         let proxies = if let Some(c) = self.client.as_ref() {
             replay_active_disabled_rules(c, &self.dirs, candidate, &self.system_hosts).await;
+            if !visibility.main_visible
+                && (record_subscription_transition
+                    || (self.streams.is_hibernating() && visibility.popover_visible))
+            {
+                self.emit
+                    .send(BackendEvent::Rules(c.rules().await.unwrap_or_default()));
+            }
             let visibility = if record_subscription_transition {
                 visibility.with_tray()
             } else {
@@ -476,7 +484,9 @@ impl<
                 .finish_subscription_interval(core, self.mode, &self.settings, unix_now())
                 .await;
         }
+        self.streams.cancel_bootstrap();
         self.apply_live_yaml(&yaml).await?;
+        self.invalidate_route(false);
         Ok((yaml, disabled))
     }
 

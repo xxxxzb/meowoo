@@ -170,6 +170,7 @@ pub enum UiCommand {
     CloseAllConnections,
     CloseConnections(Vec<String>),
     RefreshExit,
+    SetPrivacyMode(bool),
     SetDomainHistory(bool),
     DiagnoseSite {
         request: u64,
@@ -315,6 +316,13 @@ pub enum BackendEvent {
         rule: String,
         index: Option<usize>,
     },
+    PrivacyMode {
+        enabled: bool,
+        persisted: bool,
+    },
+    RouteChanged {
+        selection_complete: bool,
+    },
     ExitChecking(u64),
     ExitIp {
         request: u64,
@@ -429,6 +437,7 @@ pub struct AppState {
     pub exit_pending: bool,
     pub exit_failed: bool,
     pub exit_request: Option<u64>,
+    pub route_revision: u64,
     pub core_update: Option<CoreUpdateInfo>,
 
     // Per-page UI state
@@ -530,6 +539,7 @@ impl Default for AppState {
             exit_pending: false,
             exit_failed: false,
             exit_request: None,
+            route_revision: 0,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,
@@ -579,7 +589,7 @@ impl AppState {
             BackendEvent::UpdateRestore(state) => self.update_restore = state,
             BackendEvent::CoreStatus(status) => {
                 if !status.is_running() {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.apply_core_status(status);
             }
@@ -640,7 +650,7 @@ impl AppState {
             }
             BackendEvent::ProxyDialers(dialers) => {
                 if self.proxy_dialers != dialers {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.proxy_dialers = dialers;
             }
@@ -659,7 +669,7 @@ impl AppState {
                     .keys()
                     .any(|key| !snap.proxies.contains_key(key))
                 {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.proxies = snap;
                 if !had_global && self.global_proxy_group().is_some() {
@@ -735,7 +745,7 @@ impl AppState {
                 if self.mode != mode
                     || (cfg.mixed_port != 0 && self.active_mixed_port().get() != cfg.mixed_port)
                 {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.set_proxy_mode(mode);
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
@@ -753,14 +763,16 @@ impl AppState {
                     || self.settings.manual_exit_check != settings.manual_exit_check
                     || self.settings.active_rule_overlay() != settings.active_rule_overlay()
                 {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.select_update_channel(settings.update_channel);
+                let privacy = self.settings.privacy_mode;
                 self.settings = *settings;
+                self.settings.privacy_mode = privacy;
             }
             BackendEvent::ActivePort(port) => {
                 if self.active_mixed_port() != port {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.active_port = Some(port);
                 self.port_draft = port.to_string();
@@ -805,6 +817,8 @@ impl AppState {
                 self.helper_service = state;
             }
             BackendEvent::SiteDiagnosis(_) | BackendEvent::RuleSaved { .. } => {}
+            BackendEvent::PrivacyMode { enabled, .. } => self.settings.privacy_mode = enabled,
+            BackendEvent::RouteChanged { .. } => self.invalidate_route(),
             BackendEvent::ExitChecking(id) => {
                 self.invalidate_exit();
                 self.exit_pending = true;
@@ -861,7 +875,7 @@ impl AppState {
             BackendEvent::RequestAppQuitForUpdate => {}
             BackendEvent::Subscriptions(subs, active_id) => {
                 if self.settings.active_subscription_id != active_id {
-                    self.invalidate_exit();
+                    self.invalidate_route();
                 }
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;
@@ -889,6 +903,11 @@ impl AppState {
                 self.toast_details_open = false;
             }
         }
+    }
+
+    fn invalidate_route(&mut self) {
+        self.route_revision = self.route_revision.wrapping_add(1);
+        self.invalidate_exit();
     }
 
     pub fn invalidate_exit(&mut self) {
@@ -1202,6 +1221,7 @@ impl AppState {
             exit_pending: self.exit_pending,
             exit_failed: self.exit_failed,
             exit_request: self.exit_request,
+            route_revision: self.route_revision,
             stats: popover_stats,
             popover_node_raw_bytes,
             ..Self::empty_popover()
@@ -1265,6 +1285,7 @@ impl AppState {
             exit_pending: false,
             exit_failed: false,
             exit_request: None,
+            route_revision: 0,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,

@@ -353,8 +353,7 @@ impl<
                                 bootstrap_main_visible_state(&c, &emit_c, true, cancel, done).await;
                             });
                         } else {
-                            self.streams.cancel_bootstrap();
-                            let shutdown = self.shutdown.clone();
+                            let shutdown = self.streams.begin_bootstrap();
                             tokio::spawn(async move {
                                 tokio::select! {
                                     biased;
@@ -368,7 +367,8 @@ impl<
                                 tokio::select! {
                                     biased;
                                     _ = shutdown.cancelled() => {}
-                                    res = c.proxies() => {
+                                    (rules,res) = async {tokio::join!(c.rules(),c.proxies())} => {
+                                        emit_c.send(BackendEvent::Rules(rules.unwrap_or_default()));
                                         if let Ok(proxies) = res {
                                             emit_c.send(BackendEvent::Proxies(proxies));
                                         }

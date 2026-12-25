@@ -722,9 +722,7 @@ fn privacy_summary(s: &UiState, p: &Palette) -> El {
                             "退出隐私模式",
                             p,
                             |st| {
-                                let mut cfg = st.app.settings.clone();
-                                cfg.privacy_mode = false;
-                                st.dispatch(UiCommand::SaveSettings(cfg));
+                                st.dispatch(UiCommand::SetPrivacyMode(false));
                             },
                         )),
                 )
@@ -742,10 +740,14 @@ fn privacy_summary(s: &UiState, p: &Palette) -> El {
                         .child(rate("上传", s.app.current_up_bps)),
                 )
                 .child(
-                    text(format!(
-                        "{} 条活跃连接 · 已隐藏地址、订阅、节点和消息详情",
-                        s.app.connections.connections.len()
-                    ))
+                    text(if s.privacy_unconfirmed {
+                        "当前窗口已遮蔽。尚未确认隐私偏好已保存，截图前请检查菜单栏。".to_owned()
+                    } else {
+                        format!(
+                            "{} 条活跃连接 · 已隐藏地址、订阅、节点和消息详情",
+                            s.app.connections.connections.len()
+                        )
+                    })
                     .font(sans(12.0, 400.0))
                     .color(p.ink3)
                     .wrap(),

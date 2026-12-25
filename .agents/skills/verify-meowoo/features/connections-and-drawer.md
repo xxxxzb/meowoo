@@ -5,6 +5,7 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 ## Sub-features
 
 - Search until one of seven rows matches, click `cx-close-matched` and check the six unrelated IDs survive. No matching action should be offered for an empty result. `cx-close-all` shows the hidden count. Check Escape and `cx-cancel`, then `cx-confirm` with a new connection created after the prompt appeared.
+- With over 120 connections, load more rows and verify the total confirmation includes unshown rows. Confirm a sniffed host can seed a rule. A fake IP without a domain must not be copied or inserted.
 - In `conn-drawer`, use `drawer-locate-rule`, `drawer-dns`, `drawer-logs`, and `drawer-add-rule`. Verify the prefilled search or rule and that returning preserves the connection filter.
 
 - `conn-list-filters`: filter pills `cx-all`, `cx-proxy`, `cx-direct` and search `cx-search`, updating `cx-active-count` and `cx-filtered-count` inside `conn-table-card` / `conn-table-header`.

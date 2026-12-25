@@ -1133,6 +1133,12 @@ impl<
         }
     }
 
+    fn invalidate_route(&mut self, selection_complete: bool) {
+        self.streams.cancel_probes();
+        self.emit
+            .send(BackendEvent::RouteChanged { selection_complete });
+    }
+
     async fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::SetMode(next_mode) => {
@@ -1182,6 +1188,7 @@ impl<
                             ..meowoo_model::CoreConfigSnapshot::default()
                         }));
                 }
+                self.invalidate_route(true);
             }
             UiCommand::ToggleSystemProxy => {
                 // Persist the intended state immediately: quitting before the OS write settles would
@@ -1256,6 +1263,7 @@ impl<
                         }
                     }
                 }
+                self.invalidate_route(true);
             }
             UiCommand::SetDialerProxy {
                 subscription_id,
@@ -1532,6 +1540,7 @@ impl<
                 match self.restart_core_on_port(new_port, old_port).await {
                     Ok(outcome) => {
                         self.active_port = new_port;
+                        self.invalidate_route(false);
                         let saved =
                             edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                                 next.mixed_port = new_port;
@@ -2650,6 +2659,12 @@ impl<
             }
             UiCommand::OpenLogFolder => open_directory(&self.dirs.logs_dir),
             UiCommand::RevealConfigFile => reveal_in_file_manager(&self.dirs.config_yaml),
+            UiCommand::SetPrivacyMode(enabled) => {
+                self.settings.privacy_mode = enabled;
+                let persisted = save_or_notify(&self.dirs, &self.settings, &self.emit);
+                self.emit
+                    .send(BackendEvent::PrivacyMode { enabled, persisted });
+            }
             UiCommand::SaveSettings(next) => {
                 if next.manual_exit_check
                     && !self.settings.manual_exit_check
@@ -2659,7 +2674,6 @@ impl<
                 }
                 edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
                     new.theme = next.theme;
-                    new.privacy_mode = next.privacy_mode;
                     new.manual_exit_check = next.manual_exit_check;
                     new.window_material = next.window_material;
                     usage_alerts::apply_preferences(new, next.usage_estimates);

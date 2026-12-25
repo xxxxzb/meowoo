@@ -5404,12 +5404,24 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let stored_a = std::fs::read_to_string(dirs.profile_path(&id_a)).expect("read profile A");
     assert_eq!(stored_a, sub_a_yaml);
 
-    // Switch to Sub B: Sub A's overlay must NOT leak into Sub B.
+    // The native menu needs the new policy even with no window running.
+    cmd_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: false,
+        })
+        .unwrap();
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_b.clone()))
         .expect("switch to B");
     let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
 
+    cmd_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        })
+        .unwrap();
     // Switch back to Sub A: Sub A's overlay must be restored intact.
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_a.clone()))
@@ -15135,4 +15147,64 @@ rules:
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn failed_privacy_write_keeps_resident_private_until_explicit_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    dirs.ensure_layout().unwrap();
+    std::fs::create_dir_all(&dirs.settings_json).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    rt.handle_command(UiCommand::SetPrivacyMode(true)).await;
+    assert!(drain_events(&events).iter().any(|ev| matches!(
+        ev,
+        BackendEvent::PrivacyMode {
+            enabled: true,
+            persisted: false
+        }
+    )));
+    rt.handle_command(UiCommand::SaveSettings(AppSettings::default()))
+        .await;
+    assert!(rt.settings.privacy_mode);
+    std::fs::remove_dir(&dirs.settings_json).unwrap();
+    rt.handle_command(UiCommand::SetPrivacyMode(false)).await;
+    assert!(!rt.settings.privacy_mode);
+}
+
+#[tokio::test]
+async fn reload_with_same_subscription_and_node_cancels_both_probes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let settings = AppSettings {
+        active_subscription_id: Some("same".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "same".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    let exit = CancellationToken::new();
+    let site = CancellationToken::new();
+    rt.streams.exit_probe = Some(exit.clone());
+    rt.streams.site_probe = Some(site.clone());
+    let profile = "proxies:
+  - {name: Unchanged, type: http, server: 127.0.0.1, port: 18080}
+rules:
+  - MATCH,Unchanged
+";
+    std::fs::write(dirs.profile_path("same"), profile).unwrap();
+    let updated = profile.replace("18080", "18081");
+    assert!(rt.commit_profile_refresh("same", &updated, settings).await);
+    assert!(exit.is_cancelled() && site.is_cancelled());
+    assert!(drain_events(&events).iter().any(|ev| matches!(
+        ev,
+        BackendEvent::RouteChanged {
+            selection_complete: false
+        }
+    )));
 }

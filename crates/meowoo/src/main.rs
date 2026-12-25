@@ -198,6 +198,8 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::GroupDelayTesting { .. }
         | BackendEvent::Subscriptions(_, _)
         | BackendEvent::TrafficAccounting(_)
+        | BackendEvent::PrivacyMode { .. }
+        | BackendEvent::RouteChanged { .. }
         | BackendEvent::ExitChecking(_)
         | BackendEvent::ExitIp { .. }
         | BackendEvent::AppUpdateStatus(_)

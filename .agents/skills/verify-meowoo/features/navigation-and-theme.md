@@ -6,6 +6,7 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 
 - On an empty installation, check that `ov-welcome` and `ov-add-sub` replace inactive charts. With a subscription, check local-only, system proxy, TUN and externally managed states separately. `ov-copy-proxy` must use the active port.
 - Use `ov-refresh-exit` to check Cloudflare through the local proxy. Change nodes twice and verify that old probes cannot populate the current IP. Check the failure and retry states and the direct-mode region. The selected policy and the observed endpoint can differ.
+- Confirm the copy action waits for the serving port. Refresh a subscription with identical node names and verify it cancels old site and exit results. Failed preference writes must keep the privacy summary in place until explicit exit.
 - Open `ov-privacy`. Only the read-only `privacy-summary` and its exit control should remain. Test with a drawer and a queued toast. Leave via `privacy-end`. Check `set-auto-exit` and `set-privacy` in General.
 - `ov-diagnose` opens DNS. Destination and rule tables describe active connections only.
 

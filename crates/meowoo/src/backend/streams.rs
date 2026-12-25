@@ -162,13 +162,17 @@ impl StreamSupervisor {
         token
     }
 
-    pub(super) fn disconnect(&mut self) {
+    pub(super) fn cancel_probes(&mut self) {
         for token in [self.exit_probe.take(), self.site_probe.take()]
             .into_iter()
             .flatten()
         {
             token.cancel();
         }
+    }
+
+    pub(super) fn disconnect(&mut self) {
+        self.cancel_probes();
         self.cancel_bootstrap();
         self.active = None;
         self.cached_ws_memory_bytes = None;

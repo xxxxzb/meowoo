@@ -109,6 +109,8 @@ pub struct UiState {
     pub log_limit: usize,
     pub log_expanded: Option<u64>,
     pub frozen_logs: Option<VecDeque<meowoo_model::LogEntry>>,
+    pub privacy_unconfirmed: bool,
+    pending_selections: usize,
     pub site_request: Option<u64>,
     pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
     pub pending_rule: Option<(String, Option<String>)>,
@@ -266,8 +268,11 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
                 sub.name = name.clone();
             }
         }
+        UiCommand::SetPrivacyMode(enabled) => app.settings.privacy_mode = *enabled,
         UiCommand::SaveSettings(cfg) => {
+            let privacy = app.settings.privacy_mode;
             app.settings = cfg.clone();
+            app.settings.privacy_mode = privacy;
         }
         UiCommand::DeleteSubscription(id) => {
             app.settings.subscriptions.retain(|s| &s.id != id);
@@ -311,6 +316,8 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::Config(_)
         | BackendEvent::Settings(_)
         | BackendEvent::ActivePort(_)
+        | BackendEvent::PrivacyMode { .. }
+        | BackendEvent::RouteChanged { .. }
         | BackendEvent::ExitChecking(_)
         | BackendEvent::ExitIp { .. }
         | BackendEvent::Subscriptions(..) => true,
@@ -455,6 +462,8 @@ impl UiState {
             log_limit: 150,
             log_expanded: None,
             frozen_logs: None,
+            privacy_unconfirmed: false,
+            pending_selections: 0,
             site_request: None,
             site_report: None,
             pending_rule: None,
@@ -613,6 +622,10 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) -> bool {
+        if let UiCommand::SetPrivacyMode(enabled) = &cmd {
+            self.app.settings.privacy_mode = *enabled;
+            self.privacy_unconfirmed = *enabled && self.bridge.is_some();
+        }
         let should_reset_exit = matches!(&cmd, UiCommand::SwitchSubscription(id)
             if self.app.settings.active_subscription_id.as_ref() != Some(id))
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
@@ -632,6 +645,14 @@ impl UiState {
             cmd
         };
 
+        if has_bridge
+            && matches!(
+                optimistic,
+                UiCommand::SelectProxy { .. } | UiCommand::SetMode(_)
+            )
+        {
+            self.pending_selections = self.pending_selections.saturating_add(1);
+        }
         if should_reset_exit
             || matches!(
                 &optimistic,
@@ -892,6 +913,26 @@ impl UiState {
         let mut overview_changed = false;
         let mut route_snapshot = false;
         for (index, ev) in events.into_iter().enumerate() {
+            match &ev {
+                BackendEvent::PrivacyMode { enabled, persisted } => {
+                    if *enabled != self.app.settings.privacy_mode {
+                        continue;
+                    }
+                    self.privacy_unconfirmed = *enabled && !persisted;
+                }
+                BackendEvent::RouteChanged { selection_complete } => {
+                    if *selection_complete {
+                        self.pending_selections = self.pending_selections.saturating_sub(1);
+                    }
+                    route_snapshot = true;
+                }
+                BackendEvent::ExitChecking(_) | BackendEvent::ExitIp { .. }
+                    if self.pending_selections != 0 =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
             if event_affects_overview_panels(&ev) {
                 overview_changed = true;
             }
@@ -1011,7 +1052,12 @@ impl UiState {
                 | BackendEvent::ProxyDialers(_) => route_snapshot = true,
                 _ => {}
             }
+            let previous_route = self.app.route_revision;
             self.app.apply_event(ev);
+            if self.app.route_revision != previous_route {
+                self.site_request = None;
+                self.site_report = None;
+            }
             if let Some((id, source)) = loaded_source
                 && self.editing_sub_id.as_deref() == Some(id.as_str())
             {
@@ -1079,6 +1125,7 @@ impl UiState {
             changed = true;
         }
         if route_snapshot
+            && self.pending_selections == 0
             && !disconnected
             && self.app.core_is_serving()
             && !self.menubar_only

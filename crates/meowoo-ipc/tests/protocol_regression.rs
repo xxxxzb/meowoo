@@ -49,6 +49,7 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::TestChainDelay { .. } => "TestChainDelay",
         UiCommand::TestGroupDelay { .. } => "TestGroupDelay",
         UiCommand::CloseConnection(_) => "CloseConnection",
+        UiCommand::SetPrivacyMode(_) => "SetPrivacyMode",
         UiCommand::RefreshExit => "RefreshExit",
         UiCommand::SetDomainHistory(_) => "SetDomainHistory",
         UiCommand::CloseConnections(_) => "CloseConnections",
@@ -131,6 +132,8 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::HelperService(_) => "HelperService",
         BackendEvent::SiteDiagnosis(_) => "SiteDiagnosis",
         BackendEvent::RuleSaved { .. } => "RuleSaved",
+        BackendEvent::PrivacyMode { .. } => "PrivacyMode",
+        BackendEvent::RouteChanged { .. } => "RouteChanged",
         BackendEvent::ExitChecking(_) => "ExitChecking",
         BackendEvent::ExitIp { .. } => "ExitIp",
         BackendEvent::CoreUpdateChecked(_) => "CoreUpdateChecked",
@@ -244,6 +247,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             group: "节点选择".into(),
         },
         UiCommand::CloseConnection("conn-42".into()),
+        UiCommand::SetPrivacyMode(true),
         UiCommand::RefreshExit,
         UiCommand::SetDomainHistory(true),
         UiCommand::CloseConnections(vec!["test-id".into()]),
@@ -348,7 +352,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 62, "expected all 62 UiCommand variants");
+    assert_eq!(seen_tags.len(), 63, "expected all 63 UiCommand variants");
 }
 
 #[test]
@@ -646,6 +650,13 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             rule: "DOMAIN,example.test,DIRECT".into(),
             index: Some(1),
         },
+        BackendEvent::PrivacyMode {
+            enabled: true,
+            persisted: false,
+        },
+        BackendEvent::RouteChanged {
+            selection_complete: true,
+        },
         BackendEvent::ExitChecking(1),
         BackendEvent::ExitIp {
             request: 1,
@@ -737,7 +748,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 42, "expected all 42 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 44, "expected all 44 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![

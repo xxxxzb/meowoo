@@ -12056,7 +12056,10 @@ fn privacy_view_never_mounts_underlying_page_drawer_or_notice() {
         assert!(!texts.contains("private") && !texts.contains("192.0.2.80"));
         assert!(rt.find("conn-drawer").is_none() && rt.find("window-stage").is_none());
         click_key(&mut rt, "privacy-end", 1.1);
-        assert!(matches!(rx.try_recv(),Ok(UiCommand::SaveSettings(cfg)) if !cfg.privacy_mode));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetPrivacyMode(false))
+        ));
     }
 }
 
@@ -12181,4 +12184,99 @@ fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error(
             .contains("15432")
     );
     assert!(rt.state.app.empty_sub_error.is_some());
+}
+
+#[test]
+fn privacy_stays_masked_across_old_settings_and_failed_save_until_explicit_exit() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Overview);
+    let old = rt.state.app.settings.clone();
+    rt.frame(0.1);
+    click_key(&mut rt, "ov-privacy", 0.2);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(true));
+    tx.send(BackendEvent::Settings(Box::new(old))).unwrap();
+    tx.send(BackendEvent::PrivacyMode {
+        enabled: true,
+        persisted: false,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.5);
+    assert!(rt.find("window-stage").is_none());
+    assert!(
+        texts_under_key(&rt, "privacy-summary")
+            .join("")
+            .contains("截图前请检查菜单栏")
+    );
+    click_key(&mut rt, "privacy-end", 0.7);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(false));
+    rt.frame(1.1);
+    assert!(rt.find("window-stage").is_some());
+}
+
+#[test]
+fn delayed_probe_start_and_result_cannot_cross_selection_or_profile_reload() {
+    let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
+    let finish = |request| BackendEvent::ExitIp {
+        request,
+        checked_at: 42,
+        country: None,
+        ip: Some("192.0.2.5".into()),
+        location: None,
+    };
+    rt.update(|s, _| {
+        s.app.settings.manual_exit_check = true;
+        assert!(s.dispatch(UiCommand::SelectProxy {
+            group: "PROXY".into(),
+            node: "A".into()
+        }));
+        assert!(s.dispatch(UiCommand::SelectProxy {
+            group: "PROXY".into(),
+            node: "B".into()
+        }));
+    });
+    for request in 1..=2 {
+        tx.send(BackendEvent::ExitChecking(request)).unwrap();
+        tx.send(finish(request)).unwrap();
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        assert!(rt.state.app.exit_ip.is_none());
+        tx.send(BackendEvent::RouteChanged {
+            selection_complete: true,
+        })
+        .unwrap();
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+    }
+    tx.send(BackendEvent::ExitChecking(3)).unwrap();
+    tx.send(finish(3)).unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+        assert!(s.app.exit_ip.is_some());
+        s.site_request = Some(19);
+        s.site_report = Some(Default::default());
+    });
+    tx.send(BackendEvent::RouteChanged {
+        selection_complete: false,
+    })
+    .unwrap();
+    tx.send(finish(3)).unwrap();
+    tx.send(BackendEvent::SiteDiagnosis(
+        meowoo_model::diagnosis::SiteDiagnosis {
+            request: 19,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(
+        rt.state.app.exit_ip.is_none()
+            && rt.state.site_request.is_none()
+            && rt.state.site_report.is_none()
+    );
 }

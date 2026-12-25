@@ -2276,9 +2276,7 @@ fn general_section(s: &UiState, p: &Palette) -> El {
             "截图隐私模式",
             "仅显示流量和运行摘要，隐藏地址、节点、订阅及通知详情。",
             switch_control("set-privacy", s.app.settings.privacy_mode, false, p, |st| {
-                let mut cfg = st.app.settings.clone();
-                cfg.privacy_mode = true;
-                st.dispatch(UiCommand::SaveSettings(cfg));
+                st.dispatch(meowoo_model::UiCommand::SetPrivacyMode(true));
             }),
             false,
             p,
