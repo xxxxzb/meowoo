@@ -770,9 +770,7 @@ impl AppSettings {
             return sub.display_number;
         }
         let same = self.subscriptions.iter().filter(|s| s.name == sub.name);
-        if same.clone().nth(1).is_none() {
-            return None;
-        }
+        same.clone().nth(1)?;
         let last = same
             .clone()
             .filter_map(|s| s.display_number)
