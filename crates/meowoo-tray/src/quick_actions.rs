@@ -64,23 +64,26 @@ impl TrayQuickActions {
         let usage = app.resolved_active_subscription_usage();
         let ready = app.core_is_serving() && !app.update_restore.is_active();
         let copy_port = app.active_port.filter(|_| ready);
-        let chain = if ready && app.mode != OutboundMode::Direct {
-            app.primary_group_name()
-                .filter(|name| app.mode != OutboundMode::Global || name == "GLOBAL")
-                .map(|primary| app.proxies.resolve_chain(&primary))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let chain =
+            if ready && (app.mode != OutboundMode::Global || app.global_proxy_group().is_some()) {
+                app.primary_chain()
+            } else {
+                Vec::new()
+            };
         let groups = chain
             .iter()
-            .filter_map(|name| app.proxies.proxies.get(name))
+            .filter_map(|name| app.proxy_page_group(name))
             .filter(|node| node.is_selectable())
             .collect::<Vec<_>>();
         let exit_line = if !ready {
             "出口 · 内核未就绪".into()
         } else if app.mode == OutboundMode::Direct || chain.last().is_some_and(|n| n == "DIRECT") {
             "出口 · 直连".into()
+        } else if matches!(
+            chain.last().map(String::as_str),
+            Some("REJECT" | "REJECT-DROP")
+        ) {
+            "出口 · 拒绝连接".into()
         } else if let Some(leaf) = chain
             .last()
             .filter(|n| !app.proxies.proxies.get(*n).is_some_and(ProxyNode::is_group))

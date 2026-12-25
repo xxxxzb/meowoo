@@ -194,6 +194,7 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::HelperService(_)
         | BackendEvent::Config(_)
         | BackendEvent::Proxies(_)
+        | BackendEvent::Rules(_)
         | BackendEvent::GroupDelayTesting { .. }
         | BackendEvent::Subscriptions(_, _)
         | BackendEvent::TrafficAccounting(_)
@@ -901,6 +902,7 @@ mod tests {
     fn tray_updates_usage_exit_and_subscription_even_without_traffic_takeover() {
         for event in [
             BackendEvent::Subscriptions(Vec::new(), None),
+            BackendEvent::Rules(Default::default()),
             BackendEvent::TrafficAccounting(Box::default()),
             BackendEvent::ExitChecking(1),
             BackendEvent::ExitIp {

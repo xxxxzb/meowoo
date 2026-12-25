@@ -354,6 +354,7 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
 
     // Off state renders compactly without sparkline while keeping toggles accessible.
     rt.update(|s, _| {
+        s.app.set_proxy_mode(OutboundMode::Rule);
         s.app.system_proxy = SystemProxyState::Off;
     });
     rt.frame(0.75);
@@ -384,6 +385,7 @@ fn menubar_preview_long_primary_group_keeps_all_nodes_inside_340pt_card() {
         .proxies
         .retain(|k, p| k == "GLOBAL" || !p.is_group());
     app.proxies.proxies.insert(LONG_GROUP.into(), primary);
+    app.rules.rules.last_mut().unwrap().proxy = LONG_GROUP.into();
     assert_eq!(app.primary_group_name().as_deref(), Some(LONG_GROUP));
 
     let (mut rt, _cmd_rx) = make_menubar_preview_runtime(app, (340.0, 720.0), true);
@@ -4114,6 +4116,59 @@ fn assert_card_bounds_invariant(
 }
 
 #[test]
+fn primary_rule_drives_overview_switch_group_badge_and_menu_command() {
+    let (mut rt, _, events) = make_event_runtime(Page::Overview);
+    let mut proxies = rt.state.app.proxies.clone();
+    proxies.proxies.insert(
+        "出口B".into(),
+        ProxyNode {
+            name: "出口B".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["香港 01".into(), "东京 01".into()]),
+            now: Some("香港 01".into()),
+            ..Default::default()
+        },
+    );
+    events.send(BackendEvent::Proxies(proxies)).unwrap();
+    let mut rules = rt.state.app.rules.clone();
+    rules.rules.last_mut().unwrap().proxy = "出口B".into();
+    events.send(BackendEvent::Rules(rules.clone())).unwrap();
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.1, tx);
+    });
+    rt.frame(0.1);
+    let card = texts_under_key(&rt, "ov-exit-card");
+    assert!(
+        card.contains(&"出口B".into()) && card.contains(&"香港 01".into()),
+        "{card:?}"
+    );
+    let (mut menu, commands) =
+        make_menubar_preview_runtime(rt.state.app.popover_snapshot(), (340.0, 800.0), true);
+    click_key(&mut menu, "mb-node-东京 01", 0.15);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            group: "出口B".into(),
+            node: "东京 01".into()
+        }
+    );
+    click_key(&mut rt, "ov-switch-exit", 0.2);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["出口B"]);
+    assert!(texts_under_key(&rt, "px-group-header").contains(&"主策略".into()));
+    click_key(&mut rt, "grp-节点选择", 0.3);
+    assert!(texts_under_key(&rt, "px-group-header").contains(&"仅此服务".into()));
+    rt.update(|s, _| s.go(Page::Overview));
+    rules.rules.last_mut().unwrap().proxy = "REJECT".into();
+    events.send(BackendEvent::Rules(rules)).unwrap();
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.4, tx);
+    });
+    rt.frame(0.4);
+    assert!(texts_under_key(&rt, "ov-exit-card").contains(&"REJECT".into()));
+    assert!(rt.find("ov-switch-exit").is_none());
+}
+
+#[test]
 fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order() {
     let (mut rt, commands) = make_runtime(Page::Overview);
     rt.update(|s, _| {
@@ -4199,7 +4254,7 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
     );
     rt.update(|s, _| s.go_to_proxy_group(Some("不存在".into())));
     rt.frame(1.0);
-    assert_eq!(texts_under_key(&rt, "px-group-title"), ["节点选择"]);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["兜底"]);
     assert!(
         texts_under_key(&rt, "px-group-header")
             .iter()
@@ -4332,7 +4387,10 @@ fn proxies_favorites_recent_and_low_multiplier_filters_target_real_members_only(
     click_key(&mut rt, "px-low-multiplier", 0.45);
     assert!(rt.find("node-OpenAI-香港 01").is_some());
     click_key(&mut rt, "px-low-multiplier", 0.5);
-    rt.update(|s, _| s.go_to_proxy_group(None));
+    rt.update(|s, _| {
+        s.app.rules.rules.last_mut().unwrap().proxy = "节点选择".into();
+        s.go_to_proxy_group(None);
+    });
     rt.frame(0.55);
     assert!(rt.find("node-节点选择-自动选择").is_some());
     rt.update(|s, _| {

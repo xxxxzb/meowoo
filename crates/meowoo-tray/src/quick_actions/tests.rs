@@ -179,6 +179,52 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
 }
 
 #[test]
+fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
+    let mut app = running();
+    app.proxies.proxies.insert(
+        "出口B".into(),
+        ProxyNode {
+            name: "出口B".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["香港 01".into()]),
+            now: Some("香港 01".into()),
+            ..Default::default()
+        },
+    );
+    let names = ["东京 01".into(), "香港 01".into()];
+    let inputs = TrayInputs {
+        favorites: &names,
+        recent: &names,
+        ..Default::default()
+    };
+    app.rules.rules.last_mut().unwrap().proxy = "出口B".into();
+    let menu = TrayQuickActions::from_app(&app, &inputs);
+    assert_eq!(menu.exit_line, "出口 · 香港 01 · 62 ms");
+    for choices in [menu.favorites.choices, menu.recent.choices] {
+        assert_eq!(choices.len(), 1);
+        assert_eq!(
+            choices[0].target,
+            TraySelection::SelectProxy {
+                group: "出口B".into(),
+                node: "香港 01".into()
+            }
+        );
+    }
+    app.proxies.proxies.get_mut("出口B").unwrap().proxy_type = "LoadBalance".into();
+    for (target, expected) in [
+        ("出口B", "出口 · 香港 01 · 62 ms"),
+        ("香港 01", "出口 · 香港 01 · 62 ms"),
+        ("DIRECT", "出口 · 直连"),
+        ("REJECT", "出口 · 拒绝连接"),
+    ] {
+        app.rules.rules.last_mut().unwrap().proxy = target.into();
+        let menu = TrayQuickActions::from_app(&app, &inputs);
+        assert_eq!(menu.exit_line, expected);
+        assert!(menu.favorites.choices.is_empty() && menu.recent.choices.is_empty());
+    }
+}
+
+#[test]
 fn exit_latency_distinguishes_no_measurement_running_test_and_failed_test() {
     let mut app = running();
     let node = app.proxies.proxies.get_mut("东京 03").unwrap();

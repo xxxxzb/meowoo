@@ -433,13 +433,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         OutboundMode::Global => "分组策略",
         OutboundMode::Direct => "直连模式",
         OutboundMode::Rule => {
-            if s.app.primary_group_name().is_some_and(|primary| {
-                s.app
-                    .proxies
-                    .resolve_chain(&primary)
-                    .iter()
-                    .any(|name| name == active_group_name)
-            }) {
+            if s.app
+                .primary_chain()
+                .iter()
+                .any(|name| name == active_group_name)
+            {
                 "主策略"
             } else {
                 "仅此服务"

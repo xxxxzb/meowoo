@@ -507,7 +507,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
 
     let primary_group = app
         .primary_group_name()
-        .unwrap_or_else(|| "节点选择".into());
+        .unwrap_or_else(|| "暂无可切换策略".into());
     let quick_nodes = app.quick_switch_nodes();
     let quick_rows: Vec<El> = quick_nodes
         .into_iter()
@@ -621,7 +621,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
                         .gap(2.0)
                         .cursor(Cursor::Pointer)
                         .on_press(|st: &mut UiState| {
-                            st.go(Page::Proxies);
+                            st.go_to_proxy_group(st.app.primary_group_name());
                         })
                         .child(text("全部节点").font(sans(11.0, 400.0)).color(p.ink2))
                         .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.ink3)),

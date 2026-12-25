@@ -13,6 +13,7 @@ use crate::api::{
 use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::{CoreStatus, UpgradeStage};
 use crate::format::{classify_region, country_badge, is_fake_ip};
+use crate::rule_overlay::is_fallback;
 use crate::settings::{
     AppSettings, DnsConfigStrategy, HelperServiceState, SubscriptionKind, SubscriptionMeta,
     SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
@@ -1148,8 +1149,7 @@ impl AppState {
         self.dns_results.shrink_to_fit();
     }
 
-    /// Builds a trimmed snapshot for the menu bar popover, skipping connections, logs, rules,
-    /// rule providers, and DNS tables.
+    /// Keep at most one rule so a snapshot without a fallback stays distinct from missing rules.
     #[must_use]
     pub fn popover_snapshot(&self) -> Self {
         let take_tail = |src: &VecDeque<u64>| -> VecDeque<u64> {
@@ -1187,6 +1187,14 @@ impl AppState {
             direct_history: take_tail(&self.direct_history),
             traffic_accounting: self.traffic_accounting.clone(),
             proxies: self.proxies.clone(),
+            rules: RulesSnapshot {
+                rules: self
+                    .primary_rule()
+                    .or_else(|| self.rules.rules.first())
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+            },
             exit_ip: self.exit_ip.clone(),
             exit_location: self.exit_location.clone(),
             exit_country: self.exit_country.clone(),
@@ -1344,43 +1352,46 @@ impl AppState {
                 stability: None,
             };
         }
-        let primary = self.primary_group_name();
-        let Some(start) = primary else {
+        let Some((start, rule)) = self.primary_target() else {
             return ExitInfo {
-                name: "DIRECT".into(),
-                badge: self.exit_country.clone().unwrap_or_else(|| "--".into()),
-                subtitle: "未配置策略组".into(),
+                name: "—".into(),
+                badge: "--".into(),
+                subtitle: "暂无主策略".into(),
                 delay_ms: None,
-                route_hops: vec!["DIRECT".into()],
+                route_hops: Vec::new(),
                 exit_ip: self.exit_ip.clone(),
                 location: self.exit_location.clone(),
                 stability: None,
             };
         };
-        let chain = self.proxies.resolve_chain(&start);
-        let leaf_name = chain.last().cloned().unwrap_or_else(|| start.clone());
+        let chain = self.proxies.resolve_chain(start);
+        let leaf_name = chain.last().cloned().unwrap_or_else(|| start.into());
         let leaf = self.proxies.proxies.get(&leaf_name);
         let badge = if leaf_name.eq_ignore_ascii_case("DIRECT") {
             self.exit_country.clone().unwrap_or_else(|| "--".into())
         } else {
             country_badge(&leaf_name).to_string()
         };
-        let subtitle = leaf.map_or_else(
-            || "代理节点".into(),
-            |node| {
-                let mut parts = vec![node.proxy_type.clone()];
-                if node.udp {
-                    parts.push("UDP".into());
-                }
-                parts.join(" · ")
-            },
-        );
+        let subtitle = match leaf_name.as_str() {
+            "DIRECT" => "直连 · 不经过代理节点".into(),
+            "REJECT" | "REJECT-DROP" => "拒绝连接".into(),
+            _ => leaf.map_or_else(
+                || "代理节点".into(),
+                |node| {
+                    let mut parts = vec![node.proxy_type.clone()];
+                    if node.udp {
+                        parts.push("UDP".into());
+                    }
+                    parts.join(" · ")
+                },
+            ),
+        };
         let delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
         let stability = leaf.and_then(ProxyNode::stability_display);
         let mut route_hops = Vec::with_capacity(chain.len() + 1);
-        if self.mode == OutboundMode::Rule {
-            route_hops.push("MATCH".into());
-        } else if start != "GLOBAL" {
+        if let Some(kind) = rule {
+            route_hops.push(kind.to_ascii_uppercase());
+        } else if self.mode == OutboundMode::Global && start != "GLOBAL" {
             route_hops.push("GLOBAL".into());
         }
         route_hops.extend(chain);
@@ -1396,17 +1407,54 @@ impl AppState {
         }
     }
 
-    #[must_use]
-    pub fn primary_group_name(&self) -> Option<String> {
+    fn primary_rule(&self) -> Option<&RuleEntry> {
+        self.rules.rules.iter().find(|r| {
+            !r.extra.disabled
+                && r.payload.trim().is_empty()
+                && is_fallback(&r.rule_type)
+                && !r.proxy.trim().is_empty()
+        })
+    }
+
+    fn primary_target(&self) -> Option<(&str, Option<&str>)> {
+        if self.mode == OutboundMode::Direct {
+            return None;
+        }
+        if self.mode == OutboundMode::Rule && !self.rules.rules.is_empty() {
+            return self
+                .primary_rule()
+                .map(|r| (r.proxy.trim(), Some(r.rule_type.trim())));
+        }
         if self.mode == OutboundMode::Global && self.proxies.proxies.contains_key("GLOBAL") {
-            return Some("GLOBAL".into());
+            return Some(("GLOBAL", None));
         }
         for preferred in ["节点选择", "PROXY", "Proxy", "Select"] {
-            if self.proxies.proxies.contains_key(preferred) {
-                return Some(preferred.into());
+            if self
+                .proxy_page_group(preferred)
+                .is_some_and(ProxyNode::is_selectable)
+            {
+                return Some((preferred, None));
             }
         }
-        self.ordered_groups().first().map(|g| g.name.clone())
+        self.ordered_groups()
+            .into_iter()
+            .find(|g| g.is_selectable())
+            .map(|g| (g.name.as_str(), None))
+    }
+
+    #[must_use]
+    pub fn primary_chain(&self) -> Vec<String> {
+        self.primary_target()
+            .map(|(start, _)| self.proxies.resolve_chain(start))
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn primary_group_name(&self) -> Option<String> {
+        let (target, _) = self.primary_target()?;
+        self.proxy_page_group(target)
+            .filter(|g| g.is_selectable())
+            .map(|g| g.name.clone())
     }
 
     /// Visible strategy groups in the user's manual order for the active subscription.
@@ -2566,7 +2614,7 @@ mod tests {
         state.apply_event(BackendEvent::Proxies(snapshot));
         assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
         state.set_proxy_mode(OutboundMode::Rule);
-        assert_eq!(state.selected_group.as_deref(), Some("节点选择"));
+        assert_eq!(state.selected_group.as_deref(), Some("兜底"));
         assert!(state.proxy_page_group("GLOBAL").is_none());
         assert!(state.proxy_page_group("香港 02").is_none());
     }
@@ -2651,6 +2699,69 @@ mod tests {
             port: 17890,
         }));
         assert!(state.sysproxy_takeover.is_none());
+    }
+
+    #[test]
+    fn primary_rule_follows_the_first_enabled_unconditional_target_in_snapshot_order() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["MATCH", "兜底", "节点选择", "自动选择", "东京 03"]
+        );
+        let rule = |kind: &str, proxy: &str| RuleEntry {
+            rule_type: kind.into(),
+            proxy: proxy.into(),
+            ..Default::default()
+        };
+        app.rules.rules = vec![
+            rule("Match", "节点选择"),
+            RuleEntry {
+                payload: "condition".into(),
+                ..rule("FINAL", "DIRECT")
+            },
+            rule(" Final ", " OpenAI "),
+            rule("MATCH", "流媒体"),
+        ];
+        app.rules.rules[0].extra.disabled = true;
+        assert_eq!(app.primary_group_name().as_deref(), Some("OpenAI"));
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["FINAL", "OpenAI", "洛杉矶 01"]
+        );
+        app.rules.rules[2].extra.disabled = true;
+        assert_eq!(app.primary_group_name().as_deref(), Some("流媒体"));
+        app.rules.rules[3].extra.disabled = true;
+        assert_eq!(app.primary_group_name(), None);
+        assert!(app.popover_snapshot().primary_chain().is_empty());
+        app.rules.rules.clear();
+        assert_eq!(app.primary_group_name().as_deref(), Some("节点选择"));
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["节点选择", "自动选择", "东京 03"]
+        );
+    }
+
+    #[test]
+    fn primary_rule_fixed_targets_and_unselectable_groups_never_switch_unrelated_nodes() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.proxies.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
+        app.proxies.proxies.get_mut("流媒体").unwrap().proxy_type = "LoadBalance".into();
+        for (target, leaf) in [
+            ("DIRECT", "DIRECT"),
+            ("REJECT", "REJECT"),
+            ("香港 01", "香港 01"),
+            ("OpenAI", "洛杉矶 01"),
+            ("流媒体", "新加坡 01"),
+        ] {
+            app.rules.rules.last_mut().unwrap().proxy = target.into();
+            assert_eq!(app.primary_group_name(), None);
+            assert!(app.quick_switch_nodes().is_empty());
+            assert_eq!(app.resolved_exit().name, leaf);
+            assert_eq!(app.popover_snapshot().resolved_exit(), app.resolved_exit());
+        }
+        app.mode = OutboundMode::Direct;
+        assert_eq!(app.resolved_exit().route_hops, ["DIRECT"]);
+        assert!(app.quick_switch_nodes().is_empty());
     }
 
     #[test]
@@ -2837,7 +2948,8 @@ mod tests {
         assert_eq!(snap.connections.connections.capacity(), 0);
         assert!(snap.logs.is_empty());
         assert_eq!(snap.logs.capacity(), 0);
-        assert!(snap.rules.rules.is_empty());
+        assert_eq!(snap.rules.rules.len(), 1);
+        assert_eq!(snap.rules.rules.first(), state.rules.rules.last());
         assert!(snap.rule_providers.providers.is_empty());
         assert!(snap.dns_results.is_empty());
         assert!(snap.dns_answer.is_none());

@@ -983,10 +983,18 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                             st.app.add_sub_open = true;
                             st.go(Page::Settings);
                         })
+                    } else if let Some(group) = s.app.primary_group_name() {
+                        button_ghost(
+                            "ov-switch-exit",
+                            None,
+                            "切换",
+                            false,
+                            false,
+                            p,
+                            move |st| st.go_to_proxy_group(Some(group.clone())),
+                        )
                     } else {
-                        button_ghost("ov-switch-exit", None, "切换", false, false, p, |st| {
-                            st.go_to_proxy_group(st.app.primary_group_name())
-                        })
+                        el()
                     },
                 ),
         )
