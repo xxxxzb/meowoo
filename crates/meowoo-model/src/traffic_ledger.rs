@@ -960,6 +960,48 @@ impl TrafficLedger {
             })
             .collect();
 
+        TrafficAccountingSummary {
+            as_of_unix: now_unix,
+            today,
+            last_7d,
+            last_30d,
+            last_90d,
+            hourly_bucket_count: retained_hours.len(),
+            local_offset_seconds,
+            unclassified_by_day: unclassified_by_day.into_iter().collect(),
+            sampled_rankings: PeriodRankings::summarize(&self.daily_ranks, today_day),
+            domain_history_enabled: self.domain_history_enabled,
+            daily_history,
+            ..self.summarize_plans(
+                now_unix,
+                subscriptions,
+                active_subscription_id,
+                usage_estimates,
+            )
+        }
+    }
+
+    #[must_use]
+    pub fn summarize_plans_with_settings(
+        &self,
+        now_unix: u64,
+        settings: &AppSettings,
+    ) -> TrafficAccountingSummary {
+        self.summarize_plans(
+            now_unix,
+            &settings.subscriptions,
+            settings.active_subscription_id.as_deref(),
+            Some(&settings.usage_estimates),
+        )
+    }
+
+    fn summarize_plans(
+        &self,
+        now_unix: u64,
+        subscriptions: &[SubscriptionMeta],
+        active_subscription_id: Option<&str>,
+        usage_estimates: Option<&BTreeMap<String, StatsUsageConfig>>,
+    ) -> TrafficAccountingSummary {
         let meta_by_id: BTreeMap<&str, &SubscriptionMeta> = subscriptions
             .iter()
             .map(|sub| (sub.id.as_str(), sub))
@@ -1044,19 +1086,11 @@ impl TrafficLedger {
 
         TrafficAccountingSummary {
             as_of_unix: now_unix,
-            today,
-            last_7d,
-            last_30d,
-            last_90d,
-            hourly_bucket_count: retained_hours.len(),
-            local_offset_seconds,
-            unclassified_by_day: unclassified_by_day.into_iter().collect(),
-            sampled_rankings: PeriodRankings::summarize(&self.daily_ranks, today_day),
             domain_history_enabled: self.domain_history_enabled,
-            daily_history,
             subscription_daily_history,
             active_subscription_usage,
             subscription_usages,
+            ..Default::default()
         }
     }
 }

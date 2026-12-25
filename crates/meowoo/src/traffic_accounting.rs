@@ -406,6 +406,24 @@ impl TrafficAccountingRuntime {
         let next = self
             .ledger
             .summarize_with_local_time(now_unix, settings, |ts| offset_at(&zone, ts));
+        self.changed_summary(next, force)
+    }
+
+    pub(crate) fn background_budget(
+        &self,
+        force: bool,
+        now: u64,
+        settings: &AppSettings,
+    ) -> Option<TrafficAccountingSummary> {
+        let next = self.ledger.summarize_plans_with_settings(now, settings);
+        self.changed_summary(next, force)
+    }
+
+    fn changed_summary(
+        &self,
+        next: TrafficAccountingSummary,
+        force: bool,
+    ) -> Option<TrafficAccountingSummary> {
         if !force
             && self
                 .last_emitted
@@ -453,6 +471,40 @@ mod tests {
     use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    #[test]
+    fn hidden_budget_matches_full_plan_data_without_building_window_rankings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(tmp.path().join("ledger.json"), now);
+        let settings = AppSettings {
+            active_subscription_id: Some("sub".into()),
+            ..Default::default()
+        };
+        rt.calibrate_subscription("sub", 15400, now);
+        let plans = rt.background_budget(false, now, &settings).unwrap();
+        assert_eq!(
+            plans
+                .active_subscription_usage
+                .as_ref()
+                .unwrap()
+                .estimated_used_bytes,
+            15400
+        );
+        assert!(plans.sampled_rankings.is_empty() && plans.daily_history.is_empty());
+        let all = rt.next_summary_to_emit(true, true, now, &settings).unwrap();
+        assert_eq!(
+            plans.active_subscription_usage,
+            all.active_subscription_usage
+        );
+        assert_eq!(
+            plans.subscription_daily_history,
+            all.subscription_daily_history
+        );
+        assert_eq!(plans.subscription_usages, all.subscription_usages);
+        rt.mark_emitted(plans);
+        assert!(rt.background_budget(false, now + 10, &settings).is_none());
+    }
 
     #[test]
     fn domain_sampling_requires_consent_and_clears_only_hosts_on_disk() {

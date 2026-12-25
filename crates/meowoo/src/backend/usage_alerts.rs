@@ -36,7 +36,12 @@ pub(super) fn refresh(
     mut notify_system: impl FnMut(u8),
 ) {
     let force = !matches!(reason, UsageRefresh::Sample);
-    let Some(summary) = accounting.next_summary_to_emit(true, force, unix_now(), settings) else {
+    let next = if visible || !matches!(reason, UsageRefresh::Sample) {
+        accounting.next_summary_to_emit(true, force, unix_now(), settings)
+    } else {
+        accounting.background_budget(force, unix_now(), settings)
+    };
+    let Some(summary) = next else {
         return;
     };
     let result = record(dirs, settings, &summary);

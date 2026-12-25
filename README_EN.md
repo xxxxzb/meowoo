@@ -29,11 +29,27 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 
 **Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"*.
 
+## Importing and switching profiles
+
+Paste a subscription URL, node link or YAML into **Proxies** or **Settings → Subscriptions**. You can also choose or drop a file. The preview shows the source and node count. Choose whether to activate the profile now or keep it for later. System proxy takeover requires a separate action. Deleting a subscription shows the affected preferences and fallback profile and keeps your source file intact.
+
+Filter nodes by region, multiplier, favorites or recent use. From the menu bar you can switch profiles, select a favorite node or copy the current proxy address and shell commands.
+
+## Checking your route and troubleshooting a site
+
+**Overview** shows whether Meowoo is listening locally, managing the system proxy or using TUN. The exit check reaches Cloudflare through the local proxy and reports the address for that request. Turn off automatic checks in **Settings → General** for manual checks only.
+
+Open **Overview → Website diagnostics** and type a domain. Meowoo queries DNS and sends an HTTPS HEAD request through the local proxy. The result distinguishes connections observed during the check from rule estimates. From a connection, jump to its matching rule or logs, look up its domain or draft a new rule. New ordinary rules go before the first enabled catch-all rule. You can still move them manually.
+
+Use **截图隐私** on Overview before sharing a screenshot. The window shows a read-only summary until you leave privacy mode. Expand individual log entries to preview the redacted copy.
+
 ## Traffic tracking and usage forecasts
 
 Some subscription links work only once. Others expire after five minutes. Once you’ve imported a profile, Meowoo can keep tracking proxy traffic on this Mac even if the original link no longer returns usage data.
 
-Open **Stats → Subscription usage** (统计 → 订阅用量) to see how much data you’ve used, how much remains and what you’re likely to use by the end of the cycle at your current daily average.
+Traffic totals follow local calendar days. Historical rankings cover sampled connections and can miss short connections. Domain history is off by default. Opt in from the domain ranking to retain up to 90 days of data on this Mac. Turning it off clears recorded domains and keeps other totals.
+
+**Stats → Subscription usage** (统计 → 订阅用量) shows the remaining allowance, daily budget and forecast for the selected subscription. Viewing another plan leaves the active route unchanged. Set the monthly reset day and fixed UTC offset to match your provider. The default is UTC. Threshold checks continue while the window is closed. System notifications are optional.
 
 - **If you’ve synced usage before**, Meowoo adds subsequent local traffic to the last known total.
 - **If your provider supplies no usage data**, set your allowance and monthly reset day. Meowoo can account for different node multipliers.

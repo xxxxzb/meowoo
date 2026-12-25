@@ -639,7 +639,23 @@ impl IpcServerHandle {
 
     pub fn update_background_usage(&self, summary: &meowoo_model::TrafficAccountingSummary) {
         if let Ok(mut hub) = self.shared.hub.lock() {
-            hub.state.traffic_accounting.clone_from(summary);
+            let current = &mut hub.state.traffic_accounting;
+            current.as_of_unix = summary.as_of_unix;
+            current
+                .subscription_usages
+                .clone_from(&summary.subscription_usages);
+            current
+                .active_subscription_usage
+                .clone_from(&summary.active_subscription_usage);
+            current
+                .subscription_daily_history
+                .clone_from(&summary.subscription_daily_history);
+            current.domain_history_enabled = summary.domain_history_enabled;
+            if !current.domain_history_enabled {
+                for ranking in current.sampled_rankings.values_mut() {
+                    ranking.domains = Default::default();
+                }
+            }
         }
     }
 
