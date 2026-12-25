@@ -528,7 +528,11 @@ fn submit_new_rule(st: &mut UiState) {
             rule: trimmed.clone(),
         })
     {
-        st.pending_rule = Some((trimmed, st.app.settings.active_subscription_id.clone()));
+        st.pending_rule = Some((
+            trimmed,
+            st.app.settings.active_subscription_id.clone(),
+            std::time::Instant::now(),
+        ));
         st.add_rule_edit.clear();
         st.app.add_rule_open = false;
     }

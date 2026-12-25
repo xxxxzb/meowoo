@@ -111,9 +111,10 @@ pub struct UiState {
     pub frozen_logs: Option<VecDeque<meowoo_model::LogEntry>>,
     pub privacy_unconfirmed: bool,
     pending_selections: usize,
+    last_selection: Instant,
     pub site_request: Option<u64>,
     pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
-    pub pending_rule: Option<(String, Option<String>)>,
+    pub(crate) pending_rule: Option<(String, Option<String>, Instant)>,
     pub rule_limit: usize,
     pub port_edit: TextEdit,
     /// Inline validation error for the Settings mixed-port input (`set-port-in`).
@@ -466,6 +467,7 @@ impl UiState {
             frozen_logs: None,
             privacy_unconfirmed: false,
             pending_selections: 0,
+            last_selection: Instant::now(),
             site_request: None,
             site_report: None,
             pending_rule: None,
@@ -654,6 +656,7 @@ impl UiState {
             )
         {
             self.pending_selections = self.pending_selections.saturating_add(1);
+            self.last_selection = Instant::now();
         }
         if should_reset_exit
             || matches!(
@@ -1025,9 +1028,9 @@ impl UiState {
                     if self
                         .pending_rule
                         .as_ref()
-                        .is_some_and(|(text, _)| text == rule) =>
+                        .is_some_and(|(text, _, _)| text == rule) =>
                 {
-                    if let Some((draft, sub)) = self.pending_rule.take()
+                    if let Some((draft, sub, _)) = self.pending_rule.take()
                         && sub == self.app.settings.active_subscription_id
                         && self.add_rule_edit.text.is_empty()
                         && (index.is_none() || !self.app.add_rule_open)
@@ -1124,6 +1127,31 @@ impl UiState {
             if is_toast {
                 self.toast_shown_at = Some(Instant::now());
             }
+            changed = true;
+        }
+        if self.pending_selections != 0 && self.last_selection.elapsed() >= Duration::from_secs(30)
+        {
+            self.pending_selections = 0;
+            self.app.invalidate_exit();
+            route_snapshot = true;
+            changed = true;
+        }
+        if self
+            .pending_rule
+            .as_ref()
+            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30))
+            && let Some((draft, sub, _)) = self.pending_rule.take()
+        {
+            if self.app.settings.active_subscription_id == sub && self.add_rule_edit.text.is_empty()
+            {
+                self.add_rule_edit.replace_text(draft);
+                self.app.add_rule_open = true;
+            }
+            self.show_toast(
+                ToastLevel::Warning,
+                "尚未收到保存结果",
+                Some("请先核对规则列表，避免重复添加".into()),
+            );
             changed = true;
         }
         if route_snapshot
@@ -1721,6 +1749,39 @@ mod tests {
     use meowoo_model::ThemePreference;
 
     use super::*;
+
+    #[test]
+    fn missing_acknowledgements_do_not_lock_future_exit_checks_or_rule_edits() {
+        let (cmd_tx, _cmd_rx) = mpsc::sync_channel(8);
+        let (tx, event_rx) = mpsc::sync_channel(8);
+        let mut state = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx: cmd_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        state.app.settings.manual_exit_check = true;
+        assert!(state.dispatch(UiCommand::SetMode(OutboundMode::Rule)));
+        state.last_selection -= Duration::from_secs(31);
+        let raw = "DOMAIN,draft.test,DIRECT";
+        state.pending_rule = Some((
+            raw.into(),
+            state.app.settings.active_subscription_id.clone(),
+            state.last_selection,
+        ));
+        tx.send(BackendEvent::ExitChecking(3)).unwrap();
+        assert!(state.drain_backend_events());
+        assert!(state.app.exit_request.is_none());
+        assert_eq!(state.add_rule_edit.text, raw);
+        assert!(state.pending_rule.is_none());
+        tx.send(BackendEvent::ExitChecking(4)).unwrap();
+        assert!(state.drain_backend_events());
+        assert_eq!(state.app.exit_request, Some(4));
+    }
 
     #[test]
     fn visibility_reporting_dedups_and_headless_mode_suppresses_idle_poll_timer() {
