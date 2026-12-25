@@ -4979,16 +4979,10 @@ async fn wait_edited_revision(
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    BackendEvent::Rules(snapshot) if matches(&snapshot.rules) => {
-                        return snapshot.edit_revision(subscription);
-                    }
-                    BackendEvent::Rules(snapshot) => eprintln!(
-                        "waiting for edited rules, observed {:?}",
-                        rule_summary(&snapshot)
-                    ),
-                    BackendEvent::Toast(t) => eprintln!("waiting for edited rules, notice {t:?}"),
-                    _ => {}
+                if let BackendEvent::Rules(snapshot) = ev
+                    && matches(&snapshot.rules)
+                {
+                    return snapshot.edit_revision(subscription);
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5507,7 +5501,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
 
     // Simulate upstream subscription update for Sub A (removes alpha.test, adds upstream-v2.test).
-    let sub_a_v2 = "# updated profile A v2\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
+    let sub_a_v2 = "# updated profile A v2\nproxies: []\nrule-providers:\n  incomplete: {type: http}\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - RULE-SET,incomplete,DIRECT\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
     std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
     cmd_tx
         .send(UiCommand::ReloadConfig)
@@ -5534,7 +5528,28 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     cmd_tx
         .send(UiCommand::DeleteSubscription(id_a.clone()))
         .expect("delete sub A");
-    let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+    let b = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            revision: b.edit_revision(Some(&id_b)),
+            index: 1,
+            disabled: true,
+        })
+        .unwrap();
+    let mut expected = sub_b_clean.clone();
+    expected[1].3 = true;
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
+    cmd_tx
+        .send(UiCommand::AppendRule {
+            request_id: 79,
+            subscription_id: Some(id_b.clone()),
+            rule: "FINAL,DIRECT".into(),
+        })
+        .unwrap();
+    expected.push(("Match".into(), String::new(), "DIRECT".into(), false));
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
+    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
     let final_settings: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read final settings"),
     )
