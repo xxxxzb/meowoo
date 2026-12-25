@@ -30,12 +30,10 @@ impl Serialize for TrafficLedger {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut hours = self.hourly_buckets.clone();
         for (&slot, bucket) in &self.intervals {
-            if !bucket.split.is_zero() {
-                hours
-                    .entry(slot / SLOTS_PER_HOUR)
-                    .or_default()
-                    .add_assign(bucket.split);
-            }
+            hours
+                .entry(slot / SLOTS_PER_HOUR)
+                .or_default()
+                .add_assign(bucket.split);
         }
         LedgerFile {
             schema_version: self.schema_version,
@@ -81,24 +79,45 @@ pub(super) struct UsageFile<'a> {
     quarter_hours: Cow<'a, Buckets<SubscriptionHour>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     anchor_slot_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original_anchor_slot_delta: Option<u64>,
+}
+
+fn later_in_anchor_hour(samples: &Buckets<SubscriptionHour>, anchor: u64) -> u64 {
+    let first = anchor / SLOT + 1;
+    let end = (anchor / SECS_PER_HOUR + 1) * SLOTS_PER_HOUR;
+    samples
+        .range(first..end)
+        .fold(0u64, |sum, (_, h)| sum.saturating_add(h.weighted))
+}
+
+impl SubscriptionHour {
+    fn add_assign(&mut self, sample: &Self) {
+        self.upload = self.upload.saturating_add(sample.upload);
+        self.download = self.download.saturating_add(sample.download);
+        self.weighted = self.weighted.saturating_add(sample.weighted);
+    }
 }
 
 impl Serialize for SubscriptionUsageRecord {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut hours = self.hourly.clone();
         for (&slot, sample) in &self.intervals {
-            let bucket = hours.entry(slot / SLOTS_PER_HOUR).or_default();
-            bucket.upload = bucket.upload.saturating_add(sample.upload);
-            bucket.download = bucket.download.saturating_add(sample.download);
-            bucket.weighted = bucket.weighted.saturating_add(sample.weighted);
+            hours
+                .entry(slot / SLOTS_PER_HOUR)
+                .or_default()
+                .add_assign(sample);
         }
+        // v2 sees one bucket for the whole anchor hour, including its later quarters.
+        let extra = later_in_anchor_hour(&self.intervals, self.calibration.calibrated_at_unix);
         UsageFile {
             config: self.config.clone(),
             calibration: Cow::Borrowed(&self.calibration),
             hourly: hours,
             original_hours: (!self.intervals.is_empty()).then_some(Cow::Borrowed(&self.hourly)),
             quarter_hours: Cow::Borrowed(&self.intervals),
-            anchor_slot_delta: self.anchor_slot_delta,
+            anchor_slot_delta: self.anchor_slot_delta.map(|n| n.saturating_add(extra)),
+            original_anchor_slot_delta: self.anchor_slot_delta.filter(|_| extra > 0),
         }
         .serialize(serializer)
     }
@@ -111,7 +130,7 @@ impl From<UsageFile<'_>> for SubscriptionUsageRecord {
             calibration: file.calibration.into_owned(),
             hourly: file.original_hours.map_or(file.hourly, Cow::into_owned),
             intervals: file.quarter_hours.into_owned(),
-            anchor_slot_delta: file.anchor_slot_delta,
+            anchor_slot_delta: file.original_anchor_slot_delta.or(file.anchor_slot_delta),
         }
     }
 }
@@ -152,23 +171,20 @@ impl TrafficLedger {
         })
     }
 
-    /// Split only bytes still present in the old writer's totals. Its new bytes stay hourly.
-    pub fn restore_quarter_hours(&mut self, snapshot: QuarterHourSnapshot) -> bool {
-        if self.updated_at_unix < snapshot.updated_at_unix || self.has_quarter_hours() {
+    /// Split only bytes present in the hourly totals. v2 may have added new quarters.
+    pub fn restore_quarter_hours(&mut self, mut snapshot: QuarterHourSnapshot, now: u64) -> bool {
+        if self.updated_at_unix < snapshot.updated_at_unix
+            || self.schema_version >= TRAFFIC_LEDGER_SCHEMA_VERSION && self.has_quarter_hours()
+        {
             return false;
         }
-        // The old writer may have already pruned the earliest hours.
-        let oldest_hour =
-            (self.updated_at_unix / SECS_PER_HOUR).saturating_sub(TRAFFIC_RETENTION_HOURS);
-        let mut snapshot = snapshot;
+        // v1 prunes without updating its last sample timestamp.
+        let oldest_hour = (now / SECS_PER_HOUR).saturating_sub(TRAFFIC_RETENTION_HOURS);
         snapshot
             .split
             .retain(|&slot, _| slot / SLOTS_PER_HOUR >= oldest_hour);
         let mut hours = self.hourly_buckets.clone();
         for (&slot, sample) in &snapshot.split {
-            if sample.split.is_zero() {
-                continue;
-            }
             let Some(hour) = hours.get_mut(&(slot / SLOTS_PER_HOUR)) else {
                 return false;
             };
@@ -187,13 +203,20 @@ impl TrafficLedger {
         }
         hours.retain(|_, bytes| !bytes.is_zero());
         self.hourly_buckets = hours;
-        self.intervals = snapshot.split;
+        for (slot, sample) in snapshot.split {
+            let bucket = self.intervals.entry(slot).or_default();
+            bucket.split.add_assign(sample.split);
+            bucket.unclassified_bytes = bucket
+                .unclassified_bytes
+                .saturating_add(sample.unclassified_bytes);
+        }
         for (id, mut intervals) in snapshot.usage {
             if let Some(record) = self.subscription_usage.get_mut(&id) {
                 intervals.retain(|&slot, _| slot / SLOTS_PER_HOUR >= oldest_hour);
                 record.restore_quarter_hours(intervals);
             }
         }
+        self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         true
     }
 }
@@ -217,6 +240,10 @@ impl SubscriptionUsageRecord {
         }
         hours.retain(|_, h| h.upload != 0 || h.download != 0 || h.weighted != 0);
         self.hourly = hours;
-        self.intervals = intervals;
+        let extra = later_in_anchor_hour(&intervals, self.calibration.calibrated_at_unix);
+        self.anchor_slot_delta = self.anchor_slot_delta.map(|n| n.saturating_sub(extra));
+        for (slot, sample) in intervals {
+            self.intervals.entry(slot).or_default().add_assign(&sample);
+        }
     }
 }
