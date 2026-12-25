@@ -1150,6 +1150,27 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
     assert!(crossed.usage_line.contains("用量已达 90%"));
     assert!(crossed.usage_line.contains("暂无预测"));
     assert!(crossed.budget.is_some());
+    let mut current = ledger.summarize(1_700_000_000, &[], Some("active"));
+    current
+        .sampled_rankings
+        .entry(meowoo_model::StatsRange::Days7)
+        .or_default();
+    server.publish_event(BackendEvent::TrafficAccounting(Box::new(current)));
+    assert!(
+        !server
+            .state_snapshot()
+            .traffic_accounting
+            .sampled_rankings
+            .is_empty()
+    );
+    server.update_background_usage(&ledger.summarize(1_700_086_400, &[], Some("active")));
+    assert!(
+        server
+            .state_snapshot()
+            .traffic_accounting
+            .sampled_rankings
+            .is_empty()
+    );
     assert_eq!(server.connected_ui_count(), 0);
     assert!(cmd_rx.try_recv().is_err());
     server.shutdown().await;

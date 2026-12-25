@@ -868,6 +868,9 @@ async fn run_backend_with_deps_and_hosts<
             }
             _ = accounting_flush_ticker.tick() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
+                if !rt.machine.has_live_core() && !rt.streams.is_main_visible() {
+                    rt.refresh_usage(UsageRefresh::Sample);
+                }
             }
             _ = sysproxy_ticker.tick(), if rt.machine.status.is_running() => {
                 if async_cmd_rx.is_empty() {
@@ -2472,26 +2475,53 @@ impl<
                     self.emit.toast(ToastLevel::Error, "无效的订阅标识", None);
                     return;
                 }
-                // Drain any pending /connections delta before anchoring calibration so traffic that
-                // occurred prior to calibration is never attributed to `delta_since_calibration_bytes`.
-                self.sample_usage(UsageRefresh::Sample).await;
+                if sub_id != meowoo_model::BOOTSTRAP_RULE_SCOPE
+                    && !self.settings.subscriptions.iter().any(|s| s.id == sub_id)
+                {
+                    self.emit.toast(ToastLevel::Error, "未找到对应订阅", None);
+                    return;
+                }
+                if sub_id == self.settings.active_rule_scope_key()
+                    && self.machine.has_live_core()
+                    && let Some(core) = &self.client
+                    && self
+                        .accounting
+                        .sample_interval(
+                            core,
+                            self.mode,
+                            &self.settings,
+                            unix_now(),
+                            ACCOUNTING_RPC_TIMEOUT,
+                        )
+                        .await
+                        .is_none()
+                {
+                    self.emit
+                        .toast(ToastLevel::Error, "暂时无法核对流量，请重新校准", None);
+                    return;
+                }
                 let now = unix_now();
+                if !self
+                    .accounting
+                    .calibrate_subscription(sub_id, used_bytes, now)
+                {
+                    self.emit
+                        .toast(ToastLevel::Error, "校准未保存，请检查本地存储后重试", None);
+                    return;
+                }
+                self.subscriptions.cancel_usage(sub_id);
                 if self
                     .settings
                     .usage_estimates
                     .get(sub_id)
                     .is_some_and(|cfg| cfg.calibration.is_some())
-                    && !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                {
+                    edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                         if let Some(cfg) = next.usage_estimates.get_mut(sub_id) {
                             cfg.calibration = None;
                         }
-                    })
-                {
-                    return;
+                    });
                 }
-                self.subscriptions.cancel_usage(sub_id);
-                self.accounting
-                    .calibrate_subscription(sub_id, used_bytes, now);
                 self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::SyncSubscriptionUsage(id) => {

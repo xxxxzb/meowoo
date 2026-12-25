@@ -188,7 +188,7 @@ impl TrafficAccountingRuntime {
             .unwrap_or(false)
     }
 
-    async fn sample_interval(
+    pub(crate) async fn sample_interval(
         &mut self,
         client: &CoreClient,
         mode: OutboundMode,
@@ -342,11 +342,22 @@ impl TrafficAccountingRuntime {
         subscription_id: &str,
         used_bytes: u64,
         now_unix: u64,
-    ) {
+    ) -> bool {
+        let previous = self.ledger.subscription_usage.get(subscription_id).cloned();
         self.ledger
             .calibrate_subscription(subscription_id, used_bytes, now_unix);
         self.dirty = true;
-        let _ = self.flush_if_dirty(now_unix);
+        if self.flush_if_dirty(now_unix) {
+            return true;
+        }
+        if let Some(previous) = previous {
+            self.ledger
+                .subscription_usage
+                .insert(subscription_id.to_owned(), previous);
+        } else {
+            self.ledger.subscription_usage.remove(subscription_id);
+        }
+        false
     }
 
     pub(crate) fn anchor_provider_subscription(
@@ -444,7 +455,8 @@ impl TrafficAccountingRuntime {
         now: u64,
         settings: &AppSettings,
     ) -> Option<TrafficAccountingSummary> {
-        let next = self.ledger.summarize_plans_with_settings(now, settings);
+        let mut next = self.ledger.summarize_plans_with_settings(now, settings);
+        next.local_offset_seconds = offset_at(&TimeZone::system(), now);
         self.changed_summary(next, force)
     }
 
@@ -502,6 +514,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_manual_calibration_does_not_replace_the_saved_anchor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        assert!(rt.calibrate_subscription("sub", 790, now));
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(!rt.calibrate_subscription("sub", 820, now + 1));
+        assert_eq!(
+            rt.ledger.subscription_usage["sub"]
+                .calibration
+                .baseline_used_bytes,
+            790
+        );
+    }
+
+    #[test]
     fn hidden_budget_matches_full_plan_data_without_building_window_rankings() {
         let tmp = tempfile::tempdir().unwrap();
         let now = 1_796_390_400;
@@ -522,6 +552,7 @@ mod tests {
         );
         assert!(plans.sampled_rankings.is_empty() && plans.daily_history.is_empty());
         let all = rt.next_summary_to_emit(true, true, now, &settings).unwrap();
+        assert_eq!(plans.local_day_epoch(), all.local_day_epoch());
         assert_eq!(
             plans.active_subscription_usage,
             all.active_subscription_usage

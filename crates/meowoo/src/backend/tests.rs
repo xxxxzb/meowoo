@@ -8627,6 +8627,80 @@ rules:
 }
 
 #[tokio::test]
+async fn usage_alerts_calibration_does_not_consume_a_crossing_from_the_previous_sample() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("local".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "local".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    settings.usage_estimate_mut(Some("local")).quota_bytes = Some(100 << 30);
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        for gb in [10u64, 12, 13] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            assert!(request[..n].starts_with(b"GET /connections "));
+            let total = gb << 30;
+            let body = format!(
+                r#"{{"downloadTotal":{total},"connections":[{{"id":"a","chains":["proxy"],"download":{total}}}]}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    rt.sample_usage(UsageRefresh::Sample).await;
+    assert!(
+        rt.accounting
+            .calibrate_subscription("local", 79 << 30, unix_now())
+    );
+    let cmd = UiCommand::CalibrateSubscriptionUsage {
+        subscription_id: "local".into(),
+        used_bytes: 79 << 30,
+    };
+    rt.handle_command(cmd).await;
+    assert!(
+        rt.settings.usage_estimates["local"]
+            .fired_alerts_by_cycle
+            .is_empty()
+    );
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::Toast(_)))
+    );
+    rt.sample_usage(UsageRefresh::Sample).await;
+    let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
+    assert_eq!(
+        rt.settings.usage_estimates["local"].fired_alerts_by_cycle[&cycle],
+        [80]
+    );
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("80%")))
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn usage_alerts_calibration_commands_keep_the_resident_thresholds_across_window_saves() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(tmp.path().into());

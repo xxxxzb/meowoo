@@ -7409,6 +7409,18 @@ fn stats_demo_calibration_previews_each_crossing_only_once_without_a_backend() {
     );
 }
 
+fn confirm_usage_calibration(rt: &mut Runtime<UiState>, id: &str, gb: u64, time: f64) {
+    rt.update(|s, _| {
+        let now = s.app.traffic_accounting.as_of_unix.max(1_796_390_400);
+        let mut ledger = meowoo_model::TrafficLedger::default();
+        ledger.calibrate_subscription(id, gb << 30, now);
+        let summary = ledger.summarize_with_settings(now, &s.app.settings);
+        s.app
+            .apply_event(BackendEvent::TrafficAccounting(Box::new(summary)));
+    });
+    rt.frame(time);
+}
+
 #[test]
 fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     let (mut rt, cmd_rx) = make_runtime(Page::Stats);
@@ -7475,26 +7487,17 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     rt.frame(0.30);
     click_key(&mut rt, "stats-calibrate-btn", 0.35);
     assert!(rt.state.stats_calibrate_error.is_none());
-    let UiCommand::SaveSettings(saved) = cmd_rx.try_recv().expect("SaveSettings after calibration")
-    else {
-        panic!("expected SaveSettings");
-    };
-    assert!(
-        saved
-            .usage_estimate_for(Some("backup-local"))
-            .fired_alerts_by_cycle
-            .is_empty()
-    );
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("CalibrateSubscriptionUsage after local calibration"),
-        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "backup-local"
-    ));
     assert_eq!(
-        rt.state.app.toast.as_ref().unwrap().level,
-        ToastLevel::Success
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 184 << 30
+        }
     );
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(rt.state.app.toast.as_ref().unwrap().level, ToastLevel::Info);
+    assert_ne!(rt.state.app.resolved_stats_usage().used_bytes, 184 << 30);
+    confirm_usage_calibration(&mut rt, "backup-local", 184, 0.36);
     assert_eq!(
         rt.state.app.resolved_stats_usage().alert_level,
         UsageAlertLevel::Warning { threshold_pct: 90 }
@@ -7507,33 +7510,33 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     });
     rt.frame(0.40);
     click_key(&mut rt, "stats-calibrate-btn", 0.45);
-    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
-    let _ = cmd_rx
-        .try_recv()
-        .expect("CalibrateSubscriptionUsage dispatched");
-    let second_toast = rt
-        .state
-        .app
-        .toast
-        .clone()
-        .expect("calibration success toast");
-    assert_eq!(second_toast.level, ToastLevel::Success);
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 188 << 30
+        }
+    );
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "backup-local", 188, 0.46);
+    assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 188 << 30);
 
-    // A live calibration still highlights an overage immediately.
+    // Highlight an overage once the backend confirms the calibration.
     rt.update(|s, _| {
         s.app.toast = None;
         s.stats_calibrate_edit.replace_text("206");
     });
     rt.frame(0.50);
     click_key(&mut rt, "stats-calibrate-btn", 0.55);
-    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
-    let _ = cmd_rx
-        .try_recv()
-        .expect("CalibrateSubscriptionUsage dispatched");
     assert_eq!(
-        rt.state.app.toast.as_ref().unwrap().level,
-        ToastLevel::Success
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 206 << 30
+        }
     );
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "backup-local", 206, 0.56);
     assert!(
         texts_under_key(&rt, "stats-usage-remaining")
             .join("")
@@ -7960,7 +7963,15 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
 fn stats_toggling_auto_multiplier_after_calibration_preserves_used_and_future_delta() {
     const GIB: u64 = 1_073_741_824;
 
-    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.10);
 
@@ -8267,6 +8278,7 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
     rt.frame(0.05);
     click_key(&mut rt, "stats-calibrate-btn", 0.10);
 
+    confirm_usage_calibration(&mut rt, "backup-local", 155, 0.11);
     let cal_expected = format!(
         "{} / {}",
         format_bytes(155 * 1_073_741_824),
@@ -8511,16 +8523,12 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     rt.frame(0.20);
     click_key(&mut rt, "stats-calibrate-btn", 0.25);
     assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings after manual calibration"),
-        UiCommand::SaveSettings(_)
-    ));
-    assert!(matches!(
         cmd_rx.try_recv().expect("CalibrateSubscriptionUsage after manual calibration"),
         UiCommand::CalibrateSubscriptionUsage { ref subscription_id, used_bytes }
             if subscription_id == "nebula" && used_bytes == 105 * GIB
     ));
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "nebula", 105, 0.26);
     assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 105 * GIB);
     assert!(rt.state.stats_syncing_sub_id.is_none());
     assert!(rt.find("stats-sync-shimmer").is_none());

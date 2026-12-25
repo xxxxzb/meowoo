@@ -1655,6 +1655,19 @@ impl UiState {
         }
         let calibrated_bytes = (gb * 1_073_741_824.0).round() as u64;
         let scope = AppSettings::rule_scope_key(sub_id);
+        if self.bridge.is_some() {
+            if self.dispatch(UiCommand::CalibrateSubscriptionUsage {
+                subscription_id: scope.into(),
+                used_bytes: calibrated_bytes,
+            }) {
+                self.stats_calibrate_error = None;
+                self.stats_calibrate_edit.clear();
+                self.show_toast(ToastLevel::Info, "已提交校准，正在核对用量", None);
+            } else {
+                self.stats_calibrate_error = Some("校准未能提交，请重试".into());
+            }
+            return;
+        }
         let ledger_ts = self
             .app
             .traffic_accounting
@@ -1668,7 +1681,6 @@ impl UiState {
             .max(ledger_ts)
             .saturating_add(1);
 
-        let prev_settings = self.app.settings.clone();
         {
             let cfg = self.app.settings.usage_estimate_mut(sub_id);
             cfg.calibration = Some(UsageCalibration {
@@ -1681,19 +1693,6 @@ impl UiState {
         }
 
         let resolved_after = self.resolve_usage_for_target(sub_id);
-        let settings = self.app.settings.clone();
-        if !self.dispatch(UiCommand::SaveSettings(settings)) {
-            self.app.settings = prev_settings;
-            return;
-        }
-
-        if !self.dispatch(UiCommand::CalibrateSubscriptionUsage {
-            subscription_id: scope.into(),
-            used_bytes: calibrated_bytes,
-        }) {
-            self.stats_calibrate_error = Some("校准未能提交，请重试".into());
-            return;
-        }
         self.stats_calibrate_error = None;
         self.stats_calibrate_edit.clear();
 
