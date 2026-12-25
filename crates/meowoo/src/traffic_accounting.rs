@@ -37,9 +37,18 @@ pub(crate) struct AccountingCheckpoint {
 
 pub(crate) type TrayUsage = Box<dyn Fn(&TrafficAccountingSummary) + Send + Sync>;
 
+pub(crate) struct UsageAlert {
+    pub(crate) scope: String,
+    pub(crate) cycle: String,
+    pub(crate) recorded_at: u64,
+    pub(crate) toast: meowoo_model::ToastNotice,
+    pub(crate) system_threshold: Option<u8>,
+}
+
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
 pub(crate) struct TrafficAccountingRuntime {
     pub(crate) tray_usage: Option<TrayUsage>,
+    pub(crate) pending_usage_alerts: Vec<UsageAlert>,
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sampler: TrafficSampler,
@@ -77,6 +86,7 @@ impl TrafficAccountingRuntime {
 
         let mut rt = Self {
             tray_usage: None,
+            pending_usage_alerts: Vec::new(),
             ledger_path,
             ledger,
             sampler: TrafficSampler::new(),
@@ -414,6 +424,8 @@ impl TrafficAccountingRuntime {
     }
 
     pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {
+        self.pending_usage_alerts
+            .retain(|a| a.scope != subscription_id);
         if self.ledger.remove_subscription(subscription_id) {
             self.dirty = true;
             let _ = self.flush_if_dirty(now_unix);
