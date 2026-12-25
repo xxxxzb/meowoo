@@ -1326,9 +1326,72 @@ impl SubscriptionFetcher {
     }
 }
 
+fn alias_repeats_field(name: &str, key: &str, value: &str) -> bool {
+    let repeats = |s: &str| {
+        let s = s.trim();
+        !s.is_empty() && name.contains(s)
+    };
+    match key.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+        "password" | "auth" | "auth-str" => {
+            // Some share links encode the login as a single user:password value.
+            repeats(value)
+                || value
+                    .split_once(':')
+                    .is_some_and(|(user, pass)| repeats(user) || repeats(pass))
+        }
+        "authorization" | "proxy-authorization" => {
+            repeats(value)
+                || value
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(_, token)| repeats(token))
+        }
+        "username"
+        | "obfs-password"
+        | "uuid"
+        | "token"
+        | "access-token"
+        | "secret"
+        | "api-key"
+        | "passphrase"
+        | "private-key-passphrase"
+        | "x-api-key"
+        | "private-key"
+        | "client-key"
+        | "key"
+        | "short-id"
+        | "pre-shared-key"
+        | "preshared-key"
+        | "psk" => repeats(value),
+        _ => false,
+    }
+}
+
+fn alias_repeats_credential(name: &str, key: &str, value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(k, v)| alias_repeats_credential(name, k, v)),
+        Value::Array(items) => items.iter().any(|v| alias_repeats_credential(name, key, v)),
+        Value::String(opts)
+            if key
+                .trim()
+                .replace('_', "-")
+                .eq_ignore_ascii_case("plugin-opts") =>
+        {
+            opts.split(';')
+                .filter_map(|pair| pair.split_once('='))
+                .any(|(k, v)| alias_repeats_field(name, k, v))
+        }
+        Value::String(s) => alias_repeats_field(name, key, s),
+        Value::Number(_) | Value::Bool(_) => alias_repeats_field(name, key, &value.to_string()),
+        Value::Null => false,
+    }
+}
+
 #[must_use]
 pub fn single_node_name(yaml: &str) -> Option<String> {
-    let profile = serde_saphyr::from_str::<Value>(yaml).ok()?;
+    let profile = parse_yaml_no_duplicate_keys(yaml).ok()?;
     let mut nodes = profile
         .get("proxies")?
         .as_array()?
@@ -1339,11 +1402,7 @@ pub fn single_node_name(yaml: &str) -> Option<String> {
     if nodes.next().is_some()
         || name.is_empty()
         || meowoo_model::settings::subscription_name_contains_source(name)
-        || ["password", "uuid", "auth", "token"].iter().any(|key| {
-            node.get(*key)
-                .and_then(Value::as_str)
-                .is_some_and(|secret| !secret.is_empty() && name.contains(secret))
-        })
+        || alias_repeats_credential(name, "", node)
         || name.contains(['@', '?', '#', '\n', '\r'])
     {
         return None;
@@ -1379,6 +1438,60 @@ pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_node_name_avoids_credential_values_in_links_and_yaml() {
+        let link = concat!(
+            "hy2://login-only@node.invalid:443?obfs=salamander&obfs-password=",
+            "Lab%34%32",
+            "#Tokyo-Lab42",
+        );
+        let (yaml, count) = normalize_profile_content(link).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(single_node_name(&yaml), None);
+        let (safe, _) =
+            normalize_profile_content(&link.replace("Tokyo-Lab42", "Tokyo%2001")).unwrap();
+        assert_eq!(single_node_name(&safe).as_deref(), Some("Tokyo 01"));
+
+        for field in [
+            "username",
+            "password",
+            "obfs-password",
+            "token",
+            "access-token",
+            "auth",
+            "authorization",
+            "uuid",
+            "secret",
+            "private-key",
+            "api-key",
+            "auth-str",
+            "pre-shared-key",
+            "client-key",
+            "OBFS_PASSWORD",
+        ] {
+            let yaml = format!("proxies: [{{name: Tokyo-Lab42, {field}: Lab42}}]");
+            assert_eq!(single_node_name(&yaml), None, "{field}");
+        }
+    }
+
+    #[test]
+    fn single_node_name_checks_nested_and_numeric_credentials_only() {
+        for fields in [
+            "password: 72429",
+            "password: 'login:Lab42'",
+            "plugin-opts: {key: Lab42}",
+            "plugin-opts: 'mode=fast;key=Lab42'",
+            "peers: [{pre-shared-key: Lab42}]",
+            "ws-opts: {headers: {Authorization: 'Bearer Lab42'}}",
+            "reality-opts: {short-id: Lab42}",
+        ] {
+            let yaml = format!("proxies: [{{name: Tokyo-Lab42-72429, {fields}}}]");
+            assert_eq!(single_node_name(&yaml), None, "{fields}");
+        }
+        let safe = "proxies: [{name: Tokyo-443, port: 443, server: Tokyo, password: '', plugin-opts: {mode: Tokyo}}]";
+        assert_eq!(single_node_name(safe).as_deref(), Some("Tokyo-443"));
+    }
 
     #[test]
     fn profile_parsing_bounds_nesting_and_never_echoes_source_in_errors() {

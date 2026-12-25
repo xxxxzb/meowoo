@@ -492,6 +492,35 @@ async fn preview_cancellation_retry_and_import_only_leave_current_profile_intact
 }
 
 #[tokio::test]
+async fn preview_and_blank_name_import_keep_obfs_password_out_of_public_metadata() {
+    let link =
+        "hysteria2://login-only@node.invalid:443?obfs=salamander&obfs-password=Lab42#Tokyo-Lab42";
+    let yaml = "proxies:
+  - {name: Tokyo-Lab42, type: hysteria2, server: node.invalid, port: 443, password: login-only, obfs: salamander, obfs-password: Lab42}";
+    for (source, expected) in [
+        (link, "节点分享链接 · 1 个节点"),
+        (yaml, "YAML 配置 · 1 个节点"),
+    ] {
+        let (_temp, mut rt, events) = fixture();
+        let preview = preview(&mut rt, &events, 1, source).await.unwrap();
+        let id = confirm(&mut rt, &events, 1, false).await.unwrap();
+        let settings = std::fs::read_to_string(&rt.dirs.settings_json).unwrap();
+        let saved: AppSettings = serde_json::from_str(&settings).unwrap();
+        assert_eq!(preview.suggested_name, expected);
+        assert_eq!(saved.subscriptions[0].name, expected);
+        for public in [serde_json::to_string(&preview).unwrap(), settings] {
+            assert!(!public.contains("Lab42") && !public.contains("login-only"));
+        }
+        let profile = std::fs::read_to_string(rt.dirs.profile_path(&id)).unwrap();
+        let profile: serde_json::Value = serde_saphyr::from_str(&profile).unwrap();
+        let node = &profile["proxies"][0];
+        assert_eq!(node["name"], "Tokyo-Lab42");
+        assert_eq!(node["obfs-password"], "Lab42");
+        assert_eq!(node["password"], "login-only");
+    }
+}
+
+#[tokio::test]
 async fn a_credential_repeated_in_a_node_alias_or_pasted_as_a_name_stays_out_of_public_metadata() {
     let (_temp, mut rt, events) = fixture();
     let node = "trojan://demo-password@node.invalid:443#Tokyo-demo-password";

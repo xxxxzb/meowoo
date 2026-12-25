@@ -29,6 +29,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 ## Driving it with verify-meowoo
 
 - Run `cargo test -p meowoo-core-manager profile_parsing_bounds` and `cargo test -p meowoo-model redaction_covers` to check parser errors and URI redaction.
+- Run `cargo test -p meowoo-core-manager --lib single_node_name_` and `cargo test -p meowoo --bin meowoo preview_and_blank_name_import`. For a single Hysteria2 link or YAML node whose alias repeats its obfuscation password, verify that the preview and `settings.json` use the generic name. The private profile keeps the original alias and both passwords.
 - Run `cargo test -p meowoo --bin meowoo subscription_import::preview_` to exercise an untrusted core version pointer and a non-executable validator in temporary directories. Check that the error points to the core or permissions, hides private paths and credentials, and never suggests fixing YAML for these failures. A duplicate YAML key should still fail before the core runs.
 - Run `cargo test -p meowoo-core-manager subscription_notices` for cached YAML and empty-group rejection. In `live-backend`, the URI import test loads a quota notice before JP Test and checks the core exposes only the real node from the pair.
 - Run `cargo test -p meowoo-core-manager subscription_redirects_` to check request headers at a second loopback origin and the HTTPS downgrade policy.
