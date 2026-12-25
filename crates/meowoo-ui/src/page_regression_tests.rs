@@ -4202,10 +4202,14 @@ fn stale_proxy_card_cannot_select_a_same_named_node_after_a_subscription_change(
     let (x, y) = rt.find("node-节点选择-香港 01").unwrap();
     rt.pointer_down(x, y);
     rt.update(|s, _| {
+        let same_named = s.app.proxies.clone();
         s.app.apply_event(BackendEvent::Subscriptions(
             s.app.settings.subscriptions.clone(),
             Some("backup-local".into()),
         ));
+        assert!(s.app.proxies.proxies.is_empty());
+        s.app.apply_event(BackendEvent::Proxies(same_named));
+        s.go_to_proxy_group(Some("节点选择".into()));
     });
     rt.pointer_up(x, y);
     rt.frame(0.2);

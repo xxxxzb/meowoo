@@ -281,12 +281,20 @@ fn import_only_retries_and_waits_for_explicit_activation_and_proxy_confirmation(
         UiCommand::SwitchSubscription("new".into())
     );
     assert!(rt.find("sub-enable-proxy").is_none());
+    assert_eq!(
+        rt.state.app.settings.active_subscription_id.as_deref(),
+        Some("nebula")
+    );
+    let fresh = rt.state.app.proxies.clone();
     deliver(
         &mut rt,
         &tx,
         BackendEvent::Subscriptions(subs, Some("new".into())),
         0.65,
     );
+    assert!(rt.state.app.proxies.proxies.is_empty());
+    assert!(rx.try_recv().is_err());
+    deliver(&mut rt, &tx, BackendEvent::Proxies(fresh), 0.67);
     assert_eq!(rx.try_recv().unwrap(), UiCommand::RefreshExit);
     assert!(texts_under_key(&rt, "sub-takeover-status")[0].contains("尚未接管"));
     assert!(texts_under_key(&rt, "sub-takeover-hint")[0].contains("遵循系统代理的应用"));
@@ -358,7 +366,7 @@ fn success_explains_conflicts_and_existing_tun_without_forcing_takeover() {
 
 #[test]
 fn delete_needs_confirmation_with_default_cancel_and_real_fallback() {
-    let (mut rt, rx, _) = make_sized_event_runtime(Page::Settings, (960.0, 640.0));
+    let (mut rt, rx, tx) = make_sized_event_runtime(Page::Settings, (960.0, 640.0));
     rt.on_key = Some(on_key);
     rt.update(|st, _| {
         for sub in &mut st.app.settings.subscriptions {
@@ -426,6 +434,16 @@ fn delete_needs_confirmation_with_default_cancel_and_real_fallback() {
         rx.try_recv().unwrap(),
         UiCommand::DeleteSubscription("nebula".into())
     );
+    assert_eq!(rt.state.app.settings, original);
+    let mut updated = original;
+    updated.delete_subscription("nebula");
+    deliver(
+        &mut rt,
+        &tx,
+        BackendEvent::Settings(Box::new(updated)),
+        3.35,
+    );
+    assert!(rt.state.app.proxies.proxies.is_empty());
     assert_eq!(
         rt.state.app.settings.active_subscription_id.as_deref(),
         Some("backup-local")

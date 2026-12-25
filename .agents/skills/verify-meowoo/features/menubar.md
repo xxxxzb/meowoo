@@ -49,6 +49,8 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - With automatic exit checks off, open the menu and confirm there is no request. Request one check, verify repeat clicks are disabled while pending, then verify success and failure followed by retry.
   - Verify layer-25 `NSStatusItem` via `Quartz` (`CGWindowListCopyWindowInfo`), test left/right-click native `NSMenu`, `Cmd+W` (0 `meowoo-window` while `meowoo` + `meow` stay up), reopen via `打开 Meowoo`, and `退出 Meowoo` clean teardown (`meow.pid`, `controller.sock`, `ui.sock` removed).
 
+- Simulate a successful subscription switch followed by a failed node-list request. Check that the new subscription has no shortcuts from the previous list and that new shortcuts only appear after a fresh snapshot arrives.
+
 ## Gotchas
 
 - Automated `live-e2e` sets `MEOWOO_NO_TRAY=1` so CI does not pollute the host menu bar.

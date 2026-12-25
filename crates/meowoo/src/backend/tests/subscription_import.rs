@@ -325,8 +325,13 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
             } else {
                 "{}".into()
             };
+            let status = if request.starts_with("GET /proxies ") {
+                "503 Unavailable"
+            } else {
+                "200 OK"
+            };
             let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
@@ -353,6 +358,10 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     );
     *rt.emit.waker.lock().unwrap() = None;
 
+    let mut state =
+        meowoo_model::AppState::demo_fixture(meowoo_model::ThemePreference::Dark, false);
+    state.settings = rt.settings.clone();
+    assert!(state.proxies.leaf_node_count() > 0);
     rt.handle_command(UiCommand::SwitchSubscription("second".into()))
         .await;
     server.abort();
@@ -370,11 +379,19 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     );
     assert_eq!(tray.try_recv().unwrap(), ("first".into(), 920));
     assert_eq!(tray.try_recv().unwrap(), ("second".into(), 0));
-    assert!(
-        !events
-            .try_iter()
-            .any(|e| matches!(e, BackendEvent::TrafficAccounting(_)))
+    for event in events.try_iter() {
+        assert!(!matches!(
+            event,
+            BackendEvent::TrafficAccounting(_) | BackendEvent::Proxies(_)
+        ));
+        state.apply_event(event);
+    }
+    assert_eq!(
+        state.settings.active_subscription_id.as_deref(),
+        Some("second")
     );
+    assert!(state.proxies.proxies.is_empty());
+    assert!(state.quick_switch_nodes().is_empty());
     *rt.emit.waker.lock().unwrap() = Some(Box::new(|| panic!("hidden snapshot woke the UI")));
     rt.handle_command(UiCommand::CalibrateSubscriptionUsage {
         subscription_id: "second".into(),

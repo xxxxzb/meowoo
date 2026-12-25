@@ -649,7 +649,7 @@ impl UiState {
             self.app.settings.privacy_mode = *enabled;
             self.privacy_unconfirmed = *enabled && self.bridge.is_some();
         }
-        let should_reset_exit = matches!(&cmd, UiCommand::SwitchSubscription(id)
+        let changing_subscription = matches!(&cmd, UiCommand::SwitchSubscription(id)
             if self.app.settings.active_subscription_id.as_ref() != Some(id))
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
                 if self.app.settings.active_subscription_id.as_ref() == Some(id));
@@ -677,7 +677,7 @@ impl UiState {
             self.pending_selections = self.pending_selections.saturating_add(1);
             self.last_selection = Instant::now();
         }
-        if should_reset_exit
+        if changing_subscription
             || matches!(
                 &optimistic,
                 UiCommand::SelectProxy { .. }
@@ -690,7 +690,7 @@ impl UiState {
             self.site_request = None;
             self.site_report = None;
         }
-        if should_reset_exit {
+        if changing_subscription {
             self.exit_stability.reset(unix_now(), has_bridge);
         }
         if cancels_sync {
@@ -705,7 +705,9 @@ impl UiState {
                 _ => {}
             }
         }
-        apply_optimistic_command(&mut self.app, &optimistic);
+        if !has_bridge || !changing_subscription {
+            apply_optimistic_command(&mut self.app, &optimistic);
+        }
         self.bump_overview_rev();
         true
     }
@@ -1192,6 +1194,7 @@ impl UiState {
             && self.app.exit_checked_at.is_none()
             && self.app.exit_ip.is_none()
             && self.app.active_subscription().is_some()
+            && !self.app.proxies.proxies.is_empty()
         {
             self.dispatch(UiCommand::RefreshExit);
         }

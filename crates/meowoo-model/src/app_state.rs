@@ -777,8 +777,9 @@ impl AppState {
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
             BackendEvent::Settings(settings) => {
-                if self.settings.active_subscription_id != settings.active_subscription_id
-                    || self.settings.manual_exit_check != settings.manual_exit_check
+                if self.settings.active_subscription_id != settings.active_subscription_id {
+                    self.invalidate_subscription_snapshots();
+                } else if self.settings.manual_exit_check != settings.manual_exit_check
                     || self.settings.active_rule_overlay() != settings.active_rule_overlay()
                 {
                     self.invalidate_route();
@@ -893,7 +894,7 @@ impl AppState {
             BackendEvent::RequestAppQuitForUpdate => {}
             BackendEvent::Subscriptions(subs, active_id) => {
                 if self.settings.active_subscription_id != active_id {
-                    self.invalidate_route();
+                    self.invalidate_subscription_snapshots();
                 }
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;
@@ -921,6 +922,16 @@ impl AppState {
                 self.toast_details_open = false;
             }
         }
+    }
+
+    fn invalidate_subscription_snapshots(&mut self) {
+        self.invalidate_route();
+        self.proxies = ProxiesSnapshot::default();
+        self.selected_group = None;
+        self.testing_group = None;
+        self.proxy_dialers.clear();
+        self.rules = RulesSnapshot::default();
+        self.rule_providers = RuleProvidersSnapshot::default();
     }
 
     fn invalidate_route(&mut self) {

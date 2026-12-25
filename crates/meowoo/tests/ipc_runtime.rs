@@ -1096,7 +1096,6 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
         under_helper: false,
     }));
     server.publish_event(BackendEvent::ActivePort(Port::DEV_MIXED));
-    server.publish_event(BackendEvent::Proxies(sample_proxies_snapshot()));
     server.publish_event(BackendEvent::Subscriptions(
         vec![SubscriptionMeta {
             id: "active".into(),
@@ -1107,6 +1106,7 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
         }],
         Some("active".into()),
     ));
+    server.publish_event(BackendEvent::Proxies(sample_proxies_snapshot()));
     let initial = server.tray_menu_snapshot().unwrap().quick;
     assert!(initial.subscriptions.title.contains("测试订阅"));
     assert!(initial.exit_line.contains("JP-01"));

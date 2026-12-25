@@ -496,6 +496,11 @@ impl<
             return None;
         }
         let yaml = applied.yaml;
+        if self.settings.active_subscription_id != candidate.active_subscription_id
+            && let Some(test) = self.delay_test.take()
+        {
+            test.cancel();
+        }
         self.emit
             .send(BackendEvent::Settings(Box::new(candidate.clone())));
         self.emit.send(BackendEvent::ProxyDialers(
