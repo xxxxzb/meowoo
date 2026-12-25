@@ -4978,10 +4978,16 @@ async fn wait_edited_revision(
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             while let Ok(ev) = rx.try_recv() {
-                if let BackendEvent::Rules(snapshot) = ev
-                    && matches(&snapshot.rules)
-                {
-                    return snapshot.edit_revision(subscription);
+                match ev {
+                    BackendEvent::Rules(snapshot) if matches(&snapshot.rules) => {
+                        return snapshot.edit_revision(subscription);
+                    }
+                    BackendEvent::Rules(snapshot) => eprintln!(
+                        "waiting for edited rules, observed {:?}",
+                        rule_summary(&snapshot)
+                    ),
+                    BackendEvent::Toast(t) => eprintln!("waiting for edited rules, notice {t:?}"),
+                    _ => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -5310,7 +5316,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     }
     dirs.ensure_layout().expect("layout");
 
-    let sub_a_yaml = "# original profile A comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,alpha.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+    let sub_a_yaml = "# original profile A comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - FINAL,节点选择\n  - DOMAIN-SUFFIX,alpha.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
     let sub_b_yaml = "# original profile B comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,gamma.test,DIRECT\n  - MATCH,节点选择\n";
     let sub_a_path = tmp.path().join("import-a.yaml");
     let sub_b_path = tmp.path().join("import-b.yaml");
@@ -5496,7 +5502,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
 
     // Simulate upstream subscription update for Sub A (removes alpha.test, adds upstream-v2.test).
-    let sub_a_v2 = "# updated profile A v2\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+    let sub_a_v2 = "# updated profile A v2\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
     std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
     cmd_tx
         .send(UiCommand::ReloadConfig)

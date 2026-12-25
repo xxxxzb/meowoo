@@ -21,7 +21,7 @@ use meowoo_helper_proto::{
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
 use meowoo_model::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
-    SystemHostsSnapshot, apply_rule_overlay, hosts_pattern_matches_domain,
+    SystemHostsSnapshot, hosts_pattern_matches_domain, rule_overlay::apply_meow_rule_overlay,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -316,7 +316,7 @@ pub fn resolve_runtime_rules_with_system_hosts(
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<ResolvedRules, ConfigGenError> {
     let base = extract_base_rules(subscription_yaml)?;
-    Ok(apply_rule_overlay(&base, overlay).with_prefix_rules(system_hosts.direct_rules()))
+    Ok(apply_meow_rule_overlay(&base, overlay).with_prefix_rules(system_hosts.direct_rules()))
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings (including the active scope's
@@ -1105,8 +1105,8 @@ fn render_config(
         );
     }
 
-    let resolved_rules =
-        apply_rule_overlay(&base_rules, overlay).with_prefix_rules(system_hosts.direct_rules());
+    let resolved_rules = apply_meow_rule_overlay(&base_rules, overlay)
+        .with_prefix_rules(system_hosts.direct_rules());
     out.insert(
         "rules".into(),
         Value::Array(

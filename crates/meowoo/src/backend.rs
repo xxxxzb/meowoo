@@ -1395,7 +1395,16 @@ impl<
                 rule,
             } => {
                 let index = if subscription_id == self.settings.active_subscription_id {
-                    self.edit_rule(RuleEdit::Add(rule.trim()), None).await
+                    let canonical = rule.trim().split_once(',').and_then(|(kind, policy)| {
+                        kind.trim()
+                            .eq_ignore_ascii_case("final")
+                            .then(|| format!("MATCH,{policy}"))
+                    });
+                    self.edit_rule(
+                        RuleEdit::Add(canonical.as_deref().unwrap_or(rule.trim())),
+                        None,
+                    )
+                    .await
                 } else {
                     self.emit
                         .toast(ToastLevel::Warning, "当前订阅已切换，未添加规则", None);

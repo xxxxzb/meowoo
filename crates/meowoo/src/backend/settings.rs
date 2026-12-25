@@ -1,6 +1,7 @@
 use super::*;
 use meowoo_model::{
-    RuleEntry, RulesSnapshot, apply_rule_overlay,
+    RuleEntry, RulesSnapshot,
+    rule_overlay::apply_meow_rule_overlay,
     rule_overlay::{first_fallback, is_fallback},
 };
 
@@ -74,7 +75,7 @@ impl HotConfig {
         };
         let core = core.ok_or("无法连接内核核对规则")?;
         checked_rules(core, |rules| {
-            if rules.len() != expected.prefix_rules.len() + expected.entries.len()
+            if rules.len() != expected.meow_rule_count()
                 || expected
                     .align_slots_with_live(rules)
                     .iter()
@@ -174,7 +175,7 @@ impl<
                 .toast_formatted_error("读取规则失败", format_config_gen_error(&err));
         })?;
         let resolve = |settings: &AppSettings| {
-            apply_rule_overlay(&base, settings.active_rule_overlay())
+            apply_meow_rule_overlay(&base, settings.active_rule_overlay())
                 .with_prefix_rules(self.system_hosts.direct_rules())
         };
         let current = resolve(&self.settings);
@@ -288,7 +289,9 @@ impl<
         };
         let mut wrote_yaml = false;
         let result = async {
+            let skipped = current.entries.len() + current.prefix_rules.len() != before.rules.len();
             match edit {
+                _ if skipped && reordered => self.apply_live_yaml(&yaml).await?,
                 RuleEdit::Toggle { .. } if reordered => self.apply_live_yaml(&yaml).await?,
                 RuleEdit::Toggle { index, disabled } => core
                     .set_rule_disabled(index, disabled)
@@ -619,15 +622,30 @@ impl<
 
     pub(super) async fn hot_apply_system_hosts_update(&mut self) -> Result<(), String> {
         let eff = effective_settings(&self.settings, self.active_port);
-        let HotConfig { yaml, .. } = self.hot_apply_config(&eff, false).await?;
-        let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
-        if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;
-            if self.streams.is_main_visible()
-                && let Ok(rules) = c.rules().await
-            {
-                self.emit.send(BackendEvent::Rules(rules));
-            }
+        let previous = match std::fs::read_to_string(&self.dirs.config_yaml) {
+            Ok(yaml) => Some(yaml),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.to_string()),
+        };
+        let applied = self.hot_apply_config(&eff, false).await?;
+        let commit = applied
+            .verify_rules(self.client.as_ref())
+            .await
+            .and_then(|()| {
+                atomic_write_private(&self.dirs.config_yaml, applied.yaml.as_bytes())
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(err) = commit {
+            self.restore_hot_config(previous.as_deref(), applied.before.as_ref(), false)
+                .await
+                .map_err(|reason| format!("{err}；恢复配置失败：{reason}"))?;
+            return Err(err);
+        }
+        if self.streams.is_main_visible()
+            && let Some(c) = self.client.as_ref()
+            && let Ok(rules) = c.rules().await
+        {
+            self.emit.send(BackendEvent::Rules(rules));
         }
         Ok(())
     }

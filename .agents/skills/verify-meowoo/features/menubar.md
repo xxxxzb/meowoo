@@ -27,7 +27,7 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 
 ## Driving it with verify-meowoo
 
-- Change the first enabled unconditional rule from `MATCH,出口B` to `FINAL,DIRECT`. Check that the menu updates immediately and removes shortcuts for the previous route. Repeat with `REJECT` and a fixed node. Only visible selectable groups on the active path can receive shortcut actions.
+- Change the first enabled unconditional rule from `MATCH,出口B` to `MATCH,DIRECT`. Check that the menu updates immediately and removes shortcuts for the previous route. Repeat with `REJECT` and a fixed node. Only visible selectable groups on the active path can receive shortcut actions.
 
 - Run `cargo test -p meowoo-tray tray_distinguishes_update_recovery_from_core_upgrade`. Check the port, disabled actions, observed proxy and TUN checkmarks, and the transition back to the running summary.
 - Run `cargo test -p meowoo-tray quick_actions`, `cargo test -p meowoo --bin meowoo tests::tray_` and `cargo test -p meowoo --test ipc_runtime tray_menu_reads_live_backend_events_without_a_window` for the shortcut, budget, privacy, copy, command and background snapshot regressions. Run `cargo test -p meowoo-ipc --test protocol_regression` after changing exit events or commands.

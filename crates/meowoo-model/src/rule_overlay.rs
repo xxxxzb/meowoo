@@ -34,6 +34,12 @@ pub struct RuleRef {
 }
 
 impl RuleRef {
+    fn is_final(&self) -> bool {
+        self.rule
+            .split_once(',')
+            .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("final"))
+    }
+
     fn is_fallback(&self) -> bool {
         self.rule
             .split_once(',')
@@ -170,7 +176,7 @@ impl RuleOverlay {
             return;
         }
         let unmoved = build_base_with_added(base_rules, self);
-        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules);
+        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules, true);
         if moved == unmoved {
             self.moves.clear();
         }
@@ -226,6 +232,16 @@ impl ResolvedRules {
             .cloned()
             .chain(self.entries.iter().map(|e| e.raw.clone()))
             .collect()
+    }
+
+    #[must_use]
+    pub fn meow_rule_count(&self) -> usize {
+        self.prefix_rules.len()
+            + self
+                .entries
+                .iter()
+                .filter(|entry| !entry.id.is_final())
+                .count()
     }
 
     #[must_use]
@@ -415,10 +431,27 @@ impl ResolvedRules {
 /// Applies `overlay` onto `base_rules` deterministically without mutating the source list.
 #[must_use]
 pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) -> ResolvedRules {
+    resolve_overlay(base_rules, overlay, true)
+}
+
+/// Meow 0.30 ignores FINAL lines. Keep them in the profile without using them as live anchors.
+#[must_use]
+pub fn apply_meow_rule_overlay(
+    base_rules: &[String],
+    overlay: Option<&RuleOverlay>,
+) -> ResolvedRules {
+    resolve_overlay(base_rules, overlay, false)
+}
+
+fn resolve_overlay(
+    base_rules: &[String],
+    overlay: Option<&RuleOverlay>,
+    supports_final: bool,
+) -> ResolvedRules {
     let empty = RuleOverlay::default();
     let ov = overlay.unwrap_or(&empty);
     let tagged = build_base_with_added(base_rules, ov);
-    let ordered = apply_moves(tagged, &ov.moves, &ov.disabled_rules);
+    let ordered = apply_moves(tagged, &ov.moves, &ov.disabled_rules, supports_final);
     let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
     let entries = ordered
         .into_iter()
@@ -478,8 +511,14 @@ fn build_base_with_added(base_rules: &[String], overlay: &RuleOverlay) -> Vec<Ru
     out
 }
 
-fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove], disabled: &[RuleRef]) -> Vec<RuleRef> {
-    let enabled_fallback = |r: &RuleRef| r.is_fallback() && !disabled.contains(r);
+fn apply_moves(
+    mut items: Vec<RuleRef>,
+    moves: &[RuleMove],
+    disabled: &[RuleRef],
+    supports_final: bool,
+) -> Vec<RuleRef> {
+    let enabled_fallback =
+        |r: &RuleRef| r.is_fallback() && (supports_final || !r.is_final()) && !disabled.contains(r);
     for mv in moves {
         let Some(src_idx) = items.iter().position(|r| r == &mv.rule) else {
             continue;
@@ -536,7 +575,6 @@ fn canonical_rule_type(s: &str) -> String {
         .collect();
     // `meow` reports both IP-CIDR and IP-CIDR6 as `IPCIDR` (and likewise for SRC-IP-CIDR6).
     match norm.as_str() {
-        "final" => "match".into(),
         "ipcidr6" => "ipcidr".into(),
         "srcipcidr6" => "srcipcidr".into(),
         _ => norm,
@@ -714,6 +752,36 @@ mod tests {
             size: -1,
             extra: RuleExtra::default(),
         }
+    }
+
+    #[test]
+    fn skipped_final_does_not_hide_a_later_match_or_steal_its_disabled_bit() {
+        let base = strs(&["FINAL,A", "DOMAIN,normal.test,A", "FINAL,A", "MATCH,A"]);
+        let mut overlay = RuleOverlay::default();
+        overlay.insert_user_rule("DOMAIN,user.test,DIRECT", &base);
+        let live = [
+            entry(0, "Domain", "normal.test", "A"),
+            entry(1, "Domain", "user.test", "DIRECT"),
+            entry(2, "Match", "", "A"),
+        ];
+        let resolved = apply_meow_rule_overlay(&base, Some(&overlay));
+        assert_eq!(resolved.meow_rule_count(), live.len());
+        assert_eq!(
+            resolved.raw_rules(),
+            strs(&[
+                "FINAL,A",
+                "DOMAIN,normal.test,A",
+                "FINAL,A",
+                "DOMAIN,user.test,DIRECT",
+                "MATCH,A"
+            ])
+        );
+        let id = resolved.rule_ref_at(Some(&live), 2).unwrap();
+        assert_eq!(id.rule, "MATCH,A");
+        let mut disabled = RuleOverlay::default();
+        disabled.set_disabled(id, true);
+        let resolved = apply_meow_rule_overlay(&strs(&["FINAL,A", "MATCH,A"]), Some(&disabled));
+        assert_eq!(resolved.live_disabled_indices(&live[2..]), vec![0]);
     }
 
     #[test]
