@@ -1897,14 +1897,12 @@ impl SessionHelperFixture {
                         if !srv_installed.load(Ordering::Acquire) {
                             continue;
                         }
-                        let installed = Arc::clone(&srv_installed);
                         let tun_flag = Arc::clone(&srv_tun);
                         let core = Arc::clone(&srv_core);
                         let dirs = srv_dirs.clone();
                         let api = srv_api.clone();
                         let meow_bin = meow_bin.clone();
                         tokio::spawn(async move {
-                            let _ = installed;
                             let (r, mut w) = stream.into_split();
                             let mut reader = BufReader::new(r);
                             let mut line = String::new();
@@ -7577,8 +7575,7 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
                             .await
                             {
                                 Ok(Ok(0)) | Ok(Err(_)) => break,
-                                Ok(Ok(_)) => continue,
-                                Err(_) => continue,
+                                Ok(Ok(_)) | Err(_) => continue,
                             }
                         }
                     });
@@ -12392,10 +12389,10 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     let closed = tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            match ev_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return true,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                ev_rx.recv_timeout(Duration::from_millis(50))
+            {
+                return true;
             }
         }
         false

@@ -1058,14 +1058,14 @@ pub fn sysproxy_takeover_card(s: &UiState, p: &Palette) -> Option<El> {
                         None,
                         "取消",
                         p,
-                        |st| st.dismiss_sysproxy_takeover(),
+                        UiState::dismiss_sysproxy_takeover,
                     ))
                     .child(button_primary(
                         "sysproxy-takeover-confirm",
                         None,
                         "仍然接管",
                         p,
-                        |st| st.confirm_sysproxy_takeover(),
+                        UiState::confirm_sysproxy_takeover,
                     )),
             ),
     )

@@ -135,11 +135,8 @@ pub(super) fn validate_core_binary_version(
     }
     match expected_version.parse::<meowoo_model::CoreVersion>() {
         Ok(expected) if actual.matches_release_tag(&expected) => Ok(()),
-        Ok(_) => Err(format!(
-            "版本不匹配：预期 {expected_version}，实际 {actual}"
-        )),
         Err(_) if channel == UpdateChannel::Alpha => Ok(()),
-        Err(_) => Err(format!(
+        _ => Err(format!(
             "版本不匹配：预期 {expected_version}，实际 {actual}"
         )),
     }

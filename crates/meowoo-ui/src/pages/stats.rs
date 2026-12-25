@@ -115,7 +115,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                 Some(&icons::SETTINGS),
                 "预估设置",
                 p,
-                |st| st.open_stats_usage_modal(),
+                UiState::open_stats_usage_modal,
             ))
         }
     };
@@ -903,7 +903,7 @@ fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: &Palette) -> El {
                     Some(&icons::SETTINGS),
                     "配置用量预估",
                     p,
-                    |st| st.open_stats_usage_modal(),
+                    UiState::open_stats_usage_modal,
                 ))),
         )
         .into_el()
@@ -1037,7 +1037,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
                 },
                 is_syncing,
                 p,
-                |st| st.submit_stats_calibration(),
+                UiState::submit_stats_calibration,
             )),
         UsageSourceState::LocalEstimate | UsageSourceState::Unconfigured => {
             let mut input_box = el()
@@ -1089,7 +1089,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
                     Some(&icons::CHECK),
                     "手动校准",
                     p,
-                    |st| st.submit_stats_calibration(),
+                    UiState::submit_stats_calibration,
                 ));
             if resolved.can_remote_sync && !has_sync_err {
                 controls = controls.child(button_tonal_busy(
@@ -1102,7 +1102,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
                     },
                     is_syncing,
                     p,
-                    |st| st.retry_stats_provider_sync(),
+                    UiState::retry_stats_provider_sync,
                 ));
             }
             controls
@@ -1203,7 +1203,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
                 },
                 is_syncing,
                 p,
-                |st| st.retry_stats_provider_sync(),
+                UiState::retry_stats_provider_sync,
             ));
         }
         cal_block = cal_block.child(banner);
@@ -2373,7 +2373,7 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
             false,
             true,
             p,
-            |st| st.clear_stats_usage_config(),
+            UiState::clear_stats_usage_config,
         )
     } else {
         el()

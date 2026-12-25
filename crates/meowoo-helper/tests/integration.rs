@@ -313,7 +313,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                 b'0'..=b'9' => b - b'0' + 52,
                 b'+' => 62,
                 b'/' => 63,
-                b'=' | b'\r' | b'\n' | b' ' => continue,
                 _ => continue,
             };
             acc = (acc << 6) | u32::from(val);

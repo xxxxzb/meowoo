@@ -417,8 +417,7 @@ pub fn send_open_main_window(
 
     // Wait for the server to read `OpenMainWindow`, dispatch it, and close the launcher stream.
     match read_frame(&mut stream) {
-        Ok(None | Some(IpcMessage::Shutdown { .. })) => Ok(()),
-        Ok(Some(_)) => Ok(()),
+        Ok(_) => Ok(()),
         Err(IpcError::Io(err))
             if matches!(
                 err.kind(),

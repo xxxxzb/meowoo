@@ -6,6 +6,7 @@
 
 mod subscription_import;
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use meowoo_model::{
@@ -5416,11 +5417,8 @@ fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
     }
 }
 
-#[test]
-fn no_bare_text_input_without_themed_caret_in_ui_crate() {
-    use std::path::Path;
-
-    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+fn ui_source_files(root: &Path) -> Vec<PathBuf> {
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
             let path = entry.expect("dir entry").path();
             if path.is_dir() {
@@ -5431,6 +5429,17 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
         }
     }
 
+    let mut files = Vec::new();
+    collect_rs_files(root, &mut files);
+    files.retain(|path| {
+        path.file_name().and_then(|s| s.to_str()) != Some("page_regression_tests.rs")
+    });
+    files.sort();
+    files
+}
+
+#[test]
+fn no_bare_text_input_without_themed_caret_in_ui_crate() {
     /// Strips line/block comments and string/char literals while preserving newlines so
     /// subsequent token and brace scanning never gets fooled by `"https://..."` or comments.
     fn strip_comments_and_strings(src: &str) -> String {
@@ -5702,19 +5711,13 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
     }
 
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    files.sort();
 
     let mut bare_calls = Vec::new();
     let mut bare_mentions = Vec::new();
     let mut themed_calls = 0usize;
     let mut scanned_lib_rs_past_cfg_test = false;
 
-    for path in &files {
-        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
-            continue;
-        }
+    for path in ui_source_files(&src_root) {
         let rel = path
             .strip_prefix(&src_root)
             .expect("strip src root")
@@ -5772,19 +5775,6 @@ fn no_bare_text_input_without_themed_caret_in_ui_crate() {
 
 #[test]
 fn no_translucent_accent_ink_breaking_wcag_aa_in_ui_crate() {
-    use std::path::Path;
-
-    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                out.push(path);
-            }
-        }
-    }
-
     fn find_translucent_accent_ink(rel: &str, src: &str) -> Vec<String> {
         let mut stripped = String::with_capacity(src.len());
         for raw_line in src.lines() {
@@ -5815,15 +5805,9 @@ fn no_translucent_accent_ink_breaking_wcag_aa_in_ui_crate() {
     }
 
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&src_root, &mut files);
-    files.sort();
 
     let mut violations = Vec::new();
-    for path in files {
-        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
-            continue;
-        }
+    for path in ui_source_files(&src_root) {
         let rel = path
             .strip_prefix(&src_root)
             .expect("strip src root")
@@ -7149,6 +7133,32 @@ fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
     );
     click_key(&mut rt, "stats-usage-settings-btn", 0.9);
     assert_eq!(rt.state.stats_modal_zone_edit.text, "+05:45");
+}
+
+#[test]
+fn page_shortcuts_follow_sidebar_order_and_keep_aliases() {
+    let (mut rt, _commands) = make_runtime(Page::Settings);
+    for (key, page) in [
+        ('1', Page::Overview),
+        ('2', Page::Proxies),
+        ('3', Page::Connections),
+        ('4', Page::Stats),
+        ('5', Page::Rules),
+        ('6', Page::Dns),
+        ('7', Page::Logs),
+        ('8', Page::Settings),
+        ('o', Page::Overview),
+        (',', Page::Settings),
+    ] {
+        rt.update(|s, tx| {
+            let event = KeyEvent {
+                key: Key::Command(key),
+                mods: Mods::default(),
+            };
+            assert!(on_key(s, &event, tx));
+            assert_eq!(s.app.page, page);
+        });
+    }
 }
 
 #[test]
@@ -10258,19 +10268,6 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
 
 #[test]
 fn no_fill_combined_with_dissolve_in_ui_crate() {
-    use std::path::Path;
-
-    fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("read meowoo-ui/src dir") {
-            let path = entry.expect("dir entry").path();
-            if path.is_dir() {
-                collect_rs_files(&path, out);
-            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
-                out.push(path);
-            }
-        }
-    }
-
     fn is_ident_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_'
     }
@@ -10512,15 +10509,9 @@ fn no_fill_combined_with_dissolve_in_ui_crate() {
     );
 
     let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&ui_src, &mut files);
-    files.sort();
 
     let mut offenders = Vec::new();
-    for path in files {
-        if path.file_name().and_then(|s| s.to_str()) == Some("page_regression_tests.rs") {
-            continue;
-        }
+    for path in ui_source_files(&ui_src) {
         let src = std::fs::read_to_string(&path).expect("read ui source");
         for line in find_fill_dissolve_violations(&src) {
             offenders.push(format!("{}:{line}", path.display()));

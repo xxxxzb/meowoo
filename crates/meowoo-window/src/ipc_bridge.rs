@@ -3,12 +3,8 @@
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use meowoo_ipc::{
-    IpcClientError, IpcClientHandle, IpcSessionThreads, WindowControlMessage, connect_ui_session,
-    connect_ui_session_with_timeout,
-};
+use meowoo_ipc::{IpcClientError, IpcSessionThreads, WindowControlMessage, connect_ui_session};
 use meowoo_model::AppState;
 use meowoo_ui::{UiBridge, WindowControl};
 
@@ -33,8 +29,6 @@ pub struct ConnectedWindowBridge {
     pub initial_state: AppState,
     pub bridge: UiBridge,
     pub control_rx: mpsc::Receiver<WindowControl>,
-    #[allow(dead_code)]
-    pub handle: IpcClientHandle,
     threads: IpcSessionThreads,
     control_forwarder: Option<JoinHandle<()>>,
 }
@@ -68,19 +62,6 @@ impl ConnectedWindowBridge {
 /// Returns [`IpcClientError`] if connecting or completing the versioned handshake fails.
 pub fn connect_ui_bridge(socket_path: &Path) -> Result<ConnectedWindowBridge, IpcClientError> {
     let session = connect_ui_session(socket_path)?;
-    Ok(adapt_session(session))
-}
-
-/// Connects to `ui.sock` with an explicit handshake timeout.
-///
-/// # Errors
-/// Returns [`IpcClientError`] if connecting or completing the versioned handshake fails.
-#[allow(dead_code)]
-pub fn connect_ui_bridge_with_timeout(
-    socket_path: &Path,
-    timeout: Duration,
-) -> Result<ConnectedWindowBridge, IpcClientError> {
-    let session = connect_ui_session_with_timeout(socket_path, timeout)?;
     Ok(adapt_session(session))
 }
 
@@ -147,7 +128,6 @@ fn spawn_control_forwarder(
     let handle = std::thread::Builder::new()
         .name("meowoo-window-ctrl".into())
         .spawn(move || {
-            let mut sent_shutdown = false;
             while let Ok(msg) = raw_ctrl_rx.recv() {
                 let translated = match msg {
                     WindowControlMessage::OpenMainWindow { page } => {
@@ -162,18 +142,16 @@ fn spawn_control_forwarder(
                 };
                 let is_shutdown = matches!(translated, WindowControl::ShutdownWindow);
                 let sent = ui_ctrl_tx.send(translated).is_ok();
-                if is_shutdown {
-                    sent_shutdown = true;
-                }
                 wake_forwarder(&forwarder_wake);
-                if !sent || is_shutdown {
+                if is_shutdown {
+                    return;
+                }
+                if !sent {
                     break;
                 }
             }
-            if !sent_shutdown {
-                let _ = ui_ctrl_tx.send(WindowControl::ShutdownWindow);
-                wake_forwarder(&forwarder_wake);
-            }
+            let _ = ui_ctrl_tx.send(WindowControl::ShutdownWindow);
+            wake_forwarder(&forwarder_wake);
         })
         .ok();
     (ui_ctrl_rx, handle)
@@ -203,7 +181,6 @@ fn adapt_session(mut session: meowoo_ipc::IpcUiSession) -> ConnectedWindowBridge
         initial_state: session.initial_state,
         bridge,
         control_rx: ui_ctrl_rx,
-        handle: session.handle,
         threads,
         control_forwarder,
     }
@@ -291,8 +268,10 @@ mod tests {
             assert_eq!(PROTOCOL_VERSION, 3);
         });
 
-        let conn = connect_ui_bridge_with_timeout(&sock_path, Duration::from_secs(2))
-            .expect("connect ui bridge");
+        let session =
+            meowoo_ipc::connect_ui_session_with_timeout(&sock_path, Duration::from_secs(2))
+                .expect("connect ui bridge");
+        let conn = adapt_session(session);
         assert_eq!(conn.initial_state.mode, OutboundMode::Global);
         assert!(conn.initial_state.core_is_serving());
         assert!(matches!(
@@ -307,10 +286,8 @@ mod tests {
             Some(Port::try_new(18890).expect("port"))
         );
 
-        let control_rx = conn.control_rx;
-        let threads = conn.threads;
-        let forwarder = conn.control_forwarder;
-        let mut ui = UiState::new(conn.initial_state, Some(conn.bridge));
+        let (initial_state, bridge, control_rx, shutdown) = conn.into_parts();
+        let mut ui = UiState::new(initial_state, Some(bridge));
         ui.dispatch(UiCommand::ToggleSystemProxy);
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -341,11 +318,23 @@ mod tests {
 
         drop(ui);
         drop(control_rx);
-        threads.disconnect_and_join();
-        if let Some(handle) = forwarder {
-            let _ = handle.join();
-        }
+        shutdown.disconnect_and_join();
         server_thread.join().expect("server thread");
+    }
+
+    #[test]
+    fn explicit_shutdown_does_not_trigger_a_second_fallback() {
+        let (tx, rx) = mpsc::channel();
+        let wake = std::sync::Arc::new(std::sync::Mutex::new(ForwarderWakeState::new()));
+        let (controls, forwarder) = spawn_control_forwarder(rx, wake);
+        tx.send(WindowControlMessage::Disconnected)
+            .expect("disconnect");
+        drop(tx);
+        forwarder.expect("forwarder").join().expect("join");
+        assert_eq!(
+            controls.into_iter().collect::<Vec<_>>(),
+            [WindowControl::ShutdownWindow]
+        );
     }
 
     #[test]

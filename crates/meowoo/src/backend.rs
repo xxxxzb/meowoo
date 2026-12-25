@@ -1259,23 +1259,24 @@ impl<
                         .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
                 } else if let Some(c) = self.client.as_ref() {
                     ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
-                    if let Err(e) = c.select_proxy(&group, &node).await {
+                    let selection = c.select_proxy(&group, &node).await;
+                    if let Err(e) = &selection {
                         self.emit
-                            .toast_formatted_error("切换节点失败", format_client_error(&e));
-                        if let Ok(p) = c.proxies().await {
-                            self.emit.send(BackendEvent::Proxies(p));
+                            .toast_formatted_error("切换节点失败", format_client_error(e));
+                    }
+                    if let Ok(snapshot) = c.proxies().await {
+                        if selection.is_ok()
+                            && snapshot
+                                .proxies
+                                .get(&node)
+                                .is_some_and(meowoo_model::ProxyNode::is_leaf_node)
+                            && self.settings.recent_nodes().first() != Some(&node)
+                        {
+                            edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                                next.record_recent_node(&node);
+                            });
                         }
-                    } else {
-                        if let Ok(p) = c.proxies().await {
-                            if p.proxies.get(&node).is_some_and(|n| n.is_leaf_node())
-                                && self.settings.recent_nodes().first() != Some(&node)
-                            {
-                                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                    next.record_recent_node(&node);
-                                });
-                            }
-                            self.emit.send(BackendEvent::Proxies(p));
-                        }
+                        self.emit.send(BackendEvent::Proxies(snapshot));
                     }
                 }
                 self.invalidate_route(true);

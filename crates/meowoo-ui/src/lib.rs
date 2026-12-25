@@ -1400,35 +1400,15 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match ev.key {
-        Key::Command('1') => {
+        Key::Command(digit @ '1'..='8') => {
+            s.go(Page::ALL[digit as usize - '1' as usize]);
+            return true;
+        }
+        Key::Command('o') => {
             s.go(Page::Overview);
             return true;
         }
-        Key::Command('2') => {
-            s.go(Page::Proxies);
-            return true;
-        }
-        Key::Command('3') => {
-            s.go(Page::Connections);
-            return true;
-        }
-        Key::Command('4') => {
-            s.go(Page::Stats);
-            return true;
-        }
-        Key::Command('5') => {
-            s.go(Page::Rules);
-            return true;
-        }
-        Key::Command('6') => {
-            s.go(Page::Dns);
-            return true;
-        }
-        Key::Command('7') => {
-            s.go(Page::Logs);
-            return true;
-        }
-        Key::Command(',') | Key::Command('8') => {
+        Key::Command(',') => {
             s.go(Page::Settings);
             return true;
         }
@@ -1436,21 +1416,16 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let target = match s.app.page {
                 Page::Proxies if s.chain_editor.is_some() => Some("chain-search"),
                 Page::Proxies if s.app.proxies.leaf_node_count() > 0 => Some("px-search"),
-                Page::Proxies => None,
                 Page::Connections => Some("cx-search"),
                 Page::Rules => Some("rule-search"),
                 Page::Dns => Some("dns-search"),
                 Page::Logs => Some("log-search"),
-                Page::Overview | Page::Stats | Page::Settings => None,
+                Page::Overview | Page::Proxies | Page::Stats | Page::Settings => None,
             };
             if let Some(key) = target {
                 tx.focus(key, true);
                 return true;
             }
-        }
-        Key::Command('o') => {
-            s.go(Page::Overview);
-            return true;
         }
         Key::Command('q') => {
             s.dispatch_app_quit_once();
