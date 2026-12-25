@@ -4,6 +4,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## Sub-features
 
+- On a normal quit or app update handoff, Meowoo saves a private snapshot of enabled screenshot privacy, manual exit checks and non-UTC plan offsets from the settings on disk. Subscription IDs link the snapshot to the same settings. If an older version rewrites the file, the next start restores missing preferences before calculating usage. Explicit switches, UTC, removed subscriptions and cleared plans take precedence.
 - `settings-theme`: appearance (`theme-跟随系统`, `theme-深色`, `theme-浅色`) and window material (`mat-solid`, `mat-glass`).
 - `settings-subscriptions`: subscription CRUD (`sub-add-btn`, `sub-add-form`, `sub-add-error`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-edit-*`, `sub-edit-form`, `sub-edit-name-in`, `sub-edit-url-in`, `sub-edit-save`, `sub-edit-cancel`, `sub-edit-error`, `sub-more-*`, `sub-del-*`, `sub-delete-dialog`) with usage bars (`sub-usage-*`, `sub-est-*`); `sub-ref-*` appears for remote and linked local-file profiles and is omitted for unlinked snapshots.
 - `settings-import` uses the same masked input, clipboard, native file picker, drag and drop, preview and confirmation as [empty Proxies](proxies-and-subscriptions.md). A preview reports the source, node count and proposed name. Confirmation and save retries reuse the validated content and the original download time. If a billing cycle ends before confirmation, the provider's usage stays in the earlier cycle.
@@ -17,6 +18,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 ## How to get to it (user POV)
 
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
+- Turn off `自动检测出口` to check manually. Enable `截图隐私模式` to hide addresses, node and subscription names and notification details.
 - Choose `添加订阅`. Paste an HTTP(S) URL, one or more node links, Clash YAML or a file path and click `预览`. Choosing a file or dropping one into the window requests a preview immediately. Dropping a file on empty Proxies keeps that page open.
 - Leave the name blank to use the file stem, single-node alias, redacted host or a descriptive fallback. Existing names stay intact. Choose `仅导入` to keep the current configuration or `导入并启用` to switch to the imported profile. Both actions preserve the system proxy and TUN switches.
 - When editing only the source, keep an existing plain label such as `rules: 办公`. A new name that resembles a configuration field prompts you to rename it. Links, credentials and configuration content cannot be saved as names.
@@ -29,6 +31,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
+- Run `cargo test -p meowoo --bin meowoo -- rollback_preferences` to simulate an older settings rewrite. Check the billing boundary at UTC+05:30, explicit resets, deleted plans, replaced settings and private file handling.
 - **Baseline, theme, material & channel:**
   - Drive `--scene settings --chrome`; assert `page-Settings`, `theme-深色`, `theme-浅色`, `mat-solid`, `mat-glass`, `sub-add-btn`, `sub-edit-nebula`, `set-port-in`, `set-app-update-card`, `app-update-row`, `app-check-update`, `set-auto-app-update`, `core-update-row`, `ch-stable` (and `set-core-card` absent).
   - Tap `sub-edit-nebula`, confirm `sub-edit-form`, `sub-edit-name-in`, `sub-edit-url-in`, `sub-edit-save`, `sub-edit-cancel` appear cleanly without clipping at `960x640` or `1280x820`, edit `sub-edit-name-in`, tap `sub-edit-save`, and confirm the row updates and closes `sub-edit-form`.

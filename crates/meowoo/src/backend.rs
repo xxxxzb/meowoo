@@ -935,6 +935,7 @@ async fn run_backend_with_deps_and_hosts<
         rt.teardown_core_and_proxy().await;
     }
     rt.accounting.save_rollback_snapshot();
+    crate::rollback_preferences::save(&rt.dirs);
 }
 
 fn delayed_interval(period: Duration) -> tokio::time::Interval {

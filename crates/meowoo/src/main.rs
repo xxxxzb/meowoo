@@ -11,6 +11,7 @@ mod backend;
 mod error_format;
 mod helper_bridge;
 mod log_file;
+mod rollback_preferences;
 mod traffic_accounting;
 
 use std::collections::HashSet;
@@ -165,9 +166,11 @@ fn load_settings_with_env(
     let mut settings = if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
         && let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw)
     {
+        rollback_preferences::restore(dirs, &raw, &mut parsed);
         backend::migrate_rule_placements(dirs, &mut parsed);
         parsed
     } else {
+        rollback_preferences::discard(dirs);
         let mut defaults = AppSettings::default();
         if dev_mode {
             defaults.mixed_port = Port::DEV_MIXED;
