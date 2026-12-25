@@ -107,7 +107,7 @@ pub(super) enum Download {
     Import {
         name: String,
         url: String,
-        result: Result<(SubscriptionFetchResult, u64), ConfigGenError>,
+        result: Result<SubscriptionFetchResult, ConfigGenError>,
     },
     Refresh {
         id: String,
@@ -133,8 +133,14 @@ pub(super) enum SubscriptionRequest {
     Usage(String),
 }
 
+pub(super) struct TimedDownload {
+    download: Download,
+    pub(super) downloaded_at_unix: u64,
+}
+
 pub(super) struct CompletedDownload {
     pub(super) download: Download,
+    downloaded_at_unix: u64,
     preview_id: Option<u64>,
     pub(super) activate: bool,
     pub(super) update_usage: bool,
@@ -148,7 +154,7 @@ struct ActiveDownload {
 }
 
 pub(super) struct SubscriptionJobs {
-    pub(super) tasks: JoinSet<Download>,
+    pub(super) tasks: JoinSet<TimedDownload>,
     active: std::collections::HashMap<Id, ActiveDownload>,
     latest_import: Option<Id>,
     prepared: Option<(u64, PreparedImport)>,
@@ -244,7 +250,11 @@ impl SubscriptionJobs {
         let limit = Arc::clone(&self.limit);
         let task = self.tasks.spawn(async move {
             let _permit = limit.acquire().await;
-            request.await
+            let download = request.await;
+            TimedDownload {
+                download,
+                downloaded_at_unix: unix_now(),
+            }
         });
         let update_usage = match &operation {
             SubscriptionRequest::Import => {
@@ -270,7 +280,7 @@ impl SubscriptionJobs {
 
     pub(super) fn complete(
         &mut self,
-        result: Result<(tokio::task::Id, Download), tokio::task::JoinError>,
+        result: Result<(Id, TimedDownload), tokio::task::JoinError>,
         emit: &Emitter,
     ) -> Option<CompletedDownload> {
         let task_id = match &result {
@@ -283,8 +293,9 @@ impl SubscriptionJobs {
             self.latest_import = None;
         }
         match result {
-            Ok((_, download)) => Some(CompletedDownload {
-                download,
+            Ok((_, response)) => Some(CompletedDownload {
+                download: response.download,
+                downloaded_at_unix: response.downloaded_at_unix,
                 preview_id: match task.operation {
                     SubscriptionRequest::Preview(id) => Some(id),
                     _ => None,
@@ -409,7 +420,7 @@ impl<
                     let job = preview_id
                         .map_or(SubscriptionRequest::Import, SubscriptionRequest::Preview);
                     self.subscriptions.start(job, async move {
-                        let result = fetcher.fetch(&source).await.map(|res| (res, unix_now()));
+                        let result = fetcher.fetch(&source).await;
                         Download::Import {
                             name,
                             url: source,
@@ -577,6 +588,7 @@ impl<
     pub(super) async fn finish_subscription(&mut self, completed: CompletedDownload) {
         let CompletedDownload {
             download,
+            downloaded_at_unix,
             preview_id,
             activate,
             update_usage,
@@ -585,7 +597,7 @@ impl<
         match download {
             Download::Import { name, url, result } => {
                 let prepared = match result {
-                    Ok((res, downloaded_at_unix)) => {
+                    Ok(res) => {
                         let Some(validation) = validate_download(
                             &shutdown,
                             &self.dirs,
@@ -663,14 +675,13 @@ impl<
                             return;
                         }
                         self.sample_usage(UsageRefresh::Sample).await;
-                        let now = unix_now();
                         let mut next = self.settings.clone();
                         let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
                             return;
                         };
                         let had_prev_provider_usage = sub.used_bytes.is_some();
                         sub.node_count = res.node_count;
-                        sub.mark_updated("刚刚更新", now);
+                        sub.mark_updated("刚刚更新", downloaded_at_unix);
                         if update_usage {
                             if res.userinfo.expire_unix.is_some() {
                                 sub.expire_date =
@@ -679,7 +690,7 @@ impl<
                             if let Some(used_bytes) = res.userinfo.used_bytes {
                                 sub.used_bytes = Some(used_bytes);
                                 sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                                sub.userinfo_synced_at_unix = Some(now);
+                                sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
                                 sub.usage_sync_error = None;
                                 if let Some(cfg) = next.usage_estimates.get_mut(&id) {
                                     cfg.calibration = None;
@@ -696,10 +707,19 @@ impl<
                         if let Some(used_bytes) = res.userinfo.used_bytes.filter(|_| update_usage) {
                             let reset_day =
                                 self.accounting.effective_reset_day(&id, &self.settings);
-                            self.accounting
-                                .anchor_provider_subscription(&id, used_bytes, reset_day, now);
+                            self.accounting.anchor_provider_subscription(
+                                &id,
+                                used_bytes,
+                                reset_day,
+                                downloaded_at_unix,
+                            );
                         } else if update_usage && had_prev_provider_usage {
-                            apply_local_usage(&id, &self.settings, &mut self.accounting, now);
+                            apply_local_usage(
+                                &id,
+                                &self.settings,
+                                &mut self.accounting,
+                                downloaded_at_unix,
+                            );
                         }
                         self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                         self.refresh_usage(UsageRefresh::Snapshot);
@@ -817,7 +837,6 @@ impl<
                     );
                     return;
                 }
-                let now = unix_now();
                 let mut next = self.settings.clone();
                 let Some(sub) = next.rename_subscription(&id, name) else {
                     return;
@@ -826,12 +845,12 @@ impl<
                 sub.source_label = source_label;
                 sub.has_local_source = false;
                 sub.node_count = res.node_count;
-                sub.mark_updated("刚刚更新", now);
+                sub.mark_updated("刚刚更新", downloaded_at_unix);
                 sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
                 if let Some(used_bytes) = res.userinfo.used_bytes {
                     sub.used_bytes = Some(used_bytes);
                     sub.total_bytes = res.userinfo.total_bytes;
-                    sub.userinfo_synced_at_unix = Some(now);
+                    sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
                     sub.usage_sync_error = None;
                 } else {
                     sub.used_bytes = None;
@@ -883,10 +902,15 @@ impl<
                 }
                 if let Some(used_bytes) = res.userinfo.used_bytes {
                     let reset_day = self.accounting.effective_reset_day(&id, &self.settings);
-                    self.accounting
-                        .anchor_provider_subscription(&id, used_bytes, reset_day, now);
+                    self.accounting.anchor_provider_subscription(
+                        &id,
+                        used_bytes,
+                        reset_day,
+                        downloaded_at_unix,
+                    );
                 } else {
-                    self.accounting.reset_subscription_calibration(&id, now);
+                    self.accounting
+                        .reset_subscription_calibration(&id, downloaded_at_unix);
                 }
                 self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                 self.refresh_usage(UsageRefresh::Snapshot);
@@ -916,7 +940,6 @@ impl<
                             (userinfo.used_bytes, effective_total)
                         {
                             self.sample_usage(UsageRefresh::Sample).await;
-                            let sync_now = unix_now();
                             if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                                 if let Some(sub) =
                                     next.subscriptions.iter_mut().find(|s| s.id == sub_id)
@@ -928,9 +951,9 @@ impl<
                                     {
                                         sub.expire_date = Some(exp);
                                     }
-                                    sub.userinfo_synced_at_unix = Some(sync_now);
+                                    sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
                                     sub.usage_sync_error = None;
-                                    sub.mark_updated("刚刚校准", sync_now);
+                                    sub.mark_updated("刚刚校准", downloaded_at_unix);
                                 }
                                 if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
                                     cfg.calibration = None;
@@ -941,7 +964,10 @@ impl<
                             let reset_day =
                                 self.accounting.effective_reset_day(&sub_id, &self.settings);
                             self.accounting.anchor_provider_subscription(
-                                &sub_id, used_bytes, reset_day, sync_now,
+                                &sub_id,
+                                used_bytes,
+                                reset_day,
+                                downloaded_at_unix,
                             );
                             self.emit.send(BackendEvent::Subscriptions(
                                 self.settings.subscriptions.clone(),
@@ -958,11 +984,10 @@ impl<
                             );
                             self.refresh_usage(UsageRefresh::Snapshot);
                         } else {
-                            let sync_now = unix_now();
                             if !self.degrade_subscription_usage_to_local(
                                 &sub_id,
                                 "订阅响应未返回流量信息",
-                                sync_now,
+                                downloaded_at_unix,
                             ) {
                                 return;
                             }
@@ -976,7 +1001,6 @@ impl<
                         }
                     }
                     Err(e) => {
-                        let sync_now = unix_now();
                         let formatted = format_config_gen_error(&e);
                         let short_reason = match &e {
                             meowoo_core_manager::ConfigGenError::DownloadFailed {
@@ -992,7 +1016,7 @@ impl<
                         if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             &short_reason,
-                            sync_now,
+                            downloaded_at_unix,
                         ) {
                             return;
                         }

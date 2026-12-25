@@ -78,9 +78,28 @@ const NODE: &str = "trojan://demo-password@node.invalid:443#Tokyo%2001";
 const YAML: &str =
     "proxies:\n  - {name: Tokyo 01, type: socks5, server: node.invalid, port: 1234}\n";
 
+fn remote_profile() -> meowoo_core_manager::SubscriptionFetchResult {
+    meowoo_core_manager::SubscriptionFetchResult {
+        body: YAML.into(),
+        node_count: 1,
+        userinfo: meowoo_core_manager::config_gen::SubscriptionUserInfo {
+            used_bytes: Some(920),
+            total_bytes: Some(1000),
+            ..Default::default()
+        },
+    }
+}
+
+async fn finish_download_at(rt: &mut Runtime, downloaded_at_unix: u64) {
+    let mut result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
+    let (_, response) = result.as_mut().unwrap();
+    response.downloaded_at_unix = downloaded_at_unix;
+    let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
+    rt.finish_subscription(download).await;
+}
+
 #[tokio::test]
 async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usage_once() {
-    use meowoo_core_manager::{SubscriptionFetchResult, config_gen::SubscriptionUserInfo};
     use meowoo_model::{TrafficLedger, billing_cycle_key_utc};
 
     let now = unix_now();
@@ -91,23 +110,10 @@ async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usa
                 Download::Import {
                     name: String::new(),
                     url: "https://example.invalid/sub".into(),
-                    result: Ok((
-                        SubscriptionFetchResult {
-                            body: YAML.into(),
-                            node_count: 1,
-                            userinfo: SubscriptionUserInfo {
-                                used_bytes: Some(920),
-                                total_bytes: Some(1000),
-                                ..Default::default()
-                            },
-                        },
-                        downloaded,
-                    )),
+                    result: Ok(remote_profile()),
                 }
             });
-        let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
-        let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
-        rt.finish_subscription(download).await;
+        finish_download_at(&mut rt, downloaded).await;
         assert!(matches!(
             events.try_recv(),
             Ok(BackendEvent::SubscriptionPreview { result: Ok(_), .. })
@@ -156,9 +162,72 @@ async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usa
 }
 
 #[tokio::test]
-async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
-    use meowoo_core_manager::config_gen::SubscriptionUserInfo;
+async fn sync_refresh_and_edit_keep_the_download_cycle_across_month_rollover() {
+    let now = unix_now();
+    let downloaded = now - 32 * 86_400;
+    for (request, response) in [
+        (
+            SubscriptionRequest::Usage("remote".into()),
+            Download::Usage {
+                id: "remote".into(),
+                result: Ok(remote_profile().userinfo),
+            },
+        ),
+        (
+            SubscriptionRequest::Refresh("remote".into()),
+            Download::Refresh {
+                id: "remote".into(),
+                result: Ok(remote_profile()),
+            },
+        ),
+        (
+            SubscriptionRequest::Edit("remote".into()),
+            Download::Edit {
+                id: "remote".into(),
+                name: "Updated".into(),
+                url: "https://example.invalid/updated".into(),
+                result: Ok(remote_profile()),
+            },
+        ),
+    ] {
+        let (_temp, mut rt, events) = fixture();
+        rt.settings.subscriptions.push(SubscriptionMeta {
+            id: "remote".into(),
+            kind: SubscriptionKind::Remote,
+            ..Default::default()
+        });
+        rt.settings.active_subscription_id = Some("remote".into());
+        rt.subscriptions.start(request, async move { response });
+        finish_download_at(&mut rt, downloaded).await;
 
+        let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+        let sub = &saved.subscriptions[0];
+        assert_eq!(sub.used_bytes, Some(920));
+        assert_eq!(sub.userinfo_synced_at_unix, Some(downloaded));
+        assert_eq!(sub.updated_at_unix, Some(downloaded));
+        let ledger: meowoo_model::TrafficLedger =
+            serde_json::from_slice(&std::fs::read(&rt.dirs.traffic_ledger_json).unwrap()).unwrap();
+        let summary = ledger.summarize_with_settings(now, &saved);
+        let usage = &summary.subscription_usages["remote"];
+        assert_eq!(usage.calibration.calibrated_at_unix, downloaded);
+        assert!(!usage.calibration_in_current_cycle);
+        assert_eq!(usage.estimated_used_bytes, 0);
+        assert!(
+            saved
+                .usage_estimate_for(Some("remote"))
+                .fired_alerts_by_cycle
+                .is_empty()
+        );
+        assert!(
+            !events
+                .try_iter()
+                .any(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("流量提醒")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
     let (_temp, mut rt, events) = fixture();
     rt.settings.subscriptions.push(SubscriptionMeta {
         id: "remote".into(),
@@ -180,11 +249,7 @@ async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
             .start(SubscriptionRequest::Usage("remote".into()), async {
                 Download::Usage {
                     id: "remote".into(),
-                    result: Ok(SubscriptionUserInfo {
-                        used_bytes: Some(920),
-                        total_bytes: Some(1000),
-                        ..Default::default()
-                    }),
+                    result: Ok(remote_profile().userinfo),
                 }
             });
         let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
