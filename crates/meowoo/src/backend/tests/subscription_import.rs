@@ -529,6 +529,8 @@ async fn a_credential_repeated_in_a_node_alias_or_pasted_as_a_name_stays_out_of_
     for name in [
         "proxies: [{password: demo-password}]",
         "obfs-password: demo",
+        "auth-str: demo",
+        "X_API_KEY=demo",
     ] {
         rt.handle_command(UiCommand::ConfirmSubscription {
             request_id: 7,
@@ -835,4 +837,71 @@ async fn one_time_remote_preview_is_redacted_and_survives_failed_save_without_re
         assert!(!settings.contains(fragment));
     }
     assert!(rt.settings.active_subscription_id.is_none());
+}
+
+#[tokio::test]
+async fn credential_names_are_filtered_before_preview_and_blank_confirmation() {
+    for field in [
+        "X_API_KEY　=demo",
+        "auth-str　: demo",
+        "profile_password=demo",
+    ] {
+        let (_temp, mut rt, events) = fixture();
+        let source = if field.contains("profile_password") {
+            "proxies: [{name: Tokyo-demo, ws-opts: {headers: {profile_password: demo}}}]".into()
+        } else {
+            format!("proxies: [{{name: '{field}'}}]")
+        };
+        let result = preview(&mut rt, &events, 1, &source).await.unwrap();
+        assert_eq!(result.suggested_name, "YAML 配置 · 1 个节点");
+        assert!(confirm(&mut rt, &events, 1, false).await.is_ok());
+        assert!(
+            !std::fs::read_to_string(&rt.dirs.settings_json)
+                .unwrap()
+                .contains("demo")
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_host_resembling_a_credential_uses_a_valid_default_name() {
+    for host in ["key:8080", "psk:8080"] {
+        let (_temp, mut rt, events) = fixture();
+        rt.subscriptions
+            .start(SubscriptionRequest::Preview(1), async move {
+                Download::Import {
+                    name: String::new(),
+                    url: format!("http://{host}/sub"),
+                    result: Ok(remote_profile(unix_now())),
+                }
+            });
+        finish_download_at(&mut rt, unix_now()).await;
+        let BackendEvent::SubscriptionPreview {
+            result: Ok(result), ..
+        } = events.try_recv().unwrap()
+        else {
+            panic!("expected remote preview");
+        };
+        assert_eq!(result.source_label, format!("http://{host}"));
+        confirm(&mut rt, &events, 1, false).await.unwrap();
+        assert_eq!(rt.settings.subscriptions[0].name, result.suggested_name);
+    }
+}
+
+#[tokio::test]
+async fn local_credential_filename_remains_private_when_imported() {
+    let (temp, mut rt, events) = fixture();
+    let path = temp.path().join("auth-str=demo.yaml");
+    std::fs::write(&path, YAML).unwrap();
+    let result = preview(&mut rt, &events, 1, path.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(result.suggested_name, "本地配置");
+    assert_eq!(result.source_label, "profile.yaml");
+    confirm(&mut rt, &events, 1, false).await.unwrap();
+    assert!(
+        !std::fs::read_to_string(&rt.dirs.settings_json)
+            .unwrap()
+            .contains("auth-str")
+    );
 }

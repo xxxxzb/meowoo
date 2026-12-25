@@ -6,6 +6,7 @@ use meowoo_core_manager::{
     ConfigGenError, ProcessError, StoreError, SubscriptionFetchResult,
     config_gen::SubscriptionUserInfo,
 };
+use meowoo_model::settings::validate_subscription_name;
 use meowoo_model::{SubscriptionPreview, SubscriptionSourceInputKind as InputKind};
 use tokio::task::{AbortHandle, Id, JoinSet};
 
@@ -38,7 +39,7 @@ impl PreparedImport {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| validate_subscription_name(s).is_ok())
                 .unwrap_or("本地配置")
                 .to_owned();
             let label = local_file_label(&path);
@@ -71,7 +72,9 @@ impl PreparedImport {
         let source_label = redact_subscription_url(&url);
         let suggested_name = source_label
             .split_once("://")
-            .map_or("远程订阅", |(_, host)| host)
+            .map(|(_, host)| host)
+            .filter(|host| validate_subscription_name(host).is_ok())
+            .unwrap_or("远程订阅")
             .to_owned();
         Self {
             source: ImportSource::Remote {
@@ -511,7 +514,7 @@ impl<
         } else {
             name.trim()
         };
-        meowoo_model::settings::validate_subscription_name(name)?;
+        validate_subscription_name(name)?;
         let prefix = match import.source {
             ImportSource::Remote { .. } => "sub",
             ImportSource::File(_) => "local",
@@ -1427,7 +1430,7 @@ pub(super) fn local_file_label(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| validate_subscription_name(s).is_ok())
         .unwrap_or("profile.yaml")
         .to_string()
 }
