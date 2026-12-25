@@ -1151,6 +1151,7 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
     assert!(crossed.usage_line.contains("暂无预测"));
     assert!(crossed.budget.is_some());
     let mut current = ledger.summarize(1_700_000_000, &[], Some("active"));
+    current.today.proxy_down = 987;
     current
         .sampled_rankings
         .entry(meowoo_model::StatsRange::Days7)
@@ -1163,7 +1164,16 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
             .sampled_rankings
             .is_empty()
     );
+    server.update_background_usage(&ledger.summarize(1_700_000_010, &[], Some("active")));
+    assert_eq!(
+        server.state_snapshot().traffic_accounting.today.proxy_down,
+        987
+    );
     server.update_background_usage(&ledger.summarize(1_700_086_400, &[], Some("active")));
+    assert_eq!(
+        server.state_snapshot().traffic_accounting.today.proxy_down,
+        0
+    );
     assert!(
         server
             .state_snapshot()

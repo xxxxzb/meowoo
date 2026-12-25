@@ -305,13 +305,16 @@ impl SharedServer {
             .timestamp()
             .as_second()
             .saturating_add(i64::from(now.offset().seconds()));
-        let summary = &mut hub.state.traffic_accounting;
+        let mut snapshot = hub.state.clone();
+        let summary = &mut snapshot.traffic_accounting;
         if local.div_euclid(86400) != summary.local_day_epoch() as i64
             || now.offset().seconds() != summary.local_offset_seconds
         {
-            summary.sampled_rankings.clear();
+            *summary = meowoo_model::TrafficAccountingSummary {
+                domain_history_enabled: summary.domain_history_enabled,
+                ..Default::default()
+            };
         }
-        let mut snapshot = hub.state.clone();
         // Only apply `pending_page` to this connecting window's initial snapshot (never mutate
         // `hub.state.page`) and only while the in-flight spawn TTL has not expired.
         let pending_page = hub.open_window.pending_page.take();
@@ -654,7 +657,8 @@ impl IpcServerHandle {
             if current.local_day_epoch() != summary.local_day_epoch()
                 || current.local_offset_seconds != summary.local_offset_seconds
             {
-                current.sampled_rankings.clear();
+                current.clone_from(summary);
+                return;
             }
             current.local_offset_seconds = summary.local_offset_seconds;
             current.as_of_unix = summary.as_of_unix;

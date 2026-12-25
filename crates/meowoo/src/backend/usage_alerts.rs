@@ -96,8 +96,8 @@ pub(super) fn refresh(
             if !emit.try_send(BackendEvent::Toast(alert.toast.clone())) {
                 accounting.pending_usage_alerts.push(alert);
             }
-        } else if let Some(threshold) = alert.system_threshold {
-            notify_system(threshold);
+        } else if alert.notify_system {
+            notify_system(alert.threshold);
         }
     }
 }
@@ -123,6 +123,7 @@ fn retry_pending(
         };
         exists
             && cfg.alerts_enabled
+            && cfg.alert_thresholds_pct.contains(&alert.threshold)
             && now.saturating_sub(alert.recorded_at) < PENDING_ALERT_TTL_SECS
             && cfg.reset_offset.cycle_key(now, cfg.reset_day) == alert.cycle
             && (!visible || !emit.try_send(BackendEvent::Toast(alert.toast.clone())))
@@ -167,7 +168,8 @@ fn record(
             cycle: usage.cycle_key,
             recorded_at: summary.as_of_unix,
             toast,
-            system_threshold: cfg.system_notifications_enabled.then_some(threshold),
+            threshold,
+            notify_system: cfg.system_notifications_enabled,
         });
         *next
             .get_or_insert_with(|| settings.clone())
@@ -409,7 +411,7 @@ mod tests {
         let snapshot = ledger.summarize_with_settings(dec14, &settings);
         let provider = record(&dirs, &mut settings, &snapshot).unwrap();
         assert_eq!(provider.len(), 1);
-        assert!(provider[0].system_threshold.is_none());
+        assert!(!provider[0].notify_system);
         assert!(
             settings.usage_estimates["active"]
                 .fired_alerts_by_cycle
@@ -425,7 +427,8 @@ mod tests {
         settings.usage_estimate_mut(Some("active")).alerts_enabled = true;
         let active = record(&dirs, &mut settings, &snapshot).unwrap();
         assert_eq!(active.len(), 1);
-        assert_eq!(active[0].system_threshold, Some(95));
+        assert!(active[0].notify_system);
+        assert_eq!(active[0].threshold, 95);
         assert_eq!(
             settings.usage_estimates["active"].fired_alerts_by_cycle["2026-11-15"],
             [95]
@@ -435,7 +438,8 @@ mod tests {
         let next = ledger.summarize_with_settings(dec15, &settings);
         let reset = record(&dirs, &mut settings, &next).unwrap();
         assert_eq!(reset.len(), 1);
-        assert_eq!(reset[0].system_threshold, Some(95));
+        assert!(reset[0].notify_system);
+        assert_eq!(reset[0].threshold, 95);
         assert_eq!(
             settings.usage_estimates["active"].fired_alerts_by_cycle["2026-12-15"],
             [95]
@@ -531,11 +535,12 @@ mod tests {
             .parse::<jiff::Timestamp>()
             .unwrap()
             .as_second() as u64;
-        for (at, elapsed, deleted, deliver) in [
-            (reset - 2, 1, false, true),
-            (reset - 1, 1, false, false),
-            (reset, PENDING_ALERT_TTL_SECS, false, false),
-            (reset, 1, true, false),
+        for (at, elapsed, deleted, thresholds, deliver) in [
+            (reset - 2, 1, false, vec![80], true),
+            (reset - 1, 1, false, vec![80], false),
+            (reset, PENDING_ALERT_TTL_SECS, false, vec![80], false),
+            (reset, 1, true, vec![80], false),
+            (reset, 1, false, vec![90], false),
         ] {
             let mut settings = plans();
             let cfg = settings.usage_estimate_mut(Some("active"));
@@ -547,6 +552,9 @@ mod tests {
             let summary = accounting.background_budget(true, at, &settings).unwrap();
             accounting.pending_usage_alerts = record(&dirs, &mut settings, &summary).unwrap();
             assert_eq!(accounting.pending_usage_alerts.len(), 1);
+            settings
+                .usage_estimate_mut(Some("active"))
+                .alert_thresholds_pct = thresholds;
             if deleted {
                 accounting.remove_subscription("active", at);
             }

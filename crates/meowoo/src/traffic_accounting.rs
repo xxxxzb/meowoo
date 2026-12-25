@@ -42,7 +42,8 @@ pub(crate) struct UsageAlert {
     pub(crate) cycle: String,
     pub(crate) recorded_at: u64,
     pub(crate) toast: meowoo_model::ToastNotice,
-    pub(crate) system_threshold: Option<u8>,
+    pub(crate) threshold: u8,
+    pub(crate) notify_system: bool,
 }
 
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
