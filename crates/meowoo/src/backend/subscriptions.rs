@@ -3,7 +3,8 @@ use super::*;
 use std::io::Read as _;
 
 use meowoo_core_manager::{
-    ConfigGenError, SubscriptionFetchResult, config_gen::SubscriptionUserInfo,
+    ConfigGenError, ProcessError, StoreError, SubscriptionFetchResult,
+    config_gen::SubscriptionUserInfo,
 };
 use meowoo_model::{SubscriptionPreview, SubscriptionSourceInputKind as InputKind};
 use tokio::task::{AbortHandle, Id, JoinSet};
@@ -510,9 +511,7 @@ impl<
         } else {
             name.trim()
         };
-        if meowoo_model::settings::subscription_name_contains_source(name) {
-            return Err("请使用不含链接或配置的订阅名称。".into());
-        }
+        meowoo_model::settings::validate_subscription_name(name)?;
         let prefix = match import.source {
             ImportSource::Remote { .. } => "sub",
             ImportSource::File(_) => "local",
@@ -623,18 +622,16 @@ impl<
                         };
                         validation
                             .map(|()| PreparedImport::remote(url, res, downloaded_at_unix))
-                            .map_err(|_| {
-                                self.emit.import_error(
-                                    "订阅配置校验失败（未保存）",
-                                    FormattedError::summary_only(
-                                        "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
-                                    ),
-                                )
-                            })
+                            .map_err(|err| self.emit.import_error("订阅校验失败（未保存）", err))
                     }
-                    Err(e) => Err(self
-                        .emit
-                        .import_error("下载订阅失败", format_config_gen_error(&e))),
+                    Err(e) => {
+                        let title = if matches!(e, ConfigGenError::DownloadFailed { .. }) {
+                            "下载订阅失败"
+                        } else {
+                            "订阅内容解析失败"
+                        };
+                        Err(self.emit.import_error(title, format_config_gen_error(&e)))
+                    }
                 };
                 self.deliver_import(prepared, preview_id, &name, activate)
                     .await;
@@ -669,14 +666,8 @@ impl<
                             return;
                         };
                         if let Err(err) = validation {
-                            let sanitized = sanitize_validation_error(&err, &self.dirs);
-                            self.emit.toast_formatted_error(
-                                "新订阅内容校验失败（已保留旧版）",
-                                format_text_error(
-                                    "新拉取的订阅配置校验未通过，已继续保留原配置。",
-                                    &sanitized,
-                                ),
-                            );
+                            self.emit
+                                .toast_formatted_error("新订阅内容校验失败（已保留旧版）", err);
                             return;
                         }
                         self.sample_usage(UsageRefresh::Sample).await;
@@ -782,16 +773,8 @@ impl<
                     return;
                 };
                 if let Err(err) = validation {
-                    let sanitized = sanitize_validation_error(&err, &self.dirs);
-                    let formatted = format_text_error(
-                        "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
-                        &sanitized,
-                    );
-                    self.emit.subscription_edit_error(
-                        id,
-                        "订阅配置校验失败（已保留原订阅）",
-                        formatted,
-                    );
+                    self.emit
+                        .subscription_edit_error(id, "订阅配置校验失败（已保留原订阅）", err);
                     return;
                 }
                 if !self.settings.subscriptions.iter().any(|s| s.id == id) {
@@ -1164,11 +1147,8 @@ impl<
                 source_label = %file_label,
                 "local profile source failed core validation; keeping existing copy"
             );
-            let sanitized = sanitize_validation_error(&err, &self.dirs);
-            self.emit.toast_formatted_error(
-                "本地配置校验失败（已保留旧配置）",
-                format_text_error("新配置未能通过内核校验，已保留旧副本继续生效。", &sanitized),
-            );
+            self.emit
+                .toast_formatted_error("本地配置校验失败（已保留旧配置）", err);
             return false;
         }
 
@@ -1243,7 +1223,7 @@ impl<
             );
             "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".to_string()
         })?;
-        if validate_candidate_profile(
+        validate_candidate_profile(
             &self.dirs,
             &self.store,
             &self.settings,
@@ -1254,15 +1234,7 @@ impl<
             &self.system_hosts,
         )
         .await
-        .is_err()
-        {
-            let formatted =
-                FormattedError::summary_only("本地配置校验失败，请检查 YAML 配置内容是否正确。");
-            let inline_err = formatted.summary.clone();
-            self.emit
-                .toast_formatted_error(validation_fail_title, formatted);
-            return Err(inline_err);
-        }
+        .map_err(|err| self.emit.import_error(validation_fail_title, err))?;
         Ok((src, file_name, normalized, node_count))
     }
 
@@ -1273,15 +1245,10 @@ impl<
         validation_fail_title: &str,
     ) -> Result<(String, usize), String> {
         let (normalized, node_count) = normalize_profile_content(content).map_err(|e| {
-            let formatted = FormattedError::with_detail(
-                "无法解析输入内容，支持 ss / trojan / vless / vmess / hysteria2 / anytls 链接或 Clash YAML。",
-                e.diagnostic_detail(),
-            );
             self.emit
-                .toast_formatted_error("无法解析代理链接", formatted);
-            "输入内容无法解析为节点或 Clash 配置".to_string()
+                .import_error("订阅内容解析失败", format_config_gen_error(&e))
         })?;
-        if validate_candidate_profile(
+        validate_candidate_profile(
             &self.dirs,
             &self.store,
             &self.settings,
@@ -1292,15 +1259,7 @@ impl<
             &self.system_hosts,
         )
         .await
-        .is_err()
-        {
-            let formatted =
-                FormattedError::summary_only("配置校验失败，请检查节点参数或 YAML 配置内容。");
-            let inline_err = formatted.summary.clone();
-            self.emit
-                .toast_formatted_error(validation_fail_title, formatted);
-            return Err(inline_err);
-        }
+        .map_err(|err| self.emit.import_error(validation_fail_title, err))?;
         Ok((normalized, node_count))
     }
 
@@ -1629,8 +1588,8 @@ pub(super) async fn remove_import_credential<K: CredentialStore + 'static>(
 async fn validate_download(
     shutdown: &CancellationToken,
     dirs: &AppDirs,
-    validation: impl std::future::Future<Output = Result<(), String>>,
-) -> Option<Result<(), String>> {
+    validation: impl std::future::Future<Output = Result<(), FormattedError>>,
+) -> Option<Result<(), FormattedError>> {
     tokio::select! {
         biased;
         _ = shutdown.cancelled() => {
@@ -1651,15 +1610,33 @@ pub(super) async fn validate_candidate_profile(
     profile_yaml: &str,
     subscription_id: Option<&str>,
     system_hosts: &SystemHostsSnapshot,
-) -> Result<(), String> {
-    let binary = store.resolve_binary().map_err(|e| e.to_string())?;
+) -> Result<(), FormattedError> {
+    let binary = store.resolve_binary().map_err(|err| {
+        FormattedError::summary_only(match err {
+            StoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                "内核文件权限异常，请在「设置」中检查内核状态。"
+            }
+            StoreError::NoCoreBinaryFound => "未找到可用内核，请在「设置」中检查内核状态。",
+            _ => "无法读取内核版本信息，请在「设置」中检查内核状态。",
+        })
+    })?;
     let mut eff = effective_settings(settings, active_port);
     let validate = async |yaml: String| {
         let path = dirs.root.join("config.candidate.yaml");
-        atomic_write_private(&path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+        atomic_write_private(&path, yaml.as_bytes()).map_err(|_| {
+            FormattedError::summary_only("无法写入临时校验文件，请检查磁盘空间和目录权限。")
+        })?;
         let check = validate_config(&binary, &dirs.home_dir, &path).await;
         let _ = std::fs::remove_file(&path);
-        check.map_err(|e| e.to_string())
+        check.map_err(|err| {
+            FormattedError::summary_only(match err {
+                ProcessError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    "无法启动内核校验，请检查内核文件的执行权限。"
+                }
+                ProcessError::ConfigCheck(_) => "内核校验未通过，请检查配置内容和内核状态。",
+                _ => "无法启动内核校验，请在「设置」中检查内核状态。",
+            })
+        })
     };
     // The source must remain usable after restoring the subscription's own dialer.
     let base = build_runtime_config_with_overlay_and_system_hosts(
@@ -1670,7 +1647,7 @@ pub(super) async fn validate_candidate_profile(
         subscription_id.and_then(|id| eff.rule_overlay_for(Some(id))),
         system_hosts,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| format_config_gen_error(&e))?;
     validate(base).await?;
     if let Some(id) = subscription_id
         && eff.dialer_overrides.contains_key(id)
@@ -1683,7 +1660,7 @@ pub(super) async fn validate_candidate_profile(
             Some(profile_yaml),
             system_hosts,
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_config_gen_error(&e))?;
         validate(with_dialers).await?;
     }
     Ok(())

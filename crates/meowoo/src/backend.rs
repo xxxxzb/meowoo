@@ -2018,14 +2018,14 @@ impl<
                         )
                         .await
                     }
-                    Err(reason) => Err(reason),
+                    Err(reason) => Err(format_text_error(
+                        "无法读取目标订阅，请重新同步或导入订阅。",
+                        &sanitize_validation_error(&reason, &self.dirs),
+                    )),
                 };
                 if let Err(err) = validation {
-                    let sanitized = sanitize_validation_error(&err, &self.dirs);
-                    self.emit.toast_formatted_error(
-                        "切换订阅失败（配置无效）",
-                        format_text_error("目标订阅配置校验未通过，已保留当前订阅。", &sanitized),
-                    );
+                    self.emit
+                        .toast_formatted_error("切换订阅失败（已保留当前订阅）", err);
                     self.emit.send(BackendEvent::Subscriptions(
                         self.settings.subscriptions.clone(),
                         prev_active,
@@ -2152,14 +2152,10 @@ impl<
                     return;
                 };
                 let new_name = name.trim().to_string();
-                if new_name.is_empty()
-                    || meowoo_model::settings::subscription_name_contains_source(&new_name)
-                {
-                    let message = if new_name.is_empty() {
-                        "请输入订阅名称"
-                    } else {
-                        "请使用不含链接或配置的订阅名称。"
-                    };
+                let new_source = source
+                    .map(|s| s.trim().trim_start_matches('\u{feff}').trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Err(message) = existing.validate_edit_name(&new_name, new_source.is_some()) {
                     self.emit.toast(ToastLevel::Error, message, None);
                     self.emit.send(BackendEvent::SubscriptionEditFinished {
                         id,
@@ -2168,10 +2164,6 @@ impl<
                     });
                     return;
                 }
-                let new_source = source
-                    .map(|s| s.trim().trim_start_matches('\u{feff}').trim().to_string())
-                    .filter(|s| !s.is_empty());
-
                 self.subscriptions.cancel_edit(&id, &self.emit);
 
                 let Some(src) = new_source else {

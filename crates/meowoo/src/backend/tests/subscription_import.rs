@@ -531,6 +531,187 @@ async fn a_credential_repeated_in_a_node_alias_or_pasted_as_a_name_stays_out_of_
 }
 
 #[tokio::test]
+async fn source_only_edit_preserves_a_legacy_label_without_allowing_a_new_one() {
+    let (_temp, mut rt, events) = fixture();
+    rt.settings.subscriptions.push(SubscriptionMeta {
+        id: "legacy".into(),
+        name: "rules: 办公".into(),
+        kind: SubscriptionKind::LocalFile,
+        display_number: Some(2),
+        ..Default::default()
+    });
+    let edit = |name: &str| UiCommand::EditSubscription {
+        id: "legacy".into(),
+        name: name.into(),
+        source: Some(YAML.into()),
+    };
+    rt.handle_command(edit("rules: 办公")).await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        BackendEvent::SubscriptionEditFinished { ok: true, .. }
+    )));
+    let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+    assert_eq!(saved.subscriptions[0].name, "rules: 办公");
+    assert_eq!(saved.subscriptions[0].display_number, Some(2));
+    assert_eq!(
+        std::fs::read_to_string(rt.dirs.profile_path("legacy")).unwrap(),
+        YAML.trim()
+    );
+
+    for name in [
+        "rules: 家庭",
+        "rules: [MATCH,DIRECT]",
+        "password: demo-password",
+        NODE,
+    ] {
+        rt.handle_command(edit(name)).await;
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            BackendEvent::SubscriptionEditFinished { ok: false, .. }
+        )));
+    }
+    assert_eq!(crate::load_settings_with_env(&rt.dirs, false, None), saved);
+}
+
+#[tokio::test]
+async fn preview_rejects_untrusted_core_pointer_for_all_sources_without_blaming_yaml() {
+    let (temp, mut rt, events) = fixture();
+    let file = temp.path().join("Office.yml");
+    std::fs::write(&file, YAML).unwrap();
+    let pointer = &rt.dirs.current_json;
+    std::fs::write(
+        pointer,
+        r#"{"version":"0.30.0","sha256":"test","previous":null}"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(pointer, std::fs::Permissions::from_mode(0o664)).unwrap();
+    for source in [YAML, NODE, file.to_str().unwrap()] {
+        let message = preview(&mut rt, &events, 1, source).await.unwrap_err();
+        assert!(
+            message.contains("内核") && message.contains("权限"),
+            "{message}"
+        );
+        assert!(!message.contains("YAML") && !message.contains("demo-password"));
+        assert!(!message.contains(temp.path().to_str().unwrap()));
+    }
+    rt.subscriptions
+        .start(SubscriptionRequest::Preview(2), async {
+            Download::Import {
+                name: String::new(),
+                url: "https://example.invalid/private-path".into(),
+                result: Ok(remote_profile(unix_now())),
+            }
+        });
+    finish_download_at(&mut rt, unix_now()).await;
+    let events_received = drain_events(&events);
+    assert!(events_received.iter().any(|event| matches!(
+        event,
+        BackendEvent::SubscriptionPreview { request_id: 2, result: Err(message) }
+            if message.contains("内核") && message.contains("权限")
+    )));
+    assert!(events_received.iter().any(|event| matches!(
+        event,
+        BackendEvent::Toast(t) if t.summary.as_deref().is_some_and(|s| s.contains("权限"))
+    )));
+    let rendered = format!("{events_received:?}");
+    for private in [
+        "private-path",
+        "untrusted core store",
+        "YAML",
+        temp.path().to_str().unwrap(),
+    ] {
+        assert!(!rendered.contains(private), "{rendered}");
+    }
+    assert!(confirm(&mut rt, &events, 2, false).await.is_err());
+    assert!(!rt.dirs.settings_json.exists());
+    assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
+    assert_eq!(rt.dirs.profiles_dir.read_dir().unwrap().count(), 0);
+
+    std::fs::set_permissions(
+        &rt.dirs.current_json,
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    assert_eq!(
+        preview(&mut rt, &events, 3, YAML).await.unwrap().node_count,
+        1
+    );
+
+    std::fs::write(&rt.dirs.current_json, "broken-pointer").unwrap();
+    let message = preview(&mut rt, &events, 4, YAML).await.unwrap_err();
+    assert!(
+        message.contains("内核状态") && !message.contains("权限"),
+        "{message}"
+    );
+    assert!(!message.contains("YAML") && !message.contains("broken-pointer"));
+    assert!(confirm(&mut rt, &events, 3, false).await.is_err());
+}
+
+#[tokio::test]
+async fn preview_keeps_a_linked_candidate_untouched_and_reports_a_write_failure() {
+    let (temp, mut rt, events) = fixture();
+    let original = temp.path().join("original");
+    std::fs::write(&original, "unchanged").unwrap();
+    let candidate = rt.dirs.root.join("config.candidate.yaml");
+    std::os::unix::fs::symlink(&original, &candidate).unwrap();
+    let message = preview(&mut rt, &events, 1, YAML).await.unwrap_err();
+    assert!(
+        message.contains("写入") && message.contains("权限"),
+        "{message}"
+    );
+    assert!(!message.contains("YAML") && !message.contains(temp.path().to_str().unwrap()));
+    assert!(candidate.is_symlink());
+    assert_eq!(std::fs::read_to_string(original).unwrap(), "unchanged");
+    assert!(confirm(&mut rt, &events, 1, false).await.is_err());
+}
+
+#[tokio::test]
+async fn preview_distinguishes_core_launch_from_invalid_or_rejected_configuration() {
+    let (temp, mut rt, events) = fixture();
+    let validator = temp.path().join("validate");
+    std::fs::set_permissions(&validator, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let message = preview(&mut rt, &events, 1, YAML).await.unwrap_err();
+    assert!(
+        message.contains("内核") && message.contains("启动") && message.contains("权限"),
+        "{message}"
+    );
+    assert!(!message.contains("YAML"));
+    assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
+
+    let invalid = "proxies: []\nproxies: [{password: demo-password}]";
+    let message = preview(&mut rt, &events, 2, invalid).await.unwrap_err();
+    assert!(
+        message.contains("YAML") && !message.contains("内核"),
+        "{message}"
+    );
+    assert!(!message.contains("demo-password"));
+
+    std::fs::write(
+        &validator,
+        "#!/bin/sh\necho \"bad config $6 demo-password\" >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&validator, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rt.handle_command(UiCommand::PreviewSubscription {
+        request_id: 3,
+        source: NODE.into(),
+    })
+    .await;
+    let rejected = drain_events(&events);
+    assert!(rejected.iter().any(|event| matches!(
+        event,
+        BackendEvent::SubscriptionPreview { result: Err(message), .. }
+            if message.contains("配置") && !message.contains("启动")
+    )));
+    let rendered = format!("{rejected:?}");
+    assert!(
+        !rendered.contains("demo-password") && !rendered.contains(temp.path().to_str().unwrap())
+    );
+    assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
+    assert!(confirm(&mut rt, &events, 3, false).await.is_err());
+}
+
+#[tokio::test]
 async fn linked_file_uses_previewed_bytes_and_delete_reports_actual_fallback() {
     let (temp, mut rt, events) = fixture();
     let file = temp.path().join("Office Profile.yml");
