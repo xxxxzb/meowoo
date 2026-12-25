@@ -80,27 +80,76 @@ pub fn subscription_name_contains_source(name: &str) -> bool {
     !name.trim().is_empty() && validate_subscription_name(name).is_err()
 }
 
+enum CredentialField {
+    Login,
+    Authorization,
+    Value,
+}
+
+fn credential_field(key: &str) -> Option<CredentialField> {
+    let key = key.trim();
+    let classify = |field: &str| match field.to_ascii_lowercase().replace('_', "-").as_str() {
+        "password" | "auth" | "auth-str" => Some(CredentialField::Login),
+        "authorization" | "proxy-authorization" => Some(CredentialField::Authorization),
+        "username"
+        | "obfs-password"
+        | "uuid"
+        | "token"
+        | "access-token"
+        | "secret"
+        | "api-key"
+        | "passphrase"
+        | "private-key-passphrase"
+        | "x-api-key"
+        | "private-key"
+        | "client-key"
+        | "key"
+        | "short-id"
+        | "pre-shared-key"
+        | "preshared-key"
+        | "psk" => Some(CredentialField::Value),
+        _ => None,
+    };
+    classify(key).or_else(|| {
+        key.rsplit_once('_')
+            .and_then(|(_, suffix)| classify(suffix))
+    })
+}
+
+#[must_use]
+pub fn alias_repeats_credential_field(name: &str, key: &str, value: &str) -> bool {
+    let repeats = |s: &str| {
+        let s = s.trim();
+        !s.is_empty() && name.contains(s)
+    };
+    match credential_field(key) {
+        Some(CredentialField::Login) => {
+            // Some share links encode the login as a single user:password value.
+            repeats(value)
+                || value
+                    .split_once(':')
+                    .is_some_and(|(user, pass)| repeats(user) || repeats(pass))
+        }
+        Some(CredentialField::Authorization) => {
+            repeats(value)
+                || value
+                    .trim()
+                    .split_once(char::is_whitespace)
+                    .is_some_and(|(_, token)| repeats(token))
+        }
+        Some(CredentialField::Value) => repeats(value),
+        None => false,
+    }
+}
+
 fn contains_subscription_credential(name: &str) -> bool {
-    const FIELDS: &[&str] = &[
-        "username",
-        "password",
-        "obfs-password",
-        "token",
-        "access-token",
-        "auth",
-        "authorization",
-        "uuid",
-        "secret",
-        "private-key",
-        "api-key",
-    ];
     name.match_indices([':', '=']).any(|(i, _)| {
         let key = name[..i]
-            .trim_end_matches([' ', '\t', '"', '\''])
-            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             .next()
             .unwrap_or_default();
-        FIELDS.iter().any(|field| key.eq_ignore_ascii_case(field))
+        credential_field(key).is_some()
     }) || name.split_whitespace().any(|word| {
         word.split_once('@')
             .is_some_and(|(user, _)| user.contains(':'))
@@ -1258,6 +1307,11 @@ mod tests {
             "rules: 办公",
             "Password: example",
             "obfs-password: example",
+            "X_API_KEY=example",
+            "profile_password=example",
+            "auth-str　: demo",
+            "X_API_KEY　=demo",
+            "PROXY_AUTHORIZATION: Bearer example",
             "token=example",
             "user:example@node.invalid",
             "https://user@example.invalid",

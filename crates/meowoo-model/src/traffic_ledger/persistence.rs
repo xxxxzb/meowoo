@@ -131,6 +131,7 @@ impl From<UsageFile<'_>> for SubscriptionUsageRecord {
             hourly: file.original_hours.map_or(file.hourly, Cow::into_owned),
             intervals: file.quarter_hours.into_owned(),
             anchor_slot_delta: file.original_anchor_slot_delta.or(file.anchor_slot_delta),
+            recent_weighted: BTreeMap::new(),
         }
     }
 }

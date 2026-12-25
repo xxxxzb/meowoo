@@ -19,6 +19,7 @@ use meowoo_helper_proto::{
     validate_delay_probe_url, validate_dns_listen, validate_proxy_entry,
 };
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
+use meowoo_model::settings::alias_repeats_credential_field;
 use meowoo_model::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
     SystemHostsSnapshot, hosts_pattern_matches_domain, rule_overlay::apply_meow_rule_overlay,
@@ -1326,47 +1327,6 @@ impl SubscriptionFetcher {
     }
 }
 
-fn alias_repeats_field(name: &str, key: &str, value: &str) -> bool {
-    let repeats = |s: &str| {
-        let s = s.trim();
-        !s.is_empty() && name.contains(s)
-    };
-    match key.trim().to_ascii_lowercase().replace('_', "-").as_str() {
-        "password" | "auth" | "auth-str" => {
-            // Some share links encode the login as a single user:password value.
-            repeats(value)
-                || value
-                    .split_once(':')
-                    .is_some_and(|(user, pass)| repeats(user) || repeats(pass))
-        }
-        "authorization" | "proxy-authorization" => {
-            repeats(value)
-                || value
-                    .trim()
-                    .split_once(char::is_whitespace)
-                    .is_some_and(|(_, token)| repeats(token))
-        }
-        "username"
-        | "obfs-password"
-        | "uuid"
-        | "token"
-        | "access-token"
-        | "secret"
-        | "api-key"
-        | "passphrase"
-        | "private-key-passphrase"
-        | "x-api-key"
-        | "private-key"
-        | "client-key"
-        | "key"
-        | "short-id"
-        | "pre-shared-key"
-        | "preshared-key"
-        | "psk" => repeats(value),
-        _ => false,
-    }
-}
-
 fn alias_repeats_credential(name: &str, key: &str, value: &Value) -> bool {
     match value {
         Value::Object(fields) => fields
@@ -1381,10 +1341,12 @@ fn alias_repeats_credential(name: &str, key: &str, value: &Value) -> bool {
         {
             opts.split(';')
                 .filter_map(|pair| pair.split_once('='))
-                .any(|(k, v)| alias_repeats_field(name, k, v))
+                .any(|(k, v)| alias_repeats_credential_field(name, k, v))
         }
-        Value::String(s) => alias_repeats_field(name, key, s),
-        Value::Number(_) | Value::Bool(_) => alias_repeats_field(name, key, &value.to_string()),
+        Value::String(s) => alias_repeats_credential_field(name, key, s),
+        Value::Number(_) | Value::Bool(_) => {
+            alias_repeats_credential_field(name, key, &value.to_string())
+        }
         Value::Null => false,
     }
 }
@@ -1452,11 +1414,15 @@ mod tests {
         let (safe, _) =
             normalize_profile_content(&link.replace("Tokyo-Lab42", "Tokyo%2001")).unwrap();
         assert_eq!(single_node_name(&safe).as_deref(), Some("Tokyo 01"));
+    }
 
+    #[test]
+    fn single_node_name_and_manual_names_reject_the_same_credentials() {
+        use meowoo_model::settings::validate_subscription_name;
         for field in [
+            "obfs-password",
             "username",
             "password",
-            "obfs-password",
             "token",
             "access-token",
             "auth",
@@ -1469,9 +1435,24 @@ mod tests {
             "pre-shared-key",
             "client-key",
             "OBFS_PASSWORD",
+            "profile_password",
+            "proxy-authorization",
+            "passphrase",
+            "private-key-passphrase",
+            "x-api-key",
+            "key",
+            "short-id",
+            "preshared-key",
+            "psk",
+            "X_API_KEY",
         ] {
             let yaml = format!("proxies: [{{name: Tokyo-Lab42, {field}: Lab42}}]");
             assert_eq!(single_node_name(&yaml), None, "{field}");
+            for name in [format!("Office {field}=Lab42"), format!("'{field}': Lab42")] {
+                assert!(validate_subscription_name(&name).is_err(), "{field}");
+                let yaml = format!("proxies: [{{name: \"{name}\"}}]");
+                assert_eq!(single_node_name(&yaml), None, "{field}");
+            }
         }
     }
 

@@ -6,6 +6,7 @@ use meowoo_core_manager::{
     ConfigGenError, ProcessError, StoreError, SubscriptionFetchResult,
     config_gen::SubscriptionUserInfo,
 };
+use meowoo_model::settings::validate_subscription_name;
 use meowoo_model::{SubscriptionPreview, SubscriptionSourceInputKind as InputKind};
 use tokio::task::{AbortHandle, Id, JoinSet};
 
@@ -38,7 +39,7 @@ impl PreparedImport {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| validate_subscription_name(s).is_ok())
                 .unwrap_or("本地配置")
                 .to_owned();
             let label = local_file_label(&path);
@@ -71,7 +72,9 @@ impl PreparedImport {
         let source_label = redact_subscription_url(&url);
         let suggested_name = source_label
             .split_once("://")
-            .map_or("远程订阅", |(_, host)| host)
+            .map(|(_, host)| host)
+            .filter(|host| validate_subscription_name(host).is_ok())
+            .unwrap_or("远程订阅")
             .to_owned();
         Self {
             source: ImportSource::Remote {
@@ -511,7 +514,7 @@ impl<
         } else {
             name.trim()
         };
-        meowoo_model::settings::validate_subscription_name(name)?;
+        validate_subscription_name(name)?;
         let prefix = match import.source {
             ImportSource::Remote { .. } => "sub",
             ImportSource::File(_) => "local",
@@ -570,7 +573,6 @@ impl<
             meta.has_local_source = true;
         }
         let remote = meta.kind == SubscriptionKind::Remote;
-        let anchor = meta.used_bytes.zip(meta.userinfo_synced_at_unix);
         if !self.commit_new_subscription(meta, activate).await {
             if remote {
                 remove_import_credential(&self.keychain, &id, &self.emit).await;
@@ -580,10 +582,8 @@ impl<
         if activate {
             self.subscriptions.preserve_selection();
         }
-        if let Some((used, received_at_unix)) = anchor {
-            let reset_day = self.accounting.effective_reset_day(&id, &self.settings);
-            self.accounting
-                .anchor_provider_subscription(&id, used, reset_day, received_at_unix);
+        if remote {
+            self.accounting.anchor_synced_usage(&id, &self.settings);
         }
         self.refresh_usage(UsageRefresh::Snapshot);
         Ok(id)
@@ -698,20 +698,12 @@ impl<
                         if !self.commit_profile_refresh(&id, &res.body, next).await {
                             return;
                         }
-                        if let Some(used_bytes) = res.userinfo.used_bytes.filter(|_| update_usage) {
-                            let reset_day =
-                                self.accounting.effective_reset_day(&id, &self.settings);
-                            self.accounting.anchor_provider_subscription(
-                                &id,
-                                used_bytes,
-                                reset_day,
-                                res.userinfo.received_at_unix,
-                            );
+                        if update_usage && res.userinfo.used_bytes.is_some() {
+                            self.accounting.anchor_synced_usage(&id, &self.settings);
                         } else if update_usage && had_prev_provider_usage {
-                            apply_local_usage(
+                            self.accounting.apply_local_usage(
                                 &id,
                                 &self.settings,
-                                &mut self.accounting,
                                 downloaded_at_unix,
                             );
                         }
@@ -877,14 +869,8 @@ impl<
                 if !prev_was_remote {
                     let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
                 }
-                if let Some(used_bytes) = res.userinfo.used_bytes {
-                    let reset_day = self.accounting.effective_reset_day(&id, &self.settings);
-                    self.accounting.anchor_provider_subscription(
-                        &id,
-                        used_bytes,
-                        reset_day,
-                        res.userinfo.received_at_unix,
-                    );
+                if res.userinfo.used_bytes.is_some() {
+                    self.accounting.anchor_synced_usage(&id, &self.settings);
                 } else {
                     self.accounting
                         .reset_subscription_calibration(&id, downloaded_at_unix);
@@ -936,14 +922,7 @@ impl<
                             }) {
                                 return;
                             }
-                            let reset_day =
-                                self.accounting.effective_reset_day(&sub_id, &self.settings);
-                            self.accounting.anchor_provider_subscription(
-                                &sub_id,
-                                used_bytes,
-                                reset_day,
-                                userinfo.received_at_unix,
-                            );
+                            self.accounting.anchor_synced_usage(&sub_id, &self.settings);
                             self.emit.send(BackendEvent::Subscriptions(
                                 self.settings.subscriptions.clone(),
                                 self.settings.active_subscription_id.clone(),
@@ -1022,12 +1001,8 @@ impl<
         }) {
             return false;
         }
-        apply_local_usage(
-            subscription_id,
-            &self.settings,
-            &mut self.accounting,
-            now_unix,
-        );
+        self.accounting
+            .apply_local_usage(subscription_id, &self.settings, now_unix);
         self.emit.send(BackendEvent::Subscriptions(
             self.settings.subscriptions.clone(),
             self.settings.active_subscription_id.clone(),
@@ -1427,7 +1402,7 @@ pub(super) fn local_file_label(path: &Path) -> String {
     path.file_name()
         .and_then(|s| s.to_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| validate_subscription_name(s).is_ok())
         .unwrap_or("profile.yaml")
         .to_string()
 }
@@ -1679,42 +1654,5 @@ fn prepare_local_usage(subscription_id: &str, reason: &str, settings: &mut AppSe
     let cfg = settings.usage_estimate_mut(Some(subscription_id));
     if cfg.quota_bytes.is_none() {
         cfg.quota_bytes = last_total;
-    }
-}
-
-fn apply_local_usage(
-    subscription_id: &str,
-    settings: &AppSettings,
-    accounting: &mut TrafficAccountingRuntime,
-    now_unix: u64,
-) {
-    let Some(sub) = settings
-        .subscriptions
-        .iter()
-        .find(|s| s.id == subscription_id)
-    else {
-        return;
-    };
-    let reset_day = accounting.effective_reset_day(subscription_id, settings);
-    let mut ledger_cfg = settings
-        .usage_estimate_for(Some(subscription_id))
-        .to_ledger_config();
-    let zone = accounting.effective_reset_offset(subscription_id, settings);
-    ledger_cfg.reset_offset = zone;
-    let has_anchor =
-        accounting.has_current_cycle_anchor(subscription_id, reset_day, zone, now_unix);
-    ledger_cfg.enabled |= has_anchor;
-    ledger_cfg.reset_day = Some(reset_day);
-    accounting.configure_subscription(subscription_id, ledger_cfg, now_unix);
-
-    if !has_anchor && let Some(used) = sub.used_bytes {
-        let current_cycle = zone.cycle_key(now_unix, reset_day);
-        let in_current_cycle = sub
-            .userinfo_synced_at_unix
-            .is_none_or(|ts| zone.cycle_key(ts, reset_day) == current_cycle);
-        if in_current_cycle {
-            let anchor_ts = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
-            accounting.anchor_provider_subscription(subscription_id, used, reset_day, anchor_ts);
-        }
     }
 }

@@ -144,11 +144,7 @@ impl TrafficAccountingRuntime {
         }
     }
 
-    pub(crate) fn effective_reset_day(&self, subscription_id: &str, settings: &AppSettings) -> u8 {
-        self.ledger.effective_reset_day(subscription_id, settings)
-    }
-
-    pub(crate) fn effective_reset_offset(
+    fn effective_reset_offset(
         &self,
         subscription_id: &str,
         settings: &AppSettings,
@@ -413,17 +409,66 @@ impl TrafficAccountingRuntime {
         false
     }
 
-    pub(crate) fn anchor_provider_subscription(
+    pub(crate) fn anchor_synced_usage(&mut self, subscription_id: &str, settings: &AppSettings) {
+        let Some((used, received)) = settings
+            .subscriptions
+            .iter()
+            .find(|sub| sub.id == subscription_id)
+            .and_then(|sub| sub.used_bytes.zip(sub.userinfo_synced_at_unix))
+        else {
+            return;
+        };
+        let reset_day = self.ledger.effective_reset_day(subscription_id, settings);
+        self.anchor_provider_subscription(subscription_id, used, reset_day, received);
+    }
+
+    pub(crate) fn apply_local_usage(
+        &mut self,
+        subscription_id: &str,
+        settings: &AppSettings,
+        now_unix: u64,
+    ) {
+        let Some(sub) = settings
+            .subscriptions
+            .iter()
+            .find(|s| s.id == subscription_id)
+        else {
+            return;
+        };
+        let reset_day = self.ledger.effective_reset_day(subscription_id, settings);
+        let mut ledger_cfg = settings
+            .usage_estimate_for(Some(subscription_id))
+            .to_ledger_config();
+        let zone = self.effective_reset_offset(subscription_id, settings);
+        ledger_cfg.reset_offset = zone;
+        let has_anchor = self.has_current_cycle_anchor(subscription_id, reset_day, zone, now_unix);
+        ledger_cfg.enabled |= has_anchor;
+        ledger_cfg.reset_day = Some(reset_day);
+        self.configure_subscription(subscription_id, ledger_cfg, now_unix);
+
+        if !has_anchor && let Some(used) = sub.used_bytes {
+            let anchor_ts = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
+            if zone.cycle_key(anchor_ts, reset_day) == zone.cycle_key(now_unix, reset_day) {
+                self.anchor_provider_subscription(subscription_id, used, reset_day, anchor_ts);
+            }
+        }
+    }
+
+    fn anchor_provider_subscription(
         &mut self,
         subscription_id: &str,
         used_bytes: u64,
         reset_day: u8,
-        now_unix: u64,
+        synced_at_unix: u64,
     ) {
-        self.ledger
-            .anchor_provider_subscription(subscription_id, used_bytes, reset_day, now_unix);
+        self.ledger.anchor_provider_subscription(
+            subscription_id,
+            used_bytes,
+            reset_day,
+            synced_at_unix,
+        );
         self.dirty = true;
-        let _ = self.flush_if_dirty(now_unix);
+        let _ = self.flush_if_dirty(synced_at_unix);
     }
 
     pub(crate) fn seed_subscription_anchors_from_settings(
@@ -433,15 +478,10 @@ impl TrafficAccountingRuntime {
     ) {
         let mut seeded = self.ledger.sync_subscription_clocks(settings, now_unix);
         for sub in &settings.subscriptions {
-            if let Some(used_bytes) = sub.used_bytes {
-                let reset_day = self.ledger.effective_reset_day(&sub.id, settings);
-                let synced_at = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
-                if self.ledger.ensure_provider_anchor_seeded(
-                    &sub.id, used_bytes, reset_day, synced_at, now_unix,
-                ) {
-                    seeded = true;
-                }
-            }
+            let reset_day = self.ledger.effective_reset_day(&sub.id, settings);
+            seeded |= self
+                .ledger
+                .reconcile_provider_anchor(sub, reset_day, now_unix);
         }
         if seeded {
             self.dirty = true;
@@ -449,7 +489,7 @@ impl TrafficAccountingRuntime {
         }
     }
 
-    pub(crate) fn has_current_cycle_anchor(
+    fn has_current_cycle_anchor(
         &self,
         subscription_id: &str,
         reset_day: u8,
@@ -567,6 +607,74 @@ mod tests {
     use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    fn provider_settings(at: u64, used: u64) -> AppSettings {
+        AppSettings {
+            subscriptions: vec![meowoo_model::SubscriptionMeta {
+                id: "sub".into(),
+                kind: meowoo_model::SubscriptionKind::Remote,
+                used_bytes: Some(used),
+                userinfo_synced_at_unix: Some(at),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn provider_snapshot_recovers_after_ledger_write_failure_before_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        rt.anchor_synced_usage("sub", &provider_settings(now, 100));
+        let settings = provider_settings(now + 1, 700);
+        std::fs::rename(&path, path.with_extension("old")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        rt.anchor_synced_usage("sub", &settings);
+        assert!(rt.dirty);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(path.with_extension("old"), &path).unwrap();
+
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now + 2);
+        rt.seed_subscription_anchors_from_settings(&settings, now + 2);
+        rt.apply_local_usage("sub", &settings, now + 3);
+        let summary = rt.ledger.summarize_with_settings(now + 3, &settings);
+        assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 700);
+        assert!(rt.calibrate_subscription("sub", 800, now + 4));
+        let mut rt = TrafficAccountingRuntime::load(path, now + 5);
+        rt.seed_subscription_anchors_from_settings(&settings, now + 5);
+        let summary = rt.ledger.summarize_with_settings(now + 5, &settings);
+        assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 800);
+    }
+
+    #[test]
+    fn provider_snapshot_counts_only_samples_after_receipt_even_in_the_same_quarter_hour() {
+        let start = 1_796_390_400;
+        for received in [start + 10, start + 899] {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("ledger.json");
+            let settings = provider_settings(received, 920);
+            let mut rt = TrafficAccountingRuntime::load(path.clone(), start);
+            for (ts, weighted) in [(received - 1, 50), (received, 30), (received + 1, 20)] {
+                rt.ledger.record_delta_weighted(
+                    ts,
+                    TrafficSplitBytes {
+                        proxy_down: 10,
+                        ..Default::default()
+                    },
+                    weighted,
+                    Some("sub"),
+                    1,
+                );
+            }
+            rt.anchor_synced_usage("sub", &settings);
+            let mut rt = TrafficAccountingRuntime::load(path, received + 2);
+            rt.seed_subscription_anchors_from_settings(&settings, received + 2);
+            let summary = rt.ledger.summarize_with_settings(received + 2, &settings);
+            assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 940);
+        }
+    }
 
     #[test]
     fn failed_manual_calibration_does_not_replace_the_saved_anchor() {
