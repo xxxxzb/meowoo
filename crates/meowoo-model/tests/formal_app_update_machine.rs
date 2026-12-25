@@ -761,7 +761,6 @@ fn exhaustive_bfs_verifies_app_update_machine_invariants_a1_through_a10() {
         adj.insert(cur_key, next_keys);
     }
 
-    // Confirm all 9 AppUpdateStatus variants were reached by exhaustive BFS.
     let mut reached_variants = BTreeSet::new();
     for (m, _) in visited.values() {
         let tag = match &m.status {

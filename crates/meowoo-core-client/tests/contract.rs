@@ -120,7 +120,6 @@ rules:
         );
         std::fs::write(&config_path, &yaml).unwrap();
 
-        // 1. Validate `-t` config test
         let test_out = Command::new(&binary)
             .arg("-t")
             .arg("-d")
@@ -136,7 +135,6 @@ rules:
             String::from_utf8_lossy(&test_out.stderr)
         );
 
-        // 2. Spawn live core on unix socket with secret file
         let child = Command::new(&binary)
             .arg("-d")
             .arg(&home)
@@ -155,11 +153,10 @@ rules:
         let client = CoreClient::new(ControlEndpoint::Unix(sock.clone()), Some(secret.into()));
         wait_for_socket(&sock, &client).await;
 
-        // 3. Unauthorized client must be rejected (401)
+        // Unauthorized client must be rejected (401)
         let unauth = CoreClient::new(ControlEndpoint::Unix(sock.clone()), Some("wrong".into()));
         assert!(unauth.version().await.is_err());
 
-        // 4. REST contract checks
         let version = client.version().await.unwrap();
         assert!(version.meta);
         assert!(version.version.contains("0.30"));
@@ -212,7 +209,6 @@ rules:
         assert!(!caps.dns_cache_stats);
         assert!(dns_stats.is_none());
 
-        // 5. WebSocket streams over Unix socket (/traffic, /memory, /connections, /logs)
         let (traffic_tx, mut traffic_rx) = mpsc::channel(8);
         let _h_traffic = client.spawn_traffic_stream(traffic_tx);
         let sample = tokio::time::timeout(Duration::from_secs(5), traffic_rx.recv())
@@ -326,7 +322,6 @@ rules:
         let (conn_tx, mut conn_rx) = mpsc::channel(16);
         let _h_conn = client.spawn_connections_stream(100, conn_tx);
 
-        // Open a real domain HTTP CONNECT tunnel through the isolated meow mixed-port.
         let mut proxy_conn = TcpStream::connect(("127.0.0.1", mixed_port)).await.unwrap();
         let connect_req = format!(
             "CONNECT {target_host}:{sink_port} HTTP/1.1\r\nHost: {target_host}:{sink_port}\r\n\r\n"

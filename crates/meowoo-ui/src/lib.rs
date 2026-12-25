@@ -1400,35 +1400,15 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     match ev.key {
-        Key::Command('1') => {
+        Key::Command(digit @ '1'..='8') => {
+            s.go(Page::ALL[digit as usize - '1' as usize]);
+            return true;
+        }
+        Key::Command('o') => {
             s.go(Page::Overview);
             return true;
         }
-        Key::Command('2') => {
-            s.go(Page::Proxies);
-            return true;
-        }
-        Key::Command('3') => {
-            s.go(Page::Connections);
-            return true;
-        }
-        Key::Command('4') => {
-            s.go(Page::Stats);
-            return true;
-        }
-        Key::Command('5') => {
-            s.go(Page::Rules);
-            return true;
-        }
-        Key::Command('6') => {
-            s.go(Page::Dns);
-            return true;
-        }
-        Key::Command('7') => {
-            s.go(Page::Logs);
-            return true;
-        }
-        Key::Command(',') | Key::Command('8') => {
+        Key::Command(',') => {
             s.go(Page::Settings);
             return true;
         }
@@ -1436,21 +1416,16 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let target = match s.app.page {
                 Page::Proxies if s.chain_editor.is_some() => Some("chain-search"),
                 Page::Proxies if s.app.proxies.leaf_node_count() > 0 => Some("px-search"),
-                Page::Proxies => None,
                 Page::Connections => Some("cx-search"),
                 Page::Rules => Some("rule-search"),
                 Page::Dns => Some("dns-search"),
                 Page::Logs => Some("log-search"),
-                Page::Overview | Page::Stats | Page::Settings => None,
+                Page::Overview | Page::Proxies | Page::Stats | Page::Settings => None,
             };
             if let Some(key) = target {
                 tx.focus(key, true);
                 return true;
             }
-        }
-        Key::Command('o') => {
-            s.go(Page::Overview);
-            return true;
         }
         Key::Command('q') => {
             s.dispatch_app_quit_once();
@@ -1514,7 +1489,6 @@ mod tests {
         let mut rt = Runtime::new(state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        // Navigate across all 7 pages via sidebar clicks
         for page in Page::ALL {
             let key = format!("nav-{page:?}");
             let (x, y) = rt.find(&key).expect("nav button present");
@@ -1524,7 +1498,6 @@ mod tests {
             assert_eq!(rt.state.app.page, page);
         }
 
-        // Toggle theme from toolbar
         let (tx, ty) = rt.find("tb-theme").expect("theme button present");
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
@@ -1567,7 +1540,6 @@ mod tests {
         assert!(rt.find("px-empty").is_some(), "empty state should render");
         assert!(rt.find("px-search").is_none(), "normal proxies UI hidden");
 
-        // 1. Submitting empty input triggers inline error.
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
@@ -1578,7 +1550,6 @@ mod tests {
         );
         assert!(cmd_rx.try_recv().is_err());
 
-        // 2. Non-http(s) URL triggers format error.
         rt.update(|s, _| {
             s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
         });
@@ -1592,7 +1563,6 @@ mod tests {
             Some("订阅链接需要以 http:// 或 https:// 开头")
         );
 
-        // 3. Clipboard paste populates URL and clears inline error.
         clip.set_text("https://sub.nebula.cloud/api/v1/client?token=demo");
         let (px, py) = rt.find("pe-paste").expect("paste button present");
         rt.pointer_down(px, py);
@@ -1605,7 +1575,6 @@ mod tests {
         );
         assert!(rt.state.app.empty_sub_error.is_none());
 
-        // 4. The first submit only requests a preview.
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);

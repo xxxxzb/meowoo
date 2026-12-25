@@ -390,7 +390,6 @@ rules:
                 .await
                 .unwrap();
 
-            // Send a real UDP DNS A query for `loop.example.test` directly to the rewritten loopback listener.
             let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let query_pkt: &[u8] = &[
                 0x12, 0x34, // ID
@@ -484,7 +483,6 @@ rules:
             let ans = client.dns_query("example.com").await.unwrap();
             assert!(ans.answer.is_some());
 
-            // Verify HTTP proxy forwarding through mixed-port works end-to-end.
             {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", mixed_port.get()))

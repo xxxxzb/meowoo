@@ -247,7 +247,6 @@ pub fn connect_ui_session_with_timeout(
     };
     let initial_state = into_welcome_state(welcome_msg)?;
 
-    // Blocking reads after handshake should wait indefinitely until an event or disconnect arrives.
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT))?;
 
@@ -418,8 +417,7 @@ pub fn send_open_main_window(
 
     // Wait for the server to read `OpenMainWindow`, dispatch it, and close the launcher stream.
     match read_frame(&mut stream) {
-        Ok(None | Some(IpcMessage::Shutdown { .. })) => Ok(()),
-        Ok(Some(_)) => Ok(()),
+        Ok(_) => Ok(()),
         Err(IpcError::Io(err))
             if matches!(
                 err.kind(),

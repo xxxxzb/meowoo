@@ -1340,7 +1340,6 @@ impl<
                     None,
                 );
             }
-            // Automatically run a latency test on the primary strategy group once nodes are loaded.
             if let Some(snap) = proxies
                 && snap.leaf_node_count() > 0
                 && let Some(first_group) = snap.visible_groups().first().map(|g| g.name.clone())

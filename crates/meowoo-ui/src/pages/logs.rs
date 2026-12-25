@@ -204,11 +204,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             .enumerate()
             .map(|(idx, entry)| {
                 let (fg, bg) = match entry.level {
-                    LogLevel::Debug => (p.ink3, p.tag_bg),
+                    LogLevel::Debug | LogLevel::Silent => (p.ink3, p.tag_bg),
                     LogLevel::Info => (p.info_ink, p.info_soft),
                     LogLevel::Warning => (p.warn_ink, p.warn_soft),
                     LogLevel::Error => (p.bad_ink, p.bad_soft),
-                    LogLevel::Silent => (p.ink3, p.tag_bg),
                 };
                 let id = entry.id;
                 let mut r = row()

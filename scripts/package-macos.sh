@@ -142,7 +142,6 @@ if [[ -z "${SDKROOT:-}" ]] && command -v xcrun >/dev/null 2>&1; then
   export SDKROOT
 fi
 
-# Read workspace version from Cargo.toml unless overridden via --version.
 if [[ -n "$VERSION_OVERRIDE" ]]; then
   APP_VERSION="${VERSION_OVERRIDE#v}"
 else
@@ -157,7 +156,6 @@ if git -C "$ROOT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 fi
 
-# Resolve meow core binary when bundling is enabled.
 CORE_BIN=""
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   if [[ -n "$CORE_OVERRIDE" ]]; then

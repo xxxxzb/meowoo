@@ -97,7 +97,6 @@ let startPt = CGPoint(x: rect.minX + rect.width * 0.25, y: rect.maxY)
 let endPt = CGPoint(x: rect.minX + rect.width * 0.75, y: rect.minY)
 ctx.drawLinearGradient(gradient, start: startPt, end: endPt, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
 
-// Subtle top highlight sheen for soft macOS icon depth.
 let sheenColors = [
     srgbColor(255, 255, 255, 0.24),
     srgbColor(255, 255, 255, 0.0),
@@ -110,7 +109,6 @@ ctx.drawLinearGradient(
     options: []
 )
 
-// Subtle inner rim highlight.
 ctx.addPath(tilePath)
 ctx.setStrokeColor(srgbColor(255, 255, 255, 0.30))
 ctx.setLineWidth(6.0)

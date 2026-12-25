@@ -576,7 +576,6 @@ mod tests {
         assert!(m.status.is_running());
         assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
 
-        // Unexpected exit enters backoff at attempt 1 (1s)
         let fx = m.step(CoreEvent::ProcessExited {
             code: Some(1),
             reason: "segfault".into(),
@@ -591,7 +590,6 @@ mod tests {
         ));
         assert!(fx.contains(&CoreEffect::DisconnectStreams));
 
-        // Fail attempts 2..=5 -> GaveUp on 5th consecutive failure
         for expected_attempt in 2..=5 {
             let _ = m.step(CoreEvent::BackoffElapsed);
             assert_eq!(
@@ -620,7 +618,6 @@ mod tests {
             }
         }
 
-        // User retry resets attempt counter to 1
         let fx = m.step(CoreEvent::RetryRequested);
         assert_eq!(m.status, CoreStatus::Starting { attempt: 1 });
         assert!(fx.contains(&CoreEffect::ReapStalePid));
@@ -728,7 +725,6 @@ mod tests {
         });
         assert!(!m.status.is_under_helper());
 
-        // Transfer from user-mode ManagedCore -> privileged helper
         let fx = m.step(CoreEvent::SupervisionTransferred {
             version: "0.30.0".into(),
             pid: Some(88),
@@ -756,7 +752,6 @@ mod tests {
             }
         );
 
-        // Migrate back to user-mode ManagedCore on helper uninstall
         let fx = m.step(CoreEvent::SupervisionTransferred {
             version: "0.30.0".into(),
             pid: Some(99),

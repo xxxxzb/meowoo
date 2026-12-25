@@ -199,7 +199,6 @@ impl<
             return;
         }
 
-        // Turning TUN ON: probe helper first.
         let Some(hc) = self.helper.client() else {
             return;
         };
@@ -209,7 +208,6 @@ impl<
                 self.emit
                     .send(BackendEvent::HelperService(HelperServiceState::Installed));
                 if self.machine.status.is_under_helper() {
-                    // Already supervised by helper: seamless hot-reload `tun.enable: true`.
                     let eff = effective_settings(&self.settings, self.active_port);
                     let Ok(active_sub_yaml) =
                         profile_or_notify(&self.dirs, &self.settings, &self.emit)
@@ -562,7 +560,6 @@ impl<
         }
     }
 
-    /// Transfers core supervision from user-mode `ManagedCore` to `meowoo-helper`.
     async fn migrate_core_to_helper(&mut self, enable_tun: bool) {
         let Some(hc) = self.helper.client() else {
             return;
@@ -722,7 +719,6 @@ impl<
         }
     }
 
-    /// Smoothly migrates core supervision from uninstalled `meowoo-helper` back to user-mode `ManagedCore`.
     async fn migrate_core_to_user_mode(&mut self) {
         let eff = effective_settings(&self.settings, self.active_port);
         let Ok(active_sub_yaml) = profile_or_notify(&self.dirs, &self.settings, &self.emit) else {

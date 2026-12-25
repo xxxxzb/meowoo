@@ -135,7 +135,6 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) 
 
     let mut shape = Shape::new().view_box(vb_w, vb_h);
 
-    // Horizontal reference lines (0, 1/3, 2/3, 3/3)
     for k in 0..=3 {
         let y = py((nice_step * k as f64) as u64);
         let c = if k == 0 { p.line2 } else { p.line };
@@ -151,8 +150,6 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) 
         t_pt[1] = t_pt[1].clamp(pad_top, p_pt[1]);
     }
 
-    // Simplify proxy base curve for bounded multi-slice fade fills, and build an x-aligned
-    // paired polyline (<= OVERVIEW_FILL_MAX_PTS) for the upper stacked Direct band.
     let fill_proxy = simplify_fill_curve(
         &curve_proxy,
         OVERVIEW_FILL_RDP_EPSILON,
@@ -161,11 +158,9 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) 
     let (band_total, band_proxy) =
         simplify_paired_curves(&curve_total, &curve_proxy, OVERVIEW_FILL_MAX_PTS);
 
-    // 1. Upper stacked layer (Direct): subtle translucent band strictly between `total` and `proxy`.
     let direct_fill = p.up.alpha(if p.dark { 0.08 } else { 0.10 });
     shape = push_stacked_band_fills(shape, &band_total, &band_proxy, direct_fill);
 
-    // 2. Base layer (Proxy): smooth vertical fade down to baseline.
     let y_min = fill_proxy.iter().map(|pt| pt[1]).fold(baseline, f32::min);
     let slice_alpha = if p.dark { 0.012 } else { 0.018 };
     let fill_color = p.accent_fill.alpha(slice_alpha);
@@ -177,7 +172,6 @@ fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) 
     shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
     shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
 
-    // 3. Active endpoint markers + vertical hairline.
     if let (Some(&last_p), Some(&last_t)) = (proxy_pts.last(), total_pts.last()) {
         let (dot_core, dot_halo, hairline) =
             (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35));
@@ -962,7 +956,6 @@ struct DashStyle {
     color: Color,
 }
 
-/// Draws a dashed straight line segment sequence inside a Rune `Shape`.
 fn draw_dashed_line(mut shape: Shape, a: [f32; 2], b: [f32; 2], style: DashStyle) -> Shape {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
@@ -1127,7 +1120,6 @@ pub fn split_donut_chart(
 
     let mut shape = Shape::new().view_box(size, size);
 
-    // Subtle full background ring built from two seamless half-annulus polygons.
     shape = shape
         .fill(
             annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
@@ -1278,7 +1270,6 @@ pub fn usage_projection_chart(
 
     let mut shape = Shape::new().view_box(vb_w, vb_h);
 
-    // Subtle horizontal gridlines
     for k in 0..=3 {
         let y = py((nice_step * k as f64) as u64);
         let c = if k == 0 { p.line2 } else { p.line };
@@ -1328,7 +1319,6 @@ pub fn usage_projection_chart(
         _ => None,
     };
 
-    // Dashed extrapolation from today through end of billing cycle
     if let Some((_, last_actual)) = last_known {
         let end_pt = [vb_w, py(projected_end)];
         if end_pt[0] - last_actual[0] > 4.0 {
@@ -1483,7 +1473,6 @@ mod tests {
             "band wholly above curve must emit no fill"
         );
 
-        // Cut intersecting the peak emits a non-empty fill.
         let filled = push_fade_band_fills(Shape::new(), &pts, 60.0, Color::WHITE);
         assert!(!filled.is_empty());
     }
@@ -1493,7 +1482,6 @@ mod tests {
         let dark = Palette::dark();
         let light = Palette::light();
 
-        // Edge inputs: empty, single-point, all-zero, all-proxy, all-direct, alternating pinch points.
         let cases: &[(&str, Vec<u64>, Vec<u64>)] = &[
             ("empty", vec![], vec![]),
             ("single", vec![4096], vec![1024]),
@@ -1534,7 +1522,6 @@ mod tests {
             }
         }
 
-        // Stacked band helper emits nothing when upper == lower and splits disjoint runs cleanly.
         let flat = vec![[0.0, 50.0], [100.0, 50.0], [200.0, 50.0]];
         assert!(push_stacked_band_fills(Shape::new(), &flat, &flat, Color::WHITE).is_empty());
 
@@ -1554,7 +1541,6 @@ mod tests {
         ];
         assert!(!push_stacked_band_fills(Shape::new(), &upper, &lower, Color::WHITE).is_empty());
 
-        // Usage ring across None / 0% / 50% / 99.8% / 130% never panics.
         for pct in [None, Some(0.0), Some(50.0), Some(99.8), Some(130.0)] {
             let _el = usage_ring_chart(pct, dark.accent_fill, "50%".into(), "已用", &dark);
         }

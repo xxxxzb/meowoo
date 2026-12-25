@@ -1252,7 +1252,6 @@ mod tests {
         assert!(resolved.entries[2].disabled);
         assert!(!resolved.entries[3].disabled);
 
-        // Re-enable gamma and verify it clears cleanly.
         ov.set_disabled(gamma, false);
         let resolved2 = apply_rule_overlay(&base, Some(&ov));
         assert!(!resolved2.entries[0].disabled);
@@ -1334,7 +1333,6 @@ mod tests {
         ov.set_disabled(RuleRef::new("DOMAIN,beta.test,节点选择", 0), true);
         ov.set_disabled(RuleRef::new("DOMAIN-SUFFIX,user.test,DIRECT", 0), true);
 
-        // Subscription v2 inserts a new rule and removes beta.test.
         let sub_v2 = strs(&[
             "DOMAIN-SUFFIX,alpha.test,DIRECT",
             "DOMAIN,new-upstream.test,节点选择",

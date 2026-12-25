@@ -675,8 +675,6 @@ fn exhaustive_bfs_verifies_core_machine_safety_and_liveness() {
         adj.insert(cur_machine, next_states);
     }
 
-    // Confirm state space is finite and reaches every CoreStatus variant (both user & helper)
-    // and every UpgradeStage variant.
     assert!(
         visited.len() >= 10 && visited.len() <= 1500,
         "unexpected reachable state count: {}",

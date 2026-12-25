@@ -972,7 +972,6 @@ fn render_config(
 
     let mut out: Map<String, Value> = Map::new();
 
-    // App-owned keys
     out.insert("mixed-port".into(), json!(settings.mixed_port.get()));
     out.insert("mode".into(), json!(mode.as_api_str()));
     out.insert("log-level".into(), json!(settings.log_level.as_api_str()));
@@ -2096,7 +2095,6 @@ rules:
         assert!(resolved.entries[2].disabled);
         assert!(!resolved.entries[0].disabled);
 
-        // Switching to sub-b isolates sub-a's overlay completely.
         settings.active_subscription_id = Some("sub-b".into());
         let sub_b_yaml =
             build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub_yaml)).unwrap();
@@ -2115,7 +2113,6 @@ rules:
     fn bootstrap_config_and_subscription_refresh_preserve_overlay() {
         use meowoo_model::{RulePlacement, RuleRef};
 
-        // 1. Bootstrap (no active subscription)
         let mut settings = AppSettings::default();
         let boot_base = extract_base_rules(None).unwrap();
         {
@@ -2134,7 +2131,6 @@ rules:
             json!(["DOMAIN-SUFFIX,boot.test,DIRECT", "MATCH,节点选择"])
         );
 
-        // 2. Subscription refresh keeps user overlay merged cleanly over updated upstream rules.
         let sub_v1 =
             "rules:\n  - DOMAIN,a.test,DIRECT\n  - DOMAIN,b.test,DIRECT\n  - MATCH,节点选择\n";
         let sub_v2 =

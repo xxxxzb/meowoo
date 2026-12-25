@@ -1494,13 +1494,11 @@ mod tests {
         let mut rt = TrafficAccountingRuntime::load(path, now_unix);
         let settings = AppSettings::default();
 
-        // Hidden + not forced -> never emits.
         assert!(
             rt.next_summary_to_emit(false, false, now_unix, &settings)
                 .is_none()
         );
 
-        // Visible -> emits once, then suppresses unchanged timestamp-only ticks.
         let first = rt
             .next_summary_to_emit(true, false, now_unix, &settings)
             .expect("initial visible summary");
@@ -1511,7 +1509,6 @@ mod tests {
             "timestamp-only tick with identical counters must not re-emit"
         );
 
-        // Forced (e.g. reopen or explicit calibration command) -> emits even if counters unchanged.
         assert!(
             rt.next_summary_to_emit(false, true, now_unix + 20, &settings)
                 .is_some()

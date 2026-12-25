@@ -1197,7 +1197,6 @@ fn draw_brand_paw(
     let scale = box_px / 24.0;
     let pt = |x: f32, y: f32| (origin_x + x * scale, origin_y + y * scale);
 
-    // Four rounded toe pads arranged in a symmetric arc.
     const TOES: [(f32, f32, f32, f32, f32); 4] = [
         (5.2, 11.2, 2.05, 2.75, -18.0),
         (9.6, 7.4, 2.15, 2.95, -7.0),
@@ -1383,11 +1382,9 @@ mod tests {
         assert!((anchor.left_x - (900.0 + 27.0 - 170.0)).abs() < 0.01);
         assert!((anchor.top_y - 43.0).abs() < 0.01);
 
-        // Custom popover width centers and clamps cleanly without coupling to UI theme constants.
         let wide_anchor = compute_popover_anchor(raw, &displays, 420.0, true);
         assert!((wide_anchor.left_x - (900.0 + 27.0 - 210.0)).abs() < 0.01);
 
-        // Status item near the right screen edge clamps cleanly with 8pt margin.
         let right_edge_raw = RawTrayRect {
             x: 1450.0 * 2.0,
             y: 0.0,
@@ -1772,7 +1769,6 @@ mod tests {
             }
         );
 
-        // Same rounded rate produces identical presentation key (dedupe hit).
         app.current_down_bps = 13_010_000;
         assert_eq!(StatusBarPresentation::from_app(&app), active_pres);
 
@@ -1787,7 +1783,6 @@ mod tests {
             (active_bmp.width * active_bmp.height * 4) as usize
         );
 
-        // Inactive (no system proxy, no TUN): dimmed M only, narrower, lower max alpha.
         app.system_proxy = SystemProxyState::Off;
         app.tun_status = TunStatus::Off;
         let inactive_pres = StatusBarPresentation::from_app(&app);
@@ -1827,7 +1822,6 @@ mod tests {
         );
         assert!(max_inactive_alpha < max_active_alpha);
 
-        // Verify the right-hand speed region in active bitmap actually contains drawn pixels.
         let mut rate_pixels = 0usize;
         for y in 0..active_bmp.height {
             for x in ACTIVE_LEFT_BLOCK_PX..active_bmp.width {
@@ -2083,7 +2077,6 @@ mod tests {
         // Same state produces identical snapshot so native menu rebuilds are skipped.
         assert_eq!(snap_rule, TrayProxyGroupsSnapshot::from_app(&app));
 
-        // Switching to Global prepends GLOBAL if present.
         app.mode = OutboundMode::Global;
         let snap_global = TrayProxyGroupsSnapshot::from_app(&app);
         if app.proxies.proxies.contains_key("GLOBAL") {
@@ -2151,7 +2144,6 @@ mod tests {
         let alpha_at = |bmp: &StatusBarBitmap, x: u32, y: u32| -> u8 {
             bmp.rgba[((y * bmp.width + x) * 4 + 3) as usize]
         };
-        // Paw palm center remains full opacity (255) in both active and idle states.
         assert_eq!(alpha_at(&active, 18, 28), 255);
         assert_eq!(alpha_at(&idle, 18, 28), 255);
 
@@ -2255,7 +2247,6 @@ mod tests {
                 idle: false,
             }
         );
-        // Two more zero ticks complete 3 consecutive 0K ticks -> dimmed.
         let z4 = smoother.on_traffic_tick(true, 0, 0);
         let z5 = smoother.on_traffic_tick(true, 0, 0);
         assert_eq!(

@@ -687,7 +687,6 @@ where
                 return Ok(());
             }
 
-            // Serial fallback pass after all concurrent writers have exited cleanly.
             failed_indices.sort_unstable();
             let mut first_err: Option<SystemProxyError> = None;
             for idx in failed_indices {
@@ -2153,7 +2152,6 @@ mod tests {
         );
         assert_eq!(svc.backend.snapshot().http.port, 7897);
 
-        // Explicit confirmation forces takeover.
         assert_eq!(
             svc.force_takeover(17890).unwrap(),
             SystemProxyState::Ours { port: 17890 }
@@ -2305,7 +2303,6 @@ mod tests {
             SystemProxyState::Ours { port: 17890 }
         );
 
-        // Simulate another app taking over after Meowoo took control.
         svc.backend.set_snapshot(OsProxySnapshot {
             http: ProxyEndpoint {
                 enabled: true,
@@ -2507,7 +2504,6 @@ mod tests {
         assert_eq!(full_set.len(), 5);
         assert_eq!(full_set[0][0], "-setautoproxystate");
 
-        // Already matching everything -> 0 commands.
         let ep = ProxyEndpoint {
             enabled: true,
             host: "127.0.0.1".into(),
@@ -2690,7 +2686,6 @@ mod tests {
         assert_eq!(recorded["Wi-Fi"], vec!["step1", "step2"]);
         assert_eq!(recorded["USB LAN"], vec!["step1", "step2"]);
 
-        // Persistent error still propagates after serial fallback retry.
         let err = execute_service_command_plans(
             vec![
                 vec![vec!["ok".into(), "Wi-Fi".into()]],
@@ -3476,7 +3471,6 @@ mod tests {
                     }
                 },
                 &|port, before| {
-                    // Wi-Fi already moved to 17891 + new.test; USB LAN stayed on 17890 + old.test.
                     let after_partial = HashMap::from([
                         (
                             "Wi-Fi".into(),

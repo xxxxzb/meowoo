@@ -1020,7 +1020,6 @@ async fn run_accept_loop(
         }
     }
 
-    // Drain active client tasks concurrently within a bounded window, then abort any stragglers.
     let deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
     while !client_tasks.is_empty() {
         let now = tokio::time::Instant::now();

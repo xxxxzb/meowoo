@@ -1296,7 +1296,6 @@ async fn backend_sysproxy_matrix_covers_off_stale_active_pac_takeover_and_safe_t
         inspect_sysproxy(&svc, 17890).await.unwrap(),
         SystemProxyState::Ours { port: 17890 }
     );
-    // Follow port updates ours cleanly, and disable_if_ours turns it Off (not back to 7890).
     assert_eq!(
         follow_sysproxy_port(&svc, 17890, 17891).await.unwrap(),
         SystemProxyState::Ours { port: 17891 }
@@ -1578,7 +1577,6 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
         "backend did not emit initial SystemProxy"
     );
 
-    // Trigger a slow (280ms) ToggleSystemProxy immediately followed by ToggleTun.
     let started = tokio::time::Instant::now();
     cmd_tx
         .send(UiCommand::ToggleSystemProxy)
@@ -1899,14 +1897,12 @@ impl SessionHelperFixture {
                         if !srv_installed.load(Ordering::Acquire) {
                             continue;
                         }
-                        let installed = Arc::clone(&srv_installed);
                         let tun_flag = Arc::clone(&srv_tun);
                         let core = Arc::clone(&srv_core);
                         let dirs = srv_dirs.clone();
                         let api = srv_api.clone();
                         let meow_bin = meow_bin.clone();
                         tokio::spawn(async move {
-                            let _ = installed;
                             let (r, mut w) = stream.into_split();
                             let mut reader = BufReader::new(r);
                             let mut line = String::new();
@@ -2281,7 +2277,6 @@ fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup
     );
     assert_eq!(last, Some(stopped));
     let _ = rx.try_recv();
-    // Once space opens up, the exact same snapshot retries and succeeds.
     assert!(emit_memory_if_changed(&mut last, fallback, &emit));
     assert_eq!(last, Some(fallback));
 }
@@ -2485,7 +2480,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
         waker,
     ));
 
-    // Wait for Running
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut running = false;
     while tokio::time::Instant::now() < deadline {
@@ -2501,7 +2495,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     }
     assert!(running, "core did not start");
 
-    // 1. Test real mixed-port rebinding via restart + dial check + refreshed new-PID dual memory
     cmd_tx
         .send(UiCommand::SetMixedPort(port_b))
         .expect("send port");
@@ -2541,7 +2534,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
         "meow did not actually bind new mixed port"
     );
 
-    // 2. Reject invalid subscription without writing settings.json
     cmd_tx
         .send(UiCommand::AddProxyLinks {
             name: "Bad".into(),
@@ -2549,7 +2541,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
         })
         .expect("send bad");
 
-    // 3. Import valid trojan:// node link, verify proxy loads, then delete it
     cmd_tx
         .send(UiCommand::AddProxyLinks {
             name: "My Node".into(),
@@ -2661,7 +2652,6 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     std::fs::remove_file(&dirs.settings_json).unwrap();
     std::fs::rename(&settings_bak, &dirs.settings_json).unwrap();
 
-    // 4. Delete subscription
     cmd_tx
         .send(UiCommand::DeleteSubscription(sub_id.clone()))
         .expect("send delete");
@@ -2803,7 +2793,6 @@ fn settings_json_legacy_fallback_and_theme_roundtrip() {
     );
     assert_eq!(explicit.dns_upstream, "https://1.1.1.1/dns-query");
 
-    // Round-trip across disk save/load for all 3 ThemePreferences.
     let tmp = tempfile::tempdir().expect("tempdir");
     let dirs = AppDirs::from_root(tmp.path().to_path_buf());
     dirs.ensure_layout().expect("layout");
@@ -3039,7 +3028,6 @@ fn settings_json_session_expectations_roundtrip_migrate_and_stay_omitted_by_defa
     let dirs = AppDirs::from_root(tmp.path().to_path_buf());
     dirs.ensure_layout().expect("layout");
 
-    // Expectations written by this version reload unchanged across a real settings.json.
     let with_expectations = AppSettings {
         last_session_tun_enabled: Some(true),
         last_session_sysproxy_enabled: Some(false),
@@ -3435,7 +3423,6 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         waker,
     ));
 
-    // 1. Starts in user-mode ManagedCore (under_helper == false)
     let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut user_started = false;
     while tokio::time::Instant::now() < wait_deadline {
@@ -3455,7 +3442,6 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     }
     assert!(user_started, "core should initially start in user mode");
 
-    // 2. ToggleTun installs helper, stops user-mode ManagedCore, takes over under helper (under_helper == true) with TUN Running
     cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun ON");
     let mut saw_installing = false;
     let mut helper_pid: Option<u32> = None;
@@ -3483,7 +3469,6 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     assert!(tun_running, "expected TunStatus::Running after install");
     let pid_under_helper = helper_pid.expect("expected Running with under_helper == true");
 
-    // 3. ToggleTun OFF hot-reloads without restarting core PID or leaving helper supervision
     cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun OFF");
     let off_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut tun_off = false;
@@ -3511,7 +3496,7 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         "mixed port must remain open across TUN toggle"
     );
 
-    // 3b. Unexpected exit of helper-managed core triggers Backoff -> automatic recovery under helper
+    // Unexpected exit of helper-managed core triggers Backoff -> automatic recovery under helper
     if let Some(mut c) = state.core.lock().await.take() {
         c.stop_gracefully().await;
     }
@@ -3547,7 +3532,6 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         "recovered helper core should have a fresh PID"
     );
 
-    // 4. UninstallHelper removes helper and smoothly migrates back to user-mode ManagedCore (under_helper == false)
     cmd_tx
         .send(UiCommand::UninstallHelper)
         .expect("UninstallHelper");
@@ -3589,7 +3573,6 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         "mixed port must remain live after migrating back to user-mode core"
     );
 
-    // 5. Clean quit teardown
     cmd_tx.send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
@@ -3973,7 +3956,6 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
         "user-mode core should still start despite helper version mismatch"
     );
 
-    // Trigger repair via InstallHelper -> transitions cleanly to Installed + under_helper: true
     cmd_tx2
         .send(UiCommand::InstallHelper)
         .expect("InstallHelper repair");
@@ -4551,7 +4533,6 @@ rules:
         waker,
     ));
 
-    // Wait for live core startup.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut running = false;
     while tokio::time::Instant::now() < deadline {
@@ -4576,7 +4557,6 @@ rules:
         Some(secret),
     );
 
-    // 1. Import local YAML profile and verify private source storage + clean settings.json.
     cmd_tx
         .send(UiCommand::AddLocalProfile {
             name: "本地测试".into(),
@@ -4637,7 +4617,6 @@ rules:
         assert_eq!(mode, 0o600, "source sidecar must have 0600 permissions");
     }
 
-    // 2. Edit external source file -> UiCommand::ReloadConfig must sync core /proxies and internal copy.
     let yaml_v2 = r#"proxies:
   - name: Local-V2-HK
     type: trojan
@@ -4726,7 +4705,6 @@ rules:
         "expected Local-V2-JP in 节点选择, got group={group_v2:?}"
     );
 
-    // 3. Edit external source file again -> RefreshSubscription(id) card button must also sync.
     let yaml_v3 = r#"proxies:
   - name: Local-V3-SG
     type: trojan
@@ -4783,7 +4761,7 @@ rules:
         "RefreshSubscription did not emit success toast"
     );
 
-    // 4A. Corrupt source file with broken YAML syntax -> ReloadConfig must reject & preserve Local-V3-SG.
+    // Corrupt source file with broken YAML syntax -> ReloadConfig must reject & preserve Local-V3-SG.
     std::fs::write(&ext_yaml, "proxies: [broken :::\n").expect("write broken syntax");
     let _ = drain_events(&ev_rx);
     cmd_tx
@@ -4831,7 +4809,7 @@ rules:
         .expect("live /proxies after syntax err");
     assert!(core_after_syntax.proxies.contains_key("Local-V3-SG"));
 
-    // 4B. Semantically invalid Clash YAML (valid YAML mapping, fails `meow -t` schema validation) -> RefreshSubscription must reject & preserve.
+    // Semantically invalid Clash YAML (valid YAML mapping, fails `meow -t` schema validation) -> RefreshSubscription must reject & preserve.
     let yaml_bad_core = r#"proxies:
   - name: Local-Bad
     type: trojan
@@ -4891,7 +4869,7 @@ rules:
         "mixed proxy port must keep accepting connections after bad reload"
     );
 
-    // 4C. Unreadable external source file (permission denied when running non-root).
+    // Unreadable external source file (permission denied when running non-root).
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4928,7 +4906,7 @@ rules:
         let _ = std::fs::set_permissions(&ext_yaml, std::fs::Permissions::from_mode(0o600));
     }
 
-    // 5. Remove external source file -> both ReloadConfig and RefreshSubscription report missing cleanly & keep proxy running.
+    // Remove external source file -> both ReloadConfig and RefreshSubscription report missing cleanly & keep proxy running.
     std::fs::remove_file(&ext_yaml).expect("remove external yaml");
     for cmd in [
         UiCommand::ReloadConfig,
@@ -4979,7 +4957,6 @@ rules:
         "mixed proxy port must stay healthy after source removal"
     );
 
-    // 6. DeleteSubscription cleans up both internal YAML copy and private .source sidecar.
     cmd_tx
         .send(UiCommand::DeleteSubscription(sub_id.clone()))
         .expect("send DeleteSubscription");
@@ -5110,7 +5087,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         Arc::new(Mutex::new(None)),
     ));
 
-    // Wait for core startup + initial bootstrap rule.
     let initial_expected = vec![("Match".into(), "".into(), "节点选择".into(), false)];
     let original = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
 
@@ -5221,7 +5197,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     ];
     let _ = wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
 
-    // Cross-check directly against live meow /rules API.
     let secret = std::fs::read_to_string(&dirs.secret_file)
         .expect("read secret")
         .trim()
@@ -5235,7 +5210,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         expected
     );
 
-    // 2. Trigger hot_apply_config via SetAllowLan(true) and ReloadConfig.
     cmd_tx
         .send(UiCommand::SetAllowLan(true))
         .expect("set allow lan");
@@ -5269,7 +5243,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rules must survive ReloadConfig hot_apply_config"
     );
 
-    // 3. Trigger port rebind (restart_core_on_port).
     cmd_tx
         .send(UiCommand::SetMixedPort(port_b))
         .expect("rebind mixed port");
@@ -5295,7 +5268,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rules must survive SetMixedPort core restart"
     );
 
-    // Shut down session 1 cleanly.
     cmd_tx.send(UiCommand::Quit).expect("quit session 1");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
@@ -5304,7 +5276,6 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     assert!(!dirs.pid_file.exists());
     assert!(!dirs.control_sock.exists());
 
-    // 4. Restart backend on the SAME data dir loading persisted settings.json.
     let reloaded_settings: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
     )
@@ -5402,7 +5373,6 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         Arc::new(Mutex::new(None)),
     ));
 
-    // Wait for startup.
     let _ = wait_for_rules_match(
         &ev_rx,
         &[("Match".into(), "".into(), "节点选择".into(), false)],
@@ -5410,7 +5380,6 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     )
     .await;
 
-    // Import profile A and wait until active.
     cmd_tx
         .send(UiCommand::AddLocalProfile {
             name: "Sub A".into(),
@@ -5471,7 +5440,6 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         .expect("active sub B id");
     assert_ne!(id_a, id_b);
 
-    // Switch to Sub A, add + reorder + disable rules.
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_a.clone()))
         .expect("switch to A");
@@ -5547,13 +5515,11 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
             popover_visible: false,
         })
         .unwrap();
-    // Switch back to Sub A: Sub A's overlay must be restored intact.
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_a.clone()))
         .expect("switch back to A");
     let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
 
-    // Simulate upstream subscription update for Sub A (removes alpha.test, adds upstream-v2.test).
     let sub_a_v2 = "# updated profile A v2\nproxies: []\nrule-providers:\n  incomplete: {type: http}\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - RULE-SET,incomplete,DIRECT\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
     std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
     cmd_tx
@@ -5577,7 +5543,6 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     ];
     let _ = wait_for_rules_match(&ev_rx, &sub_a_v2_merged, Duration::from_secs(10)).await;
 
-    // Deleting Sub A removes its overlay entry from settings.json and activates Sub B cleanly.
     cmd_tx
         .send(UiCommand::DeleteSubscription(id_a.clone()))
         .expect("delete sub A");
@@ -5706,7 +5671,6 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
         panic!("timed out waiting for subscription import failure toast & event");
     }
 
-    // 1. Initial failed import against closed loopback port.
     let refused_url =
         format!("http://127.0.0.1:{closed_port}/api/v1/subscribe?token=super-secret-xyz");
     cmd_tx
@@ -5729,7 +5693,6 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     assert!(!d1.contains("super-secret-xyz"));
     assert!(!d1.contains("/api/v1/subscribe"));
 
-    // 2. Retry same unreachable subscription URL -> still clean Chinese & redacted.
     cmd_tx
         .send(UiCommand::AddRemoteSubscription {
             name: "sub-refused".into(),
@@ -5742,7 +5705,6 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     let d2 = t2.detail.as_deref().expect("retry detail required");
     assert!(!d2.contains("super-secret-xyz"));
 
-    // 3. HTTP 502 server failure -> specific Chinese HTTP 502 summary + redacted detail.
     cmd_tx
         .send(UiCommand::AddRemoteSubscription {
             name: "sub-502".into(),
@@ -7547,8 +7509,8 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
     }
     dirs.ensure_layout().expect("layout");
 
-    // 1. Seed `traffic_ledger.json` in isolated MEOWOO_DATA_DIR with one expired (>90d) bucket
-    //    and one retained (10d) bucket to verify automatic startup & flush pruning.
+    // Seed `traffic_ledger.json` in isolated MEOWOO_DATA_DIR with one expired (>90d) bucket
+    // and one retained (10d) bucket to verify automatic startup & flush pruning.
     let now_seed = unix_now();
     let now_hour = now_seed / SECS_PER_HOUR;
     let expired_hour = now_hour - TRAFFIC_RETENTION_HOURS - 5;
@@ -7578,7 +7540,6 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
     )
     .expect("write seed ledger");
 
-    // 2. Local loopback TCP sink: reads client payload, sends fixed 4096-byte response.
     let sink_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind sink");
@@ -7605,7 +7566,6 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
                         let reply = vec![b'D'; 4096];
                         let _ = conn.write_all(&reply).await;
                         let _ = conn.flush().await;
-                        // Keep connection open and drain remaining upload until client closes.
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                         while tokio::time::Instant::now() < deadline {
                             match tokio::time::timeout(
@@ -7615,8 +7575,7 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
                             .await
                             {
                                 Ok(Ok(0)) | Ok(Err(_)) => break,
-                                Ok(Ok(_)) => continue,
-                                Err(_) => continue,
+                                Ok(Ok(_)) | Err(_) => continue,
                             }
                         }
                     });
@@ -7625,8 +7584,8 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
         }
     });
 
-    // 3. Minimal loopback HTTP CONNECT upstream proxy so real `meow` routes `proxy-sink.test`
-    //    over a non-DIRECT proxy chain (`Local-Proxy-Node` -> `节点选择`).
+    // Minimal loopback HTTP CONNECT upstream proxy so real `meow` routes `proxy-sink.test`
+    // over a non-DIRECT proxy chain (`Local-Proxy-Node` -> `节点选择`).
     let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind upstream proxy");
@@ -7680,7 +7639,6 @@ async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_ap
         }
     });
 
-    // 4. Write local profile with explicit DIRECT and Proxy split rules.
     let local_yaml_path = tmp.path().join("split-profile.yaml");
     let split_yaml = format!(
         r#"proxies:
@@ -7750,7 +7708,6 @@ rules:
         waker,
     ));
 
-    // Wait for core Running + initial pruned TrafficAccounting summary.
     let mut saw_running = false;
     let mut initial_summary: Option<TrafficAccountingSummary> = None;
     let start_dl = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -7791,7 +7748,6 @@ rules:
         "retained 10d bucket must remain on disk"
     );
 
-    // 5. Import split profile and wait for active subscription ID + initial auto delay test to settle.
     cmd_tx
         .send(UiCommand::AddLocalProfile {
             name: "Split Test".into(),
@@ -7825,7 +7781,6 @@ rules:
     tokio::time::sleep(Duration::from_millis(250)).await;
     let _ = drain_events(&ev_rx);
 
-    // 6. Configure quota/reset day and calibrate baseline on active subscription.
     cmd_tx
         .send(UiCommand::ConfigureSubscriptionUsage {
             subscription_id: sub_id.clone(),
@@ -7872,7 +7827,6 @@ rules:
     assert_eq!(cal_active.calibration.delta_since_calibration_bytes, 0);
     assert_eq!(cal_active.estimated_used_bytes, 5_000_000);
 
-    // 7. Enter StreamProfile::Hibernate and drive REAL Proxy + Direct traffic.
     cmd_tx
         .send(UiCommand::SetUiVisibility {
             main_visible: false,
@@ -7918,7 +7872,6 @@ rules:
         "hibernating traffic accounting polls and flushes must not wake UI/GPU"
     );
 
-    // Verify disk ledger was ALREADY flushed atomically while hibernating with accurate split.
     let disk_during_hib: TrafficLedger = serde_json::from_str(
         &std::fs::read_to_string(&dirs.traffic_ledger_json)
             .expect("read ledger flushed during hibernation"),
@@ -7951,7 +7904,6 @@ rules:
         "calibration delta must count only post-calibration proxy traffic, never direct traffic"
     );
 
-    // 8. Reopen main window -> backend immediately pushes aggregated TrafficAccounting summary.
     cmd_tx
         .send(UiCommand::SetUiVisibility {
             main_visible: true,
@@ -7989,7 +7941,6 @@ rules:
                 .saturating_sub(proxy_at_calibration)
     );
 
-    // 9. Restart core via SetMixedPort(port2), drive more proxy traffic, verify totals & baseline accumulate cleanly.
     cmd_tx
         .send(UiCommand::SetMixedPort(port2))
         .expect("rebind mixed port to restart core");
@@ -8050,7 +8001,6 @@ rules:
             .saturating_sub(proxy_at_calibration)
     );
 
-    // 10. Quit actor and perform FULL app/backend restart against the SAME isolated MEOWOO_DATA_DIR.
     cmd_tx.send(UiCommand::Quit).expect("quit first actor");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
@@ -8263,7 +8213,6 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
     }
     assert!(saw_running, "core did not start");
 
-    // 1. AddRemoteSubscription -> expire=1800000000 maps to Some("2027-01-15").
     cmd_tx
         .send(UiCommand::AddRemoteSubscription {
             name: "Remote Expire Sub".into(),
@@ -8309,7 +8258,6 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
         "expire_date must persist in settings.json"
     );
 
-    // 2. RefreshSubscription -> updated expire=1831536000 maps to Some("2028-01-15").
     let _ = drain_events(&ev_rx);
     cmd_tx
         .send(UiCommand::RefreshSubscription(meta1.id.clone()))
@@ -8334,7 +8282,6 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
     assert_eq!(meta2.used_bytes, Some(2_097_152 + 4_194_304));
     assert_eq!(meta2.total_bytes, Some(214_748_364_800));
 
-    // 3. RefreshSubscription -> expire=0 clears expire_date to None.
     let _ = drain_events(&ev_rx);
     cmd_tx
         .send(UiCommand::RefreshSubscription(meta1.id.clone()))
@@ -8360,7 +8307,6 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
         "RefreshSubscription with expire=0 must clear expire_date to None"
     );
 
-    // 4. Calibrate then DeleteSubscription -> removes ledger entry cleanly on disk.
     cmd_tx
         .send(UiCommand::CalibrateSubscriptionUsage {
             subscription_id: meta1.id.clone(),
@@ -8648,7 +8594,6 @@ rules:
         assert_eq!(synced.dns_upstream, meowoo_model::DEFAULT_DNS_UPSTREAM);
     }
 
-    // Verify disk `settings.json` was never overwritten by the failed applies.
     let disk_after_rollback: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
     )
@@ -8988,7 +8933,6 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
         .await;
     });
 
-    // Simulated UI AppState starting from the same initial settings.
     let mut ui_app = AppState::default();
     ui_app.settings = initial_settings.clone();
 
@@ -9007,7 +8951,6 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
         },
     );
 
-    // Apply optimistic UI mutations matching what the frontend does before sending commands.
     ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
     ui_app.settings.theme = next_saved.theme;
     ui_app.settings.window_material = next_saved.window_material;
@@ -9295,7 +9238,6 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     let (emit, ev_rx) = test_emitter();
     let mut streams = StreamSupervisor::new();
 
-    // 1. Hidden + not taking over -> full Hibernate (0 WS connections).
     streams.set_visibility(
         UiVisibility {
             main_visible: false,
@@ -9309,7 +9251,6 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     wait_routes(&active_by_route, &[]).await;
 
-    // 2. Enable takeover while hidden -> TrafficOnly (ONLY /traffic connected, receives live frame).
     streams.set_taking_over(true, Some(&client), true, LogLevel::Info, &emit);
     assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
     wait_routes(&active_by_route, &[("/traffic", 1)]).await;
@@ -9328,7 +9269,6 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     }
     assert!(saw_frame, "hidden takeover must deliver /traffic samples");
 
-    // 3. Open main window -> Full (all 4 streams), then close main window -> drops to TrafficOnly.
     streams.set_visibility(
         UiVisibility {
             main_visible: true,
@@ -9362,7 +9302,6 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
     wait_routes(&active_by_route, &[("/traffic", 1)]).await;
 
-    // 4. Disable takeover while hidden -> drops /traffic back to Hibernate (0 WS connections).
     streams.set_taking_over(false, Some(&client), true, LogLevel::Info, &emit);
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     wait_routes(&active_by_route, &[]).await;
@@ -9416,7 +9355,6 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
     drop(port_probe);
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
-    // Start with main window closed (headless daemon / closed-window state).
     cmd_tx
         .send(UiCommand::SetUiVisibility {
             main_visible: false,
@@ -9468,7 +9406,6 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
         "initial takeover must be Off"
     );
 
-    // 1. Window closed + NOT taking over -> must hibernate with ZERO /traffic events.
     tokio::time::sleep(Duration::from_millis(1400)).await;
     let idle_events = drain_events(&ev_rx);
     let idle_traffic_count = idle_events
@@ -9483,8 +9420,6 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
         "closed window with no takeover must stay hibernated (zero /traffic events)"
     );
 
-    // 2. Enable SystemProxy while window remains closed -> /traffic must start streaming
-    //    and real throughput must update live rates for the status bar.
     cmd_tx
         .send(UiCommand::ToggleSystemProxy)
         .expect("enable system proxy");
@@ -9535,7 +9470,6 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
         "closed window with active system proxy must receive live non-zero /traffic samples for tray"
     );
 
-    // 3. Turn off SystemProxy while window remains closed -> /traffic disconnects and hibernates.
     cmd_tx
         .send(UiCommand::ToggleSystemProxy)
         .expect("disable system proxy");
@@ -9725,7 +9659,6 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         Port::try_new(port_probe.local_addr().expect("port").port()).expect("valid port");
     drop(port_probe);
 
-    // === Session 1: import valid sub -> break URL -> SyncSubscriptionUsage fails & degrades -> route traffic ===
     let (sub_id, expected_after_traffic) = {
         let settings = AppSettings {
             mixed_port,
@@ -9798,7 +9731,6 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         assert_eq!(initial_view.used_bytes, 40 * GIB);
         assert_eq!(initial_view.quota_bytes, Some(200 * GIB));
 
-        // Flip mock server to 404 Not Found and trigger one-click remote calibration.
         sub_mode.store(1, Ordering::SeqCst);
         let hits_before = sub_hits.load(Ordering::SeqCst);
         app.toast = None;
@@ -9882,7 +9814,6 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         (sub_id, after_traffic.used_bytes)
     };
 
-    // === Session 2: restart from persisted settings.json + traffic_ledger.json ===
     let persisted_settings: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read persisted settings.json"),
     )
@@ -9945,7 +9876,6 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     );
     assert_eq!(restarted.quota_bytes, Some(200 * GIB));
 
-    // Recover mock server to 200 OK (50 GiB / 200 GiB) and verify SyncSubscriptionUsage re-anchors cleanly.
     sub_mode.store(2, Ordering::SeqCst);
     cmd_tx2
         .send(UiCommand::SyncSubscriptionUsage(sub_id.clone()))
@@ -12459,10 +12389,10 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     let closed = tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < deadline {
-            match ev_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(_) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return true,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            if let Err(mpsc::RecvTimeoutError::Disconnected) =
+                ev_rx.recv_timeout(Duration::from_millis(50))
+            {
+                return true;
             }
         }
         false
@@ -14222,7 +14152,6 @@ rules:
         waker,
     ));
 
-    // Wait for core Running.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
     let mut running = false;
     while tokio::time::Instant::now() < deadline {
@@ -14520,7 +14449,6 @@ rules:
         Arc::new(Mutex::new(None)),
     ));
 
-    // Wait for core running + SystemHostsRuleCount(2).
     let mut saw_hosts_count = None;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut running = false;
@@ -14798,7 +14726,6 @@ async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin
         ["127.0.0.1"]
     );
 
-    // Retry the exact same bypass after OS recovers -> MUST return true and apply!
     svc.backend().fail_bypass.store(false, Ordering::SeqCst);
     assert!(
         coord.update_effective_bypass(
@@ -14819,7 +14746,6 @@ async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin
         svc.backend().bypass.lock().unwrap().as_slice(),
         ["127.0.0.1", "corp.local"]
     );
-    // Now that OS confirmed it, identical update cleanly returns false.
     assert!(!coord.update_effective_bypass(
         vec!["127.0.0.1".into(), "corp.local".into()],
         17890,

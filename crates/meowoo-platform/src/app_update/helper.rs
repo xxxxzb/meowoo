@@ -481,7 +481,6 @@ pub fn execute_apply_update_with_codesign_policy(
         0o600,
     )?;
 
-    // 1. Wait for parent app process to exit cleanly before modifying the `.app` bundle.
     wait_for_pid_exit(
         args.wait_pid,
         Duration::from_millis(args.wait_timeout_ms),
@@ -493,7 +492,6 @@ pub fn execute_apply_update_with_codesign_policy(
         |err| HelperError::SecurityViolation(format!("替换前二次校验暂存包失败: {err}")),
     )?;
 
-    // Remove any pre-existing non-symlink ready file before launching the updated app.
     if let Ok(meta) = fs::symlink_metadata(&args.ready_file) {
         if meta.file_type().is_symlink() {
             return Err(HelperError::SecurityViolation(
@@ -503,7 +501,7 @@ pub fn execute_apply_update_with_codesign_policy(
         fs::remove_file(&args.ready_file)?;
     }
 
-    // 2. Allocate unique non-existent `.old` backup sibling on the same volume.
+    // Allocate unique non-existent `.old` backup sibling on the same volume.
     let app_name = args
         .target_app
         .file_name()
@@ -520,7 +518,6 @@ pub fn execute_apply_update_with_codesign_policy(
         ));
     }
 
-    // 3. Atomic swap: target -> backup, staged -> target, fsync parent.
     fs::rename(&args.target_app, &backup_app)
         .map_err(|e| HelperError::SwapFailed(format!("备份旧版失败: {e}")))?;
     if let Err(err) = fs::rename(&args.staged_app, &args.target_app) {
@@ -533,7 +530,6 @@ pub fn execute_apply_update_with_codesign_policy(
     }
     let _ = sync_dir(&parent);
 
-    // 4. Launch updated bundle with readiness handshake environment variables.
     let launch_result = launch_bundle(
         &args.target_app,
         args.launch_mode,
@@ -602,7 +598,6 @@ pub fn execute_apply_update_with_codesign_policy(
         return Err(HelperError::RolledBack(reason));
     }
 
-    // 5a. Success: remove `.old` backup, ready file, and staging directory.
     let _ = fs::remove_dir_all(&backup_app);
     let _ = fs::remove_file(&args.ready_file);
     let _ = fs::remove_dir_all(&args.stage_dir);

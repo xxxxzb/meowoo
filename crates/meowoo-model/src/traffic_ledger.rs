@@ -1975,7 +1975,6 @@ mod tests {
         let now_hour = now_unix / SECS_PER_HOUR;
 
         let mut ledger = TrafficLedger::default();
-        // Insert an expired bucket (90 days + 1 hour ago) and a retained bucket (10 days ago).
         ledger.hourly_buckets.insert(
             now_hour - TRAFFIC_RETENTION_HOURS - 1,
             TrafficSplitBytes {

@@ -575,7 +575,6 @@ mod tests {
         ]
         .join("\n");
 
-        // Plaintext URI list
         let (yaml, count) = convert_uri_subscription_to_yaml(&links).expect("plain URIs");
         assert_eq!(count, 5);
         let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
@@ -585,7 +584,6 @@ mod tests {
         assert_eq!(parsed["proxies"][2]["reality-opts"]["public-key"], "abc");
         assert_eq!(parsed["proxies"][4]["type"], "hysteria2");
 
-        // Base64-encoded subscription body
         let b64 = STANDARD.encode(&links);
         let (_, b64_count) = convert_uri_subscription_to_yaml(&b64).expect("base64 URIs");
         assert_eq!(b64_count, 5);
@@ -654,7 +652,6 @@ mod tests {
             "auto group must never contain circular references: {auto_members:?}"
         );
 
-        // Leading BOM inside Base64 payload is also stripped cleanly.
         let b64_with_bom = STANDARD.encode(format!("\u{feff}{links}"));
         let (_, b64_count) = convert_uri_subscription_to_yaml(&format!("\u{feff}{b64_with_bom}"))
             .expect("base64 with BOM");

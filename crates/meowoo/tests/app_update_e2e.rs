@@ -473,7 +473,6 @@ async fn e2e_normal_upgrade_fetches_verifies_swaps_handshakes_and_cleans_up() {
         & 0o777;
     assert_eq!(stage_mode, 0o700, "stage dir must be 0700");
 
-    // Run real compiled `meowoo` binary as detached helper and wait for completion.
     let mut helper = Command::new(&handoff.helper_bin)
         .args(handoff.args.to_cli_args())
         .current_dir(&handoff.stage_dir)
@@ -553,7 +552,6 @@ fn e2e_security_rejections_preserve_original_bundle_untouched() {
         &sha,
     );
 
-    // 1. Tampered zip bytes on disk -> Sha256Mismatch
     let tampered_path = tmp.path().join("tampered.zip");
     let mut tampered = zip_bytes.clone();
     tampered[0] ^= 0x55;
@@ -576,7 +574,6 @@ fn e2e_security_rejections_preserve_original_bundle_untouched() {
         Err(VerifyError::Sha256Mismatch)
     ));
 
-    // 2. Wrong public key -> SignatureVerificationFailed
     assert!(matches!(
         verify_archive_file(
             &zip_path,
@@ -594,7 +591,6 @@ fn e2e_security_rejections_preserve_original_bundle_untouched() {
         Err(VerifyError::SignatureVerificationFailed)
     ));
 
-    // 3. Valid signed older version replayed as downgrade -> NotNewerVersion
     let sig_v1 = sign_canonical_payload(
         &good_seed,
         "0.1.9",
@@ -629,7 +625,6 @@ fn e2e_non_replaceable_environments_degrade_safely_without_mutating_target() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let marker = tmp.path().join("noop.txt");
 
-    // 1. AppTranslocation path
     let trans_root = tmp.path().join("AppTranslocation/F00B4R/d");
     let trans_app = build_fake_app_bundle(
         &trans_root,
@@ -645,7 +640,6 @@ fn e2e_non_replaceable_environments_degrade_safely_without_mutating_target() {
     );
     assert_eq!(read_bundle_short_version(&trans_app), "0.2.0");
 
-    // 2. Read-only directory (0555)
     let ro_dir = tmp.path().join("ReadOnlyApps");
     let ro_app = build_fake_app_bundle(
         &ro_dir,
@@ -664,7 +658,6 @@ fn e2e_non_replaceable_environments_degrade_safely_without_mutating_target() {
     );
     assert_eq!(read_bundle_short_version(&ro_app), "0.2.0");
 
-    // 3. Bare development binary outside .app
     let dev_bin = tmp.path().join("target/debug/meowoo");
     fs::create_dir_all(dev_bin.parent().unwrap()).unwrap();
     fs::write(&dev_bin, b"dev-binary").unwrap();
@@ -833,7 +826,6 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
             "{case_name}: helper must exit non-zero when rolling back"
         );
 
-        // 0. For hang-with-subprocess, verify the spawned child subprocess was killed too.
         if case_name == "hang-with-subprocess" {
             let raw_pid = fs::read_to_string(&child_pid_file)
                 .expect("hung bundle must have recorded its child subprocess PID");
@@ -846,20 +838,17 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
             );
         }
 
-        // 1. Original 0.2.0 app bundle is atomically restored.
         assert_eq!(
             read_bundle_short_version(&target_app),
             "0.2.0",
             "{case_name}: original bundle version must be restored"
         );
 
-        // 2. Rollback notice is written and consumable.
         let notice = consume_rollback_notice(&notice_path)
             .unwrap_or_else(|| panic!("{case_name}: missing rollback notice"));
         assert_eq!(notice.failed_version, "0.3.0");
         assert!(!notice.reason.is_empty());
 
-        // 3. Restored 0.2.0 app was relaunched with MEOWOO_UPDATE_ROLLED_BACK=0.3.0.
         let saw_relaunch = wait_until(Duration::from_secs(3), || {
             fs::read_to_string(&relaunch_marker)
                 .map(|s| s.trim() == "0.2.0|0.3.0|background|/")
@@ -870,7 +859,6 @@ fn e2e_destructive_rollback_on_early_crash_and_hang_timeout_restores_and_relaunc
             "{case_name}: restored 0.2.0 app was not relaunched with MEOWOO_UPDATE_ROLLED_BACK=0.3.0"
         );
 
-        // 4. No leftover .stage-* or .old-* directories remain.
         assert!(
             list_hidden_update_siblings(&apps_dir).is_empty(),
             "{case_name}: leftover hidden siblings: {:?}",
@@ -1216,7 +1204,6 @@ fn e2e_launch_services_codesign_args_and_python_manifest_generator_match_rust_ve
             validate_manifest_for_arch(&manifest, "arm64", UrlPolicy::ProductionGithubOnly)
                 .expect("Rust manifest validation accepts Python generator output");
 
-        // Verify the generated signature against ALL 3 public key encodings in Rust!
         let cur = AppVersion::new(0, 2, 0);
         for (pk_label, pk_str) in [
             ("raw32", pub_raw_b64.as_str()),
@@ -1699,7 +1686,6 @@ async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap()
         },
     );
 
-    // Start a live `ui.sock` IPC server and attach an active UI window client simulating `meowoo-window`.
     let sock_path = tmp.path().join("ui.sock");
     let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
     let ipc_server = spawn_ipc_server(
@@ -1713,7 +1699,6 @@ async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap()
     let window_conn = connect_ui_session(&sock_path).expect("connect simulated meowoo-window");
     assert_eq!(ipc_server.connected_ui_count(), 1);
 
-    // Spawn a thread simulating `meowoo-window` exiting immediately on receiving `Shutdown`.
     let window_handle = window_conn.handle.clone();
     let window_ctrl = window_conn.control_rx;
     let window_watcher = std::thread::spawn(move || {
@@ -1722,7 +1707,6 @@ async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap()
         msg
     });
 
-    // Step 1: Pre-handoff sends `IpcMessage::Shutdown` over `ui.sock` and waits until active window disconnects.
     let notified = ipc_server
         .shutdown_ui_clients("applying app update", Duration::from_secs(2))
         .await;
@@ -1740,7 +1724,6 @@ async fn e2e_app_update_sends_ipc_shutdown_to_active_window_before_bundle_swap()
     );
     ipc_server.shutdown().await;
 
-    // Step 2: Now run the real `meowoo --apply-app-update` helper and verify atomic bundle swap succeeds.
     let mut parent_proc = Command::new("/bin/sleep")
         .arg("0.1")
         .stdin(Stdio::null())

@@ -93,7 +93,6 @@ fn find_raw_error_toast_bypasses(rel_path: &str, source: &str) -> Vec<String> {
         let call_start = search_from + offset;
         search_from = call_start + needle.len();
 
-        // Ignore definitions (`fn toast(`) and `toast_with_detail(` / `toast_formatted_error(`.
         if call_start > 0 {
             let prev = bytes[call_start - 1];
             if prev.is_ascii_alphanumeric() || prev == b'_' {
@@ -106,7 +105,6 @@ fn find_raw_error_toast_bypasses(rel_path: &str, source: &str) -> Vec<String> {
             continue;
         }
 
-        // Extract balanced call arguments `( ... )`.
         let args_start = call_start + needle.len();
         let mut depth = 1i32;
         let mut args_end = args_start;

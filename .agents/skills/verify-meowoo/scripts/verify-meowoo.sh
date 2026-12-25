@@ -430,7 +430,6 @@ JSON
   "$WINDOW_BIN" --socket "$ui_sock" --realtime --script "$script_file" --at "$at_time" \
     --tree "$tree_out" --snap "$snap_out" --chrome >"$log_out" 2>&1
 
-  # Stop resident daemon gracefully and verify complete cleanup of core + IPC artifacts.
   cleanup_daemon
   trap - EXIT INT TERM
 

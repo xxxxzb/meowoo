@@ -122,10 +122,8 @@ input{font:inherit;color:inherit}
 .num{font-family:var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.01em}
 svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
 
-/* ---------- window ---------- */
 .window{width:1280px;height:820px;display:flex;border-radius:12px;overflow:hidden;position:relative;background:var(--win);box-shadow:var(--win-shadow)}
 
-/* ---------- sidebar ---------- */
 .sidebar{width:224px;flex:none;display:flex;flex-direction:column;background:var(--side-bg);border-right:1px solid var(--line);padding:0 12px 12px}
 .traffic{display:flex;gap:8px;height:52px;align-items:center;padding-left:8px}
 .traffic i{width:12px;height:12px;border-radius:50%;display:block;box-shadow:inset 0 0 0 .5px rgba(0,0,0,.25)}
@@ -152,7 +150,6 @@ svg.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stro
 .mini-rate div{font-size:var(--fs-11);color:var(--ink-3)}
 .mini-rate b{display:block;font-weight:500;color:var(--ink);font-size:var(--fs-12);margin-top:2px}
 
-/* ---------- main ---------- */
 .main{flex:1;display:flex;flex-direction:column;min-width:0}
 .toolbar{height:52px;flex:none;display:flex;align-items:center;gap:16px;padding:0 24px;border-bottom:1px solid var(--line)}
 .toolbar h1{font-size:var(--fs-15);font-weight:600}
@@ -223,7 +220,6 @@ body.still *{transition:none!important}
 .sec-title .meta{color:var(--ink-3);font-weight:400}
 .sec-title .btn{margin-left:auto}
 
-/* generic table */
 .table{overflow:hidden}
 .tr{display:grid;align-items:center;gap:12px;padding:0 16px;height:48px;border-bottom:1px solid var(--line);font-size:var(--fs-12)}
 .tr.th{height:36px;color:var(--ink-3);font-size:var(--fs-11);letter-spacing:.03em;background:rgba(var(--w),.015)}
@@ -232,7 +228,6 @@ body.still *{transition:none!important}
 .tr.click:hover{background:rgba(var(--w),.025)}
 .tr .r{text-align:right;color:var(--ink-2)}
 
-/* ---------- overview ---------- */
 .traffic-card{padding-bottom:8px}
 .tc-body{display:grid;grid-template-columns:1fr 300px}
 .rates{display:flex;gap:48px;padding:20px 20px 4px}
@@ -282,7 +277,6 @@ body.still *{transition:none!important}
 .host-row .h span{display:block;color:var(--ink-3);font-size:var(--fs-11);margin-top:1px}
 .host-row .num{margin-left:auto;color:var(--ink-2);font-size:var(--fs-12);white-space:nowrap}
 
-/* ---------- proxies ---------- */
 .px{display:grid;grid-template-columns:248px 1fr;gap:16px}
 .groups{padding:8px;align-self:start}
 .groups .gl{font-size:var(--fs-11);color:var(--ink-3);padding:8px 10px 6px;letter-spacing:.04em;display:flex}
@@ -328,7 +322,6 @@ body.still *{transition:none!important}
 .nodes-empty{grid-column:1/-1;display:flex;flex-direction:column;align-items:center;gap:12px;padding:56px 0;border-radius:12px;border:1px dashed var(--line-2);font-size:var(--fs-12);color:var(--ink-3)}
 .nodes-empty b{color:var(--ink-2);font-weight:500}
 
-/* proxies · empty (no subscription / config yet) */
 .px-empty{display:none}
 #proxies.empty .px{display:none}
 #proxies.empty .px-empty{display:flex}
@@ -355,7 +348,6 @@ body.still *{transition:none!important}
 .pe-steps .link{width:20px;height:1px;background:var(--line-3)}
 .pe-note{position:relative;display:flex;align-items:center;gap:8px;margin-top:16px;font-size:var(--fs-11);color:var(--ink-3)}
 
-/* ---------- connections ---------- */
 .cx-sum{display:flex;gap:20px;font-size:var(--fs-12);color:var(--ink-3)}
 .cx-sum b{color:var(--ink);font-weight:500;margin-left:6px}
 #cxTable .tr{grid-template-columns:minmax(0,2.4fr) minmax(0,1.5fr) minmax(0,1.6fr) 86px 86px 72px 32px}
@@ -394,7 +386,6 @@ body.still *{transition:none!important}
 .dw-f{padding:16px 20px;border-top:1px solid var(--line);display:flex;gap:8px}
 .dw-f .btn{flex:1;justify-content:center}
 
-/* ---------- rules ---------- */
 .providers{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:24px}
 .prov{padding:14px 16px}
 .prov .p1{display:flex;align-items:center;gap:8px}
@@ -423,7 +414,6 @@ body.still *{transition:none!important}
 .hits .bar{flex:1;margin:0}
 .tr.off{opacity:.42}
 
-/* ---------- dns ---------- */
 .dns-top{display:grid;grid-template-columns:1.5fr 1fr;gap:16px;margin-bottom:24px}
 .query{padding:20px}
 .q-in{display:flex;gap:10px;margin-top:14px}
@@ -460,7 +450,6 @@ body.still *{transition:none!important}
 .ttl .bar{flex:1;margin:0}
 .ttl .num{width:40px;text-align:right;color:var(--ink-2);font-size:var(--fs-11)}
 
-/* ---------- logs ---------- */
 .logs{font-family:var(--mono);font-size:var(--fs-12)}
 .lg{display:grid;grid-template-columns:100px 44px 118px minmax(0,1fr);gap:12px;align-items:center;padding:0 16px;height:34px;border-bottom:1px solid var(--line)}
 .lg:last-child{border-bottom:0}
@@ -477,7 +466,6 @@ body.still *{transition:none!important}
 @keyframes flash{from{background:var(--accent-soft)}to{background:transparent}}
 .lg.ERR{background:color-mix(in srgb,var(--bad) 4%,transparent)}
 
-/* ---------- settings ---------- */
 .set{max-width:760px;margin:0 auto;padding-bottom:24px}
 .set-sec{margin-bottom:28px}
 .set-sec > h4{font-size:var(--fs-12);font-weight:500;color:var(--ink-2);padding:0 4px 10px;display:flex;align-items:center}
@@ -516,7 +504,6 @@ body.still *{transition:none!important}
 </head>
 <body>
 <div class="window">
-  <!-- ======================= SIDEBAR ======================= -->
   <aside class="sidebar">
     <div class="traffic"><i></i><i></i><i></i></div>
     <div class="brand">
@@ -545,7 +532,6 @@ body.still *{transition:none!important}
     </div>
   </aside>
 
-  <!-- ======================= MAIN ======================= -->
   <main class="main">
     <header class="toolbar">
       <h1 id="pageTitle">概览</h1>
@@ -564,7 +550,6 @@ body.still *{transition:none!important}
     </header>
 
     <div class="content">
-      <!-- ---------------- OVERVIEW ---------------- -->
       <section class="page on" id="overview">
         <div class="card traffic-card">
           <div class="tc-body">
@@ -627,7 +612,6 @@ body.still *{transition:none!important}
         </div>
       </section>
 
-      <!-- ---------------- PROXIES ---------------- -->
       <section class="page" id="proxies">
         <div class="px">
           <div class="card groups">
@@ -675,7 +659,6 @@ body.still *{transition:none!important}
         </div>
       </section>
 
-      <!-- ---------------- CONNECTIONS ---------------- -->
       <section class="page" id="connections">
         <div class="tools">
           <div class="seg" id="cxSeg"><button class="on" data-f="all">全部</button><button data-f="proxy">经代理</button><button data-f="direct">直连</button></div>
@@ -687,7 +670,6 @@ body.still *{transition:none!important}
         <div class="card table" id="cxTable"></div>
       </section>
 
-      <!-- ---------------- RULES ---------------- -->
       <section class="page" id="rules">
         <div class="sec-title">规则集<span class="meta">· 4 个，每 24 小时更新</span><button class="btn ghost"><svg class="i" viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg>全部更新</button></div>
         <div class="providers" id="providers"></div>
@@ -699,7 +681,6 @@ body.still *{transition:none!important}
         <div class="card table" id="ruleTable"></div>
       </section>
 
-      <!-- ---------------- DNS ---------------- -->
       <section class="page" id="dns">
         <div class="dns-top">
           <div class="card query">
@@ -723,7 +704,6 @@ body.still *{transition:none!important}
         <div class="card table" id="dnsTable"></div>
       </section>
 
-      <!-- ---------------- LOGS ---------------- -->
       <section class="page" id="logs">
         <div class="tools">
           <div class="seg" id="lvSeg"><button data-l="ALL">全部</button><button data-l="DBG">调试</button><button class="on" data-l="INF">信息</button><button data-l="WRN">警告</button><button data-l="ERR">错误</button></div>
@@ -735,7 +715,6 @@ body.still *{transition:none!important}
         <div class="card table logs" id="logList"></div>
       </section>
 
-      <!-- ---------------- SETTINGS ---------------- -->
       <section class="page" id="settings">
         <div class="set">
           <div class="set-sec">
@@ -823,7 +802,6 @@ const ICON = {
   x:'<svg class="i" viewBox="0 0 24 24" style="width:13px;height:13px"><path d="M6 6l12 12M18 6L6 18"/></svg>',
 };
 
-/* ---------------- theme ---------------- */
 let themePref = Q.get('theme') || 'dark';
 const mq = matchMedia('(prefers-color-scheme: light)');
 function applyTheme(){
@@ -838,7 +816,6 @@ $$('#themePick .tp').forEach(b=>b.onclick=()=>{themePref=b.dataset.theme;applyTh
 mq.addEventListener('change',()=>themePref==='system'&&applyTheme());
 const cssVar = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 
-/* ---------------- navigation ---------------- */
 let mode='规则';
 const PAGES = {
   overview:{t:'概览', s:()=>'一切正常 · '+mode+'模式运行中'},
@@ -867,14 +844,12 @@ segify($('#modeSeg'),b=>{mode=b.dataset.mode; if(current==='overview') $('#pageS
 $('#sysProxy').onclick=e=>{e.preventDefault();$('#sysProxy .sw').classList.toggle('on')};
 $$('[data-toggle]').forEach(s=>s.onclick=()=>s.classList.toggle('on'));
 
-/* ---------------- formatting ---------------- */
 function rate(bps){ if(bps>=1048576) return [(bps/1048576).toFixed(bps>=10485760?1:2),'MB/s']; if(bps>=1024) return [Math.round(bps/1024)+'','KB/s']; return [Math.round(bps)+'','B/s']; }
 const rateStr = b => rate(b).join(' ');
 function bytes(n){ if(n>=1073741824) return (n/1073741824).toFixed(2)+' GB'; if(n>=1048576) return (n/1048576).toFixed(1)+' MB'; return Math.round(n/1024)+' KB'; }
 function dur(s){ if(s<60) return s+'s'; if(s<3600) return Math.floor(s/60)+'m '+(s%60)+'s'; return Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m'; }
 const fmt = n => n.toLocaleString('en-US');
 
-/* ---------------- traffic chart ---------------- */
 const N=60; let seed=7; const rnd=()=>{seed=(seed*16807)%2147483647;return (seed-1)/2147483646};
 const down=[],up=[]; let base=9e6;
 for(let i=0;i<N;i++){ base=Math.max(1.5e6,Math.min(1.7e7,base+(rnd()-.48)*3e6)); down.push(base*(.8+rnd()*.4)); up.push(base*.07*(.6+rnd()*.8)); }
@@ -912,7 +887,6 @@ function tickTraffic(){
   if(current==='overview') drawChart();
 }
 
-/* ---------------- overview lists ---------------- */
 const HITS=[['GEOSITE,geolocation-!cn','节点选择',38],['GEOIP,CN','DIRECT',27],['DOMAIN-SUFFIX,openai.com','OpenAI',14],['GEOSITE,netflix','流媒体',11],['MATCH','兜底',6]];
 $('#hits').innerHTML=HITS.map(([r,t,p])=>`<div class="hit-row"><div class="top"><span class="rule">${r}</span><span class="to">→ ${t}</span><span class="num">${p}%</span></div><div class="bar ${t==='DIRECT'?'muted':''}"><i style="width:${p/38*100}%"></i></div></div>`).join('');
 const APPS={Chrome:'#3b6fd8',Safari:'#2b8fd6',Telegram:'#2aa3d9',Spotify:'#1fa855',Code:'#2a7fd0',Slack:'#7a3f86',curl:'#4a4d55',Discord:'#5865f2',Steam:'#1b2838',Music:'#e9445a'};
@@ -920,7 +894,6 @@ const appIcon=a=>`<span class="app" style="background:${APPS[a]||'#444'}">${a[0]
 const HOSTS=[['rr3---sn-a5mekn.googlevideo.com','Chrome',1.42e9],['cdn.oaistatic.com','Safari',612e6],['audio-ak.spotifycdn.com','Spotify',284e6],['api.telegram.org','Telegram',96e6],['objects.githubusercontent.com','curl',71e6]];
 $('#hosts').innerHTML=HOSTS.map(([h,a,b])=>`<div class="host-row">${appIcon(a)}<div class="h"><b>${h}</b><span>${a}</span></div><span class="num">${bytes(b)}</span></div>`).join('');
 
-/* ---------------- proxies ---------------- */
 const NODES=[
   ['香港 01','HK','Shadowsocks',62],['香港 02','HK','Trojan',71],['香港 03','HK','Shadowsocks',58],['香港 04','HK','AnyTLS',184],
   ['东京 01','JP','VLESS',44],['东京 02','JP','Hysteria2',41],['东京 03','JP','VLESS',38],['大阪 01','JP','VMess',96],
@@ -990,7 +963,6 @@ $('#peAdd').onclick=()=>{
   setTimeout(()=>{ pxEmpty=false; applyPxEmpty(); b.classList.remove('busy'); b.innerHTML='添加订阅'; $('#testBtn').click(); },1400);
 };
 
-/* ---------------- connections ---------------- */
 const CX_SRC=[
   ['rr3---sn-a5mekn.googlevideo.com',443,'Chrome','GEOSITE','youtube',['节点选择','自动选择','东京 03']],
   ['chatgpt.com',443,'Safari','DOMAIN-SUFFIX','openai.com',['OpenAI','洛杉矶 01']],
@@ -1053,7 +1025,6 @@ pauseLabel($('#pauseBtn'),false);
 $('#pauseBtn').onclick=()=>{paused=!paused;pauseLabel($('#pauseBtn'),paused)};
 function tickCx(){ if(paused) return; cx.forEach(c=>{c.age++; c.dn=Math.max(0,c.dn*(.7+Math.random()*.6)); c.up=Math.max(0,c.up*(.7+Math.random()*.6)); c.total+=c.dn}); if(current==='connections') renderCx(); }
 
-/* ---------------- rules ---------------- */
 const PROVIDERS=[['geosite-cn','Domain',52341,'2 小时前'],['geoip-cn','IPCIDR',8912,'2 小时前'],['openai','Classical',86,'昨天'],['streaming','Domain',1204,'5 小时前']];
 $('#providers').innerHTML=PROVIDERS.map(([n,b,c,t])=>`<div class="card prov"><div class="p1"><b>${n}</b><span class="tag">${b}</span><button class="icon-btn" title="更新">${ICON.refresh}</button></div><div class="p2"><span class="num">${fmt(c)}</span><small>条</small></div><div class="p3">${t}更新</div></div>`).join('');
 let RULES=[
@@ -1093,7 +1064,6 @@ function renderRules(){
 }
 $('#ruleSearch').oninput=e=>{ruleQ=e.target.value.trim().toLowerCase();renderRules()};
 
-/* ---------------- dns ---------------- */
 // Capabilities the core reports. meow-rs 0.30.0 has no DNS cache statistics endpoint, so the
 // slots stay in the layout and say so; ?caps=dns previews how they fill in once a core provides it.
 const CAPS = { dnsStats: (Q.get('caps')||'').split(',').includes('dns') };
@@ -1136,7 +1106,6 @@ function resolve(){
 $('#qBtn').onclick=resolve; $('#qName').onkeydown=e=>e.key==='Enter'&&resolve();
 $('#dnsSearch').oninput=e=>renderDns(e.target.value.trim());
 
-/* ---------------- logs ---------------- */
 const LOG_TPL=[
   ['INF','tunnel','<b>{h}</b>:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03'],
   ['INF','tunnel','<b>{c}</b>:443 匹配 GEOIP,CN → DIRECT'],
@@ -1170,11 +1139,9 @@ pauseLabel($('#logPause'),false);
 $('#logPause').onclick=()=>{logPaused=!logPaused;pauseLabel($('#logPause'),logPaused)};
 function tickLogs(){ if(logPaused) return; const n=Math.random()<.5?1:2; for(let i=0;i<n;i++) logs.unshift(mkLog()); logs=logs.slice(0,400); if(current==='logs') renderLogs(Q.has('still')?0:n); }
 
-/* ---------------- clock ---------------- */
 let up0=3*3600+12*60+47;
 function tickClock(){ up0++; const p=v=>String(v).padStart(2,'0'); $('#uptime').textContent=`${p(Math.floor(up0/3600))}:${p(Math.floor(up0%3600/60))}:${p(up0%60)}`; }
 
-/* ---------------- boot ---------------- */
 if(Q.has('still')) document.body.classList.add('still');
 renderGroups(); renderChips(); renderNodes(); renderCx(); renderRuleChips(); renderRules(); renderDnsStats(); renderDns(); resolve(); renderLogs();
 applyTheme(); applyPxEmpty();

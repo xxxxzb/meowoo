@@ -639,7 +639,6 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         )),
     );
 
-    // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
         BackendEvent::SubscriptionPreview {
             request_id: 42,
@@ -746,11 +745,9 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
 
 #[test]
 fn app_state_and_auxiliary_app_state_types_roundtrip_losslessly() {
-    // 1. Default state
     let welcome_default = IpcMessage::welcome(AppState::default());
     assert_eq!(roundtrip_message(&welcome_default), welcome_default);
 
-    // 2. Rich demo fixture state (includes non-zero connection speeds, stats fixtures, logs, rules)
     let mut rich = AppState::demo_fixture(ThemePreference::Dark, true);
     rich.page = Page::Stats;
     rich.proxy_region = RegionFilter::Region(RegionCode::Jp);
@@ -780,7 +777,6 @@ fn app_state_and_auxiliary_app_state_types_roundtrip_losslessly() {
     // Populate private `prev_conn_bytes` via `apply_event(BackendEvent::Connections(_))`.
     let conn_snap = rich.connections.clone();
     rich.apply_event(BackendEvent::Connections(conn_snap));
-    // Verify non-zero connection speeds also survive roundtrip.
     if let Some(first) = rich.connections.connections.first_mut() {
         first.down_speed = 1_234_567;
         first.up_speed = 89_101;
@@ -792,11 +788,10 @@ fn app_state_and_auxiliary_app_state_types_roundtrip_losslessly() {
     let owned_state = into_welcome_state(decoded_rich).expect("valid welcome");
     assert_eq!(owned_state, rich);
 
-    // 3. Popover snapshot (populates private `popover_node_raw_bytes`)
+    // Popover snapshot (populates private `popover_node_raw_bytes`)
     let welcome_popover = IpcMessage::welcome(rich.popover_snapshot());
     assert_eq!(roundtrip_message(&welcome_popover), welcome_popover);
 
-    // 4. Auxiliary public structs in `meowoo_model::app_state`
     let exit_info = ExitInfo {
         name: "香港 01".into(),
         badge: "HK".into(),
@@ -905,7 +900,6 @@ fn all_ipc_message_variants_and_handshake_validation_work_and_reject_mismatches(
         assert_eq!(&roundtrip_message(msg), msg);
     }
 
-    // Valid handshakes
     assert_eq!(
         validate_hello(&IpcMessage::hello(ClientRole::UiWindow)).unwrap(),
         ClientRole::UiWindow
@@ -918,7 +912,6 @@ fn all_ipc_message_variants_and_handshake_validation_work_and_reject_mismatches(
     assert_eq!(validate_welcome(&welcome).unwrap(), &AppState::default());
     assert_eq!(into_welcome_state(welcome).unwrap(), AppState::default());
 
-    // Version mismatch rejection (both lower and higher versions)
     for bad_ver in [0, PROTOCOL_VERSION - 1, PROTOCOL_VERSION + 1, u32::MAX] {
         let bad_hello = IpcMessage::Hello {
             protocol_version: bad_ver,
@@ -958,7 +951,6 @@ fn all_ipc_message_variants_and_handshake_validation_work_and_reject_mismatches(
         ));
     }
 
-    // Wrong message type during handshake
     let shutdown = IpcMessage::Shutdown { reason: None };
     assert!(matches!(
         validate_hello(&shutdown).unwrap_err(),
@@ -1043,7 +1035,6 @@ fn framing_handles_partial_reads_and_coalesced_sticky_packets() {
     assert_eq!(decoder.buffered_len(), split_at);
     assert_eq!(decoder.next_frame().unwrap(), None);
 
-    // Feed remaining bytes of trailing half-frame.
     decoder.push(&trailing_wire[split_at..]);
     assert_eq!(decoder.next_frame().unwrap(), Some(trailing_msg));
     assert!(decoder.is_empty());
@@ -1077,7 +1068,6 @@ fn framing_rejects_oversized_empty_truncated_trailing_and_malformed_frames() {
     let wire = encode_frame(&msg).unwrap();
     let payload_len = wire.len() - FRAME_HEADER_LEN;
 
-    // Encoder limit check
     assert!(matches!(
         encode_frame_with_limit(&msg, payload_len - 1).unwrap_err(),
         IpcError::FrameTooLarge { len, max } if len == payload_len && max == payload_len - 1
@@ -1095,7 +1085,6 @@ fn framing_rejects_oversized_empty_truncated_trailing_and_malformed_frames() {
     decoder.clear();
     assert!(decoder.is_empty());
 
-    // Default limit check on header claiming > DEFAULT_MAX_FRAME_BYTES
     let mut default_decoder = FrameDecoder::new();
     let huge = (DEFAULT_MAX_FRAME_BYTES as u32) + 1;
     default_decoder.push(&huge.to_be_bytes());
@@ -1105,13 +1094,11 @@ fn framing_rejects_oversized_empty_truncated_trailing_and_malformed_frames() {
             if len == DEFAULT_MAX_FRAME_BYTES + 1 && max == DEFAULT_MAX_FRAME_BYTES
     ));
 
-    // Synchronous reader fail-fast on oversized header
     assert!(matches!(
         read_frame_with_limit(&mut Cursor::new(oversized_len.to_be_bytes()), limit).unwrap_err(),
         IpcError::FrameTooLarge { len, max } if len == limit + 1 && max == limit
     ));
 
-    // Zero-length frame header
     let zero_header = 0u32.to_be_bytes();
     assert!(matches!(
         decode_frame(&zero_header).unwrap_err(),
@@ -1124,7 +1111,6 @@ fn framing_rejects_oversized_empty_truncated_trailing_and_malformed_frames() {
         IpcError::EmptyFrame
     ));
 
-    // Single-frame decoder errors: truncated header, truncated payload, trailing bytes, oversized
     assert!(matches!(
         decode_frame(&wire[..2]).unwrap_err(),
         IpcError::TruncatedFrame {
@@ -1148,7 +1134,6 @@ fn framing_rejects_oversized_empty_truncated_trailing_and_malformed_frames() {
         IpcError::FrameTooLarge { len, max } if len == payload_len && max == payload_len - 1
     ));
 
-    // Malformed JSON payload
     let bad_json = b"{not-valid-json";
     let mut bad_frame = (bad_json.len() as u32).to_be_bytes().to_vec();
     bad_frame.extend_from_slice(bad_json);
@@ -1259,7 +1244,6 @@ fn ui_socket_path_uses_default_when_within_limit_and_falls_back_with_hash_when_o
         let _ = std::fs::remove_file(&sock);
     }
 
-    // Keep VecDeque imported check valid via explicit history sanity check on AppState.
     let mut s = AppState::default();
     s.down_history = VecDeque::from([1, 2, 3]);
     assert_eq!(

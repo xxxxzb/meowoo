@@ -601,7 +601,6 @@ fn main() {
 
                 let _ = ready_tx.send(Ok(Arc::clone(&ipc_server)));
 
-                // Pump backend events into the authoritative IPC snapshot & coalesced native tray sync.
                 let pump_server = Arc::clone(&ipc_server);
                 let pump_tray = Arc::clone(&tray_for_backend);
                 let pump_handle = match std::thread::Builder::new()
@@ -654,7 +653,6 @@ fn main() {
                     }
                 };
 
-                // Graceful Unix signal handling (`SIGTERM` / `SIGINT`).
                 let sig_cmd_tx = cmd_tx_backend.clone();
                 let signal_task = tokio::spawn(async move {
                     #[cfg(unix)]
@@ -689,7 +687,6 @@ fn main() {
                     }
                 });
 
-                // Open the initial on-demand window unless launched with `--background` / `MEOWOO_NO_WINDOW=1`.
                 if !no_window {
                     let _ = ipc_server.request_open_main_window(initial_page);
                 }
