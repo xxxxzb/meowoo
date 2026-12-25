@@ -9,7 +9,7 @@ use std::error::Error as StdError;
 use std::io::ErrorKind as IoErrorKind;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::StreamExt as _;
 use meowoo_helper_proto::config_policy::RESERVED_HOME_FILENAMES;
@@ -1134,6 +1134,8 @@ pub struct SubscriptionUserInfo {
     pub used_bytes: Option<u64>,
     pub total_bytes: Option<u64>,
     pub expire_unix: Option<u64>,
+    /// Local receipt time of the HTTP header, zero for a standalone parse.
+    pub received_at_unix: u64,
 }
 
 /// Parses standard Clash `subscription-userinfo: upload=X; download=Y; total=Z; expire=T` header.
@@ -1168,6 +1170,7 @@ pub fn parse_subscription_userinfo(header: &str) -> SubscriptionUserInfo {
         used_bytes,
         total_bytes: total,
         expire_unix: expire,
+        ..Default::default()
     }
 }
 
@@ -1224,22 +1227,25 @@ impl SubscriptionFetcher {
         self
     }
 
-    pub async fn fetch(&self, url: &str) -> Result<SubscriptionFetchResult, ConfigGenError> {
-        let host = redact_subscription_url(url);
+    async fn request(
+        &self,
+        url: &str,
+    ) -> Result<(reqwest::Response, SubscriptionUserInfo), ConfigGenError> {
         let resp = self.client.get(url).send().await.map_err(|e| {
             let e = e.without_url();
             let kind = classify_reqwest_error(&e);
             let reason = format_reqwest_diagnostic(&e);
             ConfigGenError::DownloadFailed {
-                host: host.clone(),
+                host: redact_subscription_url(url),
                 kind,
                 reason,
             }
         })?;
+        let received_at_unix = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
         if !resp.status().is_success() {
             let status = resp.status();
             return Err(ConfigGenError::DownloadFailed {
-                host,
+                host: redact_subscription_url(url),
                 kind: DownloadErrorKind::HttpStatus(status.as_u16()),
                 reason: format!("HTTP {status}"),
             });
@@ -1248,8 +1254,17 @@ impl SubscriptionFetcher {
             .headers()
             .get("subscription-userinfo")
             .and_then(|v| v.to_str().ok())
-            .map(parse_subscription_userinfo)
+            .map(|header| SubscriptionUserInfo {
+                received_at_unix,
+                ..parse_subscription_userinfo(header)
+            })
             .unwrap_or_default();
+        Ok((resp, userinfo))
+    }
+
+    pub async fn fetch(&self, url: &str) -> Result<SubscriptionFetchResult, ConfigGenError> {
+        let (resp, userinfo) = self.request(url).await?;
+        let host = redact_subscription_url(url);
         if let Some(len) = resp.content_length()
             && len > self.max_body_bytes as u64
         {
@@ -1306,31 +1321,7 @@ impl SubscriptionFetcher {
     /// Probes the remote subscription URL solely for its `subscription-userinfo` HTTP header
     /// without parsing or replacing the local Clash YAML profile.
     pub async fn fetch_userinfo(&self, url: &str) -> Result<SubscriptionUserInfo, ConfigGenError> {
-        let host = redact_subscription_url(url);
-        let resp = self.client.get(url).send().await.map_err(|e| {
-            let e = e.without_url();
-            let kind = classify_reqwest_error(&e);
-            let reason = format_reqwest_diagnostic(&e);
-            ConfigGenError::DownloadFailed {
-                host: host.clone(),
-                kind,
-                reason,
-            }
-        })?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(ConfigGenError::DownloadFailed {
-                host,
-                kind: DownloadErrorKind::HttpStatus(status.as_u16()),
-                reason: format!("HTTP {status}"),
-            });
-        }
-        let userinfo = resp
-            .headers()
-            .get("subscription-userinfo")
-            .and_then(|v| v.to_str().ok())
-            .map(parse_subscription_userinfo)
-            .unwrap_or_default();
+        let (_, userinfo) = self.request(url).await?;
         Ok(userinfo)
     }
 }
@@ -2588,6 +2579,61 @@ rules:
         let parsed_w: Value = serde_saphyr::from_str(&yaml_w).unwrap();
         assert!(parsed_w["dns"].get("listen").is_none());
         assert_eq!(parsed_w["dns"]["nameserver"], json!([DEFAULT_DNS_UPSTREAM]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn subscription_userinfo_is_timestamped_before_the_delayed_body() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("feed.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let fetcher = SubscriptionFetcher {
+            client: reqwest::Client::builder()
+                .unix_socket(path)
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            max_body_bytes: MAX_SUBSCRIPTION_BODY_BYTES,
+        };
+        let now = || UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let send_headers = async || {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let headers = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Subscription-Userinfo: download=92000000000; total=100000000000\r\n",
+                "Content-Length: 11\r\nConnection: close\r\n\r\n",
+            );
+            let headers_at = now();
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            (socket, headers_at)
+        };
+        let url = "http://feed.invalid/sub";
+        let (result, (headers_at, body_at)) = tokio::join!(fetcher.fetch(url), async {
+            let (mut socket, headers_at) = send_headers().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let body_at = now();
+            socket.write_all(b"proxies: []").await.unwrap();
+            (headers_at, body_at)
+        });
+        let result = result.unwrap();
+        assert_eq!(result.body, "proxies: []");
+        assert_eq!(result.userinfo.used_bytes, Some(92_000_000_000));
+        assert_eq!(result.userinfo.total_bytes, Some(100_000_000_000));
+        assert!((headers_at..body_at).contains(&result.userinfo.received_at_unix));
+
+        let (info, (_socket, sent)) = tokio::join!(fetcher.fetch_userinfo(url), send_headers());
+        let info = info.unwrap();
+        assert_eq!(info.used_bytes, result.userinfo.used_bytes);
+        assert!((sent..=now()).contains(&info.received_at_unix));
     }
 
     #[tokio::test]

@@ -78,16 +78,23 @@ const NODE: &str = "trojan://demo-password@node.invalid:443#Tokyo%2001";
 const YAML: &str =
     "proxies:\n  - {name: Tokyo 01, type: socks5, server: node.invalid, port: 1234}\n";
 
-fn remote_profile() -> meowoo_core_manager::SubscriptionFetchResult {
+fn remote_profile(received_at_unix: u64) -> meowoo_core_manager::SubscriptionFetchResult {
     meowoo_core_manager::SubscriptionFetchResult {
         body: YAML.into(),
         node_count: 1,
         userinfo: meowoo_core_manager::config_gen::SubscriptionUserInfo {
             used_bytes: Some(920),
             total_bytes: Some(1000),
+            received_at_unix,
             ..Default::default()
         },
     }
+}
+
+fn utc_month_start(now: u64) -> u64 {
+    let mut date = meowoo_model::CivilDate::from_unix_secs(now as i64, 0);
+    date.day = 1;
+    date.start_local_secs() as u64
 }
 
 async fn finish_download_at(rt: &mut Runtime, downloaded_at_unix: u64) {
@@ -99,18 +106,24 @@ async fn finish_download_at(rt: &mut Runtime, downloaded_at_unix: u64) {
 }
 
 #[tokio::test]
-async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usage_once() {
+async fn usage_alerts_confirm_preview_uses_header_cycle_and_claims_current_usage_once() {
     use meowoo_model::{TrafficLedger, billing_cycle_key_utc};
 
     let now = unix_now();
-    for (downloaded, activate) in [(now - 32 * 86_400, true), (now, false), (now, true)] {
+    let reset = utc_month_start(now);
+    for (received, downloaded, activate) in [
+        (reset - 1, reset + 1, true),
+        (reset - 2, reset - 1, false),
+        (now, now, false),
+        (now, now, true),
+    ] {
         let (_temp, mut rt, events) = fixture();
         rt.subscriptions
             .start(SubscriptionRequest::Preview(31), async move {
                 Download::Import {
                     name: String::new(),
                     url: "https://example.invalid/sub".into(),
-                    result: Ok(remote_profile()),
+                    result: Ok(remote_profile(received)),
                 }
             });
         finish_download_at(&mut rt, downloaded).await;
@@ -127,22 +140,20 @@ async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usa
         .await;
         let saved = crate::load_settings_with_env(&rt.dirs, false, None);
         let sub = &saved.subscriptions[0];
-        assert_eq!(sub.userinfo_synced_at_unix, Some(downloaded));
+        assert_eq!(sub.userinfo_synced_at_unix, Some(received));
         assert_eq!(sub.updated_at_unix, Some(downloaded));
         let ledger: TrafficLedger =
             serde_json::from_slice(&std::fs::read(&rt.dirs.traffic_ledger_json).unwrap()).unwrap();
         let summary = ledger.summarize_with_settings(now, &saved);
         let usage = &summary.subscription_usages[&sub.id];
-        assert_eq!(usage.calibration.calibrated_at_unix, downloaded);
-        assert_eq!(usage.calibration_in_current_cycle, downloaded == now);
-        assert_eq!(
-            usage.estimated_used_bytes,
-            if downloaded == now { 920 } else { 0 }
-        );
+        let current = received >= reset;
+        assert_eq!(usage.calibration.calibrated_at_unix, received);
+        assert_eq!(usage.calibration_in_current_cycle, current);
+        assert_eq!(usage.estimated_used_bytes, if current { 920 } else { 0 });
         let fired = saved
             .usage_estimate_for(Some(&sub.id))
             .fired_alerts_by_cycle;
-        if downloaded == now {
+        if current {
             assert_eq!(fired[&billing_cycle_key_utc(now, 1)], [80, 90]);
         } else {
             assert!(fired.is_empty());
@@ -152,7 +163,7 @@ async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usa
             .try_iter()
             .filter(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("流量提醒")))
             .collect::<Vec<_>>();
-        assert_eq!(alerts.len(), usize::from(downloaded == now));
+        assert_eq!(alerts.len(), usize::from(current));
         assert!(
             alerts
                 .iter()
@@ -162,22 +173,23 @@ async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usa
 }
 
 #[tokio::test]
-async fn sync_refresh_and_edit_keep_the_download_cycle_across_month_rollover() {
+async fn sync_refresh_and_edit_keep_the_header_cycle_across_month_rollover() {
     let now = unix_now();
-    let downloaded = now - 32 * 86_400;
+    let reset = utc_month_start(now);
+    let (received, downloaded) = (reset - 1, reset + 1);
     for (request, response) in [
         (
             SubscriptionRequest::Usage("remote".into()),
             Download::Usage {
                 id: "remote".into(),
-                result: Ok(remote_profile().userinfo),
+                result: Ok(remote_profile(received).userinfo),
             },
         ),
         (
             SubscriptionRequest::Refresh("remote".into()),
             Download::Refresh {
                 id: "remote".into(),
-                result: Ok(remote_profile()),
+                result: Ok(remote_profile(received)),
             },
         ),
         (
@@ -186,7 +198,7 @@ async fn sync_refresh_and_edit_keep_the_download_cycle_across_month_rollover() {
                 id: "remote".into(),
                 name: "Updated".into(),
                 url: "https://example.invalid/updated".into(),
-                result: Ok(remote_profile()),
+                result: Ok(remote_profile(received)),
             },
         ),
     ] {
@@ -203,13 +215,13 @@ async fn sync_refresh_and_edit_keep_the_download_cycle_across_month_rollover() {
         let saved = crate::load_settings_with_env(&rt.dirs, false, None);
         let sub = &saved.subscriptions[0];
         assert_eq!(sub.used_bytes, Some(920));
-        assert_eq!(sub.userinfo_synced_at_unix, Some(downloaded));
+        assert_eq!(sub.userinfo_synced_at_unix, Some(received));
         assert_eq!(sub.updated_at_unix, Some(downloaded));
         let ledger: meowoo_model::TrafficLedger =
             serde_json::from_slice(&std::fs::read(&rt.dirs.traffic_ledger_json).unwrap()).unwrap();
         let summary = ledger.summarize_with_settings(now, &saved);
         let usage = &summary.subscription_usages["remote"];
-        assert_eq!(usage.calibration.calibrated_at_unix, downloaded);
+        assert_eq!(usage.calibration.calibrated_at_unix, received);
         assert!(!usage.calibration_in_current_cycle);
         assert_eq!(usage.estimated_used_bytes, 0);
         assert!(
@@ -249,7 +261,7 @@ async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
             .start(SubscriptionRequest::Usage("remote".into()), async {
                 Download::Usage {
                     id: "remote".into(),
-                    result: Ok(remote_profile().userinfo),
+                    result: Ok(remote_profile(unix_now()).userinfo),
                 }
             });
         let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();

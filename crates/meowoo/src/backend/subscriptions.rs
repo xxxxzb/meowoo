@@ -24,6 +24,12 @@ struct PreparedImport {
     body: String,
 }
 
+fn set_usage_snapshot(sub: &mut SubscriptionMeta, info: &SubscriptionUserInfo) {
+    sub.used_bytes = info.used_bytes;
+    sub.userinfo_synced_at_unix = info.used_bytes.map(|_| info.received_at_unix);
+    sub.usage_sync_error = None;
+}
+
 impl PreparedImport {
     fn local(kind: InputKind, path: Option<PathBuf>, body: String, node_count: usize) -> Self {
         let (source, source_label, suggested_name) = if let Some(path) = path {
@@ -541,10 +547,9 @@ impl<
                     .import_error("写入系统钥匙串失败", format_keychain_error(&err))
             })?;
             meta.kind = SubscriptionKind::Remote;
-            meta.used_bytes = info.used_bytes;
+            set_usage_snapshot(&mut meta, info);
             meta.total_bytes = info.total_bytes;
             meta.expire_date = info.expire_unix.and_then(format_unix_date_utc);
-            meta.userinfo_synced_at_unix = info.used_bytes.map(|_| *downloaded_at_unix);
             meta.mark_updated("刚刚更新", *downloaded_at_unix);
         }
         if let Err(err) = atomic_write_private(&path, import.body.as_bytes()) {
@@ -576,10 +581,10 @@ impl<
         if activate {
             self.subscriptions.preserve_selection();
         }
-        if let Some((used, downloaded_at_unix)) = anchor {
+        if let Some((used, received_at_unix)) = anchor {
             let reset_day = self.accounting.effective_reset_day(&id, &self.settings);
             self.accounting
-                .anchor_provider_subscription(&id, used, reset_day, downloaded_at_unix);
+                .anchor_provider_subscription(&id, used, reset_day, received_at_unix);
         }
         self.refresh_usage(UsageRefresh::Snapshot);
         Ok(id)
@@ -687,11 +692,9 @@ impl<
                                 sub.expire_date =
                                     res.userinfo.expire_unix.and_then(format_unix_date_utc);
                             }
-                            if let Some(used_bytes) = res.userinfo.used_bytes {
-                                sub.used_bytes = Some(used_bytes);
+                            if res.userinfo.used_bytes.is_some() {
+                                set_usage_snapshot(sub, &res.userinfo);
                                 sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                                sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
-                                sub.usage_sync_error = None;
                                 if let Some(cfg) = next.usage_estimates.get_mut(&id) {
                                     cfg.calibration = None;
                                 }
@@ -711,7 +714,7 @@ impl<
                                 &id,
                                 used_bytes,
                                 reset_day,
-                                downloaded_at_unix,
+                                res.userinfo.received_at_unix,
                             );
                         } else if update_usage && had_prev_provider_usage {
                             apply_local_usage(
@@ -847,17 +850,8 @@ impl<
                 sub.node_count = res.node_count;
                 sub.mark_updated("刚刚更新", downloaded_at_unix);
                 sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
-                if let Some(used_bytes) = res.userinfo.used_bytes {
-                    sub.used_bytes = Some(used_bytes);
-                    sub.total_bytes = res.userinfo.total_bytes;
-                    sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
-                    sub.usage_sync_error = None;
-                } else {
-                    sub.used_bytes = None;
-                    sub.total_bytes = res.userinfo.total_bytes;
-                    sub.userinfo_synced_at_unix = None;
-                    sub.usage_sync_error = None;
-                }
+                set_usage_snapshot(sub, &res.userinfo);
+                sub.total_bytes = res.userinfo.total_bytes;
                 if let Some(cfg) = next.usage_estimates.get_mut(&id) {
                     cfg.calibration = None;
                 }
@@ -906,7 +900,7 @@ impl<
                         &id,
                         used_bytes,
                         reset_day,
-                        downloaded_at_unix,
+                        res.userinfo.received_at_unix,
                     );
                 } else {
                     self.accounting
@@ -944,15 +938,13 @@ impl<
                                 if let Some(sub) =
                                     next.subscriptions.iter_mut().find(|s| s.id == sub_id)
                                 {
-                                    sub.used_bytes = Some(used_bytes);
+                                    set_usage_snapshot(sub, &userinfo);
                                     sub.total_bytes = Some(total_bytes);
                                     if let Some(exp) =
                                         userinfo.expire_unix.and_then(format_unix_date_utc)
                                     {
                                         sub.expire_date = Some(exp);
                                     }
-                                    sub.userinfo_synced_at_unix = Some(downloaded_at_unix);
-                                    sub.usage_sync_error = None;
                                     sub.mark_updated("刚刚校准", downloaded_at_unix);
                                 }
                                 if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
@@ -967,7 +959,7 @@ impl<
                                 &sub_id,
                                 used_bytes,
                                 reset_day,
-                                downloaded_at_unix,
+                                userinfo.received_at_unix,
                             );
                             self.emit.send(BackendEvent::Subscriptions(
                                 self.settings.subscriptions.clone(),
