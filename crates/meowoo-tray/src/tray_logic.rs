@@ -757,20 +757,22 @@ pub enum ProxyMenuSyncAction {
     Noop,
     /// Group and node topology match; update titles, labels, and checkmarks in-place.
     UpdateInPlace,
-    /// Group or node list structure changed; tear down and rebuild the submenu.
+    /// Subscription or group/node structure changed; tear down and rebuild the submenu.
     Rebuild,
 }
 
 /// Diffable snapshot of selectable proxy groups for the native tray `策略组` submenu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayProxyGroupsSnapshot {
+    pub subscription_id: Option<String>,
     pub groups: Vec<TrayProxyGroupItem>,
 }
 
 impl TrayProxyGroupsSnapshot {
     #[must_use]
     pub fn has_same_structure(&self, other: &Self) -> bool {
-        self.groups.len() == other.groups.len()
+        self.subscription_id == other.subscription_id
+            && self.groups.len() == other.groups.len()
             && self.groups.iter().zip(&other.groups).all(|(a, b)| {
                 a.name == b.name
                     && a.nodes.len() == b.nodes.len()
@@ -783,11 +785,11 @@ impl TrayProxyGroupsSnapshot {
 
     #[must_use]
     pub fn diff_action(&self, next: &Self, force_checks: bool) -> ProxyMenuSyncAction {
+        if self.groups.is_empty() && next.groups.is_empty() {
+            return ProxyMenuSyncAction::Noop;
+        }
         if !self.has_same_structure(next) {
             return ProxyMenuSyncAction::Rebuild;
-        }
-        if self.groups.is_empty() {
-            return ProxyMenuSyncAction::Noop;
         }
         if force_checks || self != next {
             ProxyMenuSyncAction::UpdateInPlace
@@ -864,7 +866,10 @@ impl TrayProxyGroupsSnapshot {
             })
             .collect();
 
-        Self { groups }
+        Self {
+            subscription_id: app.settings.active_subscription_id.clone(),
+            groups,
+        }
     }
 }
 
@@ -2352,6 +2357,7 @@ mod tests {
         assert_eq!(empty.diff_action(&empty, true), ProxyMenuSyncAction::Noop);
 
         let base = TrayProxyGroupsSnapshot {
+            subscription_id: Some("a".into()),
             groups: vec![TrayProxyGroupItem {
                 name: "节点选择".into(),
                 title: "节点选择 (香港 01)".into(),

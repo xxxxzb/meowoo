@@ -1247,8 +1247,15 @@ impl<
                     &self.emit,
                 );
             }
-            UiCommand::SelectProxy { group, node } => {
-                if let Some(c) = self.client.as_ref() {
+            UiCommand::SelectProxy {
+                subscription_id,
+                group,
+                node,
+            } => {
+                if subscription_id != self.settings.active_subscription_id {
+                    self.emit
+                        .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+                } else if let Some(c) = self.client.as_ref() {
                     ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
                     if let Err(e) = c.select_proxy(&group, &node).await {
                         self.emit

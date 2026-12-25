@@ -230,6 +230,42 @@ fn isolated_runtime(
 }
 
 #[tokio::test]
+async fn stale_proxy_selection_completes_once_without_contacting_the_core() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+
+    for (source, active) in [
+        (Some("old"), Some("a")),
+        (None, Some("a")),
+        (Some("a"), None),
+    ] {
+        rt.settings.active_subscription_id = active.map(String::from);
+        let command = UiCommand::SelectProxy {
+            subscription_id: source.map(String::from),
+            group: "GLOBAL".into(),
+            node: "A".into(),
+        };
+        tokio::select! {
+            _ = listener.accept() => panic!("stale selection reached the core"),
+            () = rt.handle_command(command) => {}
+        }
+        assert!(rt.settings.recent_nodes().is_empty());
+        assert!(matches!(
+            drain_events(&events).as_slice(),
+            [BackendEvent::Toast(t), BackendEvent::RouteChanged { selection_complete: true }]
+                if t.level == ToastLevel::Warning && t.title.contains("订阅已切换")
+        ));
+    }
+}
+
+#[tokio::test]
 async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_stale_saves() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
@@ -277,6 +313,7 @@ async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_s
     for node in ["A", "B", "Auto", "DIRECT"] {
         dispatch_isolated_with_client(
             UiCommand::SelectProxy {
+                subscription_id: Some("a".into()),
                 group: "GLOBAL".into(),
                 node: node.into(),
             },

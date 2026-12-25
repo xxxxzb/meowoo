@@ -30,7 +30,11 @@ impl TrayCopy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TraySelection {
     SwitchSubscription(String),
-    SelectProxy { group: String, node: String },
+    SelectProxy {
+        subscription_id: Option<String>,
+        group: String,
+        node: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -203,6 +207,7 @@ fn shortcuts(
             label: format!("{display} · {}", delay_label(app, name, groups)),
             selected: group.now.as_ref() == Some(name),
             target: TraySelection::SelectProxy {
+                subscription_id: app.settings.active_subscription_id.clone(),
                 group: group.name.clone(),
                 node: name.clone(),
             },

@@ -512,6 +512,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
     let quick_rows: Vec<El> = quick_nodes
         .into_iter()
         .map(|node| {
+            let subscription_id = app.settings.active_subscription_id.clone();
             let g = primary_group.clone();
             let n = node.name.clone();
             let (lat_color, lat_dot) = match node.delay_ms {
@@ -560,6 +561,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
                     st.dispatch(UiCommand::SelectProxy {
+                        subscription_id: subscription_id.clone(),
                         group: g.clone(),
                         node: n.clone(),
                     });
@@ -589,6 +591,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
         .collect();
 
     let quick_section = col()
+        .key(s.proxy_selection_key("mb-quick"))
         .w_full()
         .gap(4.0)
         .child(

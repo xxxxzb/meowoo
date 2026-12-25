@@ -133,6 +133,41 @@ fn exhausted_untrusted_and_degraded_usage_do_not_offer_misleading_forecasts() {
 }
 
 #[test]
+fn same_named_proxy_targets_are_rebound_when_the_subscription_changes() {
+    let mut app = running();
+    let names = ["香港 01".into()];
+    let inputs = TrayInputs {
+        favorites: &names,
+        recent: &names,
+        ..Default::default()
+    };
+    let old = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    app.apply_event(BackendEvent::Subscriptions(
+        app.settings.subscriptions.clone(),
+        Some("backup-local".into()),
+    ));
+    let new = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    assert_eq!(old.groups.groups, new.groups.groups);
+    assert_eq!(
+        old.groups.diff_action(&new.groups, false),
+        crate::ProxyMenuSyncAction::Rebuild
+    );
+    for (menu, id) in [(old, "nebula"), (new, "backup-local")] {
+        assert_eq!(menu.groups.subscription_id.as_deref(), Some(id));
+        for choices in [menu.quick.favorites, menu.quick.recent] {
+            assert_eq!(
+                choices.choices[0].target,
+                TraySelection::SelectProxy {
+                    subscription_id: Some(id.into()),
+                    group: "节点选择".into(),
+                    node: "香港 01".into(),
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     let mut app = running();
     let favorites = [
@@ -158,6 +193,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     assert_eq!(
         menu.favorites.choices[0].target,
         TraySelection::SelectProxy {
+            subscription_id: Some("nebula".into()),
             group: "节点选择".into(),
             node: "香港 01".into(),
         }
@@ -186,6 +222,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     assert_eq!(
         global.recent.choices[0].target,
         TraySelection::SelectProxy {
+            subscription_id: Some("nebula".into()),
             group: "GLOBAL".into(),
             node: "东京 01".into(),
         }
@@ -237,6 +274,7 @@ fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
         assert_eq!(
             choices[0].target,
             TraySelection::SelectProxy {
+                subscription_id: Some("nebula".into()),
                 group: "出口B".into(),
                 node: "香港 01".into()
             }
@@ -317,6 +355,7 @@ fn private_labels_keep_action_targets_but_hide_every_visible_identifier() {
         assert_eq!(
             menu.choices[1].target,
             TraySelection::SelectProxy {
+                subscription_id: Some("nebula".into()),
                 group: "节点选择".into(),
                 node: "香港 01".into(),
             }

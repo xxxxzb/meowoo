@@ -366,6 +366,7 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
             UiCommand::ToggleTun,
             UiCommand::SetMode(OutboundMode::Global),
             UiCommand::SelectProxy {
+                subscription_id: Some("nebula".into()),
                 group: "节点选择".into(),
                 node: "东京 02".into(),
             },
@@ -4172,6 +4173,7 @@ fn primary_rule_drives_overview_switch_group_badge_and_menu_command() {
     assert_eq!(
         commands.try_recv().unwrap(),
         UiCommand::SelectProxy {
+            subscription_id: Some("nebula".into()),
             group: "出口B".into(),
             node: "东京 01".into()
         }
@@ -4190,6 +4192,70 @@ fn primary_rule_drives_overview_switch_group_badge_and_menu_command() {
     rt.frame(0.4);
     assert!(texts_under_key(&rt, "ov-exit-card").contains(&"REJECT".into()));
     assert!(rt.find("ov-switch-exit").is_none());
+}
+
+#[test]
+fn stale_proxy_card_cannot_select_a_same_named_node_after_a_subscription_change() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    rt.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
+    rt.frame(0.1);
+    let (x, y) = rt.find("node-节点选择-香港 01").unwrap();
+    rt.pointer_down(x, y);
+    rt.update(|s, _| {
+        s.app.apply_event(BackendEvent::Subscriptions(
+            s.app.settings.subscriptions.clone(),
+            Some("backup-local".into()),
+        ));
+    });
+    rt.pointer_up(x, y);
+    rt.frame(0.2);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        rt.state.app.proxies.proxies["节点选择"].now.as_deref(),
+        Some("自动选择")
+    );
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().level,
+        ToastLevel::Warning
+    );
+    click_key(&mut rt, "node-节点选择-香港 01", 0.3);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            subscription_id: Some("backup-local".into()),
+            group: "节点选择".into(),
+            node: "香港 01".into(),
+        }
+    );
+}
+
+#[test]
+fn held_proxy_press_cannot_follow_a_same_named_node_across_a_redraw() {
+    let (mut main, main_commands) = make_runtime(Page::Proxies);
+    main.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
+    main.frame(0.1);
+    let mut preview = main.state.app.popover_snapshot();
+    preview.set_proxy_mode(OutboundMode::Global);
+    let (menu, menu_commands) = make_menubar_preview_runtime(preview, (340.0, 800.0), true);
+    for (mut rt, commands, key) in [
+        (main, main_commands, "node-节点选择-香港 01"),
+        (menu, menu_commands, "mb-node-东京 02"),
+    ] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.update(|s, _| {
+            s.app.settings.active_subscription_id = Some("backup-local".into());
+        });
+        rt.frame(0.2);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(commands.try_recv().is_err(), "stale press on {key}");
+        click_key(&mut rt, key, 0.4);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(UiCommand::SelectProxy { subscription_id: Some(id), .. }) if id == "backup-local"
+        ));
+    }
 }
 
 #[test]
@@ -4255,6 +4321,7 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
     assert_eq!(
         commands.try_recv().unwrap(),
         UiCommand::SelectProxy {
+            subscription_id: Some("nebula".into()),
             group: "GLOBAL".into(),
             node: "东京 01".into()
         }
@@ -12370,10 +12437,12 @@ fn delayed_probe_start_and_result_cannot_cross_selection_or_profile_reload() {
     rt.update(|s, _| {
         s.app.settings.manual_exit_check = true;
         assert!(s.dispatch(UiCommand::SelectProxy {
+            subscription_id: s.app.settings.active_subscription_id.clone(),
             group: "PROXY".into(),
             node: "A".into()
         }));
         assert!(s.dispatch(UiCommand::SelectProxy {
+            subscription_id: s.app.settings.active_subscription_id.clone(),
             group: "PROXY".into(),
             node: "B".into()
         }));

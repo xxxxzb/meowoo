@@ -213,7 +213,15 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
 fn tray_selection_command(selection: TraySelection) -> UiCommand {
     match selection {
         TraySelection::SwitchSubscription(id) => UiCommand::SwitchSubscription(id),
-        TraySelection::SelectProxy { group, node } => UiCommand::SelectProxy { group, node },
+        TraySelection::SelectProxy {
+            subscription_id,
+            group,
+            node,
+        } => UiCommand::SelectProxy {
+            subscription_id,
+            group,
+            node,
+        },
     }
 }
 
@@ -890,10 +898,12 @@ mod tests {
         let name = "东京 & 香港 · 01";
         assert_eq!(
             tray_selection_command(TraySelection::SelectProxy {
+                subscription_id: Some("sub-2".into()),
                 group: "GLOBAL".into(),
                 node: name.into(),
             }),
             UiCommand::SelectProxy {
+                subscription_id: Some("sub-2".into()),
                 group: "GLOBAL".into(),
                 node: name.into(),
             }

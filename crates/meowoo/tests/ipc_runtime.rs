@@ -248,6 +248,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         .unwrap();
     conn.command_tx
         .send(UiCommand::SelectProxy {
+            subscription_id: Some("sub-a".into()),
             group: "Proxy".to_string(),
             node: "US-01".to_string(),
         })
@@ -259,6 +260,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
     assert_eq!(
         recv_cmd_timeout(&cmd_rx, Duration::from_secs(2)),
         UiCommand::SelectProxy {
+            subscription_id: Some("sub-a".into()),
             group: "Proxy".to_string(),
             node: "US-01".to_string(),
         }

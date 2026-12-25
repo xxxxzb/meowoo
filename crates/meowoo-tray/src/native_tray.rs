@@ -68,7 +68,7 @@ mod imp {
     type EventSink = Arc<dyn Fn(NativeTrayEvent) + Send + Sync>;
 
     static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
-    static PROXY_MENU_ACTIONS: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
+    static PROXY_MENU_ACTIONS: OnceLock<Mutex<HashMap<String, TraySelection>>> = OnceLock::new();
     static PROXY_MENU_GEN: AtomicU64 = AtomicU64::new(1);
     static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
 
@@ -106,7 +106,7 @@ mod imp {
         EVENT_SINK.get_or_init(|| Mutex::new(None))
     }
 
-    fn proxy_actions_slot() -> &'static Mutex<HashMap<String, (String, String)>> {
+    fn proxy_actions_slot() -> &'static Mutex<HashMap<String, TraySelection>> {
         PROXY_MENU_ACTIONS.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
@@ -169,11 +169,8 @@ mod imp {
                         .lock()
                         .ok()
                         .and_then(|map| map.get(id.as_ref()).cloned());
-                    if let Some((group, node)) = target {
-                        emit(NativeTrayEvent::Select(TraySelection::SelectProxy {
-                            group,
-                            node,
-                        }));
+                    if let Some(target) = target {
+                        emit(NativeTrayEvent::Select(target));
                     }
                 } else if let Some(target) =
                     TRAY_SLOT.with(|slot| slot.try_borrow().ok()?.as_ref()?.quick.selection(id))
@@ -209,7 +206,14 @@ mod imp {
                 for node in &group.nodes {
                     let menu_id = format!("{MENU_PROXY_PREFIX}{gen_id}.{next_idx}");
                     next_idx += 1;
-                    action_map.insert(menu_id.clone(), (group.name.clone(), node.name.clone()));
+                    action_map.insert(
+                        menu_id.clone(),
+                        TraySelection::SelectProxy {
+                            subscription_id: snapshot.subscription_id.clone(),
+                            group: group.name.clone(),
+                            node: node.name.clone(),
+                        },
+                    );
                     let item =
                         CheckMenuItem::with_id(menu_id, &node.label, true, node.selected, None);
                     let _ = group_sub.append(&item);

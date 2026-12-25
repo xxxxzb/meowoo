@@ -664,7 +664,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         cols,
         p,
     );
-    let node_grid = memo("px-node-grid", grid_ver, || {
+    let node_grid = memo(s.proxy_selection_key("px-node-grid"), grid_ver, || {
         #[cfg(test)]
         PROXY_GRID_BUILDS.with(|c| c.set(c.get() + 1));
         let mut grid_rows = Vec::new();
@@ -688,11 +688,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
         if grid_rows.is_empty() {
             grid_rows.push(nodes_empty_box(s, p));
         }
-        col()
-            .key("px-node-grid")
-            .w_full()
-            .gap(10.0)
-            .children(grid_rows)
+        col().w_full().gap(10.0).children(grid_rows)
     });
 
     let mut right_panel = col()
@@ -922,6 +918,7 @@ fn node_card(
     p: &Palette,
 ) -> El {
     let node_name = member.name;
+    let subscription_id = s.app.settings.active_subscription_id.clone();
     let g = group_name.to_string();
     let n = node_name.to_string();
 
@@ -1021,6 +1018,7 @@ fn node_card(
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
             st.dispatch(UiCommand::SelectProxy {
+                subscription_id: subscription_id.clone(),
                 group: g.clone(),
                 node: n.clone(),
             });

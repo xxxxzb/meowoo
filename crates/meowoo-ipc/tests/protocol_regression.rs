@@ -233,6 +233,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::InstallHelper,
         UiCommand::UninstallHelper,
         UiCommand::SelectProxy {
+            subscription_id: Some("sub-1".into()),
             group: "节点选择".into(),
             node: "香港 01".into(),
         },

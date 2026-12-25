@@ -208,7 +208,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
                 port: app.active_mixed_port().get(),
             };
         }
-        UiCommand::SelectProxy { group, node } => {
+        UiCommand::SelectProxy { group, node, .. } => {
             if let Some(g) = app.proxies.proxies.get_mut(group) {
                 g.now = Some(node.clone());
             }
@@ -629,7 +629,22 @@ impl UiState {
         (changed, should_quit)
     }
 
+    pub(crate) fn proxy_selection_key(&self, key: &str) -> String {
+        match &self.app.settings.active_subscription_id {
+            Some(id) => format!("{key}-{id}"),
+            None => key.into(),
+        }
+    }
+
     pub fn dispatch(&mut self, cmd: UiCommand) -> bool {
+        if let UiCommand::SelectProxy {
+            subscription_id, ..
+        } = &cmd
+            && subscription_id != &self.app.settings.active_subscription_id
+        {
+            self.show_toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+            return false;
+        }
         if let UiCommand::SetPrivacyMode(enabled) = &cmd {
             self.app.settings.privacy_mode = *enabled;
             self.privacy_unconfirmed = *enabled && self.bridge.is_some();

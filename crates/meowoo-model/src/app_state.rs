@@ -165,6 +165,7 @@ pub enum UiCommand {
     InstallHelper,
     UninstallHelper,
     SelectProxy {
+        subscription_id: Option<String>,
         group: String,
         node: String,
     },
