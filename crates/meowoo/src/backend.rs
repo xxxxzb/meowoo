@@ -1394,6 +1394,7 @@ impl<
                     .await;
             }
             UiCommand::AppendRule {
+                request_id,
                 subscription_id,
                 rule,
             } => {
@@ -1413,7 +1414,8 @@ impl<
                         .toast(ToastLevel::Warning, "当前订阅已切换，未添加规则", None);
                     None
                 };
-                self.emit.send(BackendEvent::RuleSaved { rule, index });
+                self.emit
+                    .send(BackendEvent::RuleSaved { request_id, index });
             }
             UiCommand::RefreshRuleProvider(name) => {
                 if let Some(c) = self.client.as_ref() {

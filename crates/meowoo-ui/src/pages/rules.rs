@@ -9,7 +9,7 @@ use meowoo_model::{OutboundMode, RuleEntry, UiCommand, rule_overlay::first_fallb
 use rune::{Cursor, El, ScrollSpec, Transition, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{PendingRule, UiState, next_request_id};
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
     TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip,
@@ -522,17 +522,20 @@ fn submit_new_rule(st: &mut UiState) {
         st.show_toast(meowoo_model::ToastLevel::Info, "上一条规则正在保存", None);
         return;
     }
+    let request_id = next_request_id();
     if !trimmed.is_empty()
         && st.dispatch(UiCommand::AppendRule {
+            request_id,
             subscription_id: st.app.settings.active_subscription_id.clone(),
             rule: trimmed.clone(),
         })
     {
-        st.pending_rule = Some((
-            trimmed,
-            st.app.settings.active_subscription_id.clone(),
-            std::time::Instant::now(),
-        ));
+        st.pending_rule = Some(PendingRule {
+            request_id,
+            draft: trimmed,
+            subscription_id: st.app.settings.active_subscription_id.clone(),
+            submitted_at: std::time::Instant::now(),
+        });
         st.add_rule_edit.clear();
         st.app.add_rule_open = false;
     }

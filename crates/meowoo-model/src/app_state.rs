@@ -200,6 +200,7 @@ pub enum UiCommand {
         to: usize,
     },
     AppendRule {
+        request_id: u64,
         subscription_id: Option<String>,
         rule: String,
     },
@@ -329,7 +330,7 @@ pub enum BackendEvent {
     HelperService(HelperServiceState),
     SiteDiagnosis(crate::diagnosis::SiteDiagnosis),
     RuleSaved {
-        rule: String,
+        request_id: u64,
         index: Option<usize>,
     },
     PrivacyMode {

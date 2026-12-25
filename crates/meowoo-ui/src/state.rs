@@ -65,6 +65,19 @@ pub enum SubscriptionFormErrorField {
     Source,
 }
 
+pub(crate) fn next_request_id() -> u64 {
+    static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    (u64::from(std::process::id()) << 32)
+        | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+pub(crate) struct PendingRule {
+    pub request_id: u64,
+    pub draft: String,
+    pub subscription_id: Option<String>,
+    pub submitted_at: Instant,
+}
+
 /// Top-level Rune window state for `meowoo-window`.
 pub struct UiState {
     pub app: AppState,
@@ -114,7 +127,7 @@ pub struct UiState {
     last_selection: Instant,
     pub site_request: Option<u64>,
     pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
-    pub(crate) pending_rule: Option<(String, Option<String>, Instant)>,
+    pub(crate) pending_rule: Option<PendingRule>,
     pub rule_limit: usize,
     pub port_edit: TextEdit,
     /// Inline validation error for the Settings mixed-port input (`set-port-in`).
@@ -267,9 +280,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             name,
             source: None,
         } => {
-            if let Some(sub) = app.settings.subscriptions.iter_mut().find(|s| &s.id == id) {
-                sub.name = name.clone();
-            }
+            app.settings.rename_subscription(id, name.clone());
         }
         UiCommand::SetPrivacyMode(enabled) => app.settings.privacy_mode = *enabled,
         UiCommand::SaveSettings(cfg) => {
@@ -277,14 +288,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             app.settings = cfg.clone();
             app.settings.privacy_mode = privacy;
         }
-        UiCommand::DeleteSubscription(id) => {
-            app.settings.subscriptions.retain(|s| &s.id != id);
-            app.settings.remove_subscription_state(id);
-            if app.settings.active_subscription_id.as_deref() == Some(id.as_str()) {
-                app.settings.active_subscription_id =
-                    app.settings.subscriptions.first().map(|s| s.id.clone());
-            }
-        }
+        UiCommand::DeleteSubscription(id) => app.settings.delete_subscription(id),
         _ => {}
     }
 }
@@ -1024,13 +1028,17 @@ impl UiState {
                     self.site_request = None;
                     self.site_report = Some(report.clone());
                 }
-                BackendEvent::RuleSaved { rule, index }
+                BackendEvent::RuleSaved { request_id, index }
                     if self
                         .pending_rule
                         .as_ref()
-                        .is_some_and(|(text, _, _)| text == rule) =>
+                        .is_some_and(|pending| pending.request_id == *request_id) =>
                 {
-                    if let Some((draft, sub, _)) = self.pending_rule.take()
+                    if let Some(PendingRule {
+                        draft,
+                        subscription_id: sub,
+                        ..
+                    }) = self.pending_rule.take()
                         && sub == self.app.settings.active_subscription_id
                         && self.add_rule_edit.text.is_empty()
                         && (index.is_none() || !self.app.add_rule_open)
@@ -1139,8 +1147,12 @@ impl UiState {
         if self
             .pending_rule
             .as_ref()
-            .is_some_and(|(_, _, at)| at.elapsed() >= Duration::from_secs(30))
-            && let Some((draft, sub, _)) = self.pending_rule.take()
+            .is_some_and(|pending| pending.submitted_at.elapsed() >= Duration::from_secs(30))
+            && let Some(PendingRule {
+                draft,
+                subscription_id: sub,
+                ..
+            }) = self.pending_rule.take()
         {
             if self.app.settings.active_subscription_id == sub && self.add_rule_edit.text.is_empty()
             {
@@ -1301,9 +1313,7 @@ impl UiState {
             self.app.empty_sub_error = Some(msg.into());
             return;
         }
-        static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-        let request_id = (u64::from(std::process::id()) << 32)
-            | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let request_id = next_request_id();
         let source = source.to_owned();
         if self.dispatch(UiCommand::PreviewSubscription { request_id, source }) {
             self.app.sub_importing = true;
@@ -1767,11 +1777,12 @@ mod tests {
         assert!(state.dispatch(UiCommand::SetMode(OutboundMode::Rule)));
         state.last_selection -= Duration::from_secs(31);
         let raw = "DOMAIN,draft.test,DIRECT";
-        state.pending_rule = Some((
-            raw.into(),
-            state.app.settings.active_subscription_id.clone(),
-            state.last_selection,
-        ));
+        state.pending_rule = Some(PendingRule {
+            request_id: 56,
+            draft: raw.into(),
+            subscription_id: state.app.settings.active_subscription_id.clone(),
+            submitted_at: state.last_selection,
+        });
         tx.send(BackendEvent::ExitChecking(3)).unwrap();
         assert!(state.drain_backend_events());
         assert!(state.app.exit_request.is_none());
@@ -1907,6 +1918,35 @@ mod tests {
         live.app.page = Page::Overview;
         live.app.core_status = CoreStatus::Stopped;
         assert!(!live.should_animate_traffic_wave());
+    }
+
+    #[test]
+    fn pending_subscription_edits_keep_original_numbering() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.settings.subscriptions = ["a", "b", "c"]
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                name: "测试".into(),
+                ..Default::default()
+            })
+            .into();
+        let label = |state: &AppState| {
+            state
+                .settings
+                .subscription_label(state.settings.subscriptions.last().unwrap())
+        };
+        assert_eq!(label(&app), "测试 · 3");
+        apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription("a".into()));
+        assert_eq!(label(&app), "测试 · 3");
+        apply_optimistic_command(
+            &mut app,
+            &UiCommand::EditSubscription {
+                id: "b".into(),
+                name: "备份".into(),
+                source: None,
+            },
+        );
+        assert_eq!(label(&app), "测试 · 3");
     }
 
     #[test]

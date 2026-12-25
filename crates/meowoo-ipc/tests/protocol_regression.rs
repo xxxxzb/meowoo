@@ -268,6 +268,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             to: 1,
         },
         UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: Some("sub-a".into()),
             rule: "DOMAIN-SUFFIX,example.org,DIRECT".into(),
         },
@@ -654,7 +655,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         BackendEvent::HelperService(HelperServiceState::Installed),
         BackendEvent::SiteDiagnosis(Default::default()),
         BackendEvent::RuleSaved {
-            rule: "DOMAIN,example.test,DIRECT".into(),
+            request_id: 78,
             index: Some(1),
         },
         BackendEvent::PrivacyMode {
@@ -1142,6 +1143,7 @@ fn framing_handles_partial_reads_and_coalesced_sticky_packets() {
         },
     ];
     let trailing_msg = IpcMessage::command(UiCommand::AppendRule {
+        request_id: 78,
         subscription_id: Some("sub-a".into()),
         rule: "DOMAIN,example.com,DIRECT".into(),
     });

@@ -152,13 +152,19 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     });
     rt.frame(0.20);
     click_key(&mut rt, "add-rule-submit", 0.25);
+    let UiCommand::AppendRule {
+        request_id,
+        subscription_id,
+        rule,
+    } = cmd_rx.try_recv().expect("AppendRule dispatched")
+    else {
+        panic!("append rule")
+    };
     assert_eq!(
-        cmd_rx.try_recv().expect("AppendRule dispatched"),
-        UiCommand::AppendRule {
-            subscription_id: rt.state.app.settings.active_subscription_id.clone(),
-            rule: "DOMAIN-SUFFIX,rust-lang.org,节点选择".into()
-        }
+        subscription_id,
+        rt.state.app.settings.active_subscription_id
     );
+    assert_eq!(rule, "DOMAIN-SUFFIX,rust-lang.org,节点选择");
 
     click_key(&mut rt, "rule-sw-0", 0.27);
     click_key(&mut rt, "rule-up-0", 0.28);
@@ -167,7 +173,7 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
         "ignore index-based edits until the insertion completes"
     );
     tx.send(BackendEvent::RuleSaved {
-        rule: "DOMAIN-SUFFIX,rust-lang.org,节点选择".into(),
+        request_id,
         index: None,
     })
     .unwrap();
@@ -12075,16 +12081,22 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     rt.update(|s, _| s.add_rule_edit.replace_text(raw));
     rt.frame(0.4);
     click_key(&mut rt, "add-rule-submit", 0.5);
+    let UiCommand::AppendRule {
+        request_id,
+        subscription_id,
+        rule,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("append rule")
+    };
     assert_eq!(
-        rx.try_recv().unwrap(),
-        UiCommand::AppendRule {
-            subscription_id: rt.state.app.settings.active_subscription_id.clone(),
-            rule: raw.into()
-        }
+        subscription_id,
+        rt.state.app.settings.active_subscription_id
     );
+    assert_eq!(rule, raw);
     click_key(&mut rt, "rule-add-open", 0.61);
     tx.send(BackendEvent::RuleSaved {
-        rule: raw.into(),
+        request_id,
         index: None,
     })
     .unwrap();
@@ -12095,8 +12107,25 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     assert_eq!(rt.state.add_rule_edit.text, raw);
     rt.frame(0.7);
     click_key(&mut rt, "add-rule-submit", 0.8);
+    let UiCommand::AppendRule {
+        request_id: retry, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("retry rule")
+    };
+    assert_ne!(retry, request_id);
     tx.send(BackendEvent::RuleSaved {
-        rule: raw.into(),
+        request_id,
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+        assert!(!s.app.add_rule_open);
+        assert_eq!(s.pending_rule.as_ref().unwrap().request_id, retry);
+    });
+    tx.send(BackendEvent::RuleSaved {
+        request_id: retry,
         index: Some(1),
     })
     .unwrap();

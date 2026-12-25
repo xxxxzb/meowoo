@@ -2538,6 +2538,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: Some(sub_id.clone()),
             rule: "DOMAIN,rollback.test,DIRECT".into(),
         })
@@ -5069,6 +5070,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     // Invalid rule must be rejected by core and never persisted to settings.json.
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: None,
             rule: "NOT_A_VALID_RULE".into(),
         })
@@ -5098,12 +5100,14 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     // Newly added rules are immediately reachable before MATCH.
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: None,
             rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
         })
         .expect("append alpha");
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: None,
             rule: "DOMAIN,beta.test,节点选择".into(),
         })
@@ -5428,6 +5432,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: Some(id_a.clone()),
             rule: "DOMAIN-SUFFIX,only-a.test,DIRECT".into(),
         })
@@ -12018,6 +12023,7 @@ async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
         std::os::unix::fs::symlink(&backup, path).unwrap();
         let mut commands = vec![
             UiCommand::AppendRule {
+                request_id: 78,
                 subscription_id: None,
                 rule: "DOMAIN,new.test,DIRECT".into(),
             },
@@ -12112,6 +12118,7 @@ async fn rule_append_rollback_never_claims_recovery_when_disable_patch_is_ignore
         }
     });
     rt.handle_command(UiCommand::AppendRule {
+        request_id: 78,
         subscription_id: None,
         rule: "DOMAIN,new.test,DIRECT".into(),
     })
@@ -12249,6 +12256,7 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
             to: 0,
         },
         UiCommand::AppendRule {
+            request_id: 78,
             subscription_id: None,
             rule: "DOMAIN,added.example,DIRECT".into(),
         },
