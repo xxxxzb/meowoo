@@ -11684,6 +11684,10 @@ enum RuleReloadCase {
     RefreshIgnoredDisable,
     SwitchWrongOrder,
     ReloadRejectedDisable,
+    DroppedReply,
+    HostsIgnoredDisable,
+    HostsRejectedDisable,
+    StartupIgnoredDisable,
     RollbackIgnoredDisable,
     NoOverlay,
 }
@@ -11723,7 +11727,7 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
             .set_disabled(meowoo_model::RuleRef::new("MATCH,REJECT", 0), true);
     }
     let command = match case {
-        RefreshIgnoredDisable => {
+        RefreshIgnoredDisable | DroppedReply => {
             let source = dirs.root.join("source.yaml");
             std::fs::write(&source, &updated).unwrap();
             write_local_profile_source(&dirs, "old", &source).unwrap();
@@ -11762,13 +11766,13 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
     let reads = Arc::new(AtomicUsize::new(0));
     let gets = Arc::clone(&reads);
     let server = tokio::spawn(async move {
-        let mut rows = [
+        let mut rows = vec![
             json!({"type":"Match","proxy":"REJECT"}),
             json!({"type":"Domain","payload":"old.test","proxy":"DIRECT"}),
             json!({"type":"Match","proxy":"DIRECT"}),
         ];
         // The live domain is disabled too, independently of the saved overlay.
-        if case != NoOverlay {
+        if !matches!(case, NoOverlay | StartupIgnoredDisable) {
             rows[0]["extra"]["disabled"] = true.into();
             rows[1]["extra"]["disabled"] = true.into();
         }
@@ -11805,6 +11809,9 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
                         .unwrap(),
                 )
                 .unwrap();
+                if rows.len() == 4 {
+                    rows.remove(0);
+                }
                 rows[1]["payload"] = if yaml.contains("new.test") {
                     "new.test"
                 } else {
@@ -11814,10 +11821,19 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
                 for row in &mut rows {
                     row["extra"]["disabled"] = false.into();
                 }
+                if yaml.contains("hosts.dev.test") {
+                    rows.insert(
+                        0,
+                        json!({"type":"Domain","payload":"hosts.dev.test","proxy":"DIRECT"}),
+                    );
+                }
                 applied.lock().unwrap().push(yaml);
                 loads += 1;
+                if loads == 1 && case == DroppedReply {
+                    continue;
+                }
             } else if request.starts_with("PATCH /rules/disable") {
-                if loads == 1 && case == ReloadRejectedDisable {
+                if loads == 1 && matches!(case, ReloadRejectedDisable | HostsRejectedDisable) {
                     status = 503;
                 } else if loads == 2 && case != RollbackIgnoredDisable {
                     let patch: std::collections::BTreeMap<usize, bool> =
@@ -11842,7 +11858,26 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
         main_visible: false,
         popover_visible: false,
     };
-    rt.handle_command(command).await;
+    if case == StartupIgnoredDisable {
+        assert!(
+            !replay_active_disabled_rules(&client, &dirs, &initial, &rt.system_hosts, &emit).await
+        );
+        assert!(rx.try_iter().any(
+            |e| matches!(e, BackendEvent::Toast(t) if t.title.contains("未能恢复停用的规则"))
+        ));
+        assert!(reads.load(Ordering::SeqCst) >= 4);
+        server.abort();
+        return;
+    }
+    let hosts = matches!(case, HostsIgnoredDisable | HostsRejectedDisable);
+    if hosts {
+        std::fs::write(&rt.system_hosts_path, "10.0.0.1 hosts.dev.test\n").unwrap();
+        rt.sync_system_hosts_if_changed().await;
+        assert!(rt.system_hosts.routing_domains.is_empty());
+        assert!(rt.system_hosts_fingerprint.is_none());
+    } else {
+        rt.handle_command(command).await;
+    }
     let events = drain_events(&rx);
     let configs = reloads.lock().unwrap().clone();
     if case == NoOverlay {
@@ -11856,8 +11891,16 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
     } else {
         assert_eq!(configs.len(), 2, "{case:?}: {events:?}");
         assert_eq!(configs[1], original_yaml);
-        if matches!(case, RefreshIgnoredDisable | SwitchWrongOrder) {
+        if matches!(
+            case,
+            RefreshIgnoredDisable | SwitchWrongOrder | DroppedReply
+        ) {
             assert!(configs[0].contains("new.test"));
+        } else if hosts {
+            assert!(configs[0].contains("hosts.dev.test"));
+            assert!(
+                reads.load(Ordering::SeqCst) >= if case == HostsIgnoredDisable { 5 } else { 4 }
+            );
         }
         assert_eq!(rt.settings, initial);
         assert_eq!(crate::load_settings_with_env(&dirs, false, None), initial);
@@ -11875,8 +11918,15 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
         } else {
             "已撤销变更"
         };
-        assert!(events.iter().any(|ev| matches!(ev, BackendEvent::Toast(t)
-            if t.level == ToastLevel::Error && t.title.contains("应用规则") && t.title.contains(title))), "{case:?}: {events:?}");
+        if !hosts {
+            let stage = if case == DroppedReply {
+                "应用配置"
+            } else {
+                "应用规则"
+            };
+            assert!(events.iter().any(|ev| matches!(ev, BackendEvent::Toast(t)
+                if t.level == ToastLevel::Error && t.title.contains(stage) && t.title.contains(title))), "{case:?}: {events:?}");
+        }
         for event in events {
             match event {
                 BackendEvent::Toast(t) => {
@@ -11905,6 +11955,18 @@ async fn rule_overlay_failure_aborts_refresh_switch_and_reload_and_verifies_roll
         RuleReloadCase::SwitchWrongOrder,
         RuleReloadCase::ReloadRejectedDisable,
         RuleReloadCase::RollbackIgnoredDisable,
+    ] {
+        exercise_rule_reload(case).await;
+    }
+}
+
+#[tokio::test]
+async fn rule_reload_recovers_after_lost_reply_and_failed_hosts_sync() {
+    for case in [
+        RuleReloadCase::DroppedReply,
+        RuleReloadCase::HostsIgnoredDisable,
+        RuleReloadCase::HostsRejectedDisable,
+        RuleReloadCase::StartupIgnoredDisable,
     ] {
         exercise_rule_reload(case).await;
     }

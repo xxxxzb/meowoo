@@ -337,8 +337,14 @@ impl<
                         .unwrap_or_default();
                     self.emit.send(BackendEvent::ProxyDialers(dialers));
                     if let Some(c) = self.client.clone() {
-                        replay_active_disabled_rules(&c, &self.dirs, &eff, &self.system_hosts)
-                            .await;
+                        replay_active_disabled_rules(
+                            &c,
+                            &self.dirs,
+                            &eff,
+                            &self.system_hosts,
+                            &self.emit,
+                        )
+                        .await;
                         self.streams
                             .reconnect(Some(&c), true, eff.log_level, &self.emit);
                         self.streams
@@ -683,8 +689,14 @@ impl<
         step_supervision_running(&mut self.machine, version, status.core_pid, true);
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-        replay_active_disabled_rules(&control, &self.dirs, &self.settings, &self.system_hosts)
-            .await;
+        replay_active_disabled_rules(
+            &control,
+            &self.dirs,
+            &self.settings,
+            &self.system_hosts,
+            &self.emit,
+        )
+        .await;
         self.streams
             .reconnect(Some(&control), true, self.settings.log_level, &self.emit);
         self.client = Some(control);
@@ -877,8 +889,14 @@ impl<
                 };
 
                 if let Some(c) = self.client.as_ref() {
-                    replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts)
-                        .await;
+                    replay_active_disabled_rules(
+                        c,
+                        &self.dirs,
+                        &self.settings,
+                        &self.system_hosts,
+                        &self.emit,
+                    )
+                    .await;
                     self.streams.reconnect(
                         Some(c),
                         self.machine.status.is_running(),
@@ -902,6 +920,7 @@ impl<
                             &self.dirs,
                             &self.settings,
                             &self.system_hosts,
+                            &self.emit,
                         )
                         .await;
                         let ver = reconcile_helper_status_version(
@@ -978,7 +997,14 @@ impl<
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
         if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;
+            replay_active_disabled_rules(
+                c,
+                &self.dirs,
+                &self.settings,
+                &self.system_hosts,
+                &self.emit,
+            )
+            .await;
             self.streams.reconnect(
                 Some(c),
                 self.machine.status.is_running(),

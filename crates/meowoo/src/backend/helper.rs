@@ -136,11 +136,12 @@ impl<
                     self.helper.core_pid = status.core_pid;
                     self.emit.send(BackendEvent::Tun(TunStatus::Off));
                     if let Some(c) = self.client.as_ref() {
-                        replay_active_disabled_rules(
+                        let restored = replay_active_disabled_rules(
                             c,
                             &self.dirs,
                             &self.settings,
                             &self.system_hosts,
+                            &self.emit,
                         )
                         .await;
                         if let Ok(cfg) = c.configs().await {
@@ -148,6 +149,9 @@ impl<
                         }
                         if let Ok(rules) = c.rules().await {
                             self.emit.send(BackendEvent::Rules(rules));
+                        }
+                        if !restored {
+                            return;
                         }
                     }
                     self.emit.toast(
@@ -236,11 +240,12 @@ impl<
                             self.helper.core_pid = st.core_pid;
                             self.emit.send(BackendEvent::Tun(TunStatus::Running));
                             if let Some(c) = self.client.as_ref() {
-                                replay_active_disabled_rules(
+                                let restored = replay_active_disabled_rules(
                                     c,
                                     &self.dirs,
                                     &self.settings,
                                     &self.system_hosts,
+                                    &self.emit,
                                 )
                                 .await;
                                 if let Ok(cfg) = c.configs().await {
@@ -248,6 +253,9 @@ impl<
                                 }
                                 if let Ok(rules) = c.rules().await {
                                     self.emit.send(BackendEvent::Rules(rules));
+                                }
+                                if !restored {
+                                    return;
                                 }
                             }
                             self.emit.toast(ToastLevel::Success, "TUN 模式已开启", None);

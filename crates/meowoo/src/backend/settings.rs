@@ -68,26 +68,23 @@ struct HotConfig {
     expected: Option<meowoo_model::ResolvedRules>,
 }
 
-impl HotConfig {
-    async fn verify_rules(&self, core: Option<&CoreClient>) -> Result<(), String> {
-        let (Some(expected), Some(_)) = (&self.expected, &self.before) else {
-            return Ok(());
-        };
-        let core = core.ok_or("无法连接内核核对规则")?;
-        checked_rules(core, |rules| {
-            if rules.len() != expected.meow_rule_count()
-                || expected
-                    .align_slots_with_live(rules)
-                    .iter()
-                    .any(Option::is_none)
-            {
-                return None;
-            }
-            Some(expected.live_disabled_indices(rules))
-        })
-        .await?;
-        Ok(())
-    }
+async fn verify_resolved_rules(
+    core: &CoreClient,
+    expected: &meowoo_model::ResolvedRules,
+) -> Result<(), String> {
+    checked_rules(core, |rules| {
+        if rules.len() != expected.meow_rule_count()
+            || expected
+                .align_slots_with_live(rules)
+                .iter()
+                .any(Option::is_none)
+        {
+            return None;
+        }
+        Some(expected.live_disabled_indices(rules))
+    })
+    .await?;
+    Ok(())
 }
 
 pub(super) enum SettingsChange<'a> {
@@ -444,7 +441,7 @@ impl<
         };
         let eff = effective_settings(candidate, self.active_port);
         let applied = match self
-            .hot_apply_config(&eff, record_subscription_transition)
+            .prepare_hot_config(&eff, record_subscription_transition)
             .await
         {
             Ok(applied) => applied,
@@ -465,16 +462,19 @@ impl<
             }
         };
         let mut wrote_yaml = false;
-        let commit = match applied.verify_rules(self.client.as_ref()).await {
+        let commit = match self.activate_hot_config(&applied).await {
             Ok(()) => atomic_write_private(&self.dirs.config_yaml, applied.yaml.as_bytes())
                 .and_then(|()| {
                     wrote_yaml = true;
                     save_settings(&self.dirs, candidate)
                 })
                 .map_err(|err| ("保存设置", format_io_error("保存设置", &err))),
-            Err(err) => Err((
-                "应用规则",
-                FormattedError::with_detail("内核规则顺序或禁用状态未能生效。", err),
+            Err((stage, err)) => Err((
+                stage,
+                format_text_error(
+                    "未能确认内核已正确应用配置。",
+                    &sanitize_validation_error(&err, &self.dirs),
+                ),
             )),
         };
         if let Err((stage, err)) = commit {
@@ -524,7 +524,7 @@ impl<
         })
     }
 
-    async fn hot_apply_config(
+    async fn prepare_hot_config(
         &mut self,
         eff: &AppSettings,
         record_subscription_transition: bool,
@@ -593,14 +593,28 @@ impl<
             }
             self.refresh_usage(UsageRefresh::Sample);
         }
-        self.streams.cancel_bootstrap();
-        self.apply_live_yaml(&yaml).await?;
-        self.invalidate_route(false);
         Ok(HotConfig {
             yaml,
             before,
             expected,
         })
+    }
+
+    async fn activate_hot_config(
+        &mut self,
+        config: &HotConfig,
+    ) -> Result<(), (&'static str, String)> {
+        self.streams.cancel_bootstrap();
+        self.invalidate_route(false);
+        self.apply_live_yaml(&config.yaml)
+            .await
+            .map_err(|err| ("应用配置", err))?;
+        if let (Some(core), Some(expected)) = (self.client.as_ref(), &config.expected) {
+            verify_resolved_rules(core, expected)
+                .await
+                .map_err(|err| ("应用规则", err))?;
+        }
+        Ok(())
     }
 
     async fn apply_live_yaml(&mut self, yaml: &str) -> Result<(), String> {
@@ -627,18 +641,26 @@ impl<
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.to_string()),
         };
-        let applied = self.hot_apply_config(&eff, false).await?;
-        let commit = applied
-            .verify_rules(self.client.as_ref())
+        let applied = self.prepare_hot_config(&eff, false).await?;
+        let commit = self
+            .activate_hot_config(&applied)
             .await
+            .map_err(|(stage, err)| format!("{stage}失败：{err}"))
             .and_then(|()| {
                 atomic_write_private(&self.dirs.config_yaml, applied.yaml.as_bytes())
                     .map_err(|e| e.to_string())
             });
         if let Err(err) = commit {
-            self.restore_hot_config(previous.as_deref(), applied.before.as_ref(), false)
+            if let Err(reason) = self
+                .restore_hot_config(previous.as_deref(), applied.before.as_ref(), false)
                 .await
-                .map_err(|reason| format!("{err}；恢复配置失败：{reason}"))?;
+            {
+                self.emit.toast_formatted_error(
+                    "同步系统 hosts 和恢复配置均失败",
+                    format_text_error("请重新加载配置并核对规则。", &reason),
+                );
+                return Err(format!("{err}；恢复配置失败：{reason}"));
+            }
             return Err(err);
         }
         if self.streams.is_main_visible()
@@ -656,43 +678,42 @@ pub(super) async fn replay_active_disabled_rules(
     dirs: &AppDirs,
     settings: &AppSettings,
     system_hosts: &SystemHostsSnapshot,
-) {
-    let Some(overlay) = settings.active_rule_overlay() else {
-        return;
+    emit: &Emitter,
+) -> bool {
+    let Some(overlay) = settings
+        .active_rule_overlay()
+        .filter(|o| !o.disabled_rules.is_empty())
+    else {
+        return true;
     };
-    if overlay.disabled_rules.is_empty() {
-        return;
+    let result = async {
+        let profile = load_active_profile_yaml(dirs, settings)?;
+        let resolved = resolve_runtime_rules_with_system_hosts(
+            profile.as_deref(),
+            Some(overlay),
+            system_hosts,
+        )
+        .map_err(|err| err.to_string())?;
+        if !resolved.has_disabled() {
+            return Ok(());
+        }
+        if verify_resolved_rules(client, &resolved).await.is_err() {
+            verify_resolved_rules(client, &resolved).await?;
+        }
+        Ok::<_, String>(())
     }
-    let Ok(active_sub_yaml) = load_active_profile_yaml(dirs, settings) else {
-        return;
-    };
-    let Ok(resolved) = resolve_runtime_rules_with_system_hosts(
-        active_sub_yaml.as_deref(),
-        Some(overlay),
-        system_hosts,
-    ) else {
-        return;
-    };
-    if !resolved.has_disabled() {
-        return;
-    }
-    let Ok(live) = client.rules().await else {
-        return;
-    };
-    let states: Vec<(usize, bool)> = resolved
-        .live_disabled_indices(&live.rules)
-        .into_iter()
-        .map(|idx| (idx, true))
-        .collect();
-    if !states.is_empty()
-        && let Err(err) = client.set_rules_disabled(&states).await
-    {
-        warn!(
-            error = %err,
-            count = states.len(),
-            "failed to replay disabled rules overlay"
+    .await;
+    if let Err(err) = result {
+        emit.toast_formatted_error(
+            "未能恢复停用的规则，请重新加载配置",
+            format_text_error(
+                "部分已停用的规则可能仍然生效。",
+                &sanitize_validation_error(&err, dirs),
+            ),
         );
+        return false;
     }
+    true
 }
 
 pub(super) fn read_profile(dirs: &AppDirs, id: &str) -> Result<String, String> {
