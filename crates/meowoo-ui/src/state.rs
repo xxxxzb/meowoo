@@ -1687,7 +1687,7 @@ impl UiState {
             }) {
                 self.stats_calibrate_error = None;
                 self.stats_calibrate_edit.clear();
-                self.show_toast(ToastLevel::Info, "已提交校准，正在核对用量", None);
+                self.show_toast(ToastLevel::Info, "校准请求已提交", None);
             } else {
                 self.stats_calibrate_error = Some("校准未能提交，请重试".into());
             }

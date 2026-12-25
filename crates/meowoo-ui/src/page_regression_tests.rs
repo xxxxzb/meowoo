@@ -7569,6 +7569,7 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     );
     assert!(cmd_rx.try_recv().is_err());
     assert_eq!(rt.state.app.toast.as_ref().unwrap().level, ToastLevel::Info);
+    assert_eq!(rt.state.app.toast.as_ref().unwrap().title, "校准请求已提交");
     assert_ne!(rt.state.app.resolved_stats_usage().used_bytes, 184 << 30);
     confirm_usage_calibration(&mut rt, "backup-local", 184, 0.36);
     assert_eq!(
