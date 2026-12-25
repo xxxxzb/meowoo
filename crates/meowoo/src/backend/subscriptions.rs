@@ -840,10 +840,9 @@ impl<
                 }
                 let now = unix_now();
                 let mut next = self.settings.clone();
-                let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                let Some(sub) = next.rename_subscription(&id, name) else {
                     return;
                 };
-                sub.name = name;
                 sub.kind = SubscriptionKind::Remote;
                 sub.source_label = source_label;
                 sub.has_local_source = false;

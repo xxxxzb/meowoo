@@ -211,6 +211,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             updated_at_unix: None,
             userinfo_synced_at_unix: Some(1_765_000_000),
             usage_sync_error: None,
+            display_number: Some(2),
         }],
         ..AppSettings::default()
     };
@@ -704,6 +705,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             }],
             Some("sub-1".into()),
         ),

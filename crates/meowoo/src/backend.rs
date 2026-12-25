@@ -2139,9 +2139,7 @@ impl<
                         return;
                     }
                     if edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                        if let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) {
-                            sub.name = new_name.clone();
-                        }
+                        next.rename_subscription(&id, new_name);
                     }) {
                         self.emit.send(BackendEvent::Subscriptions(
                             self.settings.subscriptions.clone(),
@@ -2249,10 +2247,9 @@ impl<
                                 .await;
                         }
                         let mut next = self.settings.clone();
-                        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                        let Some(sub) = next.rename_subscription(&id, new_name) else {
                             return;
                         };
-                        sub.name = new_name;
                         sub.kind = SubscriptionKind::LocalFile;
                         sub.source_label = format!("{node_count} 个导入节点");
                         sub.has_local_source = false;
@@ -2341,10 +2338,9 @@ impl<
                             return;
                         }
                         let mut next = self.settings.clone();
-                        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                        let Some(sub) = next.rename_subscription(&id, new_name) else {
                             return;
                         };
-                        sub.name = new_name;
                         sub.kind = SubscriptionKind::LocalFile;
                         sub.source_label = file_name;
                         sub.has_local_source = true;
@@ -2406,13 +2402,8 @@ impl<
                 let was_active =
                     self.settings.active_subscription_id.as_deref() == Some(id.as_str());
                 let mut next = self.settings.clone();
-                next.subscriptions.retain(|s| s.id != id);
-                next.remove_subscription_state(&id);
+                next.delete_subscription(&id);
                 let committed = if was_active {
-                    next.active_subscription_id = self
-                        .settings
-                        .subscription_after_deletion(&id)
-                        .map(|s| s.id.clone());
                     self.apply_settings_change_inner(&next, self.streams.visibility(), true)
                         .await
                         .is_some()

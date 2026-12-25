@@ -62,6 +62,8 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Live isolated settings & linked local-file reload:** run `live-e2e` to inspect `live-settings.png` (`内核运行中` + isolated config path); for local-source sync, import a temp YAML, edit it to V2 and tap `set-reload-cfg`, then break/delete it and confirm rollback toast preserves V2.
 - Run `cargo test -p meowoo --bin meowoo live_backend_edit_remote_` with an installed core. An unreadable Keychain entry must stop the edit before writing. If saving fails, check that the old URL is restored or a newly created entry is removed. A failed rollback must show a recovery error.
 
+- Delete one of several identically named subscriptions. Check that the replacement name and number match the confirmation dialog after restart, even if only one subscription remains.
+
 ## Gotchas
 
 - Text previews accept up to 2 MiB. Use a UTF-8 file up to 16 MiB for larger input. The core checks a temporary private candidate. Only confirmation writes the saved profile and, when applicable, the Keychain entry or private source path. A window disconnect discards staged content.

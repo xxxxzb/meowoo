@@ -3958,6 +3958,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
             SubscriptionMeta {
                 id: "local-snapshot".into(),
@@ -3973,6 +3974,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
         ];
     });
@@ -4035,6 +4037,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         updated_at_unix: None,
         userinfo_synced_at_unix: None,
         usage_sync_error: None,
+        display_number: None,
     }];
     let mut rt_small = Runtime::new(
         UiState::new(app_small, None),

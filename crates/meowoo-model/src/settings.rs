@@ -157,6 +157,8 @@ pub struct SubscriptionMeta {
     /// automatically fell back to local estimation using the last known baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_number: Option<usize>,
 }
 
 impl SubscriptionMeta {
@@ -211,6 +213,7 @@ impl Default for SubscriptionMeta {
             updated_at_unix: None,
             userinfo_synced_at_unix: None,
             usage_sync_error: None,
+            display_number: None,
         }
     }
 }
@@ -758,15 +761,69 @@ impl Default for AppSettings {
 impl AppSettings {
     #[must_use]
     pub fn subscription_label(&self, sub: &SubscriptionMeta) -> String {
-        let mut matches = self.subscriptions.iter().filter(|s| s.name == sub.name);
-        let Some(index) = matches.position(|s| s.id == sub.id) else {
-            return sub.name.clone();
-        };
-        if index > 0 || matches.next().is_some() {
-            format!("{} · {}", sub.name, index + 1)
-        } else {
-            sub.name.clone()
+        self.subscription_number(sub)
+            .map_or_else(|| sub.name.clone(), |n| format!("{} · {n}", sub.name))
+    }
+
+    fn subscription_number(&self, sub: &SubscriptionMeta) -> Option<usize> {
+        if sub.display_number.is_some() {
+            return sub.display_number;
         }
+        let same = self.subscriptions.iter().filter(|s| s.name == sub.name);
+        if same.clone().nth(1).is_none() {
+            return None;
+        }
+        let last = same
+            .clone()
+            .filter_map(|s| s.display_number)
+            .max()
+            .unwrap_or_default();
+        let position = same
+            .filter(|s| s.display_number.is_none())
+            .position(|s| s.id == sub.id)?;
+        Some(last.saturating_add(position + 1))
+    }
+
+    fn pin_subscription_numbers(&mut self, index: usize) {
+        let name = self.subscriptions[index].name.clone();
+        let Some(mut next) = self
+            .subscriptions
+            .iter()
+            .find(|s| s.name == name && s.display_number.is_none())
+            .and_then(|sub| self.subscription_number(sub))
+        else {
+            return;
+        };
+        for sub in self
+            .subscriptions
+            .iter_mut()
+            .filter(|s| s.name == name && s.display_number.is_none())
+        {
+            sub.display_number = Some(next);
+            next = next.saturating_add(1);
+        }
+    }
+
+    pub fn rename_subscription(&mut self, id: &str, name: String) -> Option<&mut SubscriptionMeta> {
+        let index = self.subscriptions.iter().position(|s| s.id == id)?;
+        if self.subscriptions[index].name != name {
+            self.pin_subscription_numbers(index);
+            self.subscriptions[index].name = name;
+            self.subscriptions[index].display_number = None;
+        }
+        self.subscriptions.get_mut(index)
+    }
+
+    pub fn delete_subscription(&mut self, id: &str) {
+        if self.active_subscription_id.as_deref() == Some(id) {
+            self.active_subscription_id =
+                self.subscription_after_deletion(id).map(|s| s.id.clone());
+        }
+        if let Some(index) = self.subscriptions.iter().position(|s| s.id == id) {
+            self.pin_subscription_numbers(index);
+            self.subscriptions.remove(index);
+        }
+        self.remove_subscription_state(id);
     }
 
     #[must_use]
@@ -1149,6 +1206,28 @@ mod tests {
         for name in ["", "Office: Home", "Tokyo 01", "proxy.example:443"] {
             assert!(!subscription_name_contains_source(name));
         }
+    }
+
+    #[test]
+    fn deleting_a_duplicate_keeps_the_promised_replacement_label_across_rename() {
+        let mut cfg = AppSettings::default();
+        for id in ["a", "b", "c"] {
+            cfg.subscriptions.push(SubscriptionMeta {
+                id: id.into(),
+                name: "工作".into(),
+                ..Default::default()
+            });
+        }
+        cfg.active_subscription_id = Some("a".into());
+        let promised = cfg.subscription_label(cfg.subscription_after_deletion("a").unwrap());
+        cfg.delete_subscription("a");
+        assert_eq!(cfg.active_subscription_id.as_deref(), Some("b"));
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), promised);
+        cfg.rename_subscription("c", "家".into());
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), promised);
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "家");
+        cfg.rename_subscription("c", "工作".into());
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "工作 · 3");
     }
 
     #[test]

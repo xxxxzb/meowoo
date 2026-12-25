@@ -2468,6 +2468,7 @@ impl AppState {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
             SubscriptionMeta {
                 id: "backup-local".into(),
@@ -2483,6 +2484,7 @@ impl AppState {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
         ];
 
