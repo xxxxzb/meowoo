@@ -30,6 +30,9 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   1. Round 1: tap `nav-Rules`, `rule-add-open`, `add-rule-input`, paste `"DOMAIN-SUFFIX,persist-e2e.test,DIRECT"`, tap `add-rule-submit`, verify the first row is the new rule, then tap `rule-sw-0`, switch to `nav-Settings`, scroll (`wheel dy: -600` twice) and tap `set-reload-cfg`, return to `nav-Rules` (`mark:end`). Query `GET /rules` on `/tmp/meowoo-verify-$RUN_ID/live-data/controller.sock`.
   2. Round 2 (restart): tap `nav-Rules` (`mark:end`), query `GET /rules`, and confirm identical order/disabled state and row `001` showing `已停用` with switch OFF in both PNGs.
 
+- **Refresh placement.** Add a rule to a profile ending in `MATCH,A` and another to a profile without a catch-all. Refresh both with a disabled catch-all followed by `MATCH,B` and `MATCH,A`. After restart the new rule must precede B. Repeat with `FINAL`. Check that a later explicit move takes precedence, legacy appended rows retain their order, and the hosts prefix remains locked.
+- **Write failure.** In an isolated profile disable a rule and force either runtime YAML or settings writes to fail. Add and move rules, then compare both files and the ordered `GET /rules` rows, including disabled flags, with the originals. A failed add must retain the draft. If the core ignores disabled-state restoration, expect a recovery error and no success notice.
+
 ## Gotchas
 
 - At narrow widths (`960x640`), the recent-hit column hides deliberately; verify `rule-sw-*` switches stay aligned and unclipped.

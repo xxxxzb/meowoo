@@ -34,6 +34,12 @@ pub struct RuleRef {
 }
 
 impl RuleRef {
+    fn is_fallback(&self) -> bool {
+        self.rule
+            .split_once(',')
+            .is_some_and(|(kind, _)| is_fallback(kind))
+    }
+
     #[must_use]
     pub fn new(rule: impl Into<String>, occurrence: usize) -> Self {
         Self {
@@ -48,6 +54,7 @@ impl RuleRef {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RulePlacement {
     Top,
+    BeforeFirstFallback,
     Before { anchor: RuleRef },
     After { anchor: RuleRef },
 }
@@ -56,7 +63,7 @@ impl RulePlacement {
     #[must_use]
     pub fn anchor(&self) -> Option<&RuleRef> {
         match self {
-            Self::Top => None,
+            Self::Top | Self::BeforeFirstFallback => None,
             Self::Before { anchor } | Self::After { anchor } => Some(anchor),
         }
     }
@@ -99,7 +106,7 @@ impl RuleOverlay {
         }
     }
 
-    pub fn insert_user_rule(&mut self, rule: &str, base: &[String], fallback: Option<RuleRef>) {
+    pub fn insert_user_rule(&mut self, rule: &str, base: &[String]) {
         let raw = rule.trim();
         if raw.is_empty() {
             return;
@@ -110,13 +117,10 @@ impl RuleOverlay {
             .filter(|r| r.trim() == raw)
             .count();
         self.record_append(raw);
-        if let Some(anchor) = fallback {
-            self.record_move(
-                RuleRef::new(raw, occurrence),
-                RulePlacement::Before { anchor },
-                base,
-            );
-        }
+        self.moves.push(RuleMove {
+            rule: RuleRef::new(raw, occurrence),
+            placement: RulePlacement::BeforeFirstFallback,
+        });
     }
 
     /// Records a rule reorder and prunes superseded earlier moves of the same rule.
@@ -130,7 +134,9 @@ impl RuleOverlay {
         for (idx, mv) in self.moves.iter().enumerate().rev() {
             if mv.rule == rule {
                 remove_indices.push(idx);
-            } else if mv.placement.anchor() == Some(&rule) {
+            } else if mv.placement.anchor() == Some(&rule)
+                || (mv.placement == RulePlacement::BeforeFirstFallback && rule.is_fallback())
+            {
                 break;
             }
         }
@@ -141,7 +147,12 @@ impl RuleOverlay {
 
         let unmoved = build_base_with_added(base_rules, &self.added_rules);
         let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules);
-        if moved == unmoved {
+        if moved == unmoved
+            && !self
+                .moves
+                .iter()
+                .any(|mv| mv.placement == RulePlacement::BeforeFirstFallback)
+        {
             self.moves.clear();
         }
     }
@@ -273,23 +284,6 @@ impl ResolvedRules {
     #[must_use]
     pub fn align_slots_with_live(&self, live: &[RuleEntry]) -> Vec<Option<LiveRuleSlot>> {
         let prefix_len = self.prefix_rules.len();
-        if live.len() == prefix_len + self.entries.len()
-            && self
-                .prefix_rules
-                .iter()
-                .zip(live.iter())
-                .all(|(raw, entry)| rule_matches_entry(raw, entry))
-        {
-            return (0..prefix_len)
-                .map(|_| Some(LiveRuleSlot::SystemHostsPrefix))
-                .chain(
-                    self.entries
-                        .iter()
-                        .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
-                )
-                .collect();
-        }
-
         let mut out = Vec::with_capacity(live.len());
         let mut live_idx = 0usize;
         let mut prefix_cursor = 0usize;
@@ -439,6 +433,7 @@ fn build_base_with_added(base_rules: &[String], added_rules: &[String]) -> Vec<R
 }
 
 fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove], disabled: &[RuleRef]) -> Vec<RuleRef> {
+    let enabled_fallback = |r: &RuleRef| r.is_fallback() && !disabled.contains(r);
     for mv in moves {
         let Some(src_idx) = items.iter().position(|r| r == &mv.rule) else {
             continue;
@@ -448,21 +443,19 @@ fn apply_moves(mut items: Vec<RuleRef>, moves: &[RuleMove], disabled: &[RuleRef]
                 let item = items.remove(src_idx);
                 items.insert(0, item);
             }
+            RulePlacement::BeforeFirstFallback => {
+                let item = items.remove(src_idx);
+                let to = items.iter().position(&enabled_fallback).unwrap_or(src_idx);
+                items.insert(to, item);
+            }
             RulePlacement::Before { anchor } => {
                 if anchor == &mv.rule {
                     continue;
                 }
                 let item = items.remove(src_idx);
-                let is_catch_all = |r: &RuleRef| {
-                    r.rule
-                        .split_once(',')
-                        .is_some_and(|(kind, _)| is_fallback(kind))
-                };
                 let target = items.iter().position(|r| r == anchor).or_else(|| {
-                    if is_catch_all(anchor) {
-                        items.iter().position(|candidate| {
-                            is_catch_all(candidate) && !disabled.contains(candidate)
-                        })
+                    if anchor.is_fallback() {
+                        items.iter().position(&enabled_fallback)
                     } else {
                         None
                     }
@@ -497,6 +490,7 @@ fn canonical_rule_type(s: &str) -> String {
         .collect();
     // `meow` reports both IP-CIDR and IP-CIDR6 as `IPCIDR` (and likewise for SRC-IP-CIDR6).
     match norm.as_str() {
+        "final" => "match".into(),
         "ipcidr6" => "ipcidr".into(),
         "srcipcidr6" => "srcipcidr".into(),
         _ => norm,
@@ -688,11 +682,7 @@ mod tests {
         let mut overlay = RuleOverlay::default();
         let mut base = strs(&["DOMAIN,one.test,DIRECT", "MATCH,A"]);
         overlay.record_append("DOMAIN,old.test,DIRECT");
-        overlay.insert_user_rule(
-            "DOMAIN,new.test,DIRECT",
-            &base,
-            Some(RuleRef::new("MATCH,A", 0)),
-        );
+        overlay.insert_user_rule("DOMAIN,new.test,DIRECT", &base);
         for policy in ["A", "B"] {
             base[1] = format!("MATCH,{policy}");
             let resolved = apply_rule_overlay(&base, Some(&overlay))
@@ -706,6 +696,36 @@ mod tests {
                     &base[1],
                     "DOMAIN,old.test,DIRECT"
                 ])
+            );
+        }
+    }
+
+    #[test]
+    fn initial_placement_survives_new_earlier_fallback_and_absent_fallback() {
+        let user = "DOMAIN,user.test,DIRECT";
+        let old = "DOMAIN,legacy.test,DIRECT";
+        for original in [strs(&["MATCH,A"]), vec![]] {
+            let mut ov = RuleOverlay::default();
+            ov.record_append(old);
+            ov.insert_user_rule(user, &original);
+            ov.set_disabled(RuleRef::new("MATCH,off", 0), true);
+            for first in ["MATCH,B", "FINAL,B"] {
+                let refreshed = strs(&["MATCH,off", first, "MATCH,A"]);
+                assert_eq!(
+                    apply_rule_overlay(&refreshed, Some(&ov)).raw_rules(),
+                    strs(&["MATCH,off", user, first, "MATCH,A", old])
+                );
+            }
+            ov.record_move(
+                RuleRef::new(user, 0),
+                RulePlacement::After {
+                    anchor: RuleRef::new(old, 0),
+                },
+                &original,
+            );
+            assert_eq!(
+                apply_rule_overlay(&strs(&["MATCH,B", "MATCH,A"]), Some(&ov)).raw_rules(),
+                strs(&["MATCH,B", "MATCH,A", old, user])
             );
         }
     }

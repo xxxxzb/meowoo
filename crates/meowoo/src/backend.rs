@@ -1368,136 +1368,13 @@ impl<
                 }
             }
             UiCommand::ToggleRule { index, disabled } => {
-                if let Some(c) = self.client.clone() {
-                    let Ok(active_sub_yaml) =
-                        profile_or_notify(&self.dirs, &self.settings, &self.emit)
-                    else {
-                        return;
-                    };
-                    let resolved_before = resolve_runtime_rules_with_system_hosts(
-                        active_sub_yaml.as_deref(),
-                        self.settings.active_rule_overlay(),
-                        &self.system_hosts,
-                    )
-                    .ok();
-                    let live_before = c.rules().await.ok();
-                    let target_slot = resolved_before.as_ref().and_then(|res| {
-                        res.slot_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
-                    });
-                    if matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix)) {
-                        self.emit.toast(
-                            ToastLevel::Info,
-                            "系统 /etc/hosts 规则默认置顶直连，不支持停用",
-                            None,
-                        );
-                        if let Some(r) = live_before {
-                            self.emit.send(BackendEvent::Rules(r));
-                        } else if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                        return;
-                    }
-                    let target_ref = match target_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    if let Err(e) = c.set_rule_disabled(index, disabled).await {
-                        self.emit
-                            .toast_formatted_error("更新规则状态失败", format_client_error(&e));
-                    } else if let Some(rule_ref) = target_ref {
-                        edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                            let scope_id = next.active_subscription_id.clone();
-                            next.active_rule_overlay_mut()
-                                .set_disabled(rule_ref, disabled);
-                            next.prune_empty_rule_overlay(scope_id.as_deref());
-                        });
-                    }
-                    if let Ok(r) = c.rules().await {
-                        self.emit.send(BackendEvent::Rules(r));
-                    }
-                }
+                self.edit_rule(RuleEdit::Toggle { index, disabled }).await;
             }
             UiCommand::ReorderRule { from, to } => {
-                if let Some(c) = self.client.clone() {
-                    let Ok(active_sub_yaml) =
-                        profile_or_notify(&self.dirs, &self.settings, &self.emit)
-                    else {
-                        return;
-                    };
-                    let base_rules = extract_base_rules(active_sub_yaml.as_deref()).ok();
-                    let resolved_before = resolve_runtime_rules_with_system_hosts(
-                        active_sub_yaml.as_deref(),
-                        self.settings.active_rule_overlay(),
-                        &self.system_hosts,
-                    )
-                    .ok();
-                    let live_before = c.rules().await.ok();
-                    let live_slice = live_before.as_ref().map(|s| s.rules.as_slice());
-                    let moved_slot = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.slot_at(live_slice, from));
-                    let target_slot = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.slot_at(live_slice, to));
-                    if matches!(moved_slot, Some(LiveRuleSlot::SystemHostsPrefix))
-                        || matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix))
-                    {
-                        self.emit.toast(
-                            ToastLevel::Info,
-                            "系统 /etc/hosts 规则默认置顶直连，无法调整到其上方",
-                            None,
-                        );
-                        if let Some(r) = live_before {
-                            self.emit.send(BackendEvent::Rules(r));
-                        } else if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                        return;
-                    }
-                    let moved_ref = match moved_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    let target_ref = match target_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    let first_managed = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.first_managed_live_index(live_slice));
-                    if let Err(e) = c.reorder_rule(from, to).await {
-                        self.emit
-                            .toast_formatted_error("调整规则顺序失败", format_client_error(&e));
-                    } else if from != to
-                        && let (Some(base), Some(moved)) = (base_rules, moved_ref)
-                    {
-                        let placement = if from > to && first_managed == Some(to) {
-                            Some(RulePlacement::Top)
-                        } else if from > to {
-                            target_ref.map(|anchor| RulePlacement::Before { anchor })
-                        } else {
-                            target_ref.map(|anchor| RulePlacement::After { anchor })
-                        };
-                        if let Some(placement) = placement {
-                            let saved =
-                                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                    let scope_id = next.active_subscription_id.clone();
-                                    next.active_rule_overlay_mut()
-                                        .record_move(moved, placement, &base);
-                                    next.prune_empty_rule_overlay(scope_id.as_deref());
-                                });
-                            if saved {
-                                self.sync_runtime_config_on_disk();
-                            }
-                        }
-                    }
-                    if let Ok(r) = c.rules().await {
-                        self.emit.send(BackendEvent::Rules(r));
-                    }
-                }
+                self.edit_rule(RuleEdit::Move { from, to }).await;
             }
             UiCommand::AppendRule { rule } => {
-                let index = self.add_user_rule(rule.trim()).await;
+                let index = self.edit_rule(RuleEdit::Add(rule.trim())).await;
                 self.emit.send(BackendEvent::RuleSaved { rule, index });
             }
             UiCommand::RefreshRuleProvider(name) => {

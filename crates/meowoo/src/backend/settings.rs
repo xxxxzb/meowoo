@@ -1,4 +1,50 @@
 use super::*;
+use meowoo_model::{
+    RuleEntry, RulesSnapshot, apply_rule_overlay,
+    rule_overlay::{first_fallback, is_fallback},
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum RuleEdit<'a> {
+    Toggle { index: usize, disabled: bool },
+    Move { from: usize, to: usize },
+    Add(&'a str),
+}
+
+fn disabled_indices(rules: &[RuleEntry]) -> Vec<usize> {
+    rules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.extra.disabled.then_some(i))
+        .collect()
+}
+
+async fn checked_rules(
+    core: &CoreClient,
+    expected: impl Fn(&[RuleEntry]) -> Option<Vec<usize>>,
+) -> Result<RulesSnapshot, String> {
+    let mut live = core.rules().await.map_err(|e| e.to_string())?;
+    let disabled = expected(&live.rules).ok_or("内核规则顺序不一致")?;
+    let changes: Vec<_> = live
+        .rules
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let state = disabled.binary_search(&i).is_ok();
+            (r.extra.disabled != state).then_some((i, state))
+        })
+        .collect();
+    if !changes.is_empty() {
+        core.set_rules_disabled(&changes)
+            .await
+            .map_err(|e| e.to_string())?;
+        live = core.rules().await.map_err(|e| e.to_string())?;
+        if expected(&live.rules).is_none() || disabled_indices(&live.rules) != disabled {
+            return Err("内核规则顺序或禁用状态不一致".into());
+        }
+    }
+    Ok(live)
+}
 
 pub(super) fn core_is_under_helper(machine: &CoreMachine) -> bool {
     machine.status.is_under_helper() || machine.is_pre_swap_under_helper()
@@ -10,104 +56,270 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
-    pub(super) async fn add_user_rule(&mut self, raw: &str) -> Option<usize> {
-        use meowoo_model::rule_overlay::{first_fallback, is_fallback};
+    pub(super) async fn edit_rule(&mut self, edit: RuleEdit<'_>) -> Option<usize> {
         let Some(core) = self.client.clone() else {
             self.emit
-                .toast(ToastLevel::Warning, "内核未运行，无法添加规则", None);
-            return None;
-        };
-        if !raw.contains(',') || raw.contains(['\n', '\r']) {
-            self.emit.toast_formatted_error(
-                "添加规则失败",
-                format_text_error("请输入一条完整的规则", "规则格式无效"),
-            );
-            return None;
-        }
-        let Ok(profile) = profile_or_notify(&self.dirs, &self.settings, &self.emit) else {
-            return None;
-        };
-        let Ok(base) = extract_base_rules(profile.as_deref()) else {
-            self.emit
-                .toast(ToastLevel::Warning, "无法读取当前订阅的规则", None);
+                .toast(ToastLevel::Warning, "内核未运行，无法修改规则", None);
             return None;
         };
         let before = match core.rules().await {
-            Ok(s) => s,
-            Err(e) => {
+            Ok(snapshot) => snapshot,
+            Err(err) => {
                 self.emit
-                    .toast_formatted_error("读取当前规则失败", format_client_error(&e));
+                    .toast_formatted_error("读取当前规则失败", format_client_error(&err));
                 return None;
             }
         };
-        let target = first_fallback(&before.rules);
-        if target.is_some() && raw.split_once(',').is_some_and(|(t, _)| is_fallback(t)) {
-            self.emit.toast(
-                ToastLevel::Warning,
-                "已有启用的兜底规则，请先停用原规则",
-                None,
-            );
-            return None;
+        let result = self.commit_rule_edit(&core, &before, edit).await;
+        match result {
+            Ok((live, index)) => {
+                self.emit.send(BackendEvent::Rules(live));
+                if let Some(i) = index {
+                    self.emit.toast(
+                        ToastLevel::Success,
+                        "已添加规则",
+                        Some(format!("第 {} 条 · 规则模式下生效", i + 1)),
+                    );
+                }
+                index
+            }
+            Err(()) => {
+                if let Ok(live) = core.rules().await {
+                    self.emit.send(BackendEvent::Rules(live));
+                }
+                None
+            }
         }
-        let anchor = if let Some(to) = target {
-            let resolved =
-                meowoo_model::apply_rule_overlay(&base, self.settings.active_rule_overlay())
-                    .with_prefix_rules(self.system_hosts.direct_rules());
-            let Some(anchor) = resolved.rule_ref_at(Some(&before.rules), to) else {
+    }
+
+    async fn commit_rule_edit(
+        &mut self,
+        core: &CoreClient,
+        before: &RulesSnapshot,
+        edit: RuleEdit<'_>,
+    ) -> Result<(RulesSnapshot, Option<usize>), ()> {
+        let profile = profile_or_notify(&self.dirs, &self.settings, &self.emit)?;
+        let base = extract_base_rules(profile.as_deref()).map_err(|err| {
+            self.emit
+                .toast_formatted_error("读取规则失败", format_config_gen_error(&err));
+        })?;
+        let resolve = |settings: &AppSettings| {
+            apply_rule_overlay(&base, settings.active_rule_overlay())
+                .with_prefix_rules(self.system_hosts.direct_rules())
+        };
+        let current = resolve(&self.settings);
+        let slots = current.align_slots_with_live(&before.rules);
+        let managed = |i: usize| match slots.get(i) {
+            Some(Some(LiveRuleSlot::Managed(id))) => Ok(id.clone()),
+            Some(Some(LiveRuleSlot::SystemHostsPrefix)) => {
                 self.emit.toast(
-                    ToastLevel::Warning,
-                    "规则列表已变化，请重新加载后再添加",
+                    ToastLevel::Info,
+                    "系统 /etc/hosts 规则默认置顶直连，不支持修改",
                     None,
                 );
-                return None;
-            };
-            Some(anchor)
-        } else {
-            None
+                Err(())
+            }
+            _ => {
+                self.emit
+                    .toast(ToastLevel::Warning, "规则列表已变化，请重新加载配置", None);
+                Err(())
+            }
         };
-        if let Err(e) = core.append_rule(raw).await {
-            self.emit
-                .toast_formatted_error("添加规则失败", format_client_error(&e));
-            return None;
+        let mut next = self.settings.clone();
+        let overlay = next.active_rule_overlay_mut();
+        let mut added = None;
+        match edit {
+            RuleEdit::Toggle { index, disabled } => overlay.set_disabled(managed(index)?, disabled),
+            RuleEdit::Move { from, to } => {
+                let moved = managed(from)?;
+                let anchor = managed(to)?;
+                if from == to {
+                    return Ok((before.clone(), None));
+                }
+                let placement = if from > to
+                    && slots
+                        .iter()
+                        .position(|s| matches!(s, Some(LiveRuleSlot::Managed(_))))
+                        == Some(to)
+                {
+                    RulePlacement::Top
+                } else if from > to {
+                    RulePlacement::Before { anchor }
+                } else {
+                    RulePlacement::After { anchor }
+                };
+                overlay.record_move(moved, placement, &base);
+            }
+            RuleEdit::Add(raw) => {
+                if !raw.contains(',') || raw.contains(['\n', '\r']) {
+                    self.emit.toast_formatted_error(
+                        "添加规则失败",
+                        format_text_error("请输入一条完整的规则", "规则格式无效"),
+                    );
+                    return Err(());
+                }
+                let fallback = first_fallback(&before.rules);
+                if fallback.is_some()
+                    && raw
+                        .split_once(',')
+                        .is_some_and(|(kind, _)| is_fallback(kind))
+                {
+                    self.emit.toast(
+                        ToastLevel::Warning,
+                        "已有启用的兜底规则，请先停用原规则",
+                        None,
+                    );
+                    return Err(());
+                }
+                added = Some(fallback.unwrap_or(before.rules.len()));
+                overlay.insert_user_rule(raw, &base);
+            }
         }
-        let tail = before.rules.len();
-        let positioned = if let Some(to) = target
-            && let Err(e) = core.reorder_rule(tail, to).await
-        {
+        if slots.iter().any(Option::is_none) {
             self.emit
-                .toast_formatted_error("调整新规则位置失败", format_client_error(&e));
-            false
-        } else {
-            true
+                .toast(ToastLevel::Warning, "规则列表已变化，请重新加载配置", None);
+            return Err(());
+        }
+        next.prune_empty_rule_overlay(self.settings.active_subscription_id.as_deref());
+        let desired = resolve(&next);
+        let reordered = current
+            .entries
+            .iter()
+            .map(|r| &r.id)
+            .ne(desired.entries.iter().map(|r| &r.id));
+        let render = |settings| {
+            build_runtime_config_with_system_hosts(
+                &effective_settings(settings, self.active_port),
+                self.mode,
+                core_is_under_helper(&self.machine) && self.helper.tun_desired,
+                profile.as_deref(),
+                &self.system_hosts,
+            )
+            .map_err(|err| {
+                self.emit
+                    .toast_formatted_error("生成规则配置失败", format_config_gen_error(&err))
+            })
         };
-        let saved = positioned
-            && edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                next.active_rule_overlay_mut()
-                    .insert_user_rule(raw, &base, anchor);
-            });
-        if saved {
-            self.sync_runtime_config_on_disk();
-            self.emit.toast(
-                ToastLevel::Success,
-                "已添加规则",
-                Some(format!(
-                    "第 {} 条 · 规则模式下生效",
-                    target.unwrap_or(tail) + 1
-                )),
-            );
-        } else if let Err(e) = self.hot_apply_system_hosts_update().await {
-            self.emit.toast_formatted_error(
-                "无法恢复原规则，请重新加载配置",
-                format_text_error("运行规则可能与已保存的配置不一致", &e),
-            );
-        } else {
-            self.emit
-                .toast(ToastLevel::Warning, "新规则未保存，已恢复原规则", None);
+        let yaml = render(&next)?;
+        let previous = match std::fs::read_to_string(&self.dirs.config_yaml) {
+            Ok(yaml) => Some(yaml),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                self.emit.toast_formatted_error(
+                    "读取当前配置失败",
+                    format_io_error("读取当前配置", &err),
+                );
+                return Err(());
+            }
+        };
+        let original = match &previous {
+            Some(yaml) => yaml.clone(),
+            None => render(&self.settings)?,
+        };
+        let mut wrote_yaml = false;
+        let result = async {
+            match edit {
+                RuleEdit::Toggle { .. } if reordered => self.apply_live_yaml(&yaml).await?,
+                RuleEdit::Toggle { index, disabled } => core
+                    .set_rule_disabled(index, disabled)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                RuleEdit::Move { from, to } => core
+                    .reorder_rule(from, to)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                RuleEdit::Add(raw) => {
+                    core.append_rule(raw).await.map_err(|e| e.to_string())?;
+                    let tail = before.rules.len();
+                    if let Some(to) = added
+                        && to < tail
+                    {
+                        core.reorder_rule(tail, to)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            let live = checked_rules(core, |rules| {
+                if rules.len() != before.rules.len() + usize::from(added.is_some())
+                    || desired
+                        .align_slots_with_live(rules)
+                        .iter()
+                        .any(Option::is_none)
+                {
+                    return None;
+                }
+                Some(desired.live_disabled_indices(rules))
+            })
+            .await?;
+            if reordered {
+                atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes())
+                    .map_err(|e| format!("写入运行配置失败：{e}"))?;
+                wrote_yaml = true;
+            }
+            save_settings(&self.dirs, &next).map_err(|e| format!("保存设置失败：{e}"))?;
+            Ok::<_, String>(live)
         }
-        if let Ok(rules) = core.rules().await {
-            self.emit.send(BackendEvent::Rules(rules));
+        .await;
+        match result {
+            Ok(live) => {
+                self.settings = next;
+                self.emit
+                    .send(BackendEvent::Settings(Box::new(self.settings.clone())));
+                Ok((live, added))
+            }
+            Err(err) => {
+                let disk = if !wrote_yaml {
+                    Ok(())
+                } else if let Some(old) = previous {
+                    atomic_write_private(&self.dirs.config_yaml, old.as_bytes())
+                } else {
+                    std::fs::remove_file(&self.dirs.config_yaml)
+                };
+                let restored = self.restore_rules(core, before, &original).await;
+                let title = if added.is_some() {
+                    "添加规则失败"
+                } else {
+                    "修改规则失败"
+                };
+                match restored.and(disk.map_err(|e| e.to_string())) {
+                    Ok(()) => self.emit.toast_formatted_error(
+                        format!("{title}，已恢复原规则"),
+                        FormattedError::with_detail("规则变更未保存", err),
+                    ),
+                    Err(reason) => self.emit.toast_formatted_error(
+                        format!("{title}，无法恢复原规则，请重新加载配置"),
+                        FormattedError::with_detail(
+                            "运行规则可能与已保存的配置不一致",
+                            format!("{err}；{reason}"),
+                        ),
+                    ),
+                }
+                Err(())
+            }
         }
-        saved.then_some(target.unwrap_or(tail))
+    }
+
+    async fn restore_rules(
+        &mut self,
+        core: &CoreClient,
+        before: &RulesSnapshot,
+        yaml: &str,
+    ) -> Result<(), String> {
+        let same_order = |rules: &[RuleEntry]| {
+            rules.len() == before.rules.len()
+                && rules.iter().zip(&before.rules).all(|(a, b)| {
+                    a.rule_type == b.rule_type && a.payload == b.payload && a.proxy == b.proxy
+                })
+        };
+        if !core.rules().await.is_ok_and(|s| same_order(&s.rules)) {
+            self.apply_live_yaml(yaml).await?;
+        }
+        checked_rules(core, |rules| {
+            same_order(rules).then(|| disabled_indices(&before.rules))
+        })
+        .await?;
+        Ok(())
     }
 
     pub(super) async fn apply_settings_change(
@@ -298,23 +510,6 @@ impl<
             }
         }
         Ok(())
-    }
-
-    pub(super) fn sync_runtime_config_on_disk(&self) {
-        let eff = effective_settings(&self.settings, self.active_port);
-        let Ok(active_sub_yaml) = load_active_profile_yaml(&self.dirs, &self.settings) else {
-            return;
-        };
-        let tun_req = core_is_under_helper(&self.machine) && self.helper.tun_desired;
-        if let Ok(yaml) = build_runtime_config_with_system_hosts(
-            &eff,
-            self.mode,
-            tun_req,
-            active_sub_yaml.as_deref(),
-            &self.system_hosts,
-        ) {
-            let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
-        }
     }
 }
 

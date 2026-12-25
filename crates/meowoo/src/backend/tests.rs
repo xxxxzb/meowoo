@@ -11405,6 +11405,149 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
 }
 
 #[tokio::test]
+async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping live rule rollback: no meow binary installed");
+        return;
+    };
+    let mut initial = AppSettings {
+        mixed_port: pick_free_port(),
+        ..Default::default()
+    };
+    let old = "DOMAIN,old.test,DIRECT";
+    let overlay = initial.active_rule_overlay_mut();
+    overlay.insert_user_rule(old, &extract_base_rules(None).unwrap());
+    overlay.set_disabled(meowoo_model::RuleRef::new(old, 0), true);
+    save_settings(&dirs, &initial).unwrap();
+    let settings_bytes = std::fs::read(&dirs.settings_json).unwrap();
+    let yaml = meowoo_core_manager::build_runtime_config(&initial, OutboundMode::Rule, false, None)
+        .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, initial.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    client.set_rule_disabled(0, true).await.unwrap();
+    let before = rule_summary(&client.rules().await.unwrap());
+    assert!(before[0].3);
+    let (emit, rx) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    rt.client = Some(client.clone());
+    for path in [&dirs.config_yaml, &dirs.settings_json] {
+        let backup = path.with_extension("bak");
+        std::fs::rename(path, &backup).unwrap();
+        std::os::unix::fs::symlink(&backup, path).unwrap();
+        let mut commands = vec![
+            UiCommand::AppendRule {
+                rule: "DOMAIN,new.test,DIRECT".into(),
+            },
+            UiCommand::ReorderRule { from: 0, to: 1 },
+        ];
+        if path == &dirs.settings_json {
+            commands.push(UiCommand::ToggleRule {
+                index: 0,
+                disabled: false,
+            });
+        }
+        for cmd in commands {
+            let adding = matches!(cmd, UiCommand::AppendRule { .. });
+            rt.handle_command(cmd).await;
+            let events = drain_events(&rx);
+            assert!(events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("已恢复原规则") && t.detail.as_deref().is_some_and(|d| d.contains("symlink")))), "{events:?}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Success))
+            );
+            if adding {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, BackendEvent::RuleSaved { index: None, .. }))
+                );
+            }
+            assert_eq!(rule_summary(&client.rules().await.unwrap()), before);
+            assert_eq!(rt.settings, initial);
+            assert_eq!(std::fs::read(&dirs.settings_json).unwrap(), settings_bytes);
+            assert_eq!(std::fs::read_to_string(&dirs.config_yaml).unwrap(), yaml);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+    }
+    core.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn rule_append_rollback_never_claims_recovery_when_disable_patch_is_ignored() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, rx) = test_emitter();
+    let mut initial = AppSettings::default();
+    let base = extract_base_rules(None).unwrap();
+    initial
+        .active_rule_overlay_mut()
+        .set_disabled(meowoo_model::RuleRef::new(&base[0], 0), true);
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    std::fs::create_dir(&dirs.settings_json).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        let mut rows =
+            vec![serde_json::json!({"type":"Match","proxy":"节点选择","extra":{"disabled":true}})];
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 16384];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /rules ") {
+                serde_json::json!({"rules":rows}).to_string()
+            } else {
+                if req.starts_with("POST /rules/append") {
+                    rows.push(
+                        serde_json::json!({"type":"Domain","payload":"new.test","proxy":"DIRECT"}),
+                    );
+                } else if req.starts_with("PUT /configs") {
+                    rows.truncate(1);
+                    rows[0]["extra"]["disabled"] = false.into();
+                }
+                String::new()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    rt.handle_command(UiCommand::AppendRule {
+        rule: "DOMAIN,new.test,DIRECT".into(),
+    })
+    .await;
+    let events = drain_events(&rx);
+    assert!(events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("无法恢复原规则") && t.detail.as_deref().is_some_and(|d| d.contains("禁用状态")))), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("已恢复") || t.level == ToastLevel::Success)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::RuleSaved { index: None, .. }))
+    );
+    assert_eq!(rt.settings, initial);
+    assert!(!dirs.config_yaml.exists());
+    server.abort();
+}
+
+#[tokio::test]
 async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
