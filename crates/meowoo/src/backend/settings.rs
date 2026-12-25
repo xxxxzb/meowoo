@@ -67,8 +67,21 @@ fn handoff_moves(
     (order == target).then_some(moves)
 }
 
+fn read_adopted_config(dirs: &AppDirs, expected: &ResolvedRules) -> Result<String, String> {
+    let yaml = std::fs::read_to_string(&dirs.config_yaml).map_err(|e| e.to_string())?;
+    let saved = meowoo_helper_proto::parse_yaml_no_duplicate_keys(&yaml)?;
+    if saved["rules"] != serde_json::json!(expected.raw_rules()) {
+        return Err("运行配置与接管的规则不符".into());
+    }
+    Ok(yaml)
+}
+
 async fn confirm_rule_state(core: &CoreClient, expected: &ResolvedRules) -> Result<(), String> {
-    let live = core.rules().await.map_err(|err| err.to_string())?;
+    // A write may already have taken effect. Retry only a failed read, never a mismatched list.
+    let live = match core.rules().await {
+        Ok(live) => live,
+        Err(_) => core.rules().await.map_err(|err| err.to_string())?,
+    };
     if matching_rule_slots(expected, &live.rules).is_none() {
         return Err("内核规则顺序或禁用状态不一致".into());
     }
@@ -209,9 +222,16 @@ impl<
             if actual == saved || actual.iter().any(|i| saved.binary_search(i).is_err()) {
                 return Ok(());
             }
+            read_adopted_config(&self.dirs, &current)?;
+            let checked = core.rules().await.map_err(|e| e.to_string())?;
+            if ordered_rule_slots(&current, &checked.rules).is_none()
+                || disabled_indices(&checked.rules) != actual
+            {
+                return Err("内核规则顺序或禁用状态不一致".into());
+            }
             let missing: Vec<_> = saved
                 .into_iter()
-                .filter(|&i| !live.rules[i].extra.disabled)
+                .filter(|&i| !checked.rules[i].extra.disabled)
                 .map(|i| (i, true))
                 .collect();
             core.set_rules_disabled(&missing)
@@ -228,12 +248,7 @@ impl<
             return Ok(());
         }
         let moves = handoff_moves(overlay, &legacy, &current).ok_or("无法确定规则移动位置")?;
-        let previous =
-            std::fs::read_to_string(&self.dirs.config_yaml).map_err(|e| e.to_string())?;
-        let saved = meowoo_helper_proto::parse_yaml_no_duplicate_keys(&previous)?;
-        if saved["rules"] != serde_json::json!(legacy.raw_rules()) {
-            return Err("运行配置与接管的规则不符".into());
-        }
+        let previous = read_adopted_config(&self.dirs, &legacy)?;
         let yaml = build_runtime_config_with_system_hosts(
             eff,
             self.mode,

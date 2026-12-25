@@ -1,5 +1,6 @@
 use super::*;
 use meowoo_model::{RuleRef, RulesSnapshot};
+use serde_json::json;
 
 const SUB: &str = "work";
 const BASE: &str = "DOMAIN,example.test,DIRECT";
@@ -262,11 +263,140 @@ async fn moves_disabled_rules_and_rolls_back_failed_config_write() {
     assert!(!dirs.settings_json.exists());
 }
 
-#[tokio::test]
-async fn handoff_and_edits_never_write_unknown_lists() {
-    use serde_json::json;
+async fn rule_server(
+    mut respond: impl FnMut(&str) -> Option<RulesSnapshot> + Send + 'static,
+) -> (CoreClient, tokio::task::JoinHandle<()>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let (status, body) = match respond(&String::from_utf8_lossy(&buf[..n])) {
+                Some(snapshot) => ("200 OK", serde_json::to_string(&snapshot).unwrap()),
+                None => ("503 Service Unavailable", String::new()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    (client, server)
+}
+
+#[tokio::test]
+async fn handoff_checks_raw_rules_before_restoring_missing_disables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let mut settings = old_settings();
+    settings.rule_overlays.clear();
+    let plain = "IP-CIDR,10.0.0.0/8,DIRECT";
+    let limited = format!("{plain},no-resolve");
+    settings
+        .active_rule_overlay_mut()
+        .set_disabled(RuleRef::new(&limited, 0), true);
+    let profile = format!("rules: ['{limited}', '{plain}']\n");
+    let swapped = format!("rules: ['{plain}', '{limited}']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let (emit, _events) = test_emitter();
+    let rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let initial: RulesSnapshot = serde_json::from_value(json!({"rules":[
+        {"index":0,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"},
+        {"index":1,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"}
+    ]}))
+    .unwrap();
+    for (yaml, changed) in [(&swapped, false), (&profile, true), (&profile, false)] {
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+        let mut live = initial.clone();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&writes);
+        let (client, server) = rule_server(move |request| {
+            if request.starts_with("GET /rules ") {
+                let snapshot = live.clone();
+                if changed {
+                    live.rules[1].extra.disabled = true;
+                }
+                return Some(snapshot);
+            }
+            observed.fetch_add(1, Ordering::SeqCst);
+            assert!(request.starts_with("PATCH /rules/disable "));
+            live.rules[0].extra.disabled = true;
+            Some(live.clone())
+        })
+        .await;
+        let result = rt.sync_adopted_rules(&client, &settings).await;
+        let should_restore = yaml == &profile && !changed;
+        assert_eq!(writes.load(Ordering::SeqCst), usize::from(should_restore));
+        assert_eq!(result.is_ok(), should_restore, "{result:?}");
+        assert_eq!(std::fs::read_to_string(&dirs.config_yaml).unwrap(), *yaml);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn handoff_retries_only_the_read_after_a_move_and_stops_on_unknown_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let settings = old_settings();
+    let profile = format!("rules: ['{BASE}', 'MATCH,DIRECT']\n");
+    let yaml = format!("rules: ['{BASE}', 'MATCH,DIRECT', '{USER}']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let (emit, _events) = test_emitter();
+    let rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    for unknown in [false, true] {
+        atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+        let mut live: RulesSnapshot = serde_json::from_value(json!({"rules":[
+            {"index":0,"type":"Domain","payload":"example.test","proxy":"DIRECT"},
+            {"index":1,"type":"Match","proxy":"DIRECT"},
+            {"index":2,"type":"Domain","payload":"one.test","proxy":"DIRECT"}
+        ]}))
+        .unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&writes);
+        let mut fail_read = false;
+        let (client, server) = rule_server(move |request| {
+            if !request.starts_with("GET /rules ") {
+                observed.fetch_add(1, Ordering::SeqCst);
+                assert!(request.starts_with("POST /rules/reorder "));
+                live.rules.swap(1, 2);
+                live.rules[1].index = 1;
+                live.rules[2].index = 2;
+                live.rules[1].extra.disabled = unknown;
+                fail_read = true;
+            } else if std::mem::take(&mut fail_read) {
+                return None;
+            }
+            Some(live.clone())
+        })
+        .await;
+        let result = rt.sync_adopted_rules(&client, &settings).await;
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let saved = std::fs::read_to_string(&dirs.config_yaml).unwrap();
+        if unknown {
+            assert!(result.is_err());
+            assert_eq!(saved, yaml);
+        } else {
+            result.unwrap();
+            assert_eq!(
+                extract_base_rules(Some(&saved)).unwrap(),
+                [BASE, USER, "MATCH,DIRECT"]
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn handoff_and_edits_never_write_unknown_lists() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(tmp.path().join("app"));
     dirs.ensure_layout().unwrap();
@@ -278,11 +408,6 @@ async fn handoff_and_edits_never_write_unknown_lists() {
     atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
     let (emit, events) = test_emitter();
     let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .unwrap();
-    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
-    rt.client = Some(client.clone());
     let current: RulesSnapshot = serde_json::from_value(json!({"rules":[
         {"index":0,"type":"Domain","payload":"example.test","proxy":"DIRECT"},
         {"index":1,"type":"Domain","payload":"one.test","proxy":"DIRECT"},
@@ -295,29 +420,19 @@ async fn handoff_and_edits_never_write_unknown_lists() {
     let snapshots = Arc::clone(&responses);
     let writes = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&writes);
-    let server = tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            if !buf[..n].starts_with(b"GET /rules ") {
-                observed.fetch_add(1, Ordering::SeqCst);
-            }
-            let body = {
-                let mut states = snapshots.lock().unwrap();
-                let reply = serde_json::to_string(&states[0]).unwrap();
-                if states.len() > 1 {
-                    states.remove(0);
-                }
-                reply
-            };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(reply.as_bytes()).await.unwrap();
+    let (client, server) = rule_server(move |request| {
+        if !request.starts_with("GET /rules ") {
+            observed.fetch_add(1, Ordering::SeqCst);
         }
-    });
+        let mut states = snapshots.lock().unwrap();
+        Some(if states.len() > 1 {
+            states.remove(0)
+        } else {
+            states[0].clone()
+        })
+    })
+    .await;
+    rt.client = Some(client.clone());
     rt.sync_adopted_rules(&client, &settings).await.unwrap();
     let mut wrong_target = legacy.clone();
     wrong_target.rules[1].proxy = "REJECT".into();
