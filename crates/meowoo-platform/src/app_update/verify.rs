@@ -1328,7 +1328,6 @@ mod tests {
         .expect("valid archive should pass");
         assert_eq!(ok.version, AppVersion::new(0, 3, 0));
 
-        // Tampered bytes rejected
         let mut tampered = data.to_vec();
         tampered[0] ^= 0xff;
         assert!(matches!(
@@ -1348,7 +1347,6 @@ mod tests {
             Err(VerifyError::Sha256Mismatch)
         ));
 
-        // Wrong public key rejected
         let other_pk = BASE64.encode(
             SigningKey::from_bytes(&[9u8; 32])
                 .verifying_key()
@@ -1371,7 +1369,6 @@ mod tests {
             Err(VerifyError::SignatureVerificationFailed)
         ));
 
-        // Downgrade / same-version replay rejected
         let newer_cur = AppVersion::new(0, 3, 0);
         assert!(matches!(
             verify_archive_bytes(

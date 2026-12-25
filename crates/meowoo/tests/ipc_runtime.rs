@@ -76,7 +76,6 @@ async fn handshake_success_and_version_rejection_both_directions() {
     let server = spawn_ipc_server(IpcServerConfig::new(sock.clone()), initial, cmd_tx, None)
         .expect("spawn ipc server");
 
-    // 1. Valid handshake succeeds and returns initial snapshot.
     let conn = connect_ui_session(&sock).expect("valid handshake must succeed");
     assert_eq!(conn.initial_state.mode, OutboundMode::Global);
     assert_eq!(
@@ -85,7 +84,6 @@ async fn handshake_success_and_version_rejection_both_directions() {
     );
     conn.disconnect_and_join();
 
-    // 2. Client with mismatched protocol version is rejected by server with Shutdown diagnostic.
     let mut raw_client = StdUnixStream::connect(&sock).expect("connect raw unix stream");
     raw_client
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -118,7 +116,6 @@ async fn handshake_success_and_version_rejection_both_directions() {
     );
     assert_eq!(server.connected_ui_count(), 0);
 
-    // 3. Non-Hello first frame is also rejected.
     let mut non_hello = StdUnixStream::connect(&sock).expect("connect non-hello client");
     non_hello
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -133,7 +130,6 @@ async fn handshake_success_and_version_rejection_both_directions() {
 
     server.shutdown().await;
 
-    // 4. Client also rejects a server returning a mismatched Welcome protocol version.
     let fake_sock = tmp.path().join("fake-version.sock");
     let fake_listener = StdUnixListener::bind(&fake_sock).expect("bind fake server");
     let fake_thread = std::thread::spawn(move || {
@@ -217,7 +213,6 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         "event pump must fold backend events into server AppState snapshot"
     );
 
-    // Connect UI client and hydrate AppState snapshot directly over `ui.sock`.
     let mut conn = connect_ui_session(&sock).expect("connect ui session");
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
@@ -231,7 +226,6 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
 
     let mut app_state = conn.initial_state.clone();
 
-    // Verify full initial snapshot arrived on first frame.
     assert!(app_state.core_status.is_running());
     assert_eq!(app_state.active_port, Some(Port::try_new(19090).unwrap()));
     assert_eq!(
@@ -242,7 +236,6 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
     assert_eq!(app_state.session_down_bytes, 4_000_000);
     assert!(app_state.proxies.proxies.contains_key("Proxy"));
 
-    // UI -> Backend command forwarding over `ui.sock`.
     conn.command_tx
         .send(UiCommand::SetMode(OutboundMode::Direct))
         .unwrap();
@@ -266,7 +259,6 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         }
     );
 
-    // Backend -> UI live event broadcast triggers waker and updates `AppState`.
     let wakes_before = wake_count.load(Ordering::SeqCst);
     ev_tx.send(BackendEvent::ExitChecking(1)).unwrap();
     ev_tx
@@ -302,7 +294,6 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         "incoming IPC events must invoke registered UI waker"
     );
 
-    // Verify `on_quit_flush` flushes `UiCommand::Quit` cleanly before closing the socket.
     conn.command_tx.send(UiCommand::Quit).unwrap();
     if let Some(on_quit) = conn.on_quit_flush.as_ref() {
         on_quit();
@@ -542,7 +533,6 @@ async fn concurrent_open_main_window_bursts_are_deduplicated_when_idle_and_conne
         "no second window process may be spawned while one is already connected"
     );
 
-    // 4. After window disconnects, a fresh OpenMainWindow triggers spawn again.
     conn.disconnect_and_join();
     assert!(wait_until(Duration::from_secs(2), || {
         server.connected_ui_count() == 0
@@ -563,14 +553,12 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     let data_dir = tmp.path().join("app-data");
     let sock = resolve_ui_socket_path(&data_dir);
 
-    // 1. Plant a stale (dead) Unix socket left behind by a crashed instance.
     fs::create_dir_all(&data_dir).unwrap();
     {
         let _dead_listener = StdUnixListener::bind(&sock).expect("create stale socket");
     }
     assert!(sock.exists(), "stale socket file should remain after drop");
 
-    // Primary acquisition detects stale socket, removes it cleanly, and acquires the flock.
     let guard = match acquire_single_instance(&data_dir, None).expect("primary acquire") {
         SingleInstanceOutcome::Acquired(g) => g,
         SingleInstanceOutcome::NotifiedExisting => {
@@ -586,8 +574,8 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     let pid_text = fs::read_to_string(guard.lock_path()).expect("read lock pid");
     assert_eq!(pid_text.trim(), std::process::id().to_string());
 
-    // 2. If primary holds flock BEFORE binding ui.sock, a secondary launch fails with AlreadyRunningUnreachable
-    //    when timeout expires (never starting a duplicate primary!).
+    // If primary holds flock BEFORE binding ui.sock, a secondary launch fails with AlreadyRunningUnreachable
+    // when timeout expires (never starting a duplicate primary!).
     let err =
         acquire_single_instance_with_socket(&data_dir, &sock, None, Duration::from_millis(120))
             .expect_err("held lock without reachable ui.sock must not acquire duplicate primary");
@@ -596,7 +584,6 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
         "expected AlreadyRunningUnreachable, got {err:?}"
     );
 
-    // 3. Start the primary IPC server on `ui.sock`, then simulate a second instance launch.
     let (cmd_tx, _cmd_rx) = mpsc::sync_channel::<UiCommand>(16);
     let opens = Arc::new(Mutex::new(Vec::<Option<Page>>::new()));
     let opens_cb = Arc::clone(&opens);
@@ -622,7 +609,6 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
         "primary instance must receive forwarded OpenMainWindow from secondary launch"
     );
 
-    // 4. Shut down primary and release guard -> a fresh launch can acquire primary again.
     server.shutdown().await;
     drop(guard);
 
@@ -634,7 +620,7 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     );
     drop(reacquired);
 
-    // 5. Symlink lock file must be refused fail-closed.
+    // Symlink lock file must be refused fail-closed.
     let symlink_dir = tmp.path().join("symlink-lock-dir");
     fs::create_dir_all(&symlink_dir).unwrap();
     let victim = tmp.path().join("victim.txt");
@@ -714,7 +700,6 @@ async fn launcher_cannot_inject_backend_commands_and_server_shutdown_notifies_ui
         "launcher role must not be allowed to inject UiCommand into backend"
     );
 
-    // Connected UI client deterministically observes `Shutdown` when the resident server shuts down.
     let conn = connect_ui_session(&sock).expect("connect ui bridge");
     assert!(conn.handle.is_connected());
 
@@ -839,7 +824,6 @@ async fn event_flood_during_disconnect_never_swallows_visibility_downgrade() {
         }
     );
 
-    // Continuously flood `publish_event` from a background thread while the UI window disconnects.
     let stop_flood = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flood_flag = Arc::clone(&stop_flood);
     let flood_server = Arc::clone(&server);
@@ -1046,7 +1030,6 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
         "registering waker after an earlier event must fire pending wake immediately"
     );
 
-    // 6. `shutdown_ui_clients` broadcasts Shutdown and waits until window disconnects.
     let threads = conn2.take_threads();
     let cmd_tx = conn2.command_tx;
     let ctrl_rx = conn2.control_rx;
@@ -1206,7 +1189,6 @@ async fn disconnect_preserves_live_rates_while_taking_over_and_zeros_when_hibern
     )
     .expect("spawn ipc server");
 
-    // Put resident state into active traffic takeover (Core Running + SystemProxy Ours).
     server.publish_event(BackendEvent::CoreStatus(CoreStatus::Running {
         version: "v1.0.0".into(),
         pid: Some(1234),
@@ -1223,7 +1205,6 @@ async fn disconnect_preserves_live_rates_while_taking_over_and_zeros_when_hibern
         down_total: 8_000_000,
     }));
 
-    // Connect and disconnect main window while taking over traffic.
     let conn = connect_ui_session(&sock).expect("connect ui window");
     assert!(wait_until(Duration::from_secs(2), || {
         server.connected_ui_count() == 1

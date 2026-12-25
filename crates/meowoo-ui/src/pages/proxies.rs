@@ -339,7 +339,6 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
 
             let lifted = group_drag.is_some_and(|d| Some(d.from) == index);
             if lifted {
-                // Follows the pointer exactly and paints over the rows it passes.
                 item = item
                     .raise()
                     .offset_motion(Anim::INSTANT)
@@ -655,7 +654,6 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 )),
         );
 
-    // Adapt grid columns cleanly: 2 columns at min-size (960x640), 3 columns on wider windows.
     let cols = if content_w < 960.0 { 2 } else { 3 };
     let grid_ver = node_grid_version(
         s,
@@ -742,7 +740,6 @@ fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) ->
     let cols = if narrow { 2 } else { 3 };
     let rows = 6usize;
 
-    // Background dashed skeleton aligned to the populated Proxies layout.
     let ghost_rows: Vec<El> = (0..rows)
         .map(|_| {
             let cells: Vec<El> = (0..cols)

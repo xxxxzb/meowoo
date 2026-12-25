@@ -281,10 +281,8 @@ pub fn build_split_period_from_accounting(
     let direct_bytes = split.direct_total();
     let total_bytes = split.total_bytes();
 
-    // Build window-scoped stacked bar buckets from persisted daily_history.
     let buckets = build_buckets_from_daily_history(range, accounting, proxy_bytes, direct_bytes);
 
-    // Aggregate live rankings and connection/block counts from active connections snapshot.
     let mut apps: BTreeMap<String, SplitRankItem> = BTreeMap::new();
     let mut domains: BTreeMap<String, SplitRankItem> = BTreeMap::new();
     let mut rules: BTreeMap<String, SplitRankItem> = BTreeMap::new();
@@ -3074,7 +3072,6 @@ mod tests {
             ..StatsUsageConfig::default()
         };
 
-        // Supports standard multipliers AND 0x/0倍 free nodes via traffic_stats::parse_node_multiplier.
         assert_eq!(
             resolve_node_multiplier("香港 01 · 2x", &cfg),
             (
@@ -3086,7 +3083,6 @@ mod tests {
             resolve_node_multiplier("下载专用 0x 免费", &cfg),
             (NodeMultiplier::ZERO, MultiplierSource::AutoParsed)
         );
-        // Rejects node labels like HK-X02 / x86.
         assert_eq!(
             resolve_node_multiplier("HK-X02", &cfg),
             (NodeMultiplier::ONE, MultiplierSource::Default)
@@ -3096,7 +3092,6 @@ mod tests {
             (NodeMultiplier::ONE, MultiplierSource::Default)
         );
 
-        // Turning off master switch disables auto-parsing.
         cfg.auto_parse_multiplier = false;
         assert_eq!(
             resolve_node_multiplier("香港 01 · 2x", &cfg),
@@ -3459,7 +3454,6 @@ mod tests {
             demo.proxy_share_pct() + demo.direct_share_pct() + demo.unclassified_share_pct();
         assert!((sum_pct - 100.0).abs() < 0.01);
         assert!(demo.blocked_ratio_pct() > 4.0 && demo.blocked_ratio_pct() < 6.0);
-        // Demo top_nodes are strictly non-increasing by bytes.
         for pair in demo.top_nodes.windows(2) {
             assert!(pair[0].bytes >= pair[1].bytes);
         }

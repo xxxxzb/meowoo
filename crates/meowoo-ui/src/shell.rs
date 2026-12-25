@@ -159,7 +159,6 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     };
     root = root.child(stage);
 
-    // Connection slide-over drawer with click-to-dismiss scrim
     if s.app.page == Page::Connections
         && let Some(drawer) = pages::connections::detail_drawer(s, &p)
     {

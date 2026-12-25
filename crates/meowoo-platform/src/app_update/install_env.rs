@@ -233,7 +233,6 @@ mod tests {
             }
         );
 
-        // AppTranslocation path degrades cleanly.
         let trans_dir = tmp.path().join("AppTranslocation/ABC123/d");
         let trans_exe = create_fake_bundle_exe(&trans_dir);
         assert_eq!(
@@ -241,7 +240,6 @@ mod tests {
             InstallEnvEvaluation::ManualOnly(ManualUpdateReason::AppTranslocation)
         );
 
-        // Read-only parent directory degrades cleanly.
         let ro_dir = tmp.path().join("readonly-apps");
         let ro_exe = create_fake_bundle_exe(&ro_dir);
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();

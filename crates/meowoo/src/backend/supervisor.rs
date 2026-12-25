@@ -503,7 +503,6 @@ impl<
         if self.helper.should_supervise_under_helper()
             && let Some(hc) = self.helper.client()
         {
-            // Stop any stray user-mode process before handing off to helper.
             if let Some(mut old) = self.managed_core.take() {
                 old.stop_gracefully().await;
             }

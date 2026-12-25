@@ -328,7 +328,6 @@ impl<
             return;
         }
 
-        // Step 5-7 (user-mode): stop old core, start new core on identical port, health check within 5s.
         self.advance_upgrade_stage(UpgradeStage::Restarting);
         self.accounting
             .finalize_before_core_stop(self.client.as_ref(), self.mode, &eff, unix_now())

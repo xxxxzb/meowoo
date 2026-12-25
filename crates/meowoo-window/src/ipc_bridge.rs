@@ -258,7 +258,6 @@ mod tests {
             write_frame(&mut stream, &IpcMessage::welcome(initial)).expect("send welcome");
             stream.flush().expect("flush welcome");
 
-            // Push live BackendEvent + OpenMainWindow + Shutdown after reading one command.
             let cmd_frame = read_frame(&mut stream)
                 .expect("read command")
                 .expect("command frame");

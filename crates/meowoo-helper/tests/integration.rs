@@ -422,7 +422,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
 
         let client = HelperClient::new(sock.clone()).with_expected_peer_uid(my_uid);
 
-        // 1. Ping & Status succeed when authorized and advertise ONLY the allowlisting API proxy socket
+        // Ping & Status succeed when authorized and advertise ONLY the allowlisting API proxy socket
         let status = client.ping().await.expect("ping");
         assert_eq!(status.protocol_version, PROTOCOL_VERSION);
         assert!(!status.core_running);
@@ -462,7 +462,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "allowlisted GET /configs must return 503 while core is stopped, got: {pre_unavail}"
         );
 
-        // 2. Protocol version mismatch returns HelperResponse::VersionMismatch
         let mismatch = client
             .send_with_version(PROTOCOL_VERSION + 1, HelperRequest::Ping)
             .await
@@ -475,7 +474,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             }
         );
 
-        // 3. Low version, symlink archive, AND caller-crafted trojan archive with self-computed SHA-256
+        // Low version, symlink archive, AND caller-crafted trojan archive with self-computed SHA-256
         // must all be rejected WITHOUT ever unpacking or executing the payload.
         let low_ver_err = client
             .install_core_archive(
@@ -552,7 +551,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "helper MUST NEVER execute an unverified caller archive payload"
         );
 
-        // 4. Illegal configs rejected (strict top-level allowlist blocks geodata/geox-url/listeners/
+        // Illegal configs rejected (strict top-level allowlist blocks geodata/geox-url/listeners/
         // external-controller/subscriptions/tls, plus public LAN, privileged ports, dns.listen/nftset,
         // external SIP003 plugins, and unsafe provider names/paths/allow-external-plugin).
         let geodata_target = tmp.path().join("geodata-pwn.plist");
@@ -619,7 +618,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             build_runtime_config(&settings, OutboundMode::Rule, false, None).unwrap();
         let yaml_tun_on = build_runtime_config(&settings, OutboundMode::Rule, true, None).unwrap();
 
-        // Requesting tun_enabled=true with YAML lacking tun.enable=true must be rejected.
         let mismatch_flag = client
             .apply_core(yaml_tun_off.clone(), true)
             .await
@@ -628,7 +626,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             matches!(mismatch_flag, HelperClientError::Remote { ref code, .. } if code == "config_policy_rejected")
         );
 
-        // 5. Initial ApplyCore (TUN off) spawns core using root-only internal/ socket & secret
         let unnormalized_yaml_off = format!(
             "# raw-user-comment-must-be-stripped\n{}",
             yaml_tun_off.replace("mode: rule", "mode: Rule")
@@ -687,7 +684,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "mixed port should be accepting connections"
         );
 
-        // 6. Toggle TUN ON via ApplyCore -> hot-reloads with IDENTICAL PID and unbroken mixed-port!
         let st_on = client
             .apply_core(yaml_tun_on, true)
             .await
@@ -706,7 +702,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "mixed port must stay open during TUN ON hot reload"
         );
 
-        // 7. Toggle TUN OFF via ApplyCore -> hot-reloads back to OFF with IDENTICAL PID!
         let st_back_off = client
             .apply_core(yaml_tun_off.clone(), false)
             .await
@@ -760,7 +755,7 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             .expect("respawn rolled-back core");
         assert!(st_respawned.core_running);
 
-        // 8. SIGTERM to meowoo-helper gracefully SIGTERMs core (letting meow restore routes/DNS) and cleans sockets
+        // SIGTERM to meowoo-helper gracefully SIGTERMs core (letting meow restore routes/DNS) and cleans sockets
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(6));
         assert!(exit.success(), "meowoo-helper should exit 0 on SIGTERM");
@@ -880,7 +875,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         assert!(sample.inuse > 0 || sample.oslimit == 0);
         drop(mem_stream);
 
-        // Allowlisted PATCH /configs (`mode`) works through api.sock.
         core_client
             .set_mode(OutboundMode::Direct)
             .await
@@ -943,7 +937,6 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
         );
         payload_srv.abort();
 
-        // Hot-reload mode change via helper ApplyCore preserves PID and port
         let st2 = helper
             .apply_core(yaml_global, false)
             .await

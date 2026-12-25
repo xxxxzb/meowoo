@@ -157,7 +157,6 @@ pub struct UiState {
     pub sub_edit_active_session: Option<u64>,
     pub sub_edit_inflight: VecDeque<(String, u64)>,
 
-    // Stats subscription usage estimation modal & inline calibration state.
     pub stats_config_modal_open: bool,
     /// Pinned target subscription ID captured when opening the modal so background deletions cannot redirect saves.
     pub stats_modal_target_sub_id: Option<String>,
@@ -181,14 +180,12 @@ pub struct UiState {
     /// must not select the row. Cleared by the next press-down.
     pub(crate) group_drop_swallows_press: bool,
 
-    // Overview real-time traffic waveform animation state (`TrafficWindow::Wave`).
     pub(crate) traffic_wave_phase: f32,
     pub(crate) traffic_wave_proxy_amp: f32,
     pub(crate) traffic_wave_direct_amp: f32,
     pub(crate) traffic_wave_last_clock: Option<f64>,
 }
 
-/// Applies optimistic local UI updates immediately on user command dispatch.
 fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
     match cmd {
         UiCommand::SetMode(m) => app.set_proxy_mode(*m),
@@ -1490,7 +1487,6 @@ impl UiState {
             {
                 return Ok(Some(pinned.clone()));
             }
-            // Subscription was deleted in the background while modal was open: abort cleanly.
             self.close_stats_usage_modal();
             self.show_toast(
                 ToastLevel::Info,

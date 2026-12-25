@@ -1725,12 +1725,10 @@ mod tests {
             vec!["DOMAIN-SUFFIX,a.test,DIRECT"]
         );
 
-        // Switching to sub-b isolates sub-a's overlay and leaves sub-a intact.
         settings.active_subscription_id = Some("sub-b".into());
         assert!(settings.active_rule_overlay().is_none());
         assert!(settings.rule_overlay_for(Some("sub-a")).is_some());
 
-        // Emptying an overlay and pruning removes its key cleanly.
         settings.active_rule_overlay_mut().added_rules.clear();
         settings.prune_empty_rule_overlay(Some("sub-b"));
         assert!(!settings.rule_overlays.contains_key("sub-b"));
@@ -1981,7 +1979,6 @@ impl AppSettings {
             vec!["127.0.0.1", "localhost", "*.local", "10.0.0.0/8", "::1"]
         );
 
-        // Empty / separator-only input is valid and clears the bypass list.
         assert_eq!(
             parse_system_proxy_bypass_input("  \n , ; ").expect("empty bypass allowed"),
             Vec::<String>::new()
@@ -2034,7 +2031,6 @@ impl AppSettings {
                 .expect("legacy settings deserialize");
         assert_eq!(parsed.system_proxy_bypass, default_system_proxy_bypass());
 
-        // Null field -> 9 default entries.
         let null_field = vec![("system_proxy_bypass", ())];
         let parsed_null =
             AppSettings::deserialize(MapDeserializer::<_, DeError>::new(null_field.into_iter()))

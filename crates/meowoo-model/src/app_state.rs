@@ -420,7 +420,6 @@ pub struct AppState {
     pub helper_service: HelperServiceState,
     pub config_path_display: String,
 
-    // Live traffic & memory
     pub current_down_bps: u64,
     pub current_up_bps: u64,
     pub current_proxy_bps: u64,
@@ -438,7 +437,6 @@ pub struct AppState {
     pub memory_peak_bytes: u64,
     pub uptime_secs: u64,
 
-    // Core snapshots
     pub proxies: ProxiesSnapshot,
     pub proxy_dialers: BTreeMap<String, String>,
     pub statistics: StatisticsSnapshot,
@@ -460,7 +458,6 @@ pub struct AppState {
     pub route_revision: u64,
     pub core_update: Option<CoreUpdateInfo>,
 
-    // Per-page UI state
     pub selected_group: Option<String>,
     pub proxy_region: RegionFilter,
     pub proxy_sort: ProxySort,
@@ -2572,7 +2569,6 @@ mod tests {
         assert_eq!(state.memory_peak_bytes, 80_000_000);
         assert!(state.memory_peak_bytes >= state.total_memory_bytes());
 
-        // Core starts running: combined total and peak include both client + core.
         state.apply_event(BackendEvent::CoreStatus(running_status(Some(4242))));
         state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
             client_bytes: Some(90_000_000),
@@ -2603,7 +2599,6 @@ mod tests {
         assert_eq!(state.total_memory_bytes(), 85_000_000);
         assert_eq!(state.memory_peak_bytes, 100_000_000);
 
-        // Client grows above old combined peak even while core is stopped.
         state.apply_event(BackendEvent::ProcessMemory(ProcessMemorySnapshot {
             client_bytes: Some(110_000_000),
             core_bytes: None,
@@ -2880,7 +2875,6 @@ mod tests {
         assert_eq!(tested_exit.delay_ms, Some(46));
         assert_eq!(tested_exit.stability.as_deref(), Some("75%"));
 
-        // Direct mode never fabricates stability.
         state.mode = OutboundMode::Direct;
         assert_eq!(state.resolved_exit().stability, None);
         state.mode = OutboundMode::Rule;
@@ -3266,7 +3260,6 @@ mod tests {
         assert_eq!(state.proxy_history.back(), Some(&state.current_proxy_bps));
         assert_eq!(state.direct_history.back(), Some(&state.current_direct_bps));
 
-        // Direct mode sends 100% of throughput to direct_bps.
         state.mode = OutboundMode::Direct;
         state.apply_event(BackendEvent::Traffic(TrafficSample {
             down: 4_000_000,

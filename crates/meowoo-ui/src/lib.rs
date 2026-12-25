@@ -1514,7 +1514,6 @@ mod tests {
         let mut rt = Runtime::new(state, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
-        // Navigate across all 7 pages via sidebar clicks
         for page in Page::ALL {
             let key = format!("nav-{page:?}");
             let (x, y) = rt.find(&key).expect("nav button present");
@@ -1524,7 +1523,6 @@ mod tests {
             assert_eq!(rt.state.app.page, page);
         }
 
-        // Toggle theme from toolbar
         let (tx, ty) = rt.find("tb-theme").expect("theme button present");
         rt.pointer_down(tx, ty);
         rt.pointer_up(tx, ty);
@@ -1567,7 +1565,6 @@ mod tests {
         assert!(rt.find("px-empty").is_some(), "empty state should render");
         assert!(rt.find("px-search").is_none(), "normal proxies UI hidden");
 
-        // 1. Submitting empty input triggers inline error.
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
@@ -1578,7 +1575,6 @@ mod tests {
         );
         assert!(cmd_rx.try_recv().is_err());
 
-        // 2. Non-http(s) URL triggers format error.
         rt.update(|s, _| {
             s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
         });
@@ -1592,7 +1588,6 @@ mod tests {
             Some("订阅链接需要以 http:// 或 https:// 开头")
         );
 
-        // 3. Clipboard paste populates URL and clears inline error.
         clip.set_text("https://sub.nebula.cloud/api/v1/client?token=demo");
         let (px, py) = rt.find("pe-paste").expect("paste button present");
         rt.pointer_down(px, py);
@@ -1605,7 +1600,6 @@ mod tests {
         );
         assert!(rt.state.app.empty_sub_error.is_none());
 
-        // 4. The first submit only requests a preview.
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);

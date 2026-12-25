@@ -83,7 +83,6 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
     assert!(rt.find("page-Connections").is_some());
     assert!(rt.find("conn-drawer").is_none());
 
-    // Filter pills update connection filter cleanly.
     click_key(&mut rt, "cx-proxy", 0.05);
     assert_eq!(rt.state.app.conn_filter, ConnectionFilter::Proxy);
     click_key(&mut rt, "cx-direct", 0.10);
@@ -91,7 +90,6 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
     click_key(&mut rt, "cx-all", 0.15);
     assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
 
-    // Clicking a connection row opens the detail drawer; Escape dismisses it.
     click_key(&mut rt, "conn-c2", 0.20);
     assert_eq!(rt.state.app.selected_conn_id.as_deref(), Some("c2"));
     assert!(
@@ -137,13 +135,11 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     assert!(rt.find("page-Rules").is_some());
     assert!(rt.find("rule-add-form").is_none());
 
-    // Filter by OpenAI target chip then restore all.
     click_key(&mut rt, "rule-chip-OpenAI", 0.05);
     assert_eq!(rt.state.app.rule_policy_filter.as_deref(), Some("OpenAI"));
     click_key(&mut rt, "rule-chip-all", 0.10);
     assert!(rt.state.app.rule_policy_filter.is_none());
 
-    // Open add-rule form, type a valid rule, and submit.
     click_key(&mut rt, "rule-add-open", 0.15);
     assert!(rt.find("rule-add-form").is_some());
     rt.update(|s, _| {
@@ -255,7 +251,6 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
         UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
     ));
 
-    // Scroll down to reach DNS settings below Appearance and the network/helper rows.
     rt.wheel(640.0, 400.0, -500.0);
     rt.frame(0.08);
 
@@ -275,7 +270,6 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
         UiCommand::SetDnsMode(DnsMode::RedirHost)
     );
 
-    // Scroll further down to reach lower settings sections (update channel & log level).
     rt.wheel(640.0, 400.0, -560.0);
     rt.frame(0.15);
 
@@ -374,7 +368,6 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
         ]
     );
 
-    // Off state renders compactly without sparkline while keeping toggles accessible.
     rt.update(|s, _| {
         s.app.set_proxy_mode(OutboundMode::Rule);
         s.app.system_proxy = SystemProxyState::Off;
@@ -1057,7 +1050,6 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     rt.on_key = Some(on_key);
     rt.frame(0.0);
 
-    // Scroll Network section into the viewport below the expanded Appearance section.
     rt.wheel(640.0, 400.0, -240.0);
     rt.frame(0.005);
 
@@ -1088,20 +1080,17 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
         "inline port validation error should render beside set-port-in"
     );
 
-    // OtherApp badge, inline status, and toolbar conflict indicator are visible proactively.
     assert!(rt.find("set-sysproxy-other-badge").is_some());
     assert!(rt.find("set-sysproxy-other-status").is_some());
     assert!(rt.find("tb-sysproxy-conflict-dot").is_some());
     assert!(rt.find("sysproxy-takeover-card").is_none());
 
-    // Clicking the Settings system proxy toggle dispatches ToggleSystemProxy.
     click_key(&mut rt, "set-sysproxy", 0.05);
     assert_eq!(
         cmd_rx.try_recv().expect("ToggleSystemProxy dispatched"),
         UiCommand::ToggleSystemProxy
     );
 
-    // Backend requests confirmation for an active local listener.
     ev_tx
         .send(BackendEvent::SystemProxyTakeoverRequired(
             SystemProxyTakeoverPrompt {
@@ -1120,12 +1109,10 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     assert!(rt.find("sysproxy-takeover-confirm").is_some());
     assert!(rt.find("sysproxy-takeover-cancel").is_some());
 
-    // Clicking cancel closes the confirmation card without dispatching ForceTakeoverSystemProxy.
     click_key(&mut rt, "sysproxy-takeover-cancel", 0.15);
     assert!(rt.find("sysproxy-takeover-card").is_none());
     assert!(cmd_rx.try_recv().is_err());
 
-    // Escape also dismisses the confirmation card cleanly.
     ev_tx
         .send(BackendEvent::SystemProxyTakeoverRequired(
             SystemProxyTakeoverPrompt {
@@ -1147,7 +1134,6 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     rt.frame(0.25);
     assert!(rt.find("sysproxy-takeover-card").is_none());
 
-    // Confirming takeover dispatches ForceTakeoverSystemProxy, and Ours clears all conflict markers.
     ev_tx
         .send(BackendEvent::SystemProxyTakeoverRequired(
             SystemProxyTakeoverPrompt {
@@ -1209,13 +1195,11 @@ fn menubar_preview_displays_other_app_conflict_and_handles_takeover_confirm_and_
         "mb-sysproxy-takeover-confirm overflows 340pt menubar preview: x={cx}, w={cw}"
     );
 
-    // Cancel dismisses inline takeover banner without sending a takeover command.
     click_key(&mut rt, "mb-sysproxy-takeover-cancel", 0.05);
     assert!(rt.find("mb-sysproxy-takeover").is_none());
     assert!(rt.state.app.sysproxy_takeover.is_none());
     assert!(cmd_rx.try_recv().is_err());
 
-    // Re-show takeover banner and confirm takeover.
     rt.update(|s, _| {
         s.app.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
             endpoint: "127.0.0.1:7890".into(),
@@ -1259,11 +1243,9 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         );
         rt.frame(0.0);
 
-        // Scroll down to bring the Application & Core sections cleanly into view.
         rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
         rt.frame(0.05);
 
-        // 1. Idle state -> app-check-update dispatches CheckAppUpdate, toggle dispatches SetAutoCheckAppUpdate.
         assert!(
             rt.find("app-update-row").is_some(),
             "{label}: app-update-row missing"
@@ -1296,13 +1278,11 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         );
         assert!(!rt.state.app.settings.auto_check_app_update);
 
-        // 2. Checking -> app-update-busy
         rt.update(|s, _| s.app.app_update = AppUpdateStatus::Checking { manual: true });
         rt.frame(0.20);
         assert!(rt.find("app-update-busy").is_some());
         assert!(rt.find("sb-app-update-pill").is_none());
 
-        // 3. Downloading -> app-update-busy + app-update-progress
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::Downloading {
                 version: "0.3.0".into(),
@@ -1314,7 +1294,6 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         assert!(rt.find("app-update-busy").is_some());
         assert!(rt.find("app-update-progress").is_some());
 
-        // 4. Verifying -> app-update-busy
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::Verifying {
                 version: "0.3.0".into(),
@@ -1323,7 +1302,6 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         rt.frame(0.30);
         assert!(rt.find("app-update-busy").is_some());
 
-        // 5. ReadyToRestart -> app-restart-update + sidebar pill visible
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::ReadyToRestart {
                 version: "0.3.0".into(),
@@ -1366,7 +1344,6 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
         assert!(rt.find("app-update-busy").is_some());
         rt.update(|s, _| s.app.core_status = running);
 
-        // 6. ManualDownloadRequired -> app-manual-download + sidebar pill visible
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::ManualDownloadRequired {
                 version: "0.3.0".into(),
@@ -1383,7 +1360,6 @@ fn settings_app_update_renders_all_states_dispatches_commands_and_fits_dark_ligh
             UiCommand::OpenAppReleasePage(release_url.into())
         );
 
-        // 7. Failed -> app-retry-update dispatches CheckAppUpdate, sidebar pill hidden
         rt.update(|s, _| {
             s.app.app_update = AppUpdateStatus::Failed {
                 stage: AppUpdateFailureStage::Verify,
@@ -1494,7 +1470,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
         rt.wheel(size.0 * 0.6, size.1 * 0.5, -720.0);
         rt.frame(0.05);
 
-        // Idle: merged inside set-app-update-card, title tag, persistent 检查更新, no upgrade button before a check.
         assert!(
             rt.find("set-core-card").is_none(),
             "{label}: separate set-core-card should be merged into set-app-update-card"
@@ -1522,7 +1497,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
         assert!(rt.find("core-upgrade").is_none(), "{label}: no upgrade yet");
         assert!(rt.find("core-upgrade-progress").is_none());
 
-        // Checking state: shimmer bar + checking subtitle + busy tag, matching app-update checking UI.
         rt.update(|s, _| s.app.core_update_checking = true);
         rt.frame(0.08);
         assert!(
@@ -1548,7 +1522,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             "{label}: checking subtitle"
         );
 
-        // Up-to-date check result clears shimmer and renders app-update style up-to-date copy.
         rt.update(|s, _| {
             s.app.core_update_checking = false;
             s.app.core_update = Some(CoreUpdateInfo {
@@ -1570,7 +1543,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             "{label}: up-to-date subtitle"
         );
 
-        // Newer version found: 检查更新 stays on the same row as 升级内核.
         rt.update(|s, _| s.app.core_update = Some(newer.clone()));
         // Settle the row's slide-in transition first, so the bounds below describe the resting
         // layout rather than an intermediate animation frame.
@@ -1608,7 +1580,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             );
         }
 
-        // Downloading with a known size: deterministic progress bar, busy tag replaces actions.
         rt.update(|s, _| {
             s.app.core_status = CoreStatus::Upgrading {
                 previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
@@ -1633,7 +1604,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             "{label}: no upgrade while busy"
         );
 
-        // Unknown total: shimmer instead of an empty bar.
         rt.update(|s, _| s.app.core_upgrade_progress = Some((8_400_000, 0)));
         rt.frame(0.25);
         assert!(
@@ -1641,7 +1611,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             "{label}: shimmer"
         );
 
-        // Later stages keep visible progress and clear it once the core is running again.
         if full {
             for stage in [
                 UpgradeStage::Verifying,
@@ -1683,7 +1652,6 @@ fn settings_core_upgrade_row_matches_app_update_layout_and_keeps_check_visible()
             "{label}: check back"
         );
 
-        // Rolling back still reports progress instead of a dead button.
         if full {
             rt.update(|s, _| {
                 s.app.core_status = CoreStatus::RollingBack {
@@ -1808,7 +1776,6 @@ fn sidebar_app_update_pill_fits_960x640_and_navigates_to_settings() {
         "app-restart-update action button must be visible after pill scroll"
     );
 
-    // Backend RequestAppQuitForUpdate sets pending_quit_for_update cleanly.
     ev_tx
         .send(BackendEvent::RequestAppQuitForUpdate)
         .expect("send quit for update");
@@ -1828,7 +1795,6 @@ fn menubar_preview_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
         "mb-app-update must be hidden when Idle"
     );
 
-    // ReadyToRestart -> renders mb-app-update within 340pt card and dispatches RestartToApplyAppUpdate.
     rt.update(|s, _| {
         s.app.app_update = AppUpdateStatus::ReadyToRestart {
             version: "0.3.0".into(),
@@ -1847,7 +1813,6 @@ fn menubar_preview_app_update_row_fits_340pt_and_dispatches_ready_and_manual() {
     );
     click_key(&mut rt, "mb-app-update", 0.65);
 
-    // ManualDownloadRequired -> dispatches OpenAppReleasePage.
     rt.update(|s, _| {
         s.app.app_update = AppUpdateStatus::ManualDownloadRequired {
             version: "0.3.0".into(),
@@ -1970,7 +1935,6 @@ fn connections_page_renders_non_empty_backend_snapshot_with_unresolved_ips() {
         "empty-state copy must disappear once live connections arrive"
     );
 
-    // Clicking the live row opens the detail drawer cleanly even with empty source/destination IP.
     click_key(&mut rt, "conn-live-1", 0.10);
     assert!(rt.find("conn-drawer").is_some());
     let drawer_texts = texts_under_key(&rt, "conn-drawer");
@@ -2155,8 +2119,6 @@ fn sidebar_indicator_flies_smoothly_on_rapid_page_clicks_and_settles_at_rest() {
     let min_y = ov_rect[1] + 9.0;
     let max_y = set_rect[1] + 9.0;
 
-    // 60fps cross-group transitions + rapid mid-flight interruptions:
-    // Overview -> Proxies -> Connections -> Settings -> Overview -> Rules -> Logs -> Connections.
     let mut last_rect = initial_ind.rect;
     let mut saw_mid_flight = false;
     for (target_key, step_frames) in [
@@ -2256,8 +2218,6 @@ fn sidebar_indicator_60fps_cross_group_has_zero_motion_gate_findings_and_aligns_
     run.idle(0.1);
     run.step();
 
-    // Exercise cross-group jumps (Overview -> Proxies -> Connections -> Settings -> Overview)
-    // and rapid mid-flight retargeting (Rules -> Logs -> Dns -> Overview) at 60fps.
     for (target_key, settle_secs) in [
         ("nav-Proxies", 0.40),
         ("nav-Connections", 0.40),
@@ -2292,7 +2252,6 @@ fn sidebar_indicator_60fps_cross_group_has_zero_motion_gate_findings_and_aligns_
         "60fps cross-group sidebar transitions must have zero motion_gate findings (appear-then-jump/pop-in/pop-out/jump/overshoot/reversal/wakes-after-end): {indicator_findings:#?}"
     );
 
-    // Every one of the 7 pages must land within 0.5pt of its nav item and settle cleanly.
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
     for page in Page::ALL {
         let key = format!("nav-{page:?}");
@@ -2323,7 +2282,6 @@ fn sidebar_indicator_60fps_cross_group_has_zero_motion_gate_findings_and_aligns_
 
 #[test]
 fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_scopes() {
-    // 1) Main window toolbar mode segmented control ("main:mode-seg").
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
     let (rule_rect, _) = rt.presented("tb-rule").expect("tb-rule presented");
     let (direct_rect, _) = rt.presented("tb-direct").expect("tb-direct presented");
@@ -2372,7 +2330,6 @@ fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_s
         "main seg-indicator did not land on tb-direct: pill={last_pill:?}, tb-direct={direct_rect:?}"
     );
 
-    // 2) Menubar preview mode segmented control ("menubar:mode-seg") is independently scoped.
     let mut mb_state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
     mb_state.menubar_only = true;
     let mut pop_rt = Runtime::new(mb_state, shell::view, (340.0, 800.0), Env::new(true, 2.0));
@@ -2425,7 +2382,6 @@ fn mode_segmented_control_glides_on_rapid_clicks_and_isolates_main_and_popover_s
 #[test]
 fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
-    // Scroll Network section into the viewport below the Appearance color-theme cards.
     rt.wheel(640.0, 400.0, -320.0);
     rt.frame(0.01);
     let (track, _) = rt.presented("set-lan").expect("set-lan switch rendered");
@@ -2437,7 +2393,6 @@ fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
 
     let mut saw_mid_position = false;
     let mut last_x = initial_knob[0];
-    // Rapidly toggle off -> on -> off -> on mid-flight, then let settle.
     for frames in [5usize, 5usize, 120usize] {
         let (cx, cy) = rt.find("set-lan").expect("set-lan hit target");
         rt.pointer_down(cx, cy);
@@ -2470,7 +2425,6 @@ fn switch_knob_animates_without_overshoot_on_rapid_toggles_and_settles() {
         !rt.animating,
         "switch animation must settle to zero-redraw rest state"
     );
-    // Odd number of toggles from initial false -> true: lands on right side.
     assert!(
         (last_x - max_x).abs() < 1.0,
         "switch knob did not land on right edge after 3 toggles: x={last_x}, max_x={max_x}"
@@ -2566,7 +2520,6 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
                 "{page:?} at {size:?}: static list must settle with zero idle animation"
             );
 
-            // Wheel scroll inside the bounded list viewport moves rows smoothly without trapping.
             rt.wheel(sx + sw * 0.5, sy + sh * 0.5, -180.0);
             for _ in 0..45 {
                 rt.frame(1.0 / 60.0);
@@ -2580,7 +2533,6 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
                 "{page:?} at {size:?}: wheel scroll did not advance {scroll_key} (before_y={before_y}, after_y={after_y})"
             );
 
-            // Empty filtered state renders cleanly with zero layout overflow.
             rt.update(|s, _| match page {
                 Page::Connections => s.app.conn_search = "__no_match_xyz__".into(),
                 Page::Logs => s.app.log_search = "__no_match_xyz__".into(),
@@ -2597,7 +2549,6 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
         }
     }
 
-    // Connections detail drawer mounts its keyed clip_fade scroll body cleanly.
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Connections;
     app.selected_conn_id = Some("c2".into());
@@ -2666,7 +2617,6 @@ fn sysproxy_optimistic_toggle_syncs_ui_surfaces_within_one_frame_and_handles_rap
 
     let (mut mb_rt, mb_cmd_rx) = make_menubar_preview_runtime(app, (340.0, 820.0), true);
 
-    // Baseline: all surfaces agree Off.
     assert!(!switch_checked(&main_rt, "tb-sysproxy"));
     assert!(!switch_checked(&main_rt, "set-sysproxy"));
     assert!(!switch_checked(&mb_rt, "mb-sysproxy-sw"));
@@ -2736,7 +2686,6 @@ fn sysproxy_optimistic_toggle_syncs_ui_surfaces_within_one_frame_and_handles_rap
         "clicking mb-sysproxy-sw must emit ToggleSystemProxy exactly once"
     );
 
-    // Rapid 3-click burst on toolbar switch: Off -> Ours -> Off -> Ours.
     click_key(&mut main_rt, "tb-sysproxy", 0.096);
     click_key(&mut main_rt, "tb-sysproxy", 0.112);
     click_key(&mut main_rt, "tb-sysproxy", 0.128);
@@ -2924,7 +2873,6 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     );
     assert!(rt.find("theme-popover").is_none());
 
-    // 1. Toggle to Light via toolbar button.
     click_key(&mut rt, "tb-theme", 0.05);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
     assert!(matches!(
@@ -2932,7 +2880,6 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
         UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
     ));
 
-    // 2. Navigate to Settings: appearance card only shows Light/Dark/System, no multi-theme cards.
     click_key(&mut rt, "nav-Settings", 0.10);
     assert!(rt.find("page-Settings").is_some());
     assert!(rt.find("theme-跟随系统").is_some());
@@ -2950,7 +2897,6 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
         );
     }
 
-    // 3. Switch back to Dark from Settings and confirm SaveSettings sync.
     click_key(&mut rt, "theme-深色", 0.15);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
     assert!(matches!(
@@ -2966,7 +2912,6 @@ fn dual_mode_palettes_render_all_pages_and_menubar_without_overflow_or_panic() {
     for mode in [ThemePreference::Dark, ThemePreference::Light] {
         let is_dark = mode == ThemePreference::Dark;
 
-        // Main window: all 8 pages at both default and minimum window dimensions.
         for (w, h) in win_sizes {
             let app = AppState::demo_fixture(mode, false);
             let mut rt = Runtime::new(
@@ -2990,7 +2935,6 @@ fn dual_mode_palettes_render_all_pages_and_menubar_without_overflow_or_panic() {
             }
         }
 
-        // Menubar flyout scene preview at 340pt width.
         let mb_app = AppState::demo_fixture(mode, false);
         let mut mb_state = UiState::new(mb_app, None);
         mb_state.menubar_only = true;
@@ -3036,11 +2980,9 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
         );
         rt.frame(0.0);
 
-        // Scroll network section (TUN + Privileged Helper rows) cleanly into view.
         rt.wheel(size.0 * 0.6, size.1 * 0.5, -240.0);
         rt.frame(0.05);
 
-        // 1. Default Off + NotInstalled -> ToggleTun & InstallHelper.
         let ([trx, _, trw, _], _) = rt
             .presented("set-tun-row")
             .unwrap_or_else(|| panic!("{label}: set-tun-row missing"));
@@ -3071,7 +3013,6 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
             UiCommand::InstallHelper
         );
 
-        // 2. InstallingHelper + Installing -> busy guard ignores ToggleTun click.
         ev_tx
             .send(BackendEvent::Tun(TunStatus::InstallingHelper))
             .expect("send installing tun");
@@ -3090,7 +3031,6 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
             "{label}: busy InstallingHelper state must ignore duplicate ToggleTun click"
         );
 
-        // 3. Running + Installed + under_helper -> UninstallHelper & ToggleTun work and fit.
         ev_tx
             .send(BackendEvent::CoreStatus(CoreStatus::Running {
                 version: "0.30.0".into(),
@@ -3131,7 +3071,6 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
             UiCommand::UninstallHelper
         );
 
-        // 4. BlockedByOther -> badge + detail rendered within row bounds.
         ev_tx
             .send(BackendEvent::Tun(TunStatus::BlockedByOther {
                 reason: "utun 已被其他代理占用".into(),
@@ -3151,7 +3090,6 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
             "{label}: blocked detail overflows set-tun-row"
         );
 
-        // 5. HelperVersionMismatch -> repair & uninstall both fit and dispatch commands.
         ev_tx
             .send(BackendEvent::HelperService(
                 HelperServiceState::VersionMismatch {
@@ -3196,7 +3134,6 @@ fn settings_tun_and_helper_render_all_states_dispatch_commands_and_fit_dark_ligh
             UiCommand::UninstallHelper
         );
 
-        // 6. Uninstalling -> busy indicator shown, ToggleTun ignored.
         ev_tx
             .send(BackendEvent::Tun(TunStatus::Off))
             .expect("send tun off");
@@ -3228,11 +3165,9 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
 
     let (mut rt, cmd_rx) = make_menubar_preview_runtime(app, (340.0, 900.0), true);
 
-    // Off -> clicking mb-tun dispatches ToggleTun.
     assert!(rt.find("mb-tun-notice").is_none());
     click_key(&mut rt, "mb-tun", 0.05);
 
-    // InstallingHelper -> shows mb-tun-notice within 340pt bounds and ignores click.
     rt.update(|s, _| {
         s.app.tun_status = TunStatus::InstallingHelper;
         s.app.helper_service = HelperServiceState::Installing;
@@ -3247,7 +3182,6 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
     );
     click_key(&mut rt, "mb-tun", 0.15);
 
-    // Running -> takes over traffic (hides mb-tun-notice) even when system_proxy is Off.
     rt.update(|s, _| {
         s.app.tun_status = TunStatus::Running;
         s.app.helper_service = HelperServiceState::Installed;
@@ -3259,7 +3193,6 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
     );
     click_key(&mut rt, "mb-tun", 0.25);
 
-    // BlockedByOther -> shows warning notice within bounds.
     rt.update(|s, _| {
         s.app.tun_status = TunStatus::BlockedByOther {
             reason: "检测到其他 VPN 冲突".into(),
@@ -3274,7 +3207,6 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
         "blocked notice overflows 340pt menubar preview"
     );
 
-    // HelperVersionMismatch -> shows mismatch notice and allows click to trigger repair.
     rt.update(|s, _| {
         s.app.tun_status = TunStatus::HelperVersionMismatch {
             installed: 1,
@@ -3295,7 +3227,6 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
     );
     click_key(&mut rt, "mb-tun", 0.40);
 
-    // Uninstalling -> shows notice and suppresses clicks.
     rt.update(|s, _| {
         s.app.tun_status = TunStatus::Off;
         s.app.helper_service = HelperServiceState::Uninstalling;
@@ -3558,7 +3489,6 @@ fn settings_add_subscription_empty_shows_inline_error_and_clears_on_edit() {
         "sub-add-error ({err_rect:?}) must not overlap sub-url-in ({input_rect:?})"
     );
 
-    // Typing clears the inline error immediately; cancel closes the form cleanly.
     click_key(&mut rt, "sub-url-in", 0.15);
     rt.key(KeyEvent {
         key: Key::Text("https://example.com/sub.yaml".into()),
@@ -3573,7 +3503,6 @@ fn settings_add_subscription_empty_shows_inline_error_and_clears_on_edit() {
 
 #[test]
 fn connections_empty_vs_filtered_no_match_and_clear_filter() {
-    // 1. Truly empty (0 active connections): shows empty copy and no clear-filter button.
     let mut empty_app = AppState::default();
     empty_app.page = Page::Connections;
     let mut empty_rt = Runtime::new(
@@ -3607,7 +3536,6 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
         vec!["暂无活跃连接"]
     );
 
-    // 2. Populated connections: search no-match distinguishes active total vs 0 matches and resets.
     let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
     let total = rt.state.app.connections.connections.len();
     assert!(total > 0);
@@ -3627,7 +3555,6 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("conn-empty-state").is_none());
     assert!(rt.find("conn-c2").is_some());
 
-    // Search with no matching active connection.
     rt.update(|s, _| {
         s.conn_search_edit.replace_text("no-such-domain");
         s.app.conn_search = "no-such-domain".into();
@@ -3666,7 +3593,6 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("cx-filtered-count").is_none());
     assert!(rt.find("conn-c2").is_some());
 
-    // 3. Segmented filter no-match: retain only proxy connections, then tap Direct (`cx-direct`).
     rt.update(|s, _| {
         s.app.connections.connections.retain(|c| !c.is_direct());
     });
@@ -3718,7 +3644,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("cx-filtered-count").is_none());
     assert!(rt.find("conn-c2").is_some());
 
-    // 4. Long full-width CJK search query + segment filter truncates with ellipsis and keeps
+    // Long full-width CJK search query + segment filter truncates with ellipsis and keeps
     // every child inside conn-table-card bounds at 960x640.
     let long_query = "测".repeat(50);
     let mut narrow_app = AppState::demo_fixture(ThemePreference::Dark, false);
@@ -3763,7 +3689,6 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
 
 #[test]
 fn rules_empty_vs_filtered_no_match_and_clear_filter() {
-    // 1. Truly empty rules list.
     let mut empty_app = AppState::default();
     empty_app.page = Page::Rules;
     let mut empty_rt = Runtime::new(
@@ -3781,7 +3706,6 @@ fn rules_empty_vs_filtered_no_match_and_clear_filter() {
         vec!["暂无规则"]
     );
 
-    // 2. Populated rules with policy chip + search no-match and one-click clear.
     let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
     let total = rt.state.app.rules.rules.len();
     assert!(total > 0);
@@ -3835,7 +3759,6 @@ fn rules_empty_vs_filtered_no_match_and_clear_filter() {
 
 #[test]
 fn logs_empty_vs_filtered_no_match_and_clear_filter() {
-    // 1. Truly empty logs stream.
     let mut empty_app = AppState::default();
     empty_app.page = Page::Logs;
     let mut empty_rt = Runtime::new(
@@ -3856,7 +3779,6 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
         vec!["暂无日志输出"]
     );
 
-    // 2. Populated logs with default Info filter, then All + search no-match.
     let (mut rt, _cmd_rx) = make_runtime(Page::Logs);
     let total = rt.state.app.logs.len();
     assert!(total > 0);
@@ -3872,7 +3794,6 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
         vec![format!("匹配 {default_info_count} / {total} 条 · 最新在上")]
     );
 
-    // Switch to All -> shows unfiltered total count.
     click_key(&mut rt, "lv-all", 0.02);
     assert_eq!(
         texts_under_key(&rt, "log-count-summary"),
@@ -3908,7 +3829,6 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
         vec![format!("显示 {total} 条 · 最新在上")]
     );
 
-    // 3. Level segment no-match: retain only Info logs, then filter by Error (`lv-err`).
     rt.update(|s, _| {
         s.app.logs.retain(|entry| entry.level == LogLevel::Info);
     });
@@ -4017,7 +3937,6 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         "inactive linked local profile must render use button"
     );
 
-    // 3. Reload button in core section still dispatches ReloadConfig cleanly.
     rt.wheel(640.0, 400.0, -900.0);
     rt.frame(0.20);
     click_key(&mut rt, "set-reload-cfg", 0.25);
@@ -4026,7 +3945,6 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         UiCommand::ReloadConfig
     );
 
-    // 4. Verify minimum window width (960x640) layout has no overflow on linked local card.
     let mut app_small = AppState::demo_fixture(ThemePreference::Dark, false);
     app_small.page = Page::Settings;
     app_small.settings.active_subscription_id = Some("local-linked".into());
@@ -4656,7 +4574,6 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
     let selected_before = rt.state.app.selected_group.clone();
     assert!(rt.find("px-groups-reorder-hint").is_some());
 
-    // Drag the first group down two rows.
     let first_key = format!("grp-{}", before[0]);
     let ([_, y0, _, _], _) = rt.presented(&first_key).expect("first group row");
     let ([_, y1, _, _], _) = rt
@@ -4708,7 +4625,6 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
         .expect("reorder saves settings");
     assert_eq!(saved.proxy_group_order(), expected.as_slice());
 
-    // Rows render in the new order once the drop settles.
     let ys: Vec<f32> = expected
         .iter()
         .map(|n| rt.presented(&format!("grp-{n}")).expect("group row").0[1])
@@ -4718,7 +4634,6 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
         "rows must be laid out in the saved order: {ys:?}"
     );
 
-    // A plain press still selects without reordering.
     click_key(&mut rt, &format!("grp-{}", expected[1]), 1.2);
     assert_eq!(
         rt.state.app.selected_group.as_deref(),
@@ -4726,7 +4641,6 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
     );
     assert!(rt.state.group_drag.is_none());
 
-    // Escape-style cancel puts the row back.
     let mut cancel = crate::state::GroupDrag::press(1);
     cancel.follow(expected.len(), 200.0, 40.0, 2.0);
     assert_eq!(cancel.shift(1), 200.0);
@@ -4866,7 +4780,6 @@ fn proxies_groups_card_wraps_all_group_rows_across_sizes_themes_and_counts() {
         }
     }
 
-    // Edge cases: single group and overflowingly many groups (16) both stay cleanly wrapped.
     for count in [1usize, 16usize] {
         let label = format!("proxies-groups-count-{count}");
         let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
@@ -4939,7 +4852,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
         for page in Page::ALL {
             match page {
                 Page::Overview => {
-                    // Overview: traffic card + equal-height Row 2 (exit + usage) & Row 3 (hosts + rule hits).
                     for empty_connections in [false, true] {
                         let label = format!("overview-{theme:?}-emptyconn-{empty_connections}");
                         let mut app = AppState::demo_fixture(theme, false);
@@ -4992,7 +4904,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     }
                 }
                 Page::Proxies => {
-                    // Proxies: strategy groups card.
                     let label = format!("proxies-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Proxies;
@@ -5007,7 +4918,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     assert!(groups[0] + groups[2] <= max_right);
                 }
                 Page::Connections => {
-                    // Connections: stretched scrollable table card remains bounded even with many rows.
                     let label = format!("connections-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Connections;
@@ -5052,8 +4962,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     );
                 }
                 Page::Stats => {
-                    // Stats: Split tab KPI row (4 equal-height cards) + charts row (2 equal-height cards) + rank card,
-                    // plus Usage tab hero/curve/breakdown cards.
                     let split_label = format!("stats-split-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Stats;
@@ -5139,7 +5047,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     }
                 }
                 Page::Rules => {
-                    // Rules: equal-height provider cards + expanded add-rule card + bounded scrollable table card.
                     let label = format!("rules-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Rules;
@@ -5186,7 +5093,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     assert!(((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
                 }
                 Page::Dns => {
-                    // DNS: equal-height top 2 cards + auto-height records table card.
                     let label = format!("dns-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Dns;
@@ -5211,7 +5117,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     );
                 }
                 Page::Logs => {
-                    // Logs: stretched scrollable log card.
                     let label = format!("logs-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Logs;
@@ -5232,7 +5137,6 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     assert!(sh > 150.0 && ((sy + sh) - (inner[1] + inner[3])).abs() <= 0.5);
                 }
                 Page::Settings => {
-                    // Settings: all 7 section cards (including expanded subscription form & core GaveUp banner; app & core merged into set-app-update-card).
                     let label = format!("settings-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Settings;
@@ -5325,7 +5229,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     rt.use_clipboard(&clip);
     rt.frame(0.0);
 
-    // 1. User enters an unreachable URL on empty Proxies onboarding page and clicks add.
     rt.update(|s, _| {
         s.sub_source_edit
             .replace_text("http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42");
@@ -5337,7 +5240,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     };
     assert_eq!(source, rt.state.sub_source_edit.text);
 
-    // 2. Backend returns structured Chinese summary + redacted raw diagnostic detail.
     let summary =
         "无法连接到订阅服务器（http://127.0.0.1:19999），目标地址拒绝连接，请检查链接或服务状态。";
     let detail = "target: http://127.0.0.1:19999\nkind: ConnectionRefused\nerror: error sending request: tcp connect error: Connection refused";
@@ -5360,7 +5262,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     });
     rt.frame(0.08);
 
-    // Collapsed state: Chinese summary + "详情" button visible; raw diagnostic completely hidden.
     assert!(rt.find("toast-card").is_some());
     assert!(rt.find("toast-summary").is_some());
     assert!(rt.find("toast-more").is_some());
@@ -5370,7 +5271,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-collapse").is_none());
     assert_eq!(rt.state.app.empty_sub_error.as_deref(), Some(summary));
 
-    // 3. Expand "详情" -> raw diagnostic box, copy, and collapse controls appear.
     click_key(&mut rt, "toast-more", 0.12);
     assert!(rt.state.app.toast_details_open);
     assert!(rt.find("toast-more").is_none());
@@ -5379,20 +5279,18 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-copy").is_some());
     assert!(rt.find("toast-collapse").is_some());
 
-    // 4. Click "复制详情" -> clipboard receives exact redacted diagnostic string.
     click_key(&mut rt, "toast-copy", 0.16);
     let copied = clip.text().expect("copied diagnostic detail");
     assert_eq!(copied.as_str(), detail);
     assert!(!copied.contains("top-secret-42"));
 
-    // 5. Collapse "收起" -> diagnostic box hides again.
     click_key(&mut rt, "toast-collapse", 0.20);
     assert!(!rt.state.app.toast_details_open);
     assert!(rt.find("toast-detail-box").is_none());
     assert!(rt.find("toast-more").is_some());
 
-    // 6. Retry clicking "添加订阅" while toast is still visible works without dismissing toast first,
-    //    and a new failure resets expanded details back to collapsed.
+    // Retry clicking "添加订阅" while toast is still visible works without dismissing toast first,
+    // and a new failure resets expanded details back to collapsed.
     click_key(&mut rt, "toast-more", 0.24);
     assert!(rt.state.app.toast_details_open);
     click_key(&mut rt, "pe-add-btn", 0.28);
@@ -5428,7 +5326,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-detail-box").is_none());
     assert!(rt.find("toast-more").is_some());
 
-    // 7. Summary-only toast (detail = None) does not show a redundant "详情" toggle.
     ev_tx
         .send(BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Success,
@@ -5445,7 +5342,6 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-more").is_none());
     assert!(rt.find("toast-detail-box").is_none());
 
-    // 8. Detail-only toast (summary = None, detail = Some) still keeps detail collapsed until "详情" is clicked.
     ev_tx
         .send(BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Error,
@@ -5500,7 +5396,6 @@ fn window_views_set_foreground_fallback_across_all_themes_and_modes() {
     ] {
         let expected = Palette::for_mode(dark).ink;
 
-        // Main desktop window view + menubar_only scene preview branch in shell::view.
         for menubar_only in [false, true] {
             let app = AppState::demo_fixture(pref, false);
             let mut ui = UiState::new(app, None);
@@ -5986,7 +5881,6 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
                 "'{key}' (dark={dark}) must never paint default white caret"
             );
 
-            // Cmd+A selects all text and paints the themed translucent selection highlight.
             rt.key(KeyEvent {
                 key: Key::Command('a'),
                 mods: Mods::default(),
@@ -6016,7 +5910,6 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
             );
         };
 
-    // 1. Both Dark and Light modes on Settings inputs.
     for (pref, dark) in [
         (ThemePreference::Light, false),
         (ThemePreference::Dark, true),
@@ -6034,19 +5927,15 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         assert_input_caret_and_selection_painted(&mut rt, "sub-name-in", dark, 0.05);
         assert_input_caret_and_selection_painted(&mut rt, "sub-url-in", dark, 0.15);
 
-        // Scroll to bring `set-port-in` clearly into view.
         rt.wheel(640.0, 400.0, -340.0);
         rt.frame(0.25);
         assert_input_caret_and_selection_painted(&mut rt, "set-port-in", dark, 0.30);
 
-        // Open system proxy bypass editor and verify themed caret/selection on multiline input.
         rt.update(|s, _| s.open_sysproxy_bypass_edit());
         rt.frame(0.40);
         assert_input_caret_and_selection_painted(&mut rt, "set-sysproxy-bypass-in", dark, 0.45);
     }
 
-    // 2. Shared search_box (`px-search`), Proxies empty input (`pe-url-in`), DNS (`dns-query-input`),
-    // and Rules (`add-rule-input`) in Light mode.
     {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
         app.page = Page::Proxies;
@@ -6137,13 +6026,11 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
             popover_rt.frame(t);
         };
 
-    // Verify exact label text "TUN" inside `tb-tun-cluster`.
     let has_tun_label = main_rt.elements().iter().any(|el| {
         !el.exiting && el.path.contains("/tb-tun-cluster/") && el.text.as_deref() == Some("TUN")
     });
     assert!(has_tun_label, "toolbar TUN cluster must render label 'TUN'");
 
-    // 1. Off + NotInstalled: switch unchecked across all 3 surfaces, no dots, click dispatches ToggleTun.
     assert!(!switch_checked(&main_rt, "tb-tun"));
     assert!(!switch_checked(&main_rt, "set-tun"));
     assert!(!switch_checked(&popover_rt, "mb-tun-sw"));
@@ -6156,7 +6043,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         UiCommand::ToggleTun
     );
 
-    // 2. InstallingHelper + Installing: busy dot (6x6), no warn dot, click suppressed.
     ev_tx
         .send(BackendEvent::Tun(TunStatus::InstallingHelper))
         .expect("send InstallingHelper");
@@ -6180,7 +6066,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         "InstallingHelper must suppress duplicate ToggleTun clicks"
     );
 
-    // 3. Running + Installed: switch checked across all 3 surfaces, no dots, click dispatches ToggleTun.
     ev_tx
         .send(BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
@@ -6211,7 +6096,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         UiCommand::ToggleTun
     );
 
-    // 4. Running + Uninstalling: helper_service.is_busy() shows busy dot and blocks ToggleTun.
     ev_tx
         .send(BackendEvent::HelperService(
             HelperServiceState::Uninstalling,
@@ -6229,7 +6113,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         "helper_service.is_busy() must suppress ToggleTun even while TunStatus::Running"
     );
 
-    // 5. BlockedByOther + Installed: switch unchecked across all 3 surfaces, warn dot (6x6), click retries ToggleTun.
     ev_tx
         .send(BackendEvent::HelperService(HelperServiceState::Installed))
         .expect("send Installed");
@@ -6257,7 +6140,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         UiCommand::ToggleTun
     );
 
-    // 6. HelperVersionMismatch: switch unchecked across all 3 surfaces, warn dot (6x6), click dispatches ToggleTun.
     ev_tx
         .send(BackendEvent::HelperService(
             HelperServiceState::VersionMismatch {
@@ -6291,7 +6173,7 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         UiCommand::ToggleTun
     );
 
-    // 6b. HelperVersionMismatch + Installing (Warn + Busy concurrency): busy dot takes precedence
+    // HelperVersionMismatch + Installing (Warn + Busy concurrency): busy dot takes precedence
     // over warn dot and suppresses duplicate ToggleTun clicks.
     ev_tx
         .send(BackendEvent::HelperService(HelperServiceState::Installing))
@@ -6308,7 +6190,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         "HelperVersionMismatch + Installing must prioritize busy guard and suppress ToggleTun"
     );
 
-    // 7. Off + Uninstalling: busy dot shown, warn dot absent, click suppressed by helper_service.is_busy().
     ev_tx
         .send(BackendEvent::Tun(TunStatus::Off))
         .expect("send Off");
@@ -6331,7 +6212,6 @@ fn toolbar_tun_switch_renders_all_states_guards_busy_dispatches_and_syncs_with_s
         "Off + Uninstalling must suppress ToggleTun click"
     );
 
-    // 8. Back to Off + NotInstalled: busy dot cleared, ToggleTun works again.
     ev_tx
         .send(BackendEvent::HelperService(
             HelperServiceState::NotInstalled,
@@ -6553,7 +6433,6 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                         }
                     }
 
-                    // Optional TUN dot geometry & non-overlap with tb-tun switch.
                     if let Some(dot_key) = expected_dot_key {
                         let (dot_rect, _) = rt
                             .presented(dot_key)
@@ -6569,7 +6448,6 @@ fn toolbar_with_tun_switch_fits_without_overlap_squeeze_or_overflow_across_all_p
                         );
                     }
 
-                    // Strictly left-to-right non-overlapping order across all major toolbar groups.
                     let ordered_groups = [
                         ("tb-header", hdr_rect),
                         ("main:mode-seg", mode_rect),
@@ -6749,7 +6627,6 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
                 .count();
             let total = rt.instances.len();
 
-            // Measure frame time across an animated rate jump from 42 B/s -> 128.4 MB/s.
             rt.update(|s, _| {
                 s.app
                     .apply_event(BackendEvent::Traffic(meowoo_model::TrafficSample {
@@ -6859,7 +6736,6 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             "{size_label}: high-frequency rate text / uptime updates must not rebuild traffic_chart"
         );
 
-        // Switch 5m -> 60s -> 5m via real segmented-control taps and verify chart rebuilds on window switch.
         let (x60, y60) = rt.find("win-60s").expect("win-60s present");
         rt.pointer_down(x60, y60);
         rt.pointer_up(x60, y60);
@@ -7279,7 +7155,6 @@ fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
 fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
 
-    // Navigate to Stats via sidebar button and Cmd+4 shortcut.
     click_key(&mut rt, "nav-Stats", 0.05);
     assert_eq!(rt.state.app.page, Page::Stats);
     assert!(rt.find("page-Stats").is_some());
@@ -7300,7 +7175,6 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
     rt.frame(0.15);
     assert_eq!(rt.state.app.page, Page::Stats);
 
-    // Core split-tab controls, 90-day retention note, 4 KPIs, stacked bar, and donut (with unclassified).
     for required in [
         "stats-tab-split",
         "stats-tab-usage",
@@ -7323,11 +7197,9 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
         );
     }
 
-    // Export button must NOT exist.
     assert!(rt.find("stats-export").is_none());
     assert!(rt.find("stats-export-btn").is_none());
 
-    // Switch across all 4 time windows.
     for (idx, (key, expected)) in [
         ("stats-range-today", StatsRange::Today),
         ("stats-range-30d", StatsRange::Days30),
@@ -7342,7 +7214,6 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
         assert!(rt.find("stats-split-bar-chart").is_some());
     }
 
-    // Scroll down slightly so rank switcher is comfortably inside viewport and click all 4 dimensions.
     rt.wheel(640.0, 420.0, -240.0);
     rt.frame(0.45);
     for (idx, (key, expected)) in [
@@ -7359,7 +7230,6 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
         assert!(rt.find("stats-rank-row-0").is_some());
     }
 
-    // Empty state renders cleanly when split dataset and live traffic accounting/connections are empty.
     rt.update(|s, _| {
         s.app.stats.split_by_range.clear();
         s.app.traffic_accounting = Default::default();
@@ -7502,11 +7372,9 @@ fn confirm_usage_calibration(rt: &mut Runtime<UiState>, id: &str, gb: u64, time:
 fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     let (mut rt, cmd_rx) = make_runtime(Page::Stats);
 
-    // Switch to Subscription Usage tab.
     click_key(&mut rt, "stats-tab-usage", 0.05);
     assert_eq!(rt.state.app.stats.tab, StatsTab::Usage);
 
-    // 1. Default active subscription (`nebula`) is in ProviderData state.
     assert_eq!(
         rt.state.app.resolved_stats_usage().source_state,
         UsageSourceState::ProviderData
@@ -7535,7 +7403,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
         "provider calibration must not emit a fake local success toast before backend reply"
     );
 
-    // 2. Switch to `backup-local` (`LocalEstimate`, 164 GB / 200 GB = 82% -> Warning highlight).
     click_key(&mut rt, "stats-sub-backup-local", 0.15);
     let est = rt.state.app.resolved_stats_usage();
     assert_eq!(est.source_state, UsageSourceState::LocalEstimate);
@@ -7546,7 +7413,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert!(rt.find("stats-usage-alert-badge").is_some());
     assert!(rt.find("stats-calibrate-in").is_some());
 
-    // Invalid calibration input triggers inline error without dispatching SaveSettings.
     rt.update(|s, _| {
         s.stats_calibrate_edit.replace_text("-5");
         s.app.toast = None;
@@ -7599,7 +7465,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     confirm_usage_calibration(&mut rt, "backup-local", 188, 0.46);
     assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 188 << 30);
 
-    // Highlight an overage once the backend confirms the calibration.
     rt.update(|s, _| {
         s.app.toast = None;
         s.stats_calibrate_edit.replace_text("206");
@@ -7625,7 +7490,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
         UsageAlertLevel::Critical { threshold_pct: 100 }
     );
 
-    // 3. Open Usage Config modal, test validation, toggle auto-multiplier, and save.
     click_key(&mut rt, "stats-usage-settings-btn", 0.60);
     assert!(rt.state.stats_config_modal_open);
     assert!(rt.find("stats-usage-modal").is_some());
@@ -7637,7 +7501,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     click_key(&mut rt, "stats-modal-alerts", 0.64);
     assert!(switch_checked(&rt, "stats-modal-system-notifications"));
 
-    // Invalid reset day shows inline modal error.
     rt.update(|s, _| {
         s.stats_modal_reset_edit.replace_text("35");
     });
@@ -7647,7 +7510,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert!(rt.find("stats-modal-error").is_some());
     assert!(rt.state.stats_config_modal_open);
 
-    // Fix reset day to 15, pick 500 GB preset, toggle auto-parse multiplier off, and save.
     rt.update(|s, _| {
         s.stats_modal_reset_edit.replace_text("15");
     });
@@ -7685,7 +7547,6 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
             .system_notifications_enabled
     );
 
-    // 4. Open modal again and dismiss via Escape; reopen and clear local config -> Unconfigured state.
     click_key(&mut rt, "stats-usage-settings-btn", 0.95);
     assert!(rt.state.stats_config_modal_open);
     assert!(switch_checked(&rt, "stats-modal-system-notifications"));
@@ -7728,7 +7589,6 @@ fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overla
     for mode in [ThemePreference::Dark, ThemePreference::Light] {
         let is_dark = mode == ThemePreference::Dark;
         for (w, h) in [(1280.0, 820.0), (960.0, 640.0)] {
-            // Check Split populated, Usage ProviderData, Usage LocalEstimate, Usage Unconfigured, and Open Modal.
             let mut app = AppState::demo_fixture(mode, false);
             app.page = Page::Stats;
             let mut rt = Runtime::new(
@@ -7756,7 +7616,6 @@ fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overla
                 );
             }
 
-            // Switch to Usage LocalEstimate + open modal and verify modal clears traffic lights & window bounds.
             rt.update(|s, _| {
                 s.app.stats.tab = StatsTab::Usage;
                 s.app.stats.selected_subscription_id = Some("backup-local".into());
@@ -7878,7 +7737,6 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
         on_quit: None,
     };
 
-    // Start from a clean live AppState (NO demo fixtures in `stats.split_by_range` or `usage_telemetry_by_sub`).
     let mut app = AppState::default();
     app.page = Page::Stats;
     app.settings.active_subscription_id = Some("live-sub".into());
@@ -7908,7 +7766,6 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     rt.frame(0.0);
     assert!(rt.find("stats-split-empty").is_some());
 
-    // Push live BackendEvent::TrafficAccounting at 2026-12-18 with 82 GB proxy traffic -> crosses 80%.
     let dec18 = CivilDate::try_new(2026, 12, 18).expect("valid date");
     let dec18_epoch = dec18.to_unix_days() as u64;
     let acc_82 = TrafficAccountingSummary {
@@ -8053,7 +7910,6 @@ fn stats_toggling_auto_multiplier_after_calibration_preserves_used_and_future_de
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.10);
 
-    // Calibrate to 170 GB while auto_parse_multiplier is ON.
     rt.update(|s, _| {
         s.stats_calibrate_edit.replace_text("170");
     });
@@ -8090,14 +7946,12 @@ fn stats_modal_pinned_target_aborts_cleanly_if_subscription_deleted_in_backgroun
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.10);
 
-    // Open modal targeting `backup-local`.
     click_key(&mut rt, "stats-usage-settings-btn", 0.15);
     assert_eq!(
         rt.state.stats_modal_target_sub_id.as_deref(),
         Some("backup-local")
     );
 
-    // Background deletion removes `backup-local` while modal is open.
     rt.update(|s, _| {
         s.app
             .settings
@@ -8171,14 +8025,12 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
                 );
             }
 
-            // LocalEstimate badge must appear on Overview usage card when active sub uses local estimation.
             assert_eq!(
                 texts_under_key(&rt, "ov-usage-source-badge"),
                 vec!["本地估算"],
                 "{label}: active local-estimate subscription must show '本地估算' badge"
             );
 
-            // Row 3: hosts carry Proxy/Direct/Reject tags and rule hits show today's connection counts.
             assert_eq!(texts_under_key(&rt, "ov-host-route-0"), vec!["代理"]);
             assert_eq!(texts_under_key(&rt, "ov-host-route-3"), vec!["直连"]);
             assert_eq!(texts_under_key(&rt, "ov-host-route-4"), vec!["拦截"]);
@@ -8194,7 +8046,6 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
                 "{label}: rule hits card must display today's connection counts: {rule_texts:?}"
             );
 
-            // Clicking "查看统计" jumps straight to Page::Stats -> StatsTab::Usage targeting the active subscription.
             click_key(&mut rt, "ov-usage-go-stats", 0.05);
             assert_eq!(
                 rt.state.app.page,
@@ -8216,7 +8067,6 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
         }
     }
 
-    // Unconfigured subscription shows "未设置" and "配置估算" CTA jumping to Stats -> Usage.
     let mut unset_app = AppState::demo_fixture(ThemePreference::Dark, false);
     unset_app.page = Page::Overview;
     unset_app.settings.active_subscription_id = Some("backup-local".into());
@@ -8256,7 +8106,6 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         );
         let expected_used_gb = format!("{:.1}", expected.used_bytes as f64 / 1_073_741_824.0);
 
-        // 1. Overview
         let mut ov_rt = Runtime::new(
             UiState::new(app.clone(), None),
             shell::view,
@@ -8278,7 +8127,6 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
             }]
         );
 
-        // 2. Menubar (rendered from real `popover_snapshot()`)
         let mut mb_state = UiState::new(app.popover_snapshot(), None);
         mb_state.menubar_only = true;
         let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
@@ -8296,7 +8144,6 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
             "{sub_id}: Menubar estimation badge presence must match LocalEstimate state"
         );
 
-        // 3. Settings
         let mut set_app = app.clone();
         set_app.page = Page::Settings;
         let mut set_rt = Runtime::new(
@@ -8319,7 +8166,6 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
             "{sub_id}: Settings estimation badge presence must match LocalEstimate state"
         );
 
-        // 4. Stats (Usage tab)
         let mut st_app = app;
         st_app.page = Page::Stats;
         st_app.stats.tab = meowoo_model::StatsTab::Usage;
@@ -8362,19 +8208,16 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
         format_bytes(155 * 1_073_741_824),
         format_bytes(200 * 1_073_741_824)
     );
-    // Overview
     click_key(&mut rt, "nav-Overview", 0.15);
     assert_eq!(
         texts_under_key(&rt, "ov-usage-amount"),
         vec![cal_expected.clone()]
     );
-    // Settings
     click_key(&mut rt, "nav-Settings", 0.20);
     assert_eq!(
         texts_under_key(&rt, "sub-usage-backup-local"),
         vec![cal_expected]
     );
-    // Menubar popover snapshot
     let mut mb_state = UiState::new(rt.state.app.popover_snapshot(), None);
     mb_state.menubar_only = true;
     let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
@@ -8494,7 +8337,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["机场数据"]);
     assert!(rt.find("stats-calibrate-in").is_none());
 
-    // Clicking one-click calibrate dispatches real SyncSubscriptionUsage without fake toast.
     click_key(&mut rt, "stats-calibrate-btn", 0.05);
     assert_eq!(
         cmd_rx.try_recv().expect("SyncSubscriptionUsage dispatched"),
@@ -8536,7 +8378,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
         "degraded state must render explicit sync failure banner"
     );
 
-    // Clicking retry sync dispatches SyncSubscriptionUsage again.
     click_key(&mut rt, "stats-resync-btn", 0.15);
     assert_eq!(
         cmd_rx.try_recv().expect("retry SyncSubscriptionUsage"),
@@ -8545,7 +8386,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
 
     // 3. Verify all 4 surfaces (Overview, Menubar, Settings, Stats) agree on degraded badge & 90.5 GB / 200.0 GB.
     let degraded_app = rt.state.app.clone();
-    // Overview
     let mut ov_app = degraded_app.clone();
     ov_app.page = Page::Overview;
     let mut ov_rt = Runtime::new(
@@ -8564,7 +8404,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
         vec![expected_full.clone()]
     );
 
-    // Settings
     let mut set_app = degraded_app.clone();
     set_app.page = Page::Settings;
     let mut set_rt = Runtime::new(
@@ -8583,7 +8422,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
         vec!["同步失败 · 本地估算"]
     );
 
-    // Menubar popover snapshot
     let mut mb_state = UiState::new(degraded_app.popover_snapshot(), None);
     mb_state.menubar_only = true;
     let mut mb_rt = Runtime::new(mb_state, shell::view, (380.0, 620.0), Env::new(true, 2.0));
@@ -8611,7 +8449,6 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     assert!(rt.state.stats_syncing_sub_id.is_none());
     assert!(rt.find("stats-sync-shimmer").is_none());
 
-    // 5. Verify degraded Stats & Overview cards fit cleanly at 960x640 in Dark & Light themes.
     for is_dark in [true, false] {
         let theme = if is_dark {
             ThemePreference::Dark
@@ -8952,7 +8789,6 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
     rt.frame(0.0);
 
-    // Overview defaults to TrafficWindow::Wave and renders the 176pt waveform in the traffic stage.
     assert_eq!(
         rt.state.app.traffic_window,
         meowoo_model::TrafficWindow::Wave
@@ -8982,7 +8818,6 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
         "Wave mode should render live waveform without building stacked history chart"
     );
 
-    // Stepping 60fps wave animation keeps history chart untouched.
     for step in 1..=10 {
         let clock = step as f64 * (1.0 / 60.0);
         rt.update(|s, _| {
@@ -8992,7 +8827,6 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
     }
     assert_eq!(crate::chart::traffic_chart_build_count(), 0);
 
-    // Clicking `60 秒` switches to the historical stacked area chart and builds it once.
     click_key(&mut rt, "win-60s", 0.016);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9003,7 +8837,6 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
     );
     assert_eq!(crate::chart::traffic_chart_build_count(), 1);
 
-    // Clicking `波形` switches back cleanly and settles at rest.
     click_key(&mut rt, "win-wave", 0.016);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9017,7 +8850,6 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
 
 #[test]
 fn matched_proxy_badge_drawer_and_modal_transitions_settle_cleanly_at_rest() {
-    // 1) Matched checkmark badge glides between selected nodes on Proxies and settles.
     let (mut rt, _cmd_rx) = make_runtime(Page::Proxies);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9038,7 +8870,6 @@ fn matched_proxy_badge_drawer_and_modal_transitions_settle_cleanly_at_rest() {
         "matched proxy check badge transition must settle at rest"
     );
 
-    // 2) Connection slide-over drawer opens and dismisses cleanly to rest.
     let (mut rt, _cmd_rx) = make_runtime(Page::Connections);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9059,7 +8890,6 @@ fn matched_proxy_badge_drawer_and_modal_transitions_settle_cleanly_at_rest() {
 
 #[test]
 fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
-    // 1) Proxies matched group indicator + testing shimmer bar.
     let (mut rt, _cmd_rx) = make_runtime(Page::Proxies);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9082,7 +8912,6 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     }
     assert!(rt.presented("px-test-shimmer").is_none());
 
-    // 2) Settings matched theme ring + checking shimmer + DNS override reveal.
     let (mut rt, _cmd_rx) = make_runtime(Page::Settings);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9100,7 +8929,6 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     rt.frame(0.016);
     assert!(rt.presented("app-update-shimmer").is_some());
 
-    // 3) Stats sub-tab blur transition + sync shimmer.
     let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9113,7 +8941,6 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     assert!(rt.presented("stats-body-usage").is_some());
     assert!(!rt.animating, "stats sub-tab switch must settle at rest");
 
-    // 4) Rules add-form reveal transition settles cleanly.
     let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9125,7 +8952,6 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     assert!(rt.presented("rule-add-form").is_some());
     assert!(!rt.animating, "rule-add-form reveal must settle at rest");
 
-    // 5) Logs growth stack mounts cleanly and settles when a new entry arrives.
     let (mut rt, _cmd_rx) = make_runtime(Page::Logs);
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9149,7 +8975,6 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
         "new log row in growth stack must settle at rest"
     );
 
-    // 6) Stats usage modal mounts above window-stage blur and settles cleanly.
     let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
     rt.update(|s, _| {
         s.app.stats.tab = StatsTab::Usage;
@@ -11045,7 +10870,6 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
             );
             assert!(rt.find("set-sysproxy-bypass-form").is_none());
 
-            // 1. Expand inline editor.
             click_key(&mut rt, "set-sysproxy-bypass-edit", 0.05);
             rt.frame(0.35);
             assert!(rt.find("set-sysproxy-bypass-form").is_some());
@@ -11062,7 +10886,6 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
                 "{theme:?} {w}x{h}: form horizontal bounds overflow: {form_rect:?}"
             );
 
-            // 2. Reject invalid flag & whitespace inline with zero dispatch and zero overlap.
             for (bad_raw, expected_substr, t) in [
                 ("127.0.0.1, -setwebproxy", "不能以「-」开头", 0.40),
                 ("127.0.0.1\nbad host.local", "包含空白字符", 0.50),
@@ -11096,7 +10919,6 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
                 );
             }
 
-            // 3. Edit clears inline error and valid save dispatches normalized deduplicated list.
             click_key(&mut rt, "set-sysproxy-bypass-in", 0.60);
             replace_focused_input_via_keyboard(&mut rt, "127.0.0.1, corp.local; 127.0.0.1", 0.62);
             assert!(rt.find("set-sysproxy-bypass-error").is_none());
@@ -11113,7 +10935,6 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
                     .any(|s| s.contains("2 项"))
             );
 
-            // 4. Empty save dispatches empty list, then one-click reset restores 9 defaults.
             click_key(&mut rt, "set-sysproxy-bypass-edit", 0.75);
             rt.frame(0.80);
             click_key(&mut rt, "set-sysproxy-bypass-in", 0.82);
@@ -11151,7 +10972,6 @@ fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewport
         }
     }
 
-    // Verify both dedicated dark & light bypass scenes render cleanly in SCENES.
     for (scene_name, dark) in [
         ("settings-sysproxy-bypass", true),
         ("settings-sysproxy-bypass-light", false),
@@ -11244,7 +11064,6 @@ fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
         }
     );
 
-    // Managed rule switches remain interactive.
     click_key(&mut rt, "rule-sw-2", 0.40);
     assert!(matches!(
         cmd_rx.try_recv().expect("managed rule toggles"),

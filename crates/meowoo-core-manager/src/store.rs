@@ -818,14 +818,12 @@ mod tests {
         dirs.ensure_layout().unwrap();
         let store = CoreStore::new(dirs, None);
 
-        // 1. Checksum mismatch rejected before extraction
         let good_tar = build_tar_gz(&[("meow", EntryType::Regular, b"#!/bin/sh\necho ok\n")]);
         let err = store
             .stage_verified_archive("0.30.0", "meow.tar.gz", &good_tar, "deadbeef")
             .unwrap_err();
         assert!(matches!(err, StoreError::ChecksumMismatch { .. }));
 
-        // 1b. Rolling alpha tag is accepted, path-traversal-like tags are not
         let sha_ok = compute_sha256_hex(&good_tar);
         assert!(
             store
@@ -839,7 +837,6 @@ mod tests {
             StoreError::InvalidVersion(_)
         ));
 
-        // 2. Symlink entry rejected
         let sym_tar = build_tar_gz(&[
             ("evil", EntryType::Symlink, b""),
             ("meow", EntryType::Regular, b"bin"),
@@ -850,7 +847,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::UnsafeArchiveEntry(_)));
 
-        // 3. Valid archive extracts, commits, prunes to current + previous, and rolls back
         let sha_good = compute_sha256_hex(&good_tar);
         for ver in ["0.30.0", "0.30.1", "0.30.2"] {
             let bin = store

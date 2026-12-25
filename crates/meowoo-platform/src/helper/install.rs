@@ -1468,7 +1468,6 @@ mod tests {
             );
         }
 
-        // AppleScript wrapper safely quotes multiline scripts and prompts.
         let osa = build_osascript_admin_source(&install_script, "安装 \"Meowoo\" 特权助手")
             .expect("osascript source");
         assert!(osa.contains("with administrator privileges"));

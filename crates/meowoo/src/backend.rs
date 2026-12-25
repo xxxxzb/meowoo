@@ -541,7 +541,6 @@ async fn run_backend_with_deps_and_hosts<
         warn!(error = %err, "failed to spawn UI command bridge thread");
     }
 
-    // Channel for internal async completion callbacks (e.g. upgrade or health check).
     let (internal_tx, mut internal_rx) = async_mpsc::channel::<CoreEvent>(32);
 
     let mut rt = BackendRuntime {

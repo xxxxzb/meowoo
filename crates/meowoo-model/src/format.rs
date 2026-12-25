@@ -679,7 +679,6 @@ mod tests {
 
     #[test]
     fn formats_rfc3339_relative_timestamps() {
-        // 2026-12-02T09:51:27Z
         let base = parse_rfc3339_unix_secs("2026-12-02T09:51:27Z").expect("valid rfc3339");
         assert_eq!(format_relative_time("", base), "—");
         assert_eq!(format_relative_time("1970-01-01T00:00:00Z", base), "—");
