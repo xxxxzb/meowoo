@@ -136,12 +136,25 @@ impl From<UsageFile<'_>> for SubscriptionUsageRecord {
 }
 
 /// A previous release rewrites only hourly totals. Keep the lost precision separately,
-/// without copying ranking names, domain consent, plan settings or calibration.
+/// without copying ranking names, domain consent, plan settings or baseline usage.
 #[derive(Serialize, Deserialize)]
 pub struct QuarterHourSnapshot {
     updated_at_unix: u64,
     split: Buckets<TrafficInterval>,
-    usage: BTreeMap<String, Buckets<SubscriptionHour>>,
+    usage: BTreeMap<String, UsagePrecision>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UsagePrecision {
+    intervals: Buckets<SubscriptionHour>,
+    anchor: Option<AnchorPrecision>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AnchorPrecision {
+    at: u64,
+    slot_delta: u64,
+    hourly_weighted: u64,
 }
 
 impl TrafficLedger {
@@ -166,7 +179,22 @@ impl TrafficLedger {
                 .subscription_usage
                 .iter()
                 .filter(|(_, r)| !r.intervals.is_empty())
-                .map(|(id, r)| (id.clone(), r.intervals.clone()))
+                .map(|(id, record)| {
+                    let at = record.calibration.calibrated_at_unix;
+                    let anchor = (at != 0).then(|| AnchorPrecision {
+                        at,
+                        slot_delta: record.anchor_remainder(self.updated_at_unix),
+                        hourly_weighted: record
+                            .hourly
+                            .get(&(at / SECS_PER_HOUR))
+                            .map_or(0, |h| h.weighted),
+                    });
+                    let usage = UsagePrecision {
+                        intervals: record.intervals.clone(),
+                        anchor,
+                    };
+                    (id.clone(), usage)
+                })
                 .collect(),
         })
     }
@@ -237,13 +265,13 @@ impl TrafficLedger {
                 .unclassified_bytes
                 .saturating_add(sample.unclassified_bytes);
         }
-        for (id, mut intervals) in snapshot.usage {
+        for (id, mut usage) in snapshot.usage {
             if let Some(record) = self.subscription_usage.get_mut(&id) {
-                intervals.retain(|&slot, _| {
+                usage.intervals.retain(|&slot, _| {
                     let hour = slot / SLOTS_PER_HOUR;
                     retained(hour, record.hourly.contains_key(&hour))
                 });
-                record.restore_quarter_hours(intervals);
+                record.restore_quarter_hours(usage);
             }
         }
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
@@ -252,7 +280,8 @@ impl TrafficLedger {
 }
 
 impl SubscriptionUsageRecord {
-    fn restore_quarter_hours(&mut self, intervals: Buckets<SubscriptionHour>) {
+    fn restore_quarter_hours(&mut self, usage: UsagePrecision) {
+        let UsagePrecision { intervals, anchor } = usage;
         let mut hours = self.hourly.clone();
         for (&slot, sample) in &intervals {
             let Some(hour) = hours.get_mut(&(slot / SLOTS_PER_HOUR)) else {
@@ -270,8 +299,26 @@ impl SubscriptionUsageRecord {
         }
         hours.retain(|_, h| h.upload != 0 || h.download != 0 || h.weighted != 0);
         self.hourly = hours;
-        let extra = later_in_anchor_hour(&intervals, self.calibration.calibrated_at_unix);
-        self.anchor_slot_delta = self.anchor_slot_delta.map(|n| n.saturating_sub(extra));
+        // v1 drops the billing offset. Deriving this remainder from its UTC cycle can double-count
+        // traffic on the other side of midnight. Preserve a newer calibration if v1 replaced it.
+        if let Some(saved) = anchor
+            && saved.at == self.calibration.calibrated_at_unix
+        {
+            let hourly = self
+                .hourly
+                .get(&(saved.at / SECS_PER_HOUR))
+                .map_or(0, |h| h.weighted);
+            let slot = self
+                .intervals
+                .get(&(saved.at / SLOT))
+                .map_or(0, |b| b.weighted);
+            self.anchor_slot_delta = Some(
+                saved
+                    .slot_delta
+                    .saturating_add(hourly.saturating_sub(saved.hourly_weighted))
+                    .saturating_add(slot),
+            );
+        }
         for (slot, sample) in intervals {
             self.intervals.entry(slot).or_default().add_assign(&sample);
         }

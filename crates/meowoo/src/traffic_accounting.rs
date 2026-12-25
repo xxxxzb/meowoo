@@ -1129,6 +1129,78 @@ mod tests {
     }
 
     #[test]
+    fn ledger_rollback_keeps_the_anchor_when_utc_and_the_plan_cross_months_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let midnight = 1_796_083_200u64;
+        let anchor = midnight - 24 * 60;
+        let mut settings = AppSettings::default();
+        let cfg = settings.usage_estimate_mut(Some("a"));
+        cfg.reset_day = 1;
+        cfg.reset_offset = BillingOffset::from(330);
+        for (later, extra, expected) in [
+            (false, 0, 10_020),
+            (false, 50, 10_070),
+            (true, 0, 10_220),
+            (true, 50, 10_270),
+        ] {
+            let mut ledger = TrafficLedger::default();
+            ledger.sync_subscription_clocks(&settings, anchor - 60);
+            ledger.calibrate_subscription("a", 10_000, anchor);
+            let now = if later { midnight + 300 } else { anchor + 60 };
+            for (t, n) in [(anchor + 60, 20), (midnight + 300, 200)] {
+                if t <= now {
+                    ledger.record_delta(
+                        t,
+                        TrafficSplitBytes {
+                            proxy_down: n,
+                            ..Default::default()
+                        },
+                        Some("a"),
+                    );
+                }
+            }
+            let mut wire = serde_json::to_value(&ledger).unwrap();
+            atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+            TrafficAccountingRuntime::load(path.clone(), now).save_rollback_snapshot();
+            for obj in [None, Some("a")] {
+                let fields = match obj {
+                    None => &mut wire,
+                    Some(id) => &mut wire["subscription_usage"][id],
+                };
+                fields.as_object_mut().unwrap().retain(|k, _| {
+                    !k.starts_with("original_")
+                        && !matches!(k.as_str(), "quarter_hours" | "anchor_slot_delta")
+                });
+            }
+            wire["schema_version"] = 1.into();
+            wire["updated_at_unix"] = (now + 60).into();
+            let hour = (now / SECS_PER_HOUR).to_string();
+            let n = if later { 200 } else { 20 };
+            wire["hourly_buckets"][&hour]["proxy_down"] = (n + extra).into();
+            let plan = &mut wire["subscription_usage"]["a"];
+            plan["config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reset_offset_minutes");
+            plan["hourly"][&hour]["download"] = (n + extra).into();
+            plan["hourly"][&hour]["weighted"] = (n + extra).into();
+            if !later {
+                plan["calibration"]["delta_since_calibration_bytes"] = (20 + extra).into();
+            }
+            atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+            let mut read = TrafficAccountingRuntime::load(path.clone(), now + 60);
+            read.seed_subscription_anchors_from_settings(&settings, now + 60);
+            for r in [read, TrafficAccountingRuntime::load(path.clone(), now + 60)] {
+                let summary = r.ledger.summarize_with_settings(now + 60, &settings);
+                let usage = &summary.subscription_usages["a"];
+                assert_eq!(usage.estimated_used_bytes, expected);
+                assert_eq!(usage.cycle_weighted_proxy_bytes, expected - 10_000);
+            }
+        }
+    }
+
+    #[test]
     fn ledger_rollback_honors_old_pruning_and_rejects_an_unrelated_new_ledger() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ledger.json");
