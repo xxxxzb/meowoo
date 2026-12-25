@@ -6,7 +6,7 @@ mod ranks;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ranks::SampleRanks;
-pub use ranks::{PeriodRankings, SampledRanking};
+pub use ranks::{DAILY_RANK_LIMIT, PeriodRankings, SampledRanking};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,9 +24,9 @@ pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 2;
 const SLOT: u64 = 900;
 
 /// Number of calendar days retained in the local traffic ledger.
-pub const TRAFFIC_RETENTION_DAYS: u64 = 90;
+pub const TRAFFIC_RETENTION_DAYS: u64 = StatsRange::Days90.day_span();
 
-/// Retention window expressed in UTC hours (`90 * 24 = 2160`).
+/// Nominal duration. Local calendar days can span more or fewer than 24 hours.
 pub const TRAFFIC_RETENTION_HOURS: u64 = TRAFFIC_RETENTION_DAYS * 24;
 
 /// Seconds per UTC hour.
@@ -329,10 +329,16 @@ pub struct TrafficAccountingSummary {
 impl TrafficAccountingSummary {
     #[must_use]
     pub fn local_day_epoch(&self) -> u64 {
-        self.as_of_unix
-            .saturating_add_signed(i64::from(self.local_offset_seconds))
-            / SECS_PER_DAY
+        local_day(self.as_of_unix, self.local_offset_seconds)
     }
+}
+
+fn local_day(unix: u64, offset_seconds: i32) -> u64 {
+    unix.saturating_add_signed(i64::from(offset_seconds)) / SECS_PER_DAY
+}
+
+fn first_retained_day(today: u64) -> u64 {
+    today.saturating_sub(TRAFFIC_RETENTION_DAYS - 1)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,9 +380,9 @@ impl Default for TrafficLedger {
     }
 }
 
-fn prune_before<T>(items: &mut BTreeMap<u64, T>, cutoff: u64) -> usize {
+fn prune_while<T>(items: &mut BTreeMap<u64, T>, expired: impl Fn(u64) -> bool) -> usize {
     let before = items.len();
-    while items.first_key_value().is_some_and(|(&ts, _)| ts < cutoff) {
+    while items.first_key_value().is_some_and(|(&ts, _)| expired(ts)) {
         items.pop_first();
     }
     before - items.len()
@@ -639,7 +645,26 @@ impl TrafficLedger {
         reset_offset: BillingOffset,
         local_offset_seconds: i32,
     ) -> bool {
-        let pruned = self.prune_older_than_retention(now_unix);
+        self.record_sample_with_local_time(
+            now_unix,
+            sample,
+            active_subscription_id,
+            reset_day,
+            reset_offset,
+            |_| local_offset_seconds,
+        )
+    }
+
+    pub fn record_sample_with_local_time(
+        &mut self,
+        now_unix: u64,
+        sample: SampledTrafficDelta,
+        active_subscription_id: Option<&str>,
+        reset_day: u8,
+        reset_offset: BillingOffset,
+        offset_at: impl Fn(u64) -> i32,
+    ) -> bool {
+        let pruned = self.prune_with_local_time(now_unix, &offset_at);
         let SampledTrafficDelta {
             split,
             proxy_weighted_bytes,
@@ -660,8 +685,7 @@ impl TrafficLedger {
                 bucket.unclassified_bytes.saturating_add(unclassified_bytes);
         }
         if !ranks.is_empty() {
-            let day =
-                now_unix.saturating_add_signed(i64::from(local_offset_seconds)) / SECS_PER_DAY;
+            let day = local_day(now_unix, offset_at(now_unix));
             self.daily_ranks
                 .entry(day)
                 .or_default()
@@ -706,18 +730,24 @@ impl TrafficLedger {
     }
 
     pub fn prune_older_than_retention(&mut self, now_unix: u64) -> usize {
-        let cutoff_hour = (now_unix / SECS_PER_HOUR).saturating_sub(TRAFFIC_RETENTION_HOURS);
-        let cutoff_slot =
-            (now_unix / SLOT).saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY / SLOT);
-        let mut removed = prune_before(&mut self.hourly_buckets, cutoff_hour);
-        removed += prune_before(&mut self.intervals, cutoff_slot);
-        removed += prune_before(
-            &mut self.daily_ranks,
-            (now_unix / SECS_PER_DAY).saturating_sub(TRAFFIC_RETENTION_DAYS),
-        );
+        self.prune_with_local_time(now_unix, |_| 0)
+    }
+
+    pub fn prune_with_local_time(
+        &mut self,
+        now_unix: u64,
+        offset_at: impl Fn(u64) -> i32,
+    ) -> usize {
+        let first_day = first_retained_day(local_day(now_unix, offset_at(now_unix)));
+        let expired = |ts| local_day(ts, offset_at(ts)) < first_day;
+        let old_hour = |h: u64| expired(h.saturating_mul(SECS_PER_HOUR));
+        let old_slot = |q: u64| expired(q.saturating_mul(SLOT));
+        let mut removed = prune_while(&mut self.hourly_buckets, old_hour);
+        removed += prune_while(&mut self.intervals, old_slot);
+        removed += prune_while(&mut self.daily_ranks, |day| day < first_day);
         for record in self.subscription_usage.values_mut() {
-            removed += prune_before(&mut record.hourly, cutoff_hour);
-            removed += prune_before(&mut record.intervals, cutoff_slot);
+            removed += prune_while(&mut record.hourly, old_hour);
+            removed += prune_while(&mut record.intervals, old_slot);
         }
         removed
     }
@@ -742,7 +772,6 @@ impl TrafficLedger {
         }
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
-        let _ = self.prune_older_than_retention(now_unix);
     }
 
     /// Anchors a new manual calibration baseline for `subscription_id` at `now_unix`, resetting
@@ -770,7 +799,6 @@ impl TrafficLedger {
         };
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
-        let _ = self.prune_older_than_retention(now_unix);
     }
 
     /// Anchors a fresh authoritative provider `subscription-userinfo` baseline at `now_unix`,
@@ -806,7 +834,6 @@ impl TrafficLedger {
         };
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         self.updated_at_unix = now_unix;
-        let _ = self.prune_older_than_retention(now_unix);
     }
 
     /// Seeds a provider anchor once when migrating/loading a subscription that has cached
@@ -902,10 +929,9 @@ impl TrafficLedger {
         usage_estimates: Option<&BTreeMap<String, StatsUsageConfig>>,
         offset_at: impl Fn(u64) -> i32,
     ) -> TrafficAccountingSummary {
-        let cutoff = now_unix.saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY);
         let local_offset_seconds = offset_at(now_unix);
-        let today_day =
-            now_unix.saturating_add_signed(i64::from(local_offset_seconds)) / SECS_PER_DAY;
+        let today_day = local_day(now_unix, local_offset_seconds);
+        let first_day = first_retained_day(today_day);
         let day_7d_start = today_day.saturating_sub(6);
         let day_30d_start = today_day.saturating_sub(29);
 
@@ -918,16 +944,16 @@ impl TrafficLedger {
         let mut unclassified_by_day = BTreeMap::new();
         let hourly = self
             .hourly_buckets
-            .range(cutoff / SECS_PER_HOUR..=now_unix / SECS_PER_HOUR)
+            .range(..=now_unix / SECS_PER_HOUR)
             .map(|(&h, &split)| (h * SECS_PER_HOUR, split, 0));
         let intervals = self
             .intervals
-            .range(cutoff / SLOT..=now_unix / SLOT)
+            .range(..=now_unix / SLOT)
             .map(|(&q, bucket)| (q * SLOT, bucket.split, bucket.unclassified_bytes));
 
         for (ts, split, unclassified) in hourly.chain(intervals) {
-            let day = ts.saturating_add_signed(i64::from(offset_at(ts))) / SECS_PER_DAY;
-            if day > today_day || day < today_day.saturating_sub(TRAFFIC_RETENTION_DAYS - 1) {
+            let day = local_day(ts, offset_at(ts));
+            if day > today_day || day < first_day {
                 continue;
             }
             retained_hours.insert(ts / SECS_PER_HOUR);
@@ -1885,6 +1911,57 @@ mod tests {
                 direct_down: 4_096,
             }
         );
+    }
+
+    #[test]
+    fn ranks_and_time_buckets_expire_at_the_same_local_midnight() {
+        for (then, now) in [(19_800, 19_800), (-14_400, -18_000)] {
+            let first_day = 20_000;
+            let start = (first_day * SECS_PER_DAY).saturating_add_signed(-i64::from(then));
+            let end = ((first_day + 90) * SECS_PER_DAY).saturating_add_signed(-i64::from(now));
+            let offset = |ts| if ts < start + SECS_PER_DAY { then } else { now };
+            let mut ledger = TrafficLedger::default();
+            ledger.set_domain_history(true);
+            let mut conn = make_conn("conn", &["proxy"], 0, 100);
+            conn.metadata.host = "edge.example".into();
+            let snap = ConnectionsSnapshot {
+                connections: vec![conn],
+                download_total: 100,
+                ..Default::default()
+            };
+            let WeightedConnectionSampleOutcome::Complete(sample) =
+                TrafficSampler::new().sample_with_history(&snap, OutboundMode::Rule, None, true)
+            else {
+                panic!("unexpected fallback");
+            };
+            ledger.record_sample_with_local_time(
+                start,
+                sample,
+                Some("sub"),
+                1,
+                Default::default(),
+                offset,
+            );
+            ledger.hourly_buckets.insert(
+                start.div_ceil(SECS_PER_HOUR),
+                TrafficSplitBytes {
+                    direct_down: 20,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(ledger.prune_with_local_time(end - 1, offset), 0);
+            let summary =
+                ledger.summarize_with_local_time(end - 1, &AppSettings::default(), offset);
+            let rank = &summary.sampled_rankings[&StatsRange::Days90].domains;
+            assert_eq!(rank.items[0].name, "edge.example");
+            assert_eq!(summary.last_90d.proxy_down, 100);
+            assert_eq!(summary.last_90d.direct_down, 20);
+            assert_eq!(ledger.prune_with_local_time(end, offset), 4);
+            assert!(ledger.daily_ranks.is_empty());
+            assert!(ledger.hourly_buckets.is_empty());
+            assert!(ledger.intervals.is_empty());
+            assert!(ledger.subscription_usage["sub"].intervals.is_empty());
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_relative_unix};
 use meowoo_model::stats::UsageOutlook;
+use meowoo_model::traffic_ledger::DAILY_RANK_LIMIT;
 use meowoo_model::{
     BillingOffset, MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitPeriodData,
     SplitRankItem, StatsRange, StatsRankDimension, StatsTab, USAGE_ALERT_THRESHOLDS,
@@ -84,9 +85,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                         .border(1.0, p.line)
                         .center()
                         .child(
-                            text(format!("{local} · 保留 {STATS_RETENTION_DAYS} 天"))
-                                .font(sans(11.0, 400.0))
-                                .color(p.ink3),
+                            text(format!(
+                                "{local} · 保留 {STATS_RETENTION_DAYS} 天（含今天）"
+                            ))
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3),
                         ),
                 )
                 .child(range_seg)
@@ -463,17 +466,13 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         )
     });
     let active = demo_live.as_ref().unwrap_or(split);
-    let sampled = s
-        .app
-        .traffic_accounting
-        .sampled_rankings
-        .get(&stats.range)
-        .map(|period| match dim {
-            StatsRankDimension::App => &period.apps,
-            StatsRankDimension::Rule => &period.rules,
-            StatsRankDimension::Node => &period.nodes,
-            StatsRankDimension::Domain => &period.domains,
-        });
+    let period = s.app.traffic_accounting.sampled_rankings.get(&stats.range);
+    let sampled = period.map(|period| match dim {
+        StatsRankDimension::App => &period.apps,
+        StatsRankDimension::Rule => &period.rules,
+        StatsRankDimension::Node => &period.nodes,
+        StatsRankDimension::Domain => &period.domains,
+    });
     let (items, scope) = if live {
         let note = if live_only {
             "域名仅实时显示，不保存历史"
@@ -498,10 +497,15 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         } else {
             dim.label()
         };
+        let note = if period.is_some_and(|r| r.truncated.contains(&dim)) {
+            format!("每日最多 {DAILY_RANK_LIMIT} 项，排行已截断，流量可能偏低")
+        } else {
+            "短连接可能遗漏".into()
+        };
         (
             rank.items.as_slice(),
             format!(
-                "{} · 按{label}汇总 · 采样覆盖 {} 个本地日，共 {} · 短连接可能遗漏",
+                "{} · 按{label}汇总 · 采样覆盖 {} 个本地日，已记录 {} · {note}",
                 stats.range.label(),
                 rank.days,
                 format_bytes(rank.sampled_bytes)
@@ -580,6 +584,8 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
         .child(
             text(scope)
                 .key("stats-rank-scope")
+                .w_full()
+                .wrap()
                 .px(16.0)
                 .py(9.0)
                 .font(sans(11.0, 400.0))
@@ -596,9 +602,9 @@ fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w:
                 .gap(8.0)
                 .child(
                     text(if enabled {
-                        "域名按日保存在本机，最长 90 天。关闭会清空域名历史。"
+                        "本机只保留最近 90 天（含今天）的域名和流量。关闭后清空。"
                     } else {
-                        "开启后，访问的域名与流量会在本机保存最多 90 天。"
+                        "开启后才记录域名和流量，仅在本机保留最近 90 天（含今天）。"
                     })
                     .font(sans(11.5, 400.0))
                     .color(p.ink2)

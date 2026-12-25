@@ -7336,6 +7336,122 @@ async fn drive_http_connect_traffic(
 }
 
 #[tokio::test]
+async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_fails() {
+    use meowoo_model::StatsRange;
+    use meowoo_platform::InMemoryCredentialStore;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for (status, handoff) in [(200, true), (503, true), (503, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let (emit, events) = test_emitter();
+        let mut rt = isolated_runtime(
+            &dirs,
+            &AppSettings::default(),
+            &Arc::new(InMemoryCredentialStore::default()),
+            &emit,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+        rt.client = Some(client.clone());
+        let initial = if handoff { 10 } else { 0 };
+        let server = tokio::spawn(async move {
+            for (code, total) in [(200, initial), (status, 100), (200, 100), (200, 130)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(stream.read_line(&mut request).await.unwrap() > 0);
+                }
+                assert!(request.starts_with("GET /connections "));
+                let body = serde_json::json!({
+                    "downloadTotal": total,
+                    "connections": [{
+                        "id": "open", "chains": ["proxy"], "download": total,
+                        "metadata": { "host": "private.example", "process": "Browser" }
+                    }]
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let now = unix_now();
+        rt.accounting
+            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .await;
+        rt.handle_command(UiCommand::SetDomainHistory(true)).await;
+        let BackendEvent::TrafficAccounting(at_consent) = events.try_recv().unwrap() else {
+            panic!("expected domain consent confirmation");
+        };
+        assert!(at_consent.domain_history_enabled);
+        assert_eq!(
+            at_consent.today.proxy_down,
+            if status == 200 { 100 } else { initial }
+        );
+        assert!(
+            at_consent
+                .sampled_rankings
+                .values()
+                .all(|r| r.domains.items.is_empty())
+        );
+        let saved = handoff.then(|| {
+            let checkpoint = rt.accounting.checkpoint_for_update(now).unwrap();
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap()
+        });
+        rt.accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
+        if let Some(saved) = saved {
+            rt.accounting
+                .resume_live_core(&client, rt.mode, &rt.settings, now, Some(saved))
+                .await;
+        } else {
+            rt.accounting
+                .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+                .await;
+        }
+        let summary = rt
+            .accounting
+            .next_summary_to_emit(true, true, now, &rt.settings)
+            .unwrap();
+        assert!(summary.domain_history_enabled);
+        let ranks = &summary.sampled_rankings[&StatsRange::Today];
+        assert!(ranks.domains.items.is_empty());
+        assert_eq!(ranks.apps.sampled_bytes, 100);
+        assert_eq!(summary.today.proxy_down, 100);
+        rt.accounting.flush_if_dirty(now);
+        assert!(
+            !std::fs::read_to_string(&dirs.traffic_ledger_json)
+                .unwrap()
+                .contains("private.example")
+        );
+
+        rt.accounting
+            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .await;
+        let summary = rt
+            .accounting
+            .next_summary_to_emit(true, true, now, &rt.settings)
+            .unwrap();
+        let ranks = &summary.sampled_rankings[&StatsRange::Today];
+        assert_eq!(ranks.domains.items[0].name, "private.example");
+        assert_eq!(ranks.domains.sampled_bytes, 30);
+        assert_eq!(ranks.apps.sampled_bytes, 130);
+        assert_eq!(summary.today.proxy_down, 130);
+        assert_eq!(
+            summary
+                .active_subscription_usage
+                .unwrap()
+                .cycle_weighted_proxy_bytes,
+            130
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_app_restart_and_prunes_90d()
  {
     use meowoo_model::{

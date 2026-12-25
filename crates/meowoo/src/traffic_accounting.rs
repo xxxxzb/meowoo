@@ -31,6 +31,8 @@ pub(crate) struct AccountingCheckpoint {
     sampler: TrafficSampler,
     unassigned_interval: bool,
     needs_baseline: bool,
+    #[serde(default)]
+    domain_baseline_ready: bool,
 }
 
 pub(crate) type TrayUsage = Box<dyn Fn(&TrafficAccountingSummary) + Send + Sync>;
@@ -43,6 +45,7 @@ pub(crate) struct TrafficAccountingRuntime {
     sampler: TrafficSampler,
     unassigned_interval: bool,
     needs_baseline: bool,
+    domain_baseline_ready: bool,
     dirty: bool,
     last_emitted: Option<TrafficAccountingSummary>,
 }
@@ -51,7 +54,7 @@ impl TrafficAccountingRuntime {
     /// Loads `traffic_ledger.json` if present, prunes buckets older than 90 days,
     /// and immediately persists the pruned ledger if expired buckets were removed.
     pub(crate) fn load(ledger_path: PathBuf, now_unix: u64) -> Self {
-        let mut ledger = match std::fs::read_to_string(&ledger_path) {
+        let ledger = match std::fs::read_to_string(&ledger_path) {
             Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -72,7 +75,6 @@ impl TrafficAccountingRuntime {
             }
         };
 
-        let pruned = ledger.prune_older_than_retention(now_unix);
         let mut rt = Self {
             tray_usage: None,
             ledger_path,
@@ -80,17 +82,13 @@ impl TrafficAccountingRuntime {
             sampler: TrafficSampler::new(),
             unassigned_interval: false,
             needs_baseline: false,
-            dirty: pruned > 0,
+            // A helper can outlive the resident and still have pre-consent connections.
+            domain_baseline_ready: false,
+            dirty: false,
             last_emitted: None,
         };
-        if rt.dirty {
-            let _ = rt.flush_if_dirty(now_unix);
-        }
+        let _ = rt.flush_if_dirty(now_unix);
         rt
-    }
-
-    pub(crate) const fn is_dirty(&self) -> bool {
-        self.dirty
     }
 
     pub(crate) fn effective_reset_day(&self, subscription_id: &str, settings: &AppSettings) -> u8 {
@@ -110,6 +108,7 @@ impl TrafficAccountingRuntime {
         self.sampler.reset_for_core_restart();
         self.unassigned_interval = false;
         self.needs_baseline = false;
+        self.domain_baseline_ready = true;
     }
 
     pub(crate) fn checkpoint_for_update(
@@ -124,6 +123,7 @@ impl TrafficAccountingRuntime {
             sampler: self.sampler.clone(),
             unassigned_interval: self.unassigned_interval,
             needs_baseline: self.needs_baseline,
+            domain_baseline_ready: self.domain_baseline_ready,
         })
     }
 
@@ -139,6 +139,7 @@ impl TrafficAccountingRuntime {
             self.sampler = saved.sampler;
             self.unassigned_interval = saved.unassigned_interval;
             self.needs_baseline = saved.needs_baseline;
+            self.domain_baseline_ready = saved.domain_baseline_ready;
         } else {
             self.needs_baseline = true;
         }
@@ -203,26 +204,28 @@ impl TrafficAccountingRuntime {
             Some(settings.active_rule_scope_key())
         };
         let usage_cfg = settings.usage_estimate_for(active_subscription_id);
-        let sampled = match self.sampler.sample_with_history(
-            &snap,
-            mode,
-            Some(&usage_cfg),
-            self.ledger.domain_history_enabled(),
-        ) {
-            WeightedConnectionSampleOutcome::Complete(d) => d,
-            WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
-                let stats = client.statistics().await.ok();
-                self.sampler
-                    .resolve_with_statistics_weighted(pending, stats.as_ref())
-            }
-        };
+        let include_domains = self.ledger.domain_history_enabled() && self.domain_baseline_ready;
+        self.domain_baseline_ready = true;
+        let sampled =
+            match self
+                .sampler
+                .sample_with_history(&snap, mode, Some(&usage_cfg), include_domains)
+            {
+                WeightedConnectionSampleOutcome::Complete(d) => d,
+                WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
+                    let stats = client.statistics().await.ok();
+                    self.sampler
+                        .resolve_with_statistics_weighted(pending, stats.as_ref())
+                }
+            };
         if std::mem::take(&mut self.needs_baseline) {
             return Some(false);
         }
         let reset_day = active_subscription_id
             .map(|id| self.ledger.effective_reset_day(id, settings))
             .unwrap_or(1);
-        let changed = self.ledger.record_sample(
+        let zone = TimeZone::system();
+        let changed = self.ledger.record_sample_with_local_time(
             now_unix,
             sampled,
             active_subscription_id,
@@ -230,7 +233,7 @@ impl TrafficAccountingRuntime {
             active_subscription_id
                 .map(|id| self.effective_reset_offset(id, settings))
                 .unwrap_or_default(),
-            offset_at(&TimeZone::system(), now_unix),
+            |ts| offset_at(&zone, ts),
         );
         if changed {
             self.dirty = true;
@@ -256,9 +259,15 @@ impl TrafficAccountingRuntime {
         self.reset_core_cursor();
     }
 
-    /// Prunes expired >90-day buckets and atomically writes `traffic_ledger.json` (`0600`) if dirty.
+    /// Check expiry even when there has been no traffic since the last flush.
     pub(crate) fn flush_if_dirty(&mut self, now_unix: u64) -> bool {
-        if self.ledger.prune_older_than_retention(now_unix) > 0 {
+        let zone = TimeZone::system();
+        if self
+            .ledger
+            .prune_with_local_time(now_unix, |ts| offset_at(&zone, ts))
+            > 0
+        {
+            self.last_emitted = None;
             self.dirty = true;
         }
         if !self.dirty {
@@ -283,11 +292,31 @@ impl TrafficAccountingRuntime {
         }
     }
 
-    pub(crate) fn set_domain_history(&mut self, enabled: bool, now: u64) -> bool {
+    pub(crate) async fn set_domain_history(
+        &mut self,
+        enabled: bool,
+        client: Option<&CoreClient>,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now: u64,
+    ) -> bool {
+        if enabled && !self.ledger.domain_history_enabled() {
+            self.domain_baseline_ready = false;
+            if let Some(client) = client {
+                let _ = self
+                    .sample_interval(client, mode, settings, now, ACCOUNTING_RPC_TIMEOUT)
+                    .await;
+            }
+        }
+        self.persist_domain_history(enabled, now)
+    }
+
+    fn persist_domain_history(&mut self, enabled: bool, now: u64) -> bool {
         if self.ledger.domain_history_enabled() == enabled && !self.dirty {
             return true;
         }
         self.ledger.set_domain_history(enabled);
+        self.last_emitted = None;
         self.dirty = true;
         if self.flush_if_dirty(now) {
             return true;
@@ -546,7 +575,7 @@ mod tests {
                 .unwrap()
                 .contains("private.example")
         );
-        assert!(rt.set_domain_history(true, now));
+        assert!(rt.persist_domain_history(true, now));
         sample(&mut rt, 40, "Private.Example.");
         sample(&mut rt, 50, "example.test/?secret");
         sample(&mut rt, 70, "127.0.0.1");
@@ -557,7 +586,7 @@ mod tests {
         assert_eq!(rank.items.len(), 1);
         assert_eq!(rank.items[0].name, "private.example");
         assert_eq!(rank.sampled_bytes, 20);
-        assert!(rt.set_domain_history(false, now));
+        assert!(rt.persist_domain_history(false, now));
         let raw = std::fs::read_to_string(&path).unwrap();
         for secret in ["example", "127.0.0.1", "secret"] {
             assert!(!raw.contains(secret));
@@ -580,7 +609,7 @@ mod tests {
             70
         );
         let mut unwritable = TrafficAccountingRuntime::load(tmp.path().into(), now);
-        assert!(!unwritable.set_domain_history(true, now));
+        assert!(!unwritable.persist_domain_history(true, now));
         assert!(!unwritable.ledger.domain_history_enabled());
     }
 
@@ -705,6 +734,47 @@ mod tests {
         assert!(summary.unclassified_by_day.is_empty());
         assert!(summary.sampled_rankings.is_empty());
         assert!(!std::fs::read_to_string(path).unwrap().contains("Browser"));
+    }
+
+    #[test]
+    fn idle_flush_expires_clean_domain_history_at_local_midnight() {
+        use meowoo_model::{SECS_PER_DAY, StatsRange};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let zone = TimeZone::system();
+        let day = 20_500;
+        let utc = day * SECS_PER_DAY;
+        let midnight = utc.saturating_add_signed(-i64::from(offset_at(&zone, utc)));
+        let seed = serde_json::json!({
+            "domain_history_enabled": true,
+            "daily_ranks": {
+                (day - 90).to_string(): {"domains": {"expired.example": 10}},
+                (day - 89).to_string(): {"domains": {"retained.example": 20}}
+            }
+        });
+        atomic_write_private(&path, seed.to_string().as_bytes()).unwrap();
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), midnight - 1);
+        assert!(!rt.dirty);
+        assert!(!rt.flush_if_dirty(midnight - 1));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("expired.example")
+        );
+        assert!(rt.flush_if_dirty(midnight));
+        assert!(!rt.flush_if_dirty(midnight + 60));
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("expired.example"));
+        assert!(raw.contains("retained.example"));
+        let summary = rt
+            .next_summary_to_emit(true, true, midnight, &AppSettings::default())
+            .unwrap();
+        assert_eq!(
+            summary.sampled_rankings[&StatsRange::Days90]
+                .domains
+                .sampled_bytes,
+            20
+        );
     }
 
     #[test]
@@ -879,7 +949,7 @@ mod tests {
         atomic_write_private(&path, &raw).expect("write seed");
 
         let rt = TrafficAccountingRuntime::load(path.clone(), now_unix);
-        assert!(!rt.is_dirty(), "startup prune must flush immediately");
+        assert!(!rt.dirty, "startup prune must flush immediately");
 
         let persisted: TrafficLedger =
             serde_json::from_str(&std::fs::read_to_string(&path).expect("read persisted"))

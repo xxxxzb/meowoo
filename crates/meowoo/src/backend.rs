@@ -91,7 +91,7 @@ const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
 const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 /// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
 const ACCOUNTING_POLL_INTERVAL: Duration = Duration::from_secs(10);
-/// Periodic atomic flush interval for `traffic_ledger.json` when dirty.
+/// Periodic expiry check and atomic flush for `traffic_ledger.json`.
 const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -880,7 +880,7 @@ async fn run_backend_with_deps_and_hosts<
                 }
                 rt.refresh_usage(UsageRefresh::Sample);
             }
-            _ = accounting_flush_ticker.tick(), if rt.accounting.is_dirty() => {
+            _ = accounting_flush_ticker.tick() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
             }
             _ = sysproxy_ticker.tick(), if rt.machine.status.is_running() => {
@@ -1428,7 +1428,17 @@ impl<
                 }
             }
             UiCommand::SetDomainHistory(enabled) => {
-                if !self.accounting.set_domain_history(enabled, unix_now()) {
+                if !self
+                    .accounting
+                    .set_domain_history(
+                        enabled,
+                        self.client.as_ref(),
+                        self.mode,
+                        &self.settings,
+                        unix_now(),
+                    )
+                    .await
+                {
                     self.emit.toast(
                         ToastLevel::Warning,
                         if enabled {

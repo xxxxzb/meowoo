@@ -7,7 +7,7 @@ use crate::format::country_badge;
 use crate::stats::{SplitRankItem, StatsRange, StatsRankDimension};
 use crate::traffic_stats::TrafficCategory;
 
-const MAX_PER_DIMENSION: usize = 64;
+pub const DAILY_RANK_LIMIT: usize = 64;
 type Totals = BTreeMap<String, u64>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,17 +18,41 @@ pub(super) struct SampleRanks {
     nodes: Totals,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     domains: Totals,
-}
-
-fn add(map: &mut Totals, name: &str, bytes: u64, limit: usize) {
-    if let Some(total) = map.get_mut(name) {
-        *total = total.saturating_add(bytes);
-    } else if map.len() < limit && !name.is_empty() && name.len() <= 128 {
-        map.insert(name.to_owned(), bytes);
-    }
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    truncated: Vec<StatsRankDimension>,
 }
 
 impl SampleRanks {
+    fn add(&mut self, dim: StatsRankDimension, name: &str, bytes: u64, limit: usize) {
+        if name.is_empty() || name.len() > 128 {
+            return;
+        }
+        let map = match dim {
+            StatsRankDimension::App => &mut self.apps,
+            StatsRankDimension::Rule => &mut self.rules,
+            StatsRankDimension::Node => &mut self.nodes,
+            StatsRankDimension::Domain => &mut self.domains,
+        };
+        if let Some(total) = map.get_mut(name) {
+            *total = total.saturating_add(bytes);
+            return;
+        }
+        if map.len() >= limit {
+            if !self.truncated.contains(&dim) {
+                self.truncated.push(dim);
+            }
+            let Some((smallest, &total)) = map.iter().min_by_key(|(_, value)| *value) else {
+                return;
+            };
+            if bytes <= total {
+                return;
+            }
+            let smallest = smallest.clone();
+            map.remove(&smallest);
+        }
+        map.insert(name.to_owned(), bytes);
+    }
+
     pub(super) fn observe(
         &mut self,
         conn: &ConnectionEntry,
@@ -48,23 +72,25 @@ impl SampleRanks {
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or_default();
-        add(&mut self.apps, app, bytes, MAX_PER_DIMENSION);
+        self.add(StatsRankDimension::App, app, bytes, DAILY_RANK_LIMIT);
         if include_domains
             && let Some(host) = crate::diagnosis::hostname(conn.metadata.display_host())
         {
-            add(&mut self.domains, &host, bytes, MAX_PER_DIMENSION);
+            self.add(StatsRankDimension::Domain, &host, bytes, DAILY_RANK_LIMIT);
         }
         let rule = conn.rule.trim();
         if rule.bytes().all(|c| c.is_ascii_alphabetic() || c == b'-') {
-            add(&mut self.rules, rule, bytes, MAX_PER_DIMENSION);
+            self.add(StatsRankDimension::Rule, rule, bytes, DAILY_RANK_LIMIT);
         }
         if !node.contains("://") && !node.contains('@') {
-            add(&mut self.nodes, node, bytes, MAX_PER_DIMENSION);
+            self.add(StatsRankDimension::Node, node, bytes, DAILY_RANK_LIMIT);
         }
     }
 
     pub(super) fn clear_domains(&mut self) {
         self.domains.clear();
+        self.truncated
+            .retain(|&dim| dim != StatsRankDimension::Domain);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -75,20 +101,23 @@ impl SampleRanks {
     }
 
     fn merge(&mut self, other: &Self, limit: usize) {
-        for (dest, source) in [
-            (&mut self.apps, &other.apps),
-            (&mut self.rules, &other.rules),
-            (&mut self.nodes, &other.nodes),
-            (&mut self.domains, &other.domains),
+        for (dim, source) in [
+            (StatsRankDimension::App, &other.apps),
+            (StatsRankDimension::Rule, &other.rules),
+            (StatsRankDimension::Node, &other.nodes),
+            (StatsRankDimension::Domain, &other.domains),
         ] {
+            if other.truncated.contains(&dim) && !self.truncated.contains(&dim) {
+                self.truncated.push(dim);
+            }
             for (name, &bytes) in source {
-                add(dest, name, bytes, limit);
+                self.add(dim, name, bytes, limit);
             }
         }
     }
 
     pub(super) fn merge_sample(&mut self, sample: &Self) {
-        self.merge(sample, MAX_PER_DIMENSION);
+        self.merge(sample, DAILY_RANK_LIMIT);
     }
 }
 
@@ -135,6 +164,8 @@ pub struct PeriodRankings {
     pub nodes: SampledRanking,
     #[serde(default)]
     pub domains: SampledRanking,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated: Vec<StatsRankDimension>,
 }
 
 impl PeriodRankings {
@@ -162,6 +193,7 @@ impl PeriodRankings {
                 summaries.insert(
                     range,
                     Self {
+                        truncated: totals.truncated.clone(),
                         apps: ranked(totals.apps.clone(), StatsRankDimension::App, apps),
                         rules: ranked(totals.rules.clone(), StatsRankDimension::Rule, rules),
                         nodes: ranked(totals.nodes.clone(), StatsRankDimension::Node, nodes),
@@ -175,5 +207,33 @@ impl PeriodRankings {
             }
         }
         summaries
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn later_samples_can_replace_a_small_domain_without_inheriting_its_bytes() {
+        let mut day = SampleRanks::default();
+        for i in 0..DAILY_RANK_LIMIT {
+            day.domains.insert(format!("host{i}.example"), 10);
+        }
+        day.apps.insert("Browser".into(), 640);
+        for (name, bytes) in [("tiny.example", 1), ("large.example", 500)] {
+            let mut sample = SampleRanks::default();
+            sample.domains.insert(name.into(), bytes);
+            sample.apps.insert("Browser".into(), bytes);
+            day.merge_sample(&sample);
+            assert_eq!(day.domains.len(), DAILY_RANK_LIMIT);
+            assert_eq!(day.truncated, [StatsRankDimension::Domain]);
+        }
+        assert!(!day.domains.contains_key("tiny.example"));
+        assert_eq!(day.domains["large.example"], 500);
+        day.clear_domains();
+        assert!(day.domains.is_empty());
+        assert!(day.truncated.is_empty());
+        assert_eq!(day.apps["Browser"], 1141);
     }
 }

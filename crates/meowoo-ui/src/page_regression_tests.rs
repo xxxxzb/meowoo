@@ -7013,6 +7013,63 @@ fn stats_domain_consent_is_explicit_and_follows_confirmed_ledger_state() {
 }
 
 #[test]
+fn stats_domain_rank_admits_a_late_large_host_and_marks_only_truncated_history() {
+    use meowoo_model::{
+        SECS_PER_DAY, TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
+    };
+
+    let now = 20_000 * SECS_PER_DAY;
+    let snap = ConnectionsSnapshot {
+        download_total: 10_064,
+        connections: (0..=64)
+            .map(|i| ConnectionEntry {
+                id: format!("{i:02}"),
+                metadata: ConnectionMetadata {
+                    host: format!("site{i}.example"),
+                    process: "Browser".into(),
+                    ..Default::default()
+                },
+                chains: vec!["DIRECT".into()],
+                download: if i == 64 { 10_000 } else { 1 },
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut ledger = TrafficLedger::default();
+    ledger.set_domain_history(true);
+    let WeightedConnectionSampleOutcome::Complete(sample) =
+        TrafficSampler::new().sample_with_history(&snap, OutboundMode::Rule, None, true)
+    else {
+        panic!("unexpected fallback");
+    };
+    ledger.record_sample(now, sample, None, 1, Default::default(), 0);
+    let summary = ledger.summarize(now + SECS_PER_DAY, &[], None);
+    let ranks = &summary.sampled_rankings[&StatsRange::Days7];
+    assert_eq!(ranks.domains.sampled_bytes, 10_063);
+    assert_eq!(ranks.domains.items[0].bytes, 10_000);
+    assert_eq!(ranks.apps.sampled_bytes, 10_064);
+    assert_eq!(summary.last_7d.direct_down, 10_064);
+    let (mut rt, _) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.stats.range = StatsRange::Days7;
+        s.app.traffic_accounting = summary;
+    });
+    rt.frame(0.1);
+    let scope = |rt: &Runtime<UiState>| texts_under_key(rt, "stats-rank-scope").join("");
+    assert!(!scope(&rt).contains("截断"));
+    click_key(&mut rt, "stats-rank-domain", 0.2);
+    assert!(texts_under_key(&rt, "stats-rank-row-0").contains(&"site64.example".to_owned()));
+    assert!(scope(&rt).contains("每日最多 64 项，排行已截断"));
+    click_key(&mut rt, "stats-range-today", 0.3);
+    assert!(!scope(&rt).contains("截断"));
+    click_key(&mut rt, "stats-range-7d", 0.4);
+    click_key(&mut rt, "stats-rank-live", 0.5);
+    assert!(!scope(&rt).contains("截断"));
+}
+
+#[test]
 fn stats_dense_ranges_group_equal_local_day_spans_and_label_each_start() {
     use meowoo_model::{CivilDate, TrafficLedger, TrafficSplitBytes};
     let (mut rt, _) = make_runtime(Page::Stats);
