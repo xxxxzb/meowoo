@@ -89,6 +89,17 @@ impl HotConfig {
     }
 }
 
+pub(super) enum SettingsChange<'a> {
+    Edit(&'a AppSettings),
+    Switch(&'a mut AppSettings),
+}
+
+#[derive(Default)]
+pub(super) struct AppliedSettings {
+    pub(super) proxies: Option<meowoo_model::ProxiesSnapshot>,
+    pub(super) usage_alerted: bool,
+}
+
 pub(super) fn core_is_under_helper(machine: &CoreMachine) -> bool {
     machine.status.is_under_helper() || machine.is_pre_swap_under_helper()
 }
@@ -403,17 +414,16 @@ impl<
         candidate: &AppSettings,
         visibility: UiVisibility,
     ) -> bool {
-        self.apply_settings_change_inner(candidate, visibility, false)
+        self.apply_settings_change_inner(SettingsChange::Edit(candidate), visibility)
             .await
             .is_some()
     }
 
     pub(super) async fn apply_settings_change_inner(
         &mut self,
-        candidate: &AppSettings,
+        change: SettingsChange<'_>,
         visibility: UiVisibility,
-        record_subscription_transition: bool,
-    ) -> Option<Option<meowoo_model::ProxiesSnapshot>> {
+    ) -> Option<AppliedSettings> {
         let previous = match std::fs::read_to_string(&self.dirs.config_yaml) {
             Ok(yaml) => Some(yaml),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -424,6 +434,10 @@ impl<
                 );
                 return None;
             }
+        };
+        let (candidate, record_subscription_transition) = match &change {
+            SettingsChange::Edit(settings) => (*settings, false),
+            SettingsChange::Switch(settings) => (&**settings, true),
         };
         let eff = effective_settings(candidate, self.active_port);
         let applied = match self
@@ -438,6 +452,13 @@ impl<
                     format_text_error("新配置未能生效，已保留原配置以维持网络连接。", &sanitized),
                 );
                 return None;
+            }
+        };
+        let (candidate, usage_alerted) = match change {
+            SettingsChange::Edit(settings) => (settings, false),
+            SettingsChange::Switch(settings) => {
+                let alerted = usage_alerts::carry_over_alerts(&self.settings, settings);
+                (&*settings, alerted)
             }
         };
         let mut wrote_yaml = false;
@@ -494,7 +515,10 @@ impl<
         } else {
             None
         };
-        Some(proxies)
+        Some(AppliedSettings {
+            proxies,
+            usage_alerted,
+        })
     }
 
     async fn hot_apply_config(
@@ -558,10 +582,13 @@ impl<
         } else {
             None
         };
-        if record_subscription_transition && let Some(core) = &self.client {
-            self.accounting
-                .finish_subscription_interval(core, self.mode, &self.settings, unix_now())
-                .await;
+        if record_subscription_transition {
+            if let Some(core) = &self.client {
+                self.accounting
+                    .finish_subscription_interval(core, self.mode, &self.settings, unix_now())
+                    .await;
+            }
+            self.refresh_usage(UsageRefresh::Sample);
         }
         self.streams.cancel_bootstrap();
         self.apply_live_yaml(&yaml).await?;

@@ -79,6 +79,272 @@ const YAML: &str =
     "proxies:\n  - {name: Tokyo 01, type: socks5, server: node.invalid, port: 1234}\n";
 
 #[tokio::test]
+async fn usage_alerts_confirm_preview_uses_download_cycle_and_claims_current_usage_once() {
+    use meowoo_core_manager::{SubscriptionFetchResult, config_gen::SubscriptionUserInfo};
+    use meowoo_model::{TrafficLedger, billing_cycle_key_utc};
+
+    let now = unix_now();
+    for (downloaded, activate) in [(now - 32 * 86_400, true), (now, false), (now, true)] {
+        let (_temp, mut rt, events) = fixture();
+        rt.subscriptions
+            .start(SubscriptionRequest::Preview(31), async move {
+                Download::Import {
+                    name: String::new(),
+                    url: "https://example.invalid/sub".into(),
+                    result: Ok((
+                        SubscriptionFetchResult {
+                            body: YAML.into(),
+                            node_count: 1,
+                            userinfo: SubscriptionUserInfo {
+                                used_bytes: Some(920),
+                                total_bytes: Some(1000),
+                                ..Default::default()
+                            },
+                        },
+                        downloaded,
+                    )),
+                }
+            });
+        let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
+        let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
+        rt.finish_subscription(download).await;
+        assert!(matches!(
+            events.try_recv(),
+            Ok(BackendEvent::SubscriptionPreview { result: Ok(_), .. })
+        ));
+        assert!(!rt.dirs.settings_json.exists());
+        rt.handle_command(UiCommand::ConfirmSubscription {
+            request_id: 31,
+            name: "Remote".into(),
+            activate,
+        })
+        .await;
+        let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+        let sub = &saved.subscriptions[0];
+        assert_eq!(sub.userinfo_synced_at_unix, Some(downloaded));
+        assert_eq!(sub.updated_at_unix, Some(downloaded));
+        let ledger: TrafficLedger =
+            serde_json::from_slice(&std::fs::read(&rt.dirs.traffic_ledger_json).unwrap()).unwrap();
+        let summary = ledger.summarize_with_settings(now, &saved);
+        let usage = &summary.subscription_usages[&sub.id];
+        assert_eq!(usage.calibration.calibrated_at_unix, downloaded);
+        assert_eq!(usage.calibration_in_current_cycle, downloaded == now);
+        assert_eq!(
+            usage.estimated_used_bytes,
+            if downloaded == now { 920 } else { 0 }
+        );
+        let fired = saved
+            .usage_estimate_for(Some(&sub.id))
+            .fired_alerts_by_cycle;
+        if downloaded == now {
+            assert_eq!(fired[&billing_cycle_key_utc(now, 1)], [80, 90]);
+        } else {
+            assert!(fired.is_empty());
+        }
+        rt.refresh_usage(UsageRefresh::Snapshot);
+        let alerts = events
+            .try_iter()
+            .filter(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("流量提醒")))
+            .collect::<Vec<_>>();
+        assert_eq!(alerts.len(), usize::from(downloaded == now));
+        assert!(
+            alerts
+                .iter()
+                .all(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("90%")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
+    use meowoo_core_manager::config_gen::SubscriptionUserInfo;
+
+    let (_temp, mut rt, events) = fixture();
+    rt.settings.subscriptions.push(SubscriptionMeta {
+        id: "remote".into(),
+        kind: SubscriptionKind::Remote,
+        ..Default::default()
+    });
+    rt.settings.active_subscription_id = Some("remote".into());
+    let titles = || {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::Toast(t) => Some(t.title),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for first in [true, false] {
+        rt.subscriptions
+            .start(SubscriptionRequest::Usage("remote".into()), async {
+                Download::Usage {
+                    id: "remote".into(),
+                    result: Ok(SubscriptionUserInfo {
+                        used_bytes: Some(920),
+                        total_bytes: Some(1000),
+                        ..Default::default()
+                    }),
+                }
+            });
+        let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
+        let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
+        rt.finish_subscription(download).await;
+        let toasts = titles();
+        assert_eq!(
+            toasts.iter().filter(|t| t.contains("流量提醒")).count(),
+            usize::from(first)
+        );
+        if first {
+            assert!(toasts.last().unwrap().contains("90%"));
+        }
+    }
+
+    let mut window = rt.settings.clone();
+    window
+        .usage_estimate_mut(Some("remote"))
+        .alert_thresholds_pct = vec![91];
+    rt.handle_command(UiCommand::SaveSettings(window.clone()))
+        .await;
+    let toasts = titles();
+    assert_eq!(toasts.len(), 1);
+    assert!(toasts[0].contains("91%"));
+    rt.handle_command(UiCommand::SaveSettings(window)).await;
+    assert!(titles().is_empty());
+}
+
+#[tokio::test]
+async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_intervals() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (_temp, mut rt, events) = fixture();
+    for id in ["first", "second"] {
+        rt.settings.subscriptions.push(SubscriptionMeta {
+            id: id.into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        });
+        rt.settings.usage_estimate_mut(Some(id)).quota_bytes = Some(1000);
+        std::fs::write(rt.dirs.profile_path(id), YAML).unwrap();
+    }
+    rt.settings.active_subscription_id = Some("first".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        let mut totals = [810, 920].into_iter();
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut input = [0; 8192];
+            let len = socket.read(&mut input).await.unwrap();
+            let request = String::from_utf8_lossy(&input[..len]);
+            let body = if request.starts_with("GET /connections ") {
+                let total = totals.next().unwrap();
+                format!(
+                    r#"{{"downloadTotal":{total},"connections":[{{"id":"a","chains":["proxy"],"download":{total}}}]}}"#
+                )
+            } else {
+                "{}".into()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    let (tx, tray) = mpsc::channel();
+    rt.accounting.tray_usage = Some(Box::new(move |summary| {
+        let usage = summary.active_subscription_usage.as_ref().unwrap();
+        tx.send((usage.subscription_id.clone(), usage.estimated_used_bytes))
+            .unwrap();
+    }));
+    let visibility = |main_visible| UiCommand::SetUiVisibility {
+        main_visible,
+        popover_visible: false,
+    };
+    let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
+    *rt.emit.waker.lock().unwrap() = Some(Box::new(|| panic!("background telemetry woke the UI")));
+    rt.handle_command(visibility(false)).await;
+    assert!(events.try_recv().is_err());
+    assert_eq!(tray.try_recv().unwrap(), ("first".into(), 810));
+    assert_eq!(
+        rt.settings.usage_estimates["first"].fired_alerts_by_cycle[&cycle],
+        [80]
+    );
+    *rt.emit.waker.lock().unwrap() = None;
+
+    rt.handle_command(UiCommand::SwitchSubscription("second".into()))
+        .await;
+    server.abort();
+    rt.client = None;
+    let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+    assert_eq!(saved.active_subscription_id.as_deref(), Some("second"));
+    assert_eq!(
+        saved.usage_estimates["first"].fired_alerts_by_cycle[&cycle],
+        [80, 90]
+    );
+    assert!(
+        saved.usage_estimates["second"]
+            .fired_alerts_by_cycle
+            .is_empty()
+    );
+    assert_eq!(tray.try_recv().unwrap(), ("first".into(), 920));
+    assert_eq!(tray.try_recv().unwrap(), ("second".into(), 0));
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::TrafficAccounting(_)))
+    );
+    *rt.emit.waker.lock().unwrap() = Some(Box::new(|| panic!("hidden snapshot woke the UI")));
+    rt.handle_command(UiCommand::CalibrateSubscriptionUsage {
+        subscription_id: "second".into(),
+        used_bytes: 830,
+    })
+    .await;
+    assert_eq!(tray.try_recv().unwrap(), ("second".into(), 830));
+    assert_eq!(
+        rt.settings.usage_estimates["second"].fired_alerts_by_cycle[&cycle],
+        [80]
+    );
+    assert!(events.try_recv().is_err());
+    *rt.emit.waker.lock().unwrap() = None;
+    rt.handle_command(visibility(true)).await;
+    let reopened = drain_events(&events);
+    assert!(!reopened.iter().any(|e| matches!(e, BackendEvent::Toast(_))));
+    assert!(
+        reopened
+            .iter()
+            .any(|e| matches!(e, BackendEvent::Settings(s) if **s == rt.settings))
+    );
+    assert!(reopened.iter().any(|e| matches!(
+        e,
+        BackendEvent::TrafficAccounting(s) if s.subscription_usages["second"].estimated_used_bytes == 830
+    )));
+
+    rt.accounting
+        .calibrate_subscription("second", 920, unix_now());
+    rt.handle_command(UiCommand::SwitchSubscription("first".into()))
+        .await;
+    assert_eq!(rt.settings.active_subscription_id.as_deref(), Some("first"));
+    let toasts: Vec<_> = events
+        .try_iter()
+        .filter_map(|e| match e {
+            BackendEvent::Toast(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(toasts.len(), 1);
+    assert!(toasts[0].title.contains("90%"));
+    assert_eq!(
+        rt.settings.usage_estimates["second"].fired_alerts_by_cycle[&cycle],
+        [80, 90]
+    );
+}
+
+#[tokio::test]
 async fn preview_cancellation_retry_and_import_only_leave_current_profile_intact() {
     let (_temp, mut rt, events) = fixture();
     let summary = preview(&mut rt, &events, 1, NODE).await.unwrap();

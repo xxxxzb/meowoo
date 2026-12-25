@@ -1075,7 +1075,7 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tray_menu_reads_live_backend_events_without_a_window() {
-    use meowoo_model::{SubscriptionMeta, TrafficAccountingSummary};
+    use meowoo_model::{SubscriptionMeta, TrafficAccountingSummary, TrafficLedger};
     use meowoo_tray::TrayCopy;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1142,6 +1142,14 @@ async fn tray_menu_reads_live_backend_events_without_a_window() {
         TrayCopy::Address.text(next.copy_port.unwrap()),
         "http://127.0.0.1:28732"
     );
+    let mut ledger = TrafficLedger::default();
+    ledger.calibrate_subscription("active", 91 << 30, 1_700_000_000);
+    server.update_background_usage(&ledger.summarize(1_700_000_000, &[], Some("active")));
+    let crossed = server.tray_menu_snapshot().unwrap().quick;
+    assert!(crossed.usage_line.contains("余 9.00 GB"));
+    assert!(crossed.usage_line.contains("用量已达 90%"));
+    assert!(crossed.usage_line.contains("暂无预测"));
+    assert!(crossed.budget.is_some());
     assert_eq!(server.connected_ui_count(), 0);
     assert!(cmd_rx.try_recv().is_err());
     server.shutdown().await;

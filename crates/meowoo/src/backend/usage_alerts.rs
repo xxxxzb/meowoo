@@ -20,10 +20,30 @@ pub(super) fn apply_preferences(
     settings.usage_estimates = incoming;
 }
 
+// The final sample on the outgoing plan can fire after a switch was prepared.
+pub(super) fn carry_over_alerts(current: &AppSettings, next: &mut AppSettings) -> bool {
+    let mut changed = false;
+    for scope in next
+        .subscriptions
+        .iter()
+        .map(|s| s.id.as_str())
+        .chain([AppSettings::rule_scope_key(None)])
+    {
+        if let Some(cfg) = current.usage_estimates.get(scope)
+            && !cfg.fired_alerts_by_cycle.is_empty()
+            && next.usage_estimates.get(scope) != Some(cfg)
+        {
+            next.usage_estimates.insert(scope.to_owned(), cfg.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub(super) enum UsageRefresh {
     Sample,
     Snapshot,
-    AfterSync,
+    Reopen,
 }
 
 pub(super) fn refresh(
@@ -36,7 +56,7 @@ pub(super) fn refresh(
     mut notify_system: impl FnMut(u8),
 ) {
     let force = !matches!(reason, UsageRefresh::Sample);
-    let next = if visible || !matches!(reason, UsageRefresh::Sample) {
+    let next = if visible {
         accounting.next_summary_to_emit(true, force, unix_now(), settings)
     } else {
         accounting.background_budget(force, unix_now(), settings)
@@ -45,28 +65,27 @@ pub(super) fn refresh(
         return;
     };
     let result = record(dirs, settings, &summary);
-    let delivered = match reason {
-        UsageRefresh::AfterSync => false,
-        UsageRefresh::Sample if !visible => {
-            if let Some(tray) = &accounting.tray_usage {
-                tray(&summary);
-            }
-            true
+    let delivered = if visible {
+        emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
+    } else {
+        if let Some(tray) = &accounting.tray_usage {
+            tray(&summary);
         }
-        _ => emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone()))),
+        true
     };
     if delivered && result.is_ok() {
         accounting.mark_emitted(summary);
     }
     let alerts = match result {
-        Ok(alerts) if alerts.is_empty() => return,
         Ok(alerts) => alerts,
         Err(error) => {
             warn!(%error, "failed to persist usage alerts");
             return;
         }
     };
-    emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+    if visible && (!alerts.is_empty() || matches!(reason, UsageRefresh::Reopen)) {
+        emit.send(BackendEvent::Settings(Box::new(settings.clone())));
+    }
     for alert in alerts {
         if visible {
             emit.send(BackendEvent::Toast(alert.toast));
@@ -92,7 +111,7 @@ fn record(
         .subscriptions
         .iter()
         .map(Some)
-        .chain(settings.subscriptions.is_empty().then_some(None));
+        .chain(settings.active_subscription_id.is_none().then_some(None));
     for sub in plans {
         let id = sub.map(|s| s.id.as_str());
         let mut cfg = settings.usage_estimate_for(id);
@@ -108,6 +127,8 @@ fn record(
             continue;
         }
         let usage = resolve_usage_view(sub, &cfg, None, Some(summary), None);
+        cfg.reset_day = usage.reset_day;
+        cfg.reset_offset = usage.reset_offset;
         let Some((threshold, toast)) = usage.take_usage_alert_at(&mut cfg, summary.as_of_unix)
         else {
             continue;
@@ -205,6 +226,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::from_root(tmp.path().into());
         let (emit, rx) = events();
+        *emit.waker.lock().unwrap() = Some(Box::new(|| panic!("woke a hidden window")));
         let mut settings = plans();
         settings
             .usage_estimate_mut(Some("active"))
@@ -259,10 +281,9 @@ mod tests {
             [r#"display notification "套餐用量已达 90%" with title "Meowoo""#]
         );
         assert_eq!(background.try_recv().unwrap(), 920);
-        assert!(matches!(rx.try_recv(), Ok(BackendEvent::Settings(saved)) if *saved == settings));
         assert!(
             rx.try_recv().is_err(),
-            "hidden alert must not queue a second toast"
+            "background alerts must stay off the window channel"
         );
 
         apply_preferences(&mut settings, stale.usage_estimates);
@@ -279,12 +300,13 @@ mod tests {
             |_| panic!("replayed after restart"),
         );
         assert!(rx.try_recv().is_err());
+        *emit.waker.lock().unwrap() = None;
         refresh(
             &dirs,
             &mut restarted,
             &mut accounting,
             true,
-            UsageRefresh::Snapshot,
+            UsageRefresh::Reopen,
             &emit,
             |_| panic!("system notification while visible"),
         );
@@ -292,6 +314,7 @@ mod tests {
             rx.try_recv(),
             Ok(BackendEvent::TrafficAccounting(_))
         ));
+        assert!(matches!(rx.try_recv(), Ok(BackendEvent::Settings(saved)) if *saved == restarted));
         assert!(
             rx.try_recv().is_err(),
             "reopening must not replay a claimed alert"
@@ -385,6 +408,38 @@ mod tests {
             settings.usage_estimates["active"].fired_alerts_by_cycle["2026-12-15"],
             [95]
         );
+    }
+
+    #[test]
+    fn import_only_keeps_the_default_plan_and_its_ledger_billing_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let mut settings = plans();
+        settings.active_subscription_id = None;
+        let scope = AppSettings::rule_scope_key(None);
+        let now = 1_796_131_200 + 13 * 86_400;
+        let mut ledger = TrafficLedger::default();
+        let config = meowoo_model::SubscriptionUsageConfig {
+            enabled: true,
+            quota_bytes: Some(1000),
+            reset_day: Some(15),
+            reset_offset: 480.into(),
+        };
+        ledger.configure_subscription(scope, config.clone(), now);
+        ledger.calibrate_subscription(scope, 830, now);
+        let snapshot = ledger.summarize_with_settings(now, &settings);
+        assert_eq!(record(&dirs, &mut settings, &snapshot).unwrap().len(), 1);
+        assert_eq!(ledger.effective_reset_day(scope, &settings), 15);
+        assert_eq!(
+            ledger.effective_reset_offset(scope, &settings),
+            config.reset_offset
+        );
+        assert_eq!(
+            settings.usage_estimates[scope].fired_alerts_by_cycle["2026-11-15"],
+            [80]
+        );
+        let next = ledger.summarize_with_settings(now + 60, &settings);
+        assert!(record(&dirs, &mut settings, &next).unwrap().is_empty());
     }
 
     #[test]

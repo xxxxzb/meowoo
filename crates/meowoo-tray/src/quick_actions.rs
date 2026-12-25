@@ -284,13 +284,18 @@ fn usage_line(usage: &ResolvedUsageView) -> String {
                 | UsageOutlook::JustShortOfReset,
             ) => "预计超额",
             Some(UsageOutlook::EnoughUntilReset) => "预计够用",
-            None | Some(UsageOutlook::InsufficientHistory) => "暂无预测",
-            _ if usage.alert_level != UsageAlertLevel::None => "余量偏低",
             _ => "暂无预测",
         };
         format!("余 {} · {risk}", format_bytes(remaining))
     };
-    format!("{amount} · {}", usage.source_badge_label())
+    let source = usage.source_badge_label();
+    match usage.alert_level {
+        UsageAlertLevel::None => format!("{amount} · {source}"),
+        UsageAlertLevel::Warning { threshold_pct }
+        | UsageAlertLevel::Critical { threshold_pct } => {
+            format!("{amount} · 用量已达 {threshold_pct}% · {source}")
+        }
+    }
 }
 
 #[cfg(test)]

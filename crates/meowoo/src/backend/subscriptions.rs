@@ -9,7 +9,11 @@ use meowoo_model::{SubscriptionPreview, SubscriptionSourceInputKind as InputKind
 use tokio::task::{AbortHandle, Id, JoinSet};
 
 enum ImportSource {
-    Remote(String, SubscriptionUserInfo),
+    Remote {
+        url: String,
+        info: SubscriptionUserInfo,
+        downloaded_at_unix: u64,
+    },
     File(PathBuf),
     Inline,
 }
@@ -56,14 +60,18 @@ impl PreparedImport {
         }
     }
 
-    fn remote(url: String, result: SubscriptionFetchResult) -> Self {
+    fn remote(url: String, result: SubscriptionFetchResult, downloaded_at_unix: u64) -> Self {
         let source_label = redact_subscription_url(&url);
         let suggested_name = source_label
             .split_once("://")
             .map_or("远程订阅", |(_, host)| host)
             .to_owned();
         Self {
-            source: ImportSource::Remote(url, result.userinfo),
+            source: ImportSource::Remote {
+                url,
+                info: result.userinfo,
+                downloaded_at_unix,
+            },
             preview: SubscriptionPreview {
                 kind: InputKind::RemoteUrl,
                 source_label,
@@ -99,7 +107,7 @@ pub(super) enum Download {
     Import {
         name: String,
         url: String,
-        result: Result<SubscriptionFetchResult, ConfigGenError>,
+        result: Result<(SubscriptionFetchResult, u64), ConfigGenError>,
     },
     Refresh {
         id: String,
@@ -401,7 +409,7 @@ impl<
                     let job = preview_id
                         .map_or(SubscriptionRequest::Import, SubscriptionRequest::Preview);
                     self.subscriptions.start(job, async move {
-                        let result = fetcher.fetch(&source).await;
+                        let result = fetcher.fetch(&source).await.map(|res| (res, unix_now()));
                         Download::Import {
                             name,
                             url: source,
@@ -489,13 +497,12 @@ impl<
             return Err("请使用不含链接或配置的订阅名称。".into());
         }
         let prefix = match import.source {
-            ImportSource::Remote(..) => "sub",
+            ImportSource::Remote { .. } => "sub",
             ImportSource::File(_) => "local",
             ImportSource::Inline => "links",
         };
         let id = next_subscription_id(prefix, &self.settings.subscriptions);
         let path = self.dirs.profile_path(&id);
-        let now = unix_now();
         let mut meta = SubscriptionMeta {
             id: id.clone(),
             name: self.settings.unique_subscription_name(name),
@@ -503,10 +510,15 @@ impl<
             source_label: preview.source_label.clone(),
             node_count: preview.node_count,
             updated_label: Some("刚刚导入".into()),
-            updated_at_unix: Some(now),
+            updated_at_unix: Some(unix_now()),
             ..Default::default()
         };
-        if let ImportSource::Remote(url, info) = &import.source {
+        if let ImportSource::Remote {
+            url,
+            info,
+            downloaded_at_unix,
+        } = &import.source
+        {
             meowoo_platform::keychain::store_async(
                 Arc::clone(&self.keychain),
                 format!("subscription:{id}"),
@@ -521,8 +533,8 @@ impl<
             meta.used_bytes = info.used_bytes;
             meta.total_bytes = info.total_bytes;
             meta.expire_date = info.expire_unix.and_then(format_unix_date_utc);
-            meta.userinfo_synced_at_unix = info.used_bytes.map(|_| now);
-            meta.updated_label = Some("刚刚更新".into());
+            meta.userinfo_synced_at_unix = info.used_bytes.map(|_| *downloaded_at_unix);
+            meta.mark_updated("刚刚更新", *downloaded_at_unix);
         }
         if let Err(err) = atomic_write_private(&path, import.body.as_bytes()) {
             if meta.kind == SubscriptionKind::Remote {
@@ -543,7 +555,7 @@ impl<
             meta.has_local_source = true;
         }
         let remote = meta.kind == SubscriptionKind::Remote;
-        let used = meta.used_bytes;
+        let anchor = meta.used_bytes.zip(meta.userinfo_synced_at_unix);
         if !self.commit_new_subscription(meta, activate).await {
             if remote {
                 remove_import_credential(&self.keychain, &id, &self.emit).await;
@@ -553,18 +565,12 @@ impl<
         if activate {
             self.subscriptions.preserve_selection();
         }
-        if let Some(used) = used {
+        if let Some((used, downloaded_at_unix)) = anchor {
             let reset_day = self.accounting.effective_reset_day(&id, &self.settings);
             self.accounting
-                .anchor_provider_subscription(&id, used, reset_day, now);
+                .anchor_provider_subscription(&id, used, reset_day, downloaded_at_unix);
         }
-        emit_traffic_accounting(
-            &mut self.accounting,
-            self.streams.is_main_visible(),
-            remote,
-            &self.settings,
-            &self.emit,
-        );
+        self.refresh_usage(UsageRefresh::Snapshot);
         Ok(id)
     }
 
@@ -579,7 +585,7 @@ impl<
         match download {
             Download::Import { name, url, result } => {
                 let prepared = match result {
-                    Ok(res) => {
+                    Ok((res, downloaded_at_unix)) => {
                         let Some(validation) = validate_download(
                             &shutdown,
                             &self.dirs,
@@ -598,11 +604,16 @@ impl<
                         else {
                             return;
                         };
-                        validation.map(|()| PreparedImport::remote(url, res)).map_err(|_| {
-                            self.emit.import_error("订阅配置校验失败（未保存）", FormattedError::summary_only(
-                                "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。"
-                            ))
-                        })
+                        validation
+                            .map(|()| PreparedImport::remote(url, res, downloaded_at_unix))
+                            .map_err(|_| {
+                                self.emit.import_error(
+                                    "订阅配置校验失败（未保存）",
+                                    FormattedError::summary_only(
+                                        "订阅配置校验失败，请确认格式为有效的 Clash / mihomo 配置。",
+                                    ),
+                                )
+                            })
                     }
                     Err(e) => Err(self
                         .emit
@@ -651,20 +662,7 @@ impl<
                             );
                             return;
                         }
-                        if self.machine.has_live_core()
-                            && let Some(c) = self.client.as_ref()
-                        {
-                            let _ = self
-                                .accounting
-                                .sample_from_client(
-                                    c,
-                                    self.mode,
-                                    &self.settings,
-                                    unix_now(),
-                                    ACCOUNTING_RPC_TIMEOUT,
-                                )
-                                .await;
-                        }
+                        self.sample_usage(UsageRefresh::Sample).await;
                         let now = unix_now();
                         let mut next = self.settings.clone();
                         let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
@@ -703,14 +701,8 @@ impl<
                         } else if update_usage && had_prev_provider_usage {
                             apply_local_usage(&id, &self.settings, &mut self.accounting, now);
                         }
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            true,
-                            &self.settings,
-                            &self.emit,
-                        );
                         self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        self.refresh_usage(UsageRefresh::Snapshot);
                     }
                     Err(e) => self
                         .emit
@@ -787,20 +779,7 @@ impl<
                     });
                     return;
                 }
-                if self.machine.has_live_core()
-                    && let Some(c) = self.client.as_ref()
-                {
-                    let _ = self
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            self.mode,
-                            &self.settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
+                self.sample_usage(UsageRefresh::Sample).await;
                 let prev_was_remote = existing.kind == SubscriptionKind::Remote;
                 let account = format!("subscription:{id}");
                 let prev_keychain = if prev_was_remote {
@@ -909,19 +888,13 @@ impl<
                 } else {
                     self.accounting.reset_subscription_calibration(&id, now);
                 }
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    true,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                self.refresh_usage(UsageRefresh::Snapshot);
                 self.emit.send(BackendEvent::SubscriptionEditFinished {
                     id,
                     ok: true,
                     error: None,
                 });
-                self.emit.toast(ToastLevel::Success, "订阅已更新", None);
             }
             Download::Usage { id: sub_id, result } => {
                 let Some((sub_name, prev_total)) = self
@@ -942,20 +915,7 @@ impl<
                         if let (Some(used_bytes), Some(total_bytes)) =
                             (userinfo.used_bytes, effective_total)
                         {
-                            if self.machine.has_live_core()
-                                && let Some(c) = self.client.as_ref()
-                            {
-                                let _ = self
-                                    .accounting
-                                    .sample_from_client(
-                                        c,
-                                        self.mode,
-                                        &self.settings,
-                                        unix_now(),
-                                        ACCOUNTING_RPC_TIMEOUT,
-                                    )
-                                    .await;
-                            }
+                            self.sample_usage(UsageRefresh::Sample).await;
                             let sync_now = unix_now();
                             if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                                 if let Some(sub) =
@@ -987,13 +947,6 @@ impl<
                                 self.settings.subscriptions.clone(),
                                 self.settings.active_subscription_id.clone(),
                             ));
-                            emit_traffic_accounting(
-                                &mut self.accounting,
-                                true,
-                                true,
-                                &self.settings,
-                                &self.emit,
-                            );
                             self.emit.toast(
                                 ToastLevel::Success,
                                 "已同步机场最新用量",
@@ -1003,16 +956,13 @@ impl<
                                     format_bytes(total_bytes),
                                 )),
                             );
+                            self.refresh_usage(UsageRefresh::Snapshot);
                         } else {
                             let sync_now = unix_now();
-                            if !degrade_subscription_usage_to_local(
+                            if !self.degrade_subscription_usage_to_local(
                                 &sub_id,
                                 "订阅响应未返回流量信息",
-                                &mut self.settings,
-                                &mut self.accounting,
                                 sync_now,
-                                &self.dirs,
-                                &self.emit,
                             ) {
                                 return;
                             }
@@ -1039,14 +989,10 @@ impl<
                             } => "订阅服务器连接超时".into(),
                             _ => "订阅链接无法访问".into(),
                         };
-                        if !degrade_subscription_usage_to_local(
+                        if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             &short_reason,
-                            &mut self.settings,
-                            &mut self.accounting,
                             sync_now,
-                            &self.dirs,
-                            &self.emit,
                         ) {
                             return;
                         }
@@ -1064,6 +1010,31 @@ impl<
                 }
             }
         }
+    }
+
+    pub(super) fn degrade_subscription_usage_to_local(
+        &mut self,
+        subscription_id: &str,
+        reason: &str,
+        now_unix: u64,
+    ) -> bool {
+        if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+            prepare_local_usage(subscription_id, reason, next);
+        }) {
+            return false;
+        }
+        apply_local_usage(
+            subscription_id,
+            &self.settings,
+            &mut self.accounting,
+            now_unix,
+        );
+        self.emit.send(BackendEvent::Subscriptions(
+            self.settings.subscriptions.clone(),
+            self.settings.active_subscription_id.clone(),
+        ));
+        self.refresh_usage(UsageRefresh::Snapshot);
+        true
     }
 
     pub(super) async fn sync_local_profile_from_source(
@@ -1380,30 +1351,39 @@ impl<
         next.subscriptions.push(meta);
         let committed = if activate {
             next.active_subscription_id = Some(id.clone());
-            self.apply_settings_change_inner(&next, self.streams.visibility(), true)
-                .await
+            self.apply_settings_change_inner(
+                SettingsChange::Switch(&mut next),
+                self.streams.visibility(),
+            )
+            .await
         } else if save_or_notify(&self.dirs, &next, &self.emit) {
             self.emit
                 .send(BackendEvent::Settings(Box::new(next.clone())));
-            Some(None)
+            Some(AppliedSettings::default())
         } else {
             None
         };
-        if let Some(proxies) = committed {
+        if let Some(AppliedSettings {
+            proxies,
+            usage_alerted,
+        }) = committed
+        {
             self.settings = next;
             self.emit.send(BackendEvent::Subscriptions(
                 self.settings.subscriptions.clone(),
                 self.settings.active_subscription_id.clone(),
             ));
-            self.emit.toast(
-                ToastLevel::Success,
-                if activate {
-                    format!("订阅已导入并启用（{count} 个节点）")
-                } else {
-                    format!("订阅已导入（{count} 个节点）")
-                },
-                None,
-            );
+            if !usage_alerted {
+                self.emit.toast(
+                    ToastLevel::Success,
+                    if activate {
+                        format!("订阅已导入并启用（{count} 个节点）")
+                    } else {
+                        format!("订阅已导入（{count} 个节点）")
+                    },
+                    None,
+                );
+            }
             // Automatically run a latency test on the primary strategy group once nodes are loaded.
             if let Some(snap) = proxies
                 && snap.leaf_node_count() > 0
@@ -1685,29 +1665,6 @@ pub(super) async fn validate_candidate_profile(
         validate(with_dialers).await?;
     }
     Ok(())
-}
-
-pub(super) fn degrade_subscription_usage_to_local(
-    subscription_id: &str,
-    reason: &str,
-    settings: &mut AppSettings,
-    accounting: &mut TrafficAccountingRuntime,
-    now_unix: u64,
-    dirs: &AppDirs,
-    emit: &Emitter,
-) -> bool {
-    if !edit_settings(dirs, settings, emit, |next| {
-        prepare_local_usage(subscription_id, reason, next);
-    }) {
-        return false;
-    }
-    apply_local_usage(subscription_id, settings, accounting, now_unix);
-    emit.send(BackendEvent::Subscriptions(
-        settings.subscriptions.clone(),
-        settings.active_subscription_id.clone(),
-    ));
-    emit_traffic_accounting(accounting, true, true, settings, emit);
-    true
 }
 
 fn prepare_local_usage(subscription_id: &str, reason: &str, settings: &mut AppSettings) {

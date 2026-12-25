@@ -654,7 +654,7 @@ fn degrade_subscription_usage_preserves_provider_source_instead_of_manual() {
 
     let synced_at = 1_796_304_000u64;
     let now_unix = 1_796_390_400u64;
-    let mut settings = AppSettings {
+    let settings = AppSettings {
         active_subscription_id: Some("sub-remote".into()),
         subscriptions: vec![SubscriptionMeta {
             id: "sub-remote".into(),
@@ -667,20 +667,16 @@ fn degrade_subscription_usage_preserves_provider_source_instead_of_manual() {
         }],
         ..Default::default()
     };
-    let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now_unix);
-
-    assert!(super::subscriptions::degrade_subscription_usage_to_local(
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    assert!(rt.degrade_subscription_usage_to_local(
         "sub-remote",
         "订阅链接返回 HTTP 403",
-        &mut settings,
-        &mut accounting,
         now_unix,
-        &dirs,
-        &emit,
     ));
 
-    let summary = accounting
-        .next_summary_to_emit(true, true, now_unix, &settings)
+    let summary = rt
+        .accounting
+        .next_summary_to_emit(true, true, now_unix, &rt.settings)
         .expect("summary emitted");
     let sub_sum = &summary.subscription_usages["sub-remote"];
     assert_eq!(
@@ -690,7 +686,7 @@ fn degrade_subscription_usage_preserves_provider_source_instead_of_manual() {
     );
     assert_eq!(sub_sum.calibration.calibrated_at_unix, synced_at);
     assert_eq!(
-        settings.subscriptions[0].usage_sync_error.as_deref(),
+        rt.settings.subscriptions[0].usage_sync_error.as_deref(),
         Some("订阅链接返回 HTTP 403")
     );
 }

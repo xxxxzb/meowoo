@@ -67,6 +67,38 @@ fn subscription_check_and_budget_track_the_live_subscription_not_the_stats_tab()
 }
 
 #[test]
+fn threshold_is_visible_alongside_the_forecast_even_after_notification() {
+    let mut app = running();
+    let cfg = app.settings.usage_estimate_mut(Some("nebula"));
+    cfg.alert_thresholds_pct = vec![75, 85];
+    cfg.fired_alerts_by_cycle.insert(
+        app.stats.usage_telemetry_by_sub["nebula"].cycle_key.clone(),
+        vec![75, 85],
+    );
+    app.settings.subscriptions[0].used_bytes = Some(172 << 30);
+    let cycle = app.stats.usage_telemetry_by_sub.get_mut("nebula").unwrap();
+    cycle.elapsed_days = cycle.cycle_days - 1;
+    let menu = quick(&app);
+    assert!(menu.usage_line.contains("预计够用"), "{}", menu.usage_line);
+    assert!(menu.usage_line.contains("用量已达 85%"));
+    assert!(!menu.usage_line.contains("75%"));
+    assert!(menu.budget.is_some());
+
+    app.stats.usage_telemetry_by_sub.clear();
+    let waiting = quick(&app);
+    assert!(waiting.usage_line.contains("暂无预测"));
+    assert!(waiting.usage_line.contains("用量已达 85%"));
+    assert!(waiting.budget.is_none());
+    app.settings.subscriptions[0].used_bytes = Some(149 << 30);
+    assert!(!quick(&app).usage_line.contains("已达"));
+    app.settings.subscriptions[0].used_bytes = Some(172 << 30);
+    app.settings
+        .usage_estimate_mut(Some("nebula"))
+        .alerts_enabled = false;
+    assert!(!quick(&app).usage_line.contains("已达"));
+}
+
+#[test]
 fn exhausted_untrusted_and_degraded_usage_do_not_offer_misleading_forecasts() {
     const GB: u64 = 1 << 30;
     let mut app = running();

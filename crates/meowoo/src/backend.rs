@@ -719,7 +719,6 @@ async fn run_backend_with_deps_and_hosts<
                 if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
                     rt.streams.cancel_bootstrap();
                     rt.finish_subscription(download).await;
-                    rt.refresh_usage(UsageRefresh::AfterSync);
                 }
             }
             Some(result) = rt.core_updates.checks.join_next() => {
@@ -865,20 +864,7 @@ async fn run_backend_with_deps_and_hosts<
                 }
             }
             _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() || rt.streams.is_main_visible() => {
-                if rt.machine.has_live_core() && let Some(c) = rt.client.as_ref() {
-                    let now = unix_now();
-                    let _ = rt
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            rt.mode,
-                            &rt.settings,
-                            now,
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
-                rt.refresh_usage(UsageRefresh::Sample);
+                rt.sample_usage(UsageRefresh::Sample).await;
             }
             _ = accounting_flush_ticker.tick() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
@@ -1025,6 +1011,23 @@ impl<
             self.settings.log_level,
             &self.emit,
         );
+    }
+
+    async fn sample_usage(&mut self, reason: UsageRefresh) {
+        if self.machine.has_live_core()
+            && let Some(c) = self.client.as_ref()
+        {
+            self.accounting
+                .sample_from_client(
+                    c,
+                    self.mode,
+                    &self.settings,
+                    unix_now(),
+                    ACCOUNTING_RPC_TIMEOUT,
+                )
+                .await;
+        }
+        self.refresh_usage(reason);
     }
 
     fn refresh_usage(&mut self, reason: UsageRefresh) {
@@ -1997,10 +2000,12 @@ impl<
                 }
                 let mut next = self.settings.clone();
                 next.active_subscription_id = Some(id);
-                if self
-                    .apply_settings_change_inner(&next, self.streams.visibility(), true)
+                if let Some(applied) = self
+                    .apply_settings_change_inner(
+                        SettingsChange::Switch(&mut next),
+                        self.streams.visibility(),
+                    )
                     .await
-                    .is_some()
                 {
                     self.settings = next;
                     self.subscriptions.preserve_selection();
@@ -2008,14 +2013,10 @@ impl<
                         self.settings.subscriptions.clone(),
                         self.settings.active_subscription_id.clone(),
                     ));
-                    emit_traffic_accounting(
-                        &mut self.accounting,
-                        self.streams.is_main_visible(),
-                        false,
-                        &self.settings,
-                        &self.emit,
-                    );
-                    self.emit.toast(ToastLevel::Success, "已切换订阅", None);
+                    if !applied.usage_alerted {
+                        self.emit.toast(ToastLevel::Success, "已切换订阅", None);
+                    }
+                    self.refresh_usage(UsageRefresh::Snapshot);
                 } else {
                     self.emit.send(BackendEvent::Subscriptions(
                         self.settings.subscriptions.clone(),
@@ -2155,19 +2156,13 @@ impl<
                             self.settings.subscriptions.clone(),
                             self.settings.active_subscription_id.clone(),
                         ));
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            false,
-                            &self.settings,
-                            &self.emit,
-                        );
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
                         self.emit.toast(ToastLevel::Success, "已更新订阅名称", None);
+                        self.refresh_usage(UsageRefresh::Sample);
                     } else {
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
@@ -2242,20 +2237,7 @@ impl<
                                 return;
                             }
                         };
-                        if self.machine.has_live_core()
-                            && let Some(c) = self.client.as_ref()
-                        {
-                            let _ = self
-                                .accounting
-                                .sample_from_client(
-                                    c,
-                                    self.mode,
-                                    &self.settings,
-                                    unix_now(),
-                                    ACCOUNTING_RPC_TIMEOUT,
-                                )
-                                .await;
-                        }
+                        self.sample_usage(UsageRefresh::Sample).await;
                         let mut next = self.settings.clone();
                         let Some(sub) = next.rename_subscription(&id, new_name) else {
                             return;
@@ -2287,19 +2269,13 @@ impl<
                         let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
                         self.accounting
                             .reset_subscription_calibration(&id, unix_now());
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            true,
-                            &self.settings,
-                            &self.emit,
-                        );
+                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        self.refresh_usage(UsageRefresh::Snapshot);
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
-                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                     }
                     SubscriptionSourceInputKind::LocalPath => {
                         let (src_path, file_name, normalized, node_count) = match self
@@ -2320,20 +2296,7 @@ impl<
                                 return;
                             }
                         };
-                        if self.machine.has_live_core()
-                            && let Some(c) = self.client.as_ref()
-                        {
-                            let _ = self
-                                .accounting
-                                .sample_from_client(
-                                    c,
-                                    self.mode,
-                                    &self.settings,
-                                    unix_now(),
-                                    ACCOUNTING_RPC_TIMEOUT,
-                                )
-                                .await;
-                        }
+                        self.sample_usage(UsageRefresh::Sample).await;
                         let prev_local_source = read_local_profile_source(&self.dirs, &id);
                         if let Err(e) = write_local_profile_source(&self.dirs, &id, &src_path) {
                             let formatted = format_io_error("记录本地源文件路径", &e);
@@ -2386,19 +2349,13 @@ impl<
                         }
                         self.accounting
                             .reset_subscription_calibration(&id, unix_now());
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            true,
-                            &self.settings,
-                            &self.emit,
-                        );
+                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        self.refresh_usage(UsageRefresh::Snapshot);
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
-                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                     }
                 }
             }
@@ -2414,9 +2371,12 @@ impl<
                 let mut next = self.settings.clone();
                 next.delete_subscription(&id);
                 let committed = if was_active {
-                    self.apply_settings_change_inner(&next, self.streams.visibility(), true)
-                        .await
-                        .is_some()
+                    self.apply_settings_change_inner(
+                        SettingsChange::Switch(&mut next),
+                        self.streams.visibility(),
+                    )
+                    .await
+                    .is_some()
                 } else {
                     save_or_notify(&self.dirs, &next, &self.emit)
                 };
@@ -2460,13 +2420,6 @@ impl<
                     self.settings.subscriptions.clone(),
                     self.settings.active_subscription_id.clone(),
                 ));
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
                 let current = self
                     .settings
                     .active_subscription_id
@@ -2486,6 +2439,7 @@ impl<
                 } else {
                     self.emit.toast(ToastLevel::Success, "已删除订阅", summary);
                 }
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::ConfigureSubscriptionUsage {
                 subscription_id,
@@ -2511,20 +2465,7 @@ impl<
                 }
                 // Drain any pending /connections delta before anchoring calibration so traffic that
                 // occurred prior to calibration is never attributed to `delta_since_calibration_bytes`.
-                if self.machine.has_live_core()
-                    && let Some(c) = self.client.as_ref()
-                {
-                    let _ = self
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            self.mode,
-                            &self.settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
+                self.sample_usage(UsageRefresh::Sample).await;
                 let now = unix_now();
                 if self
                     .settings
@@ -2571,20 +2512,7 @@ impl<
 
                 self.subscriptions.cancel_usage(&sub_id);
                 // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
-                if self.machine.has_live_core()
-                    && let Some(c) = self.client.as_ref()
-                {
-                    let _ = self
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            self.mode,
-                            &self.settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
+                self.sample_usage(UsageRefresh::Sample).await;
                 let now = unix_now();
 
                 let url = match meowoo_platform::keychain::load_async(
@@ -2595,15 +2523,8 @@ impl<
                 {
                     Ok(Some(url)) => url,
                     Ok(None) => {
-                        if !degrade_subscription_usage_to_local(
-                            &sub_id,
-                            "未找到订阅链接",
-                            &mut self.settings,
-                            &mut self.accounting,
-                            now,
-                            &self.dirs,
-                            &self.emit,
-                        ) {
+                        if !self.degrade_subscription_usage_to_local(&sub_id, "未找到订阅链接", now)
+                        {
                             return;
                         }
                         self.emit.toast(
@@ -2615,14 +2536,10 @@ impl<
                     }
                     Err(e) => {
                         let formatted = format_keychain_error(&e);
-                        if !degrade_subscription_usage_to_local(
+                        if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             "无法读取订阅链接",
-                            &mut self.settings,
-                            &mut self.accounting,
                             now,
-                            &self.dirs,
-                            &self.emit,
                         ) {
                             return;
                         }
@@ -2644,14 +2561,10 @@ impl<
                     Ok(f) => f,
                     Err(e) => {
                         let formatted = format_config_gen_error(&e);
-                        if !degrade_subscription_usage_to_local(
+                        if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             "初始化同步请求失败",
-                            &mut self.settings,
-                            &mut self.accounting,
                             now,
-                            &self.dirs,
-                            &self.emit,
                         ) {
                             return;
                         }
@@ -2688,7 +2601,8 @@ impl<
                 {
                     token.cancel();
                 }
-                edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
+                let usage_changed = self.settings.usage_estimates != next.usage_estimates;
+                if edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
                     new.theme = next.theme;
                     new.manual_exit_check = next.manual_exit_check;
                     new.window_material = next.window_material;
@@ -2696,7 +2610,10 @@ impl<
                     new.proxy_group_orders = next.proxy_group_orders;
                     new.node_favorites = next.node_favorites;
                     new.prune_orphaned_subscription_state();
-                });
+                }) && usage_changed
+                {
+                    self.refresh_usage(UsageRefresh::Snapshot);
+                }
             }
             UiCommand::SetUiVisibility {
                 main_visible,
@@ -2706,6 +2623,7 @@ impl<
                     self.subscriptions.discard_preview(None);
                 }
                 let core_live = self.machine.has_live_core();
+                let closing = !main_visible && self.streams.is_main_visible();
                 let transition = self.streams.set_visibility(
                     UiVisibility {
                         main_visible,
@@ -2716,18 +2634,12 @@ impl<
                     self.settings.log_level,
                     &self.emit,
                 );
+                if closing {
+                    self.sample_usage(UsageRefresh::Sample).await;
+                }
                 if transition.main_became_visible {
+                    self.sample_usage(UsageRefresh::Reopen).await;
                     if core_live && let Some(c) = self.client.clone() {
-                        let _ = self
-                            .accounting
-                            .sample_from_client(
-                                &c,
-                                self.mode,
-                                &self.settings,
-                                unix_now(),
-                                ACCOUNTING_RPC_TIMEOUT,
-                            )
-                            .await;
                         let need_initial_probes =
                             !self.streams.full_bootstrap_done.load(Ordering::Acquire);
                         let cancel = self.streams.begin_bootstrap();
@@ -2744,7 +2656,6 @@ impl<
                             .await;
                         });
                     }
-                    self.refresh_usage(UsageRefresh::Snapshot);
                 } else if transition.popover_became_visible_alone
                     && core_live
                     && let Some(c) = self.client.clone()
@@ -3048,21 +2959,6 @@ fn emit_memory_if_changed(
         true
     } else {
         false
-    }
-}
-
-fn emit_traffic_accounting(
-    accounting: &mut TrafficAccountingRuntime,
-    main_visible: bool,
-    force: bool,
-    settings: &AppSettings,
-    emit: &Emitter,
-) {
-    if let Some(summary) =
-        accounting.next_summary_to_emit(main_visible, force, unix_now(), settings)
-        && emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
-    {
-        accounting.mark_emitted(summary);
     }
 }
 
