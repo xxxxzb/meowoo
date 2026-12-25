@@ -457,6 +457,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     let testing = s.app.testing_group.as_deref() == Some(active_group_name);
     let core_running = s.app.core_status.is_running();
     let test_group_name = active_group_name.to_owned();
+    let test_subscription = s.app.settings.active_subscription_id.clone();
     let sort_active = s.app.proxy_sort == ProxySort::DelayAsc;
 
     let head = row()
@@ -558,6 +559,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                                     .is_some_and(|a| !a.is_empty());
                                 if has_nodes
                                     && st.dispatch(UiCommand::TestGroupDelay {
+                                        subscription_id: test_subscription.clone(),
                                         group: test_group_name.clone(),
                                     })
                                 {

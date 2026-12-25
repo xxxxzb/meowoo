@@ -639,6 +639,12 @@ impl UiState {
     pub fn dispatch(&mut self, cmd: UiCommand) -> bool {
         if let UiCommand::SelectProxy {
             subscription_id, ..
+        }
+        | UiCommand::TestChainDelay {
+            subscription_id, ..
+        }
+        | UiCommand::TestGroupDelay {
+            subscription_id, ..
         } = &cmd
             && subscription_id != &self.app.settings.active_subscription_id
         {

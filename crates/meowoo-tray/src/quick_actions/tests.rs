@@ -142,10 +142,16 @@ fn same_named_proxy_targets_are_rebound_when_the_subscription_changes() {
         ..Default::default()
     };
     let old = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    let same_named = app.proxies.clone();
     app.apply_event(BackendEvent::Subscriptions(
         app.settings.subscriptions.clone(),
         Some("backup-local".into()),
     ));
+    let pending = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    assert!(pending.groups.groups.is_empty());
+    assert!(pending.quick.favorites.choices.is_empty());
+    assert!(pending.quick.recent.choices.is_empty());
+    app.apply_event(BackendEvent::Proxies(same_named));
     let new = TrayMenuSnapshot::with_inputs(&app, &inputs);
     assert_eq!(old.groups.groups, new.groups.groups);
     assert_eq!(

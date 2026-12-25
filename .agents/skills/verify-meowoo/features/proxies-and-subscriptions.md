@@ -43,6 +43,8 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **No-match reset:** on `--scene proxies-nomatch`, tap `px-clear-filter` (`t=0.1`, `mark:end` at `t=0.3`) and assert `px-nodes-empty` is absent.
 - **Unreachable subscription & redacted retry (`live-e2e`):** bind and close an ephemeral loopback port `CLOSED_PORT`, then script `nav-Proxies` -> paste `http://127.0.0.1:${CLOSED_PORT}/api/v1/subscribe?token=secret-demo` -> tap `pe-add-btn` (`mark:first_fail`) -> tap `pe-add-btn` (`mark:retry_collapsed`) -> tap `toast-more` (`mark:retry_expanded`). Assert `toast-summary` & `toast-more` present and `toast-detail-box` absent when collapsed, `toast-detail-box` / `toast-copy` / `toast-collapse` present when expanded, and zero token/query leakage in `.tree.json` and `.png`.
 
+- Queue a group or chain latency test on one subscription, then deliver it after switching to another with the same names. Expect a warning and no probe on the new subscription.
+
 ## Gotchas
 
 - `--scene proxies` initializes with `ThemePreference::Dark`, so `--theme light` alone does not switch it; use `--scene proxies-light` or tap `tb-theme`.

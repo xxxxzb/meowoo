@@ -262,6 +262,21 @@ async fn stale_proxy_selection_completes_once_without_contacting_the_core() {
             [BackendEvent::Toast(t), BackendEvent::RouteChanged { selection_complete: true }]
                 if t.level == ToastLevel::Warning && t.title.contains("订阅已切换")
         ));
+        for delay in [
+            UiCommand::TestGroupDelay {
+                subscription_id: source.map(String::from),
+                group: "GLOBAL".into(),
+            },
+            UiCommand::TestChainDelay {
+                subscription_id: source.map(String::from),
+                exit: "A".into(),
+            },
+        ] {
+            rt.handle_command(delay).await;
+            assert!(rt.delay_test.is_none());
+            assert!(matches!(drain_events(&events).as_slice(),
+                [BackendEvent::Toast(t)] if t.level == ToastLevel::Warning && t.title.contains("重新测速")));
+        }
     }
 }
 
@@ -12425,6 +12440,7 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     };
 
     rt.handle_command(UiCommand::TestGroupDelay {
+        subscription_id: None,
         group: "Proxy".into(),
     })
     .await;
@@ -15763,6 +15779,7 @@ rules:
         profile
     );
     tx.send(UiCommand::TestChainDelay {
+        subscription_id: Some("demo".into()),
         exit: "Exit".into(),
     })
     .unwrap();

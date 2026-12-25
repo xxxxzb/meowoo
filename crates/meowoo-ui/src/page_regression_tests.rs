@@ -9436,7 +9436,7 @@ fn proxies_test_button_guards_core_stopped_and_busy_and_node_grid_memo_skips_unr
     click_key(&mut rt, "px-test", 0.20);
     assert!(matches!(
         cmd_rx.try_recv().expect("TestGroupDelay dispatched"),
-        UiCommand::TestGroupDelay { .. }
+        UiCommand::TestGroupDelay { subscription_id, .. } if subscription_id == rt.state.app.settings.active_subscription_id
     ));
     assert!(rt.state.app.testing_group.is_some());
     assert!(
@@ -12018,6 +12018,7 @@ fn overview_chain_editor_filters_cycles_and_dispatches_scoped_changes_and_probe(
     assert_eq!(
         rx.try_recv().unwrap(),
         UiCommand::TestChainDelay {
+            subscription_id: Some("nebula".into()),
             exit: "东京 01".into()
         }
     );

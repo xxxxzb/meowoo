@@ -175,9 +175,11 @@ pub enum UiCommand {
         front: Option<String>,
     },
     TestChainDelay {
+        subscription_id: Option<String>,
         exit: String,
     },
     TestGroupDelay {
+        subscription_id: Option<String>,
         group: String,
     },
     CloseConnection(String),

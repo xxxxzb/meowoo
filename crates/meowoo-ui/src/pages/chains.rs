@@ -142,6 +142,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
     let testing = app.testing_group.as_ref() == Some(&target.name);
     if app.core_is_serving() {
         let exit = target.name.clone();
+        let subscription_id = app.settings.active_subscription_id.clone();
         head = head.child(button_tonal_busy(
             "ov-chain-test",
             if testing {
@@ -153,7 +154,10 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
             testing,
             p,
             move |st| {
-                st.dispatch(UiCommand::TestChainDelay { exit: exit.clone() });
+                st.dispatch(UiCommand::TestChainDelay {
+                    subscription_id: subscription_id.clone(),
+                    exit: exit.clone(),
+                });
             },
         ));
     }

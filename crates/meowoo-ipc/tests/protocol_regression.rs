@@ -243,9 +243,11 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             front: Some("香港".into()),
         },
         UiCommand::TestChainDelay {
+            subscription_id: Some("sub".into()),
             exit: "住宅".into(),
         },
         UiCommand::TestGroupDelay {
+            subscription_id: Some("sub".into()),
             group: "节点选择".into(),
         },
         UiCommand::CloseConnection("conn-42".into()),

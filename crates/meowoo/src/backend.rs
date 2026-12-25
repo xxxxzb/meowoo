@@ -1336,7 +1336,18 @@ impl<
                     self.emit.toast(ToastLevel::Success, "链式代理已更新", None);
                 }
             }
-            UiCommand::TestChainDelay { exit } => {
+            UiCommand::TestChainDelay {
+                ref subscription_id,
+                ..
+            }
+            | UiCommand::TestGroupDelay {
+                ref subscription_id,
+                ..
+            } if subscription_id != &self.settings.active_subscription_id => {
+                self.emit
+                    .toast(ToastLevel::Warning, "订阅已切换，请重新测速", None);
+            }
+            UiCommand::TestChainDelay { exit, .. } => {
                 spawn_group_delay_test(
                     self.client.as_ref(),
                     &mut self.delay_test,
@@ -1346,7 +1357,7 @@ impl<
                     DelayTestOrigin::Chain,
                 );
             }
-            UiCommand::TestGroupDelay { group } => {
+            UiCommand::TestGroupDelay { group, .. } => {
                 spawn_group_delay_test(
                     self.client.as_ref(),
                     &mut self.delay_test,
