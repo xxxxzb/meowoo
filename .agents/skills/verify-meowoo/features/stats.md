@@ -19,6 +19,7 @@ Stats (`Page::Stats`, sidebar `统计`) has two tabs: `分流` (local 90-day spl
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
+- **Downgrade and return.** Run `cargo test -p meowoo --bin meowoo ledger_rollback` with mixed v1 hour totals and v2 quarter hours. Check total, per-plan and multiplier-weighted usage after either writer records more traffic. Include samples in two quarters of the calibration hour and a midnight boundary at UTC+05:30. Confirm that a second restart counts each byte once, expired hours stay pruned and a deleted subscription stays deleted.
 - **Split tab & empty state:** drive `--scene stats`, `--scene stats-light`, and `--scene stats-empty` at `1280x820` and `960x640` with `--chrome`. Assert `page-Stats`, `stats-retention-note`, `stats-kpi-total`/`proxy`/`direct`/`unclassified`, `stats-split-bar-chart`, `stats-split-donut-chart`, `stats-donut-unclassified`, and `stats-split-rank-card` (and `stats-split-empty` on `stats-empty`). Switch `stats-range-30d` + `stats-rank-node` (`mark:end` at `t=0.6`) on `--scene stats`.
 - On the split tab, switch between today and 30 days, select Domain and close the connection. The live count and domain row should disappear. Switch back to `stats-rank-history` and check that sampled app bytes and period KPIs survive. Run `cargo test -p meowoo-ui stats_split_keeps_sampled_totals` for a deterministic sample.
 - Keep a connection open and transfer data with domain history off. Enable history before the next poll and leave the connection idle. The historical domain row should stay absent until more bytes arrive. Run `cargo test -p meowoo --bin meowoo -- domain_history_excludes_ idle_flush_expires_` for the consent boundary, failed reads, update handoff and idle expiry.
@@ -37,6 +38,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 
 ## Gotchas
 
+- The ledger includes compatible hourly totals for previous releases. Normal quit and app update save a private numeric snapshot of quarter-hour samples, consumed on the next launch. Matching totals can recover their earlier precision. Traffic added by the v1 writer stays hourly. Samples added by v2 retain quarter-hour precision. The snapshot excludes ranking names and domain consent. Older versions can discard rankings and turn domain recording off.
 - Split totals follow the system calendar, including historical daylight saving offsets. New records use 15-minute buckets. Older hourly records use the hour start, so a fractional-hour midnight can only be approximated.
 - When more than eight dates have traffic, the 30-day and 90-day charts use six consecutive 5-day or 15-day groups. Each label gives the first date in its group. Sparse charts show individual dates with traffic.
 - Split totals and rankings retain today and the preceding 89 local dates. The resident checks expiry every minute even with the core stopped and the window closed. It also prunes on load. Rankings keep the local date at sampling time.

@@ -99,6 +99,11 @@ pub(super) async fn reconcile_helper_status_version(
     CoreVersion::reconcile_live_version(raw, binary_version.as_ref())
 }
 
+pub(super) enum RuleRestore {
+    ReplayDisabled,
+    Adopt,
+}
+
 impl<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
@@ -229,6 +234,15 @@ impl<
     }
 
     pub(super) async fn execute_effects(&mut self, effects: Vec<CoreEffect>) {
+        self.execute_effects_with_rules(effects, RuleRestore::ReplayDisabled)
+            .await;
+    }
+
+    pub(super) async fn execute_effects_with_rules(
+        &mut self,
+        effects: Vec<CoreEffect>,
+        restore: RuleRestore,
+    ) {
         let eff = effective_settings(&self.settings, self.active_port);
         for effect in effects {
             match effect {
@@ -337,14 +351,29 @@ impl<
                         .unwrap_or_default();
                     self.emit.send(BackendEvent::ProxyDialers(dialers));
                     if let Some(c) = self.client.clone() {
-                        replay_active_disabled_rules(
-                            &c,
-                            &self.dirs,
-                            &eff,
-                            &self.system_hosts,
-                            &self.emit,
-                        )
-                        .await;
+                        match restore {
+                            RuleRestore::ReplayDisabled => {
+                                replay_active_disabled_rules(
+                                    &c,
+                                    &self.dirs,
+                                    &eff,
+                                    &self.system_hosts,
+                                    &self.emit,
+                                )
+                                .await;
+                            }
+                            RuleRestore::Adopt => {
+                                if let Err(reason) = self.sync_adopted_rules(&c, &eff).await {
+                                    self.emit.toast_formatted_error(
+                                        "未能同步接管的规则，请重新加载配置",
+                                        format_text_error(
+                                            "请核对当前规则后再编辑。",
+                                            &sanitize_validation_error(&reason, &self.dirs),
+                                        ),
+                                    );
+                                }
+                            }
+                        }
                         self.streams
                             .reconnect(Some(&c), true, eff.log_level, &self.emit);
                         self.streams

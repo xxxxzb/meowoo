@@ -7,6 +7,7 @@ use super::*;
 use meowoo_model::{CoreStatus, PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind};
 use meowoo_platform::{OsProxySnapshot, ProxyEndpoint};
 
+mod live_backend_update_rules;
 mod recovery;
 mod subscription_import;
 

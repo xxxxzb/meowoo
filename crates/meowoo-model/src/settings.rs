@@ -77,16 +77,72 @@ pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
 
 #[must_use]
 pub fn subscription_name_contains_source(name: &str) -> bool {
+    !name.trim().is_empty() && validate_subscription_name(name).is_err()
+}
+
+fn contains_subscription_credential(name: &str) -> bool {
+    const FIELDS: &[&str] = &[
+        "username",
+        "password",
+        "obfs-password",
+        "token",
+        "access-token",
+        "auth",
+        "authorization",
+        "uuid",
+        "secret",
+        "private-key",
+        "api-key",
+    ];
+    name.match_indices([':', '=']).any(|(i, _)| {
+        let key = name[..i]
+            .trim_end_matches([' ', '\t', '"', '\''])
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .next()
+            .unwrap_or_default();
+        FIELDS.iter().any(|field| key.eq_ignore_ascii_case(field))
+    }) || name.split_whitespace().any(|word| {
+        word.split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+    })
+}
+
+pub fn validate_subscription_name(name: &str) -> Result<(), &'static str> {
+    validate_name(name, false)
+}
+
+fn is_plain_label(label: &str) -> bool {
+    label.starts_with(char::is_alphanumeric)
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '·' | '(' | ')'))
+}
+
+fn validate_name(name: &str, keep_legacy_label: bool) -> Result<(), &'static str> {
     let name = name.trim().trim_start_matches('\u{feff}').trim();
-    name.contains("://")
-        || name.contains(['\n', '\r'])
-        || (name.starts_with('{') && name.contains(':'))
-        || name.split_once(':').is_some_and(|(key, _)| {
-            matches!(
-                key.trim_matches([' ', '"', '\'']),
-                "proxies" | "proxy-providers" | "proxy-groups" | "rules" | "password"
-            )
-        })
+    if name.is_empty() {
+        return Err("请输入订阅名称");
+    }
+    if name.contains("://") {
+        return Err("订阅名称不能包含链接，请将链接填入来源。");
+    }
+    if contains_subscription_credential(name) {
+        return Err("订阅名称不能包含凭据，请修改名称。");
+    }
+    const PROFILE_ERROR: &str = "订阅名称看起来像配置内容，请修改名称。";
+    if name.contains(['\n', '\r']) || (name.starts_with(['{', '[']) && name.contains(':')) {
+        return Err(PROFILE_ERROR);
+    }
+    if let Some((key, value)) = name.split_once(':')
+        && matches!(
+            key.trim_matches([' ', '\t', '"', '\'']),
+            "proxies" | "proxy-providers" | "proxy-groups" | "rules"
+        )
+        && !(keep_legacy_label && is_plain_label(value.trim()))
+    {
+        return Err(PROFILE_ERROR);
+    }
+    Ok(())
 }
 
 pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputKind, &'static str> {
@@ -162,6 +218,10 @@ pub struct SubscriptionMeta {
 }
 
 impl SubscriptionMeta {
+    pub fn validate_edit_name(&self, name: &str, source_changed: bool) -> Result<(), &'static str> {
+        validate_name(name, source_changed && name == self.name)
+    }
+
     /// Returns true if this subscription supports manual refresh (`RefreshSubscription`):
     /// either a remote URL subscription or a local-file profile linked to a source file on disk.
     #[must_use]
@@ -1195,6 +1255,11 @@ mod tests {
         for name in [
             "proxies: [{password: example}]",
             "{proxies: []}",
+            "rules: 办公",
+            "Password: example",
+            "obfs-password: example",
+            "token=example",
+            "user:example@node.invalid",
             "https://user@example.invalid",
             "Office\nHome",
             "trojan://pw@node.invalid",
@@ -1203,6 +1268,35 @@ mod tests {
         }
         for name in ["", "Office: Home", "Tokyo 01", "proxy.example:443"] {
             assert!(!subscription_name_contains_source(name));
+        }
+    }
+
+    #[test]
+    fn subscription_import_preserves_only_unchanged_plain_legacy_labels_on_source_edits() {
+        let mut sub = SubscriptionMeta::default();
+        for name in ["rules: 办公", "proxy-groups: Office 2", "proxies: 东京-01"] {
+            sub.name = name.into();
+            assert!(sub.validate_edit_name(name, true).is_ok());
+            let message = sub.validate_edit_name(name, false).unwrap_err();
+            assert!(message.contains("配置") && !message.contains("链接"));
+            assert!(sub.validate_edit_name("rules: 新名称", true).is_err());
+            assert!(sub.validate_edit_name("Office: Home", false).is_ok());
+        }
+        for name in [
+            "password: example",
+            "OBFS-password=example",
+            "auth: example",
+            "rules: token=example",
+            "rules: https://example.invalid",
+            "rules: [MATCH,DIRECT]",
+            "rules: MATCH,DIRECT",
+            "rules: 办公\npassword: example",
+            "proxies: [{name: JP}]",
+            "{rules: []}",
+            "",
+        ] {
+            sub.name = name.into();
+            assert!(sub.validate_edit_name(name, true).is_err(), "{name:?}");
         }
     }
 

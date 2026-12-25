@@ -1,10 +1,12 @@
 //! Pure 90-day traffic-split ledger, `/connections` delta sampler,
 //! and per-subscription usage estimation/calibration state.
 
+mod persistence;
 mod ranks;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use persistence::QuarterHourSnapshot;
 use ranks::SampleRanks;
 pub use ranks::{DAILY_RANK_LIMIT, PeriodRankings, SampledRanking};
 
@@ -19,7 +21,7 @@ use crate::traffic_stats::{NodeMultiplier, TrafficCategory, classify_chain_leaf,
 use crate::types::OutboundMode;
 
 /// Current serialized schema version of `traffic_ledger.json`.
-pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 2;
+pub const TRAFFIC_LEDGER_SCHEMA_VERSION: u32 = 3;
 
 const SLOT: u64 = 900;
 
@@ -236,16 +238,13 @@ pub struct SubscriptionUsageCalibration {
 }
 
 /// Combined per-subscription estimation config and calibration state stored in [`TrafficLedger`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "persistence::UsageFile<'static>")]
 pub struct SubscriptionUsageRecord {
     pub config: SubscriptionUsageConfig,
     pub calibration: SubscriptionUsageCalibration,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hourly: BTreeMap<u64, SubscriptionHour>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     intervals: BTreeMap<u64, SubscriptionHour>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     anchor_slot_delta: Option<u64>,
 }
 
@@ -349,15 +348,13 @@ struct TrafficInterval {
 
 /// The v1 UTC hours remain readable. New samples use UTC quarter-hours so
 /// offset changes can re-bin bytes without rewriting the original data.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(from = "persistence::LedgerFile<'static>")]
 pub struct TrafficLedger {
     pub schema_version: u32,
     /// Hourly split-traffic buckets keyed by UTC hour epoch (`unix_secs / 3600`).
     pub hourly_buckets: BTreeMap<u64, TrafficSplitBytes>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     intervals: BTreeMap<u64, TrafficInterval>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     daily_ranks: BTreeMap<u64, SampleRanks>,
     domain_history_enabled: bool,
     /// Per-subscription estimation config and calibration baseline/delta.

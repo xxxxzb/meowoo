@@ -144,6 +144,62 @@ fn one_line_yaml_never_goes_into_a_public_name_field() {
 }
 
 #[test]
+fn editing_only_the_source_keeps_a_legacy_name_and_masks_the_new_source() {
+    let (mut rt, rx, _) = make_sized_event_runtime(Page::Settings, (960.0, 640.0));
+    rt.update(|st, _| st.app.settings.subscriptions[0].name = "rules: 办公".into());
+    rt.frame(0.05);
+    click_key(&mut rt, "sub-edit-nebula", 0.1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::LoadSubscriptionSource("nebula".into())
+    );
+    click_key(&mut rt, "sub-edit-url-in", 0.2);
+    rt.paste(NODE);
+    rt.frame(0.25);
+    click_key(&mut rt, "sub-edit-save", 0.3);
+    assert!(rt.find("sub-edit-error").is_none());
+    assert!(!rt.state.sub_edit_source_edit.is_revealed());
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::EditSubscription {
+            id: "nebula".into(),
+            name: "rules: 办公".into(),
+            source: Some(NODE.into()),
+        }
+    );
+}
+
+#[test]
+fn edit_name_distinguishes_config_like_labels_from_links_and_credentials() {
+    let (mut rt, rx) = make_runtime(Page::Settings);
+    click_key(&mut rt, "sub-edit-nebula", 0.1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::LoadSubscriptionSource("nebula".into())
+    );
+    click_key(&mut rt, "sub-edit-name-in", 0.2);
+    rt.paste("password: example-password");
+    rt.frame(0.25);
+    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    let message = texts_under_key(&rt, "sub-edit-error").join("");
+    assert!(message.contains("凭据") && !message.contains("example-password"));
+    rt.paste(NODE);
+    rt.frame(0.30);
+    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    assert!(
+        texts_under_key(&rt, "sub-edit-error")
+            .join("")
+            .contains("链接")
+    );
+    rt.update(|st, _| st.sub_edit_name_edit.replace_text("rules: 办公"));
+    rt.frame(0.35);
+    click_key(&mut rt, "sub-edit-save", 0.4);
+    let message = texts_under_key(&rt, "sub-edit-error").join("");
+    assert!(message.contains("配置") && !message.contains("链接"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn dropped_and_selected_files_preserve_failed_draft_and_ignore_stale_responses() {
     let (mut rt, rx, tx) = make_event_runtime(Page::Overview);
     let missing = "./Missing Profile.yaml";

@@ -4,6 +4,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## Sub-features
 
+- On a normal quit or app update handoff, Meowoo saves a private snapshot of enabled screenshot privacy, manual exit checks and non-UTC plan offsets from the settings on disk. Subscription IDs link the snapshot to the same settings. If an older version rewrites the file, the next start restores missing preferences before calculating usage. Explicit switches, UTC, removed subscriptions and cleared plans take precedence.
 - `settings-theme`: appearance (`theme-跟随系统`, `theme-深色`, `theme-浅色`) and window material (`mat-solid`, `mat-glass`).
 - `settings-subscriptions`: subscription CRUD (`sub-add-btn`, `sub-add-form`, `sub-add-error`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-edit-*`, `sub-edit-form`, `sub-edit-name-in`, `sub-edit-url-in`, `sub-edit-save`, `sub-edit-cancel`, `sub-edit-error`, `sub-more-*`, `sub-del-*`, `sub-delete-dialog`) with usage bars (`sub-usage-*`, `sub-est-*`); `sub-ref-*` appears for remote and linked local-file profiles and is omitted for unlinked snapshots.
 - `settings-import` uses the same masked input, clipboard, native file picker, drag and drop, preview and confirmation as [empty Proxies](proxies-and-subscriptions.md). A preview reports the source, node count and proposed name. Confirmation and save retries reuse the validated content and the original download time. If a billing cycle ends before confirmation, the provider's usage stays in the earlier cycle.
@@ -17,8 +18,10 @@ Settings let a user configure appearance and window material, manage subscriptio
 ## How to get to it (user POV)
 
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
+- Turn off `自动检测出口` to check manually. Enable `截图隐私模式` to hide addresses, node and subscription names and notification details.
 - Choose `添加订阅`. Paste an HTTP(S) URL, one or more node links, Clash YAML or a file path and click `预览`. Choosing a file or dropping one into the window requests a preview immediately. Dropping a file on empty Proxies keeps that page open.
-- Leave the name blank to use the file stem, single-node alias, redacted host or a descriptive fallback. Existing names stay intact. Choose `仅导入` to keep the current configuration or `导入并启用` to switch to the imported profile. Both actions preserve the system proxy and TUN switches.
+- Leave the name blank to use the file stem, single-node alias, redacted host or a descriptive fallback. If a pasted node alias repeats a credential, the preview and saved subscription use the source type and node count. Existing names stay intact. Choose `仅导入` to keep the current configuration or `导入并启用` to switch to the imported profile. Both actions preserve the system proxy and TUN switches.
+- When editing only the source, keep an existing plain label such as `rules: 办公`. A new name that resembles a configuration field prompts you to rename it. Links, credentials and configuration content cannot be saved as names.
 - The success card shows the active configuration and traffic capture status. Use `启用此订阅` for a saved profile, `选节点` to open Proxies or `开启系统代理` to route applications that follow system proxy settings. A conflicting proxy requires a separate takeover confirmation.
 - To switch profiles, click `使用`. To remove a profile, choose `更多` → `删除订阅…`, read the impact and fallback, then cancel or confirm.
 - Scroll down for Network/TUN, DNS, Application & Core Updates, and Logging.
@@ -28,11 +31,13 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
+- Run `cargo test -p meowoo --bin meowoo -- rollback_preferences` to simulate an older settings rewrite. Check the billing boundary at UTC+05:30, explicit resets, deleted plans, replaced settings and private file handling.
 - **Baseline, theme, material & channel:**
   - Drive `--scene settings --chrome`; assert `page-Settings`, `theme-深色`, `theme-浅色`, `mat-solid`, `mat-glass`, `sub-add-btn`, `sub-edit-nebula`, `set-port-in`, `set-app-update-card`, `app-update-row`, `app-check-update`, `set-auto-app-update`, `core-update-row`, `ch-stable` (and `set-core-card` absent).
   - Tap `sub-edit-nebula`, confirm `sub-edit-form`, `sub-edit-name-in`, `sub-edit-url-in`, `sub-edit-save`, `sub-edit-cancel` appear cleanly without clipping at `960x640` or `1280x820`, edit `sub-edit-name-in`, tap `sub-edit-save`, and confirm the row updates and closes `sub-edit-form`.
   - Tap `theme-浅色` (`t=0.1`) + `ch-alpha` (`t=0.3`), `mark:end` (`t=0.9`) to confirm settled light palette and Alpha selection; tap `mat-glass` -> `mat-solid` (0.5s settle each) to confirm `sidebar-material-veil` mounts/unmounts cleanly.
 - **Subscription preview and retry**
+  - Run `cargo test -p meowoo-ui --lib subscription_import`, `cargo test -p meowoo-model --lib subscription_import` and `cargo test -p meowoo --bin meowoo subscription_import` for legacy name handling and [preview errors](proxies-and-subscriptions.md). In an isolated profile named `rules: 办公`, change only `sub-edit-url-in` and save. Check the name and duplicate number stay unchanged. Enter the same name on another profile and check `sub-edit-error` asks for a different name without calling it a link.
   - Run `cargo test -p meowoo --bin meowoo usage_alerts_confirm_preview`. Check the saved sync time, calibration time and threshold history for previews confirmed before and after a reset.
   - In `--scene settings` and `--scene settings-light` at `960x640`, click `sub-add-btn`, then `sub-save` with an empty source. Check `sub-add-error`. Check `sub-reveal` and `sub-edit-reveal` with synthetic credentials only. The source is masked on submission and after navigation.
   - Use an isolated live session for the remaining import steps. Compare a synthetic node URI pasted into `sub-url-in`, via `sub-paste`, and via `pe-url-in` or `pe-paste` in empty Proxies. Submit with `sub-save` or `pe-add-btn`. Expect matching `sub-preview-source`, `sub-preview-name` and `sub-preview-count`. Repeat with multiline YAML and compare `sub-import-file` with a single file drop.
@@ -42,7 +47,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Deletion confirmation**
   - In `--scene settings`, tap `sub-more-nebula` then `sub-del-nebula`. Verify the target name, local copy, rules, usage settings and calibration, group order, chain overrides and credential cleanup in `sub-delete-dialog`. Check `sub-delete-target` names the backup. Focus starts on `sub-delete-cancel`. Enter, Esc and Cancel each preserve both rows and the active subscription.
   - In the isolated session confirm with `sub-delete-confirm`. Verify the success notice names the actual replacement, deleting an inactive profile leaves the current route intact, and deleting the final active one returns to the default configuration. The original linked file remains unchanged.
-  - Run `cargo test -p meowoo-ui --lib subscription_import`, `cargo test -p meowoo --bin meowoo subscription_import`, `cargo test -p meowoo-model --lib subscription_import` and `cargo test -p meowoo-ipc --test protocol_regression` for permanent coverage.
+  - Run `cargo test -p meowoo-ipc --test protocol_regression` for the subscription commands and events.
 - **DNS override & IPv6 (scroll `wheel dy: -520`):** drive `--scene settings`, `--scene settings-light`, `--scene settings-dns-override`, `--scene settings-dns-override-light` at `960x640` and `1280x820` with `--chrome`. Assert `set-dns-override` / `set-ipv6` present everywhere; `dns-mode-fakeip` / `dns-mode-redir` / `set-dns-upstream` absent in default and present in override (and revealed live when tapping `set-dns-override`).
 - **TUN & helper states (scroll `wheel dy: -240`):** drive `--scene settings-tun-running`, `--scene settings-tun-running-light`, `--scene settings-tun-installing`, `--scene settings-tun-blocked`, `--scene settings-tun-mismatch`, `--scene settings-tun-mismatch-light` at `960x640` / `1280x820` with `--chrome`; assert expected row controls (`set-helper-uninstall` / `set-helper-busy` / `set-helper-repair`) and toolbar dots (`tb-tun-busy-dot` / `tb-tun-warn-dot`).
 - **System proxy conflict, takeover & optimistic sync:**

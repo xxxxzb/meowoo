@@ -1,6 +1,7 @@
 //! Backend runtime for background traffic-split sampling, 90-day atomic persistence,
 //! and deduplicated UI summary emission.
 
+use std::io::{BufReader, Read as _};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -8,10 +9,13 @@ use jiff::{Timestamp, tz::TimeZone};
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
 use meowoo_model::{
-    AppSettings, BillingOffset, OutboundMode, SubscriptionUsageConfig, TrafficAccountingSummary,
-    TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
+    AppSettings, BillingOffset, OutboundMode, SubscriptionUsageConfig,
+    TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary, TrafficLedger, TrafficSampler,
+    WeightedConnectionSampleOutcome,
 };
 use tracing::warn;
+
+const SNAPSHOT_EXTENSION: &str = "quarter-hours-v3.json";
 
 fn offset_at(zone: &TimeZone, unix: u64) -> i32 {
     i64::try_from(unix)
@@ -64,7 +68,7 @@ impl TrafficAccountingRuntime {
     /// Loads `traffic_ledger.json` if present, prunes buckets older than 90 days,
     /// and immediately persists the pruned ledger if expired buckets were removed.
     pub(crate) fn load(ledger_path: PathBuf, now_unix: u64) -> Self {
-        let ledger = match std::fs::read_to_string(&ledger_path) {
+        let mut ledger = match std::fs::read_to_string(&ledger_path) {
             Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
                 Ok(parsed) => parsed,
                 Err(err) => {
@@ -85,6 +89,24 @@ impl TrafficAccountingRuntime {
             }
         };
 
+        let backup = ledger_path.with_extension(SNAPSHOT_EXTENSION);
+        let mut dirty =
+            ledger.schema_version < TRAFFIC_LEDGER_SCHEMA_VERSION && ledger.has_quarter_hours();
+        let snapshot_file = meowoo::private_file::open_read_only(&backup).ok();
+        if ledger.updated_at_unix != 0
+            && (dirty || !ledger.has_quarter_hours())
+            && let Some(file) = &snapshot_file
+            && let Ok(snapshot) =
+                serde_json::from_reader(BufReader::new(file.take(16 * 1024 * 1024)))
+        {
+            let zone = TimeZone::system();
+            dirty |= ledger.restore_quarter_hours_with_local_time(snapshot, now_unix, |ts| {
+                offset_at(&zone, ts)
+            });
+        }
+        if dirty {
+            ledger.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
+        }
         let mut rt = Self {
             tray_usage: None,
             pending_usage_alerts: Vec::new(),
@@ -95,11 +117,31 @@ impl TrafficAccountingRuntime {
             needs_baseline: false,
             // A helper can outlive the resident and still have pre-consent connections.
             domain_baseline_ready: false,
-            dirty: false,
+            dirty,
             last_emitted: None,
         };
         let _ = rt.flush_if_dirty(now_unix);
+        if !rt.dirty
+            && snapshot_file.is_some()
+            && (rt.ledger.updated_at_unix != 0 || !rt.ledger_path.exists())
+        {
+            let _ = std::fs::remove_file(backup);
+        }
         rt
+    }
+
+    pub(crate) fn save_rollback_snapshot(&self) {
+        if !self.dirty
+            && let Some(snapshot) = self.ledger.quarter_hour_snapshot()
+        {
+            let path = self.ledger_path.with_extension(SNAPSHOT_EXTENSION);
+            if let Err(err) = serde_json::to_vec(&snapshot)
+                .map_err(std::io::Error::other)
+                .and_then(|bytes| atomic_write_private(&path, &bytes))
+            {
+                warn!(error = %err, "failed to preserve quarter-hour precision for rollback");
+            }
+        }
     }
 
     pub(crate) fn effective_reset_day(&self, subscription_id: &str, settings: &AppSettings) -> u8 {
@@ -928,6 +970,324 @@ mod tests {
             returned.subscription_usages["manual"].estimated_used_bytes,
             115
         );
+    }
+
+    #[test]
+    fn ledger_rollback_migrates_mixed_v2_hours_and_counts_old_writes_once() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("traffic_ledger.json");
+        let backup = path.with_extension(SNAPSHOT_EXTENSION);
+        let start = 20_500 * 86_400 + 18 * SECS_PER_HOUR;
+        let now = start + 46 * 60;
+        let hour = (start / SECS_PER_HOUR).to_string();
+        let slot = (now / 900).to_string();
+        let v2 = serde_json::json!({
+            "schema_version": 2,
+            "updated_at_unix": now,
+            "hourly_buckets": {&hour: {"proxy_up":300, "proxy_down":2000,"direct_down":500}},
+            "intervals": {&slot: {"split":{"proxy_down":4096, "direct_down":1024}, "unclassified_bytes":17}},
+            "domain_history_enabled": true,
+            "daily_ranks": {(now / 86_400).to_string(): {"domains":{"private.example":20}}},
+            "subscription_usage":{"office":{
+                "hourly":{&hour:{"upload":300,"download":2000,"weighted":2300}},
+                "intervals":{&slot:{"upload":0,"download":4096,"weighted":8192}},
+                "calibration":{"calibrated_at_unix":start,"source":"manual","baseline_used_bytes":10000,
+                    "delta_since_calibration_bytes":10492},
+                "anchor_slot_delta":2300
+            }}
+        });
+        atomic_write_private(&path, v2.to_string().as_bytes()).unwrap();
+        let rt = TrafficAccountingRuntime::load(path.clone(), now);
+        assert!(!rt.dirty);
+        let mut wire: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(wire["schema_version"], TRAFFIC_LEDGER_SCHEMA_VERSION);
+        assert!(wire.get("intervals").is_none());
+        let b = &wire["hourly_buckets"][&hour];
+        assert_eq!(b["proxy_up"], 300);
+        assert_eq!(b["proxy_down"], 6096);
+        assert_eq!(b["direct_down"], 1524);
+        let u = &wire["subscription_usage"]["office"]["hourly"][&hour];
+        assert_eq!(u["weighted"], 10492);
+        assert_eq!(u["upload"], 300);
+        assert_eq!(u["download"], 6096);
+        assert_eq!(
+            serde_json::from_value::<TrafficLedger>(wire.clone()).unwrap(),
+            rt.ledger
+        );
+        rt.save_rollback_snapshot();
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            !std::fs::read_to_string(&backup)
+                .unwrap()
+                .contains("private.example")
+        );
+
+        // Simulate the v1 writer dropping unknown keys and adding traffic in the same hour.
+        wire.as_object_mut().unwrap().retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "schema_version" | "hourly_buckets" | "subscription_usage" | "updated_at_unix"
+            )
+        });
+        wire["schema_version"] = 1.into();
+        wire["updated_at_unix"] = (now + 10).into();
+        wire["hourly_buckets"][&hour]["proxy_up"] = 310.into();
+        let record = &mut wire["subscription_usage"]["office"];
+        record
+            .as_object_mut()
+            .unwrap()
+            .retain(|k, _| matches!(k.as_str(), "config" | "calibration" | "hourly"));
+        record["hourly"][&hour]["upload"] = 310.into();
+        record["hourly"][&hour]["weighted"] = 10542.into();
+        record["calibration"]["delta_since_calibration_bytes"] = 10542.into();
+        atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+        for _ in 0..2 {
+            let read = TrafficAccountingRuntime::load(path.clone(), now + 20);
+            assert!(!backup.exists());
+            let s = read.ledger.summarize(now + 20, &[], Some("office"));
+            assert_eq!(s.today.proxy_total(), 6406);
+            assert_eq!(s.today.direct_total(), 1524);
+            assert_eq!(
+                s.subscription_usages["office"].cycle_weighted_proxy_bytes,
+                10542
+            );
+            assert_eq!(s.subscription_usages["office"].estimated_used_bytes, 20542);
+            assert_eq!(s.unclassified_by_day, [(now / 86_400, 17)]);
+            assert!(!s.domain_history_enabled);
+            let local =
+                read.ledger
+                    .summarize_with_local_time(now + 20, &AppSettings::default(), |_| {
+                        5 * 3600 + 1800
+                    });
+            assert_eq!(local.today.proxy_total(), 4096);
+            assert_eq!(local.today.direct_total(), 1024);
+        }
+    }
+
+    #[test]
+    fn ledger_rollback_merges_v2_samples_and_keeps_the_calibrated_anchor_hour() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let start = 20_500 * 86_400 + 18 * SECS_PER_HOUR;
+        let now = start + 46 * 60;
+        let mut ledger = TrafficLedger::default();
+        ledger.calibrate_subscription("a", 10000, start + 60);
+        for (time, bytes, unknown) in [(start + 120, 10, 0), (now, 100, 17)] {
+            let mut sample = meowoo_model::SampledTrafficDelta::default();
+            sample.split.proxy_down = bytes;
+            sample.proxy_weighted_bytes = 2 * bytes;
+            sample.unclassified_bytes = unknown;
+            ledger.record_sample(time, sample, Some("a"), 1, Default::default(), 0);
+        }
+        let mut wire = serde_json::to_value(&ledger).unwrap();
+        atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+        TrafficAccountingRuntime::load(path.clone(), now).save_rollback_snapshot();
+        assert_eq!(wire["subscription_usage"]["a"]["anchor_slot_delta"], 220);
+        for item in [None, Some("a")] {
+            let fields = if let Some(id) = item {
+                &mut wire["subscription_usage"][id]
+            } else {
+                &mut wire
+            };
+            fields
+                .as_object_mut()
+                .unwrap()
+                .retain(|k, _| !k.starts_with("original_") && k != "quarter_hours");
+        }
+        let old: TrafficLedger = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(
+            old.summarize(now, &[], Some("a")).subscription_usages["a"].estimated_used_bytes,
+            10220
+        );
+
+        let slot = (now / 900).to_string();
+        wire["schema_version"] = 2.into();
+        wire["updated_at_unix"] = (now + 60).into();
+        wire["intervals"] =
+            serde_json::json!({&slot: {"split":{"proxy_up":25}, "unclassified_bytes":3}});
+        let plan = &mut wire["subscription_usage"]["a"];
+        plan["intervals"] = serde_json::json!({&slot: {"upload":25,"download":0,"weighted":50}});
+        plan["calibration"]["delta_since_calibration_bytes"] = 270.into();
+        atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+        for _ in 0..2 {
+            let read = TrafficAccountingRuntime::load(path.clone(), now + 60);
+            let s =
+                read.ledger
+                    .summarize_with_local_time(now + 60, &AppSettings::default(), |_| 19_800);
+            assert_eq!(s.today.proxy_up, 25);
+            assert_eq!(s.today.proxy_down, 100);
+            assert_eq!(s.last_90d.proxy_total(), 135);
+            assert_eq!(s.unclassified_by_day, [(20_501, 20)]);
+            assert_eq!(s.subscription_usages["a"].cycle_weighted_proxy_bytes, 270);
+            assert_eq!(s.subscription_usages["a"].estimated_used_bytes, 10270);
+        }
+    }
+
+    #[test]
+    fn ledger_rollback_keeps_the_anchor_when_utc_and_the_plan_cross_months_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let midnight = 1_796_083_200u64;
+        let anchor = midnight - 24 * 60;
+        let mut settings = AppSettings::default();
+        let cfg = settings.usage_estimate_mut(Some("a"));
+        cfg.reset_day = 1;
+        cfg.reset_offset = BillingOffset::from(330);
+        for (later, extra, expected) in [
+            (false, 0, 10_020),
+            (false, 50, 10_070),
+            (true, 0, 10_220),
+            (true, 50, 10_270),
+        ] {
+            let mut ledger = TrafficLedger::default();
+            ledger.sync_subscription_clocks(&settings, anchor - 60);
+            ledger.calibrate_subscription("a", 10_000, anchor);
+            let now = if later { midnight + 300 } else { anchor + 60 };
+            for (t, n) in [(anchor + 60, 20), (midnight + 300, 200)] {
+                if t <= now {
+                    ledger.record_delta(
+                        t,
+                        TrafficSplitBytes {
+                            proxy_down: n,
+                            ..Default::default()
+                        },
+                        Some("a"),
+                    );
+                }
+            }
+            let mut wire = serde_json::to_value(&ledger).unwrap();
+            atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+            TrafficAccountingRuntime::load(path.clone(), now).save_rollback_snapshot();
+            for obj in [None, Some("a")] {
+                let fields = match obj {
+                    None => &mut wire,
+                    Some(id) => &mut wire["subscription_usage"][id],
+                };
+                fields.as_object_mut().unwrap().retain(|k, _| {
+                    !k.starts_with("original_")
+                        && !matches!(k.as_str(), "quarter_hours" | "anchor_slot_delta")
+                });
+            }
+            wire["schema_version"] = 1.into();
+            wire["updated_at_unix"] = (now + 60).into();
+            let hour = (now / SECS_PER_HOUR).to_string();
+            let n = if later { 200 } else { 20 };
+            wire["hourly_buckets"][&hour]["proxy_down"] = (n + extra).into();
+            let plan = &mut wire["subscription_usage"]["a"];
+            plan["config"]
+                .as_object_mut()
+                .unwrap()
+                .remove("reset_offset_minutes");
+            plan["hourly"][&hour]["download"] = (n + extra).into();
+            plan["hourly"][&hour]["weighted"] = (n + extra).into();
+            if !later {
+                plan["calibration"]["delta_since_calibration_bytes"] = (20 + extra).into();
+            }
+            atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+            let mut read = TrafficAccountingRuntime::load(path.clone(), now + 60);
+            read.seed_subscription_anchors_from_settings(&settings, now + 60);
+            for r in [read, TrafficAccountingRuntime::load(path.clone(), now + 60)] {
+                let summary = r.ledger.summarize_with_settings(now + 60, &settings);
+                let usage = &summary.subscription_usages["a"];
+                assert_eq!(usage.estimated_used_bytes, expected);
+                assert_eq!(usage.cycle_weighted_proxy_bytes, expected - 10_000);
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_rollback_honors_old_pruning_and_rejects_an_unrelated_new_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 20_500 * 86_400 + 18 * SECS_PER_HOUR;
+        for (reset, elapsed) in [
+            (false, 2 * 86400),
+            (false, 86400),
+            (true, 2 * 86400),
+            (true, 60),
+        ] {
+            let mut ledger = TrafficLedger::default();
+            if !reset {
+                ledger.record_delta(
+                    now - 89 * 86400,
+                    TrafficSplitBytes {
+                        direct_down: 22,
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+            let mut sample = meowoo_model::SampledTrafficDelta::default();
+            if !reset {
+                sample.split.proxy_down = 4096;
+            }
+            sample.unclassified_bytes = 17;
+            ledger.record_sample(now, sample, None, 1, Default::default(), 0);
+            atomic_write_private(&path, &serde_json::to_vec(&ledger).unwrap()).unwrap();
+            TrafficAccountingRuntime::load(path.clone(), now).save_rollback_snapshot();
+            let later = now + elapsed;
+            let old = if reset {
+                serde_json::json!({"updated_at_unix": later, "hourly_buckets":{(later / 3600).to_string():{"direct_up":1}}})
+            } else {
+                serde_json::json!({"updated_at_unix": now, "hourly_buckets":{(now / 3600).to_string():{"proxy_down":4096}}})
+            };
+            atomic_write_private(&path, old.to_string().as_bytes()).unwrap();
+            let read = TrafficAccountingRuntime::load(path.clone(), later);
+            let s = read.ledger.summarize(later, &[], None);
+            if reset {
+                assert!(s.unclassified_by_day.is_empty());
+                assert_eq!(s.today.direct_up, 1);
+            } else {
+                assert_eq!(s.unclassified_by_day, [(20_500, 17)]);
+                assert_eq!(s.last_90d.proxy_down, 4096);
+                assert_eq!(s.last_90d.direct_down, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_rollback_never_recovers_deleted_plans_or_stale_or_linked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let backup = path.with_extension(SNAPSHOT_EXTENSION);
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        let mut sample = meowoo_model::SampledTrafficDelta::default();
+        sample.split.proxy_down = 7;
+        sample.proxy_weighted_bytes = 14;
+        sample.unclassified_bytes = 87;
+        rt.dirty = rt
+            .ledger
+            .record_sample(now, sample, Some("deleted"), 1, Default::default(), 0);
+        assert!(rt.flush_if_dirty(now));
+        rt.save_rollback_snapshot();
+        let bytes = std::fs::read(&backup).unwrap();
+        let original = backup.with_extension("original");
+        std::fs::rename(&backup, &original).unwrap();
+        std::os::unix::fs::symlink(&original, &backup).unwrap();
+        let old_file = |time: u64, n: u64| {
+            let wire = serde_json::json!({"schema_version":1, "updated_at_unix":time,
+                "hourly_buckets":{(now / 3600).to_string():{"proxy_down":n}}});
+            atomic_write_private(&path, wire.to_string().as_bytes()).unwrap();
+            TrafficAccountingRuntime::load(path.clone(), now + 90)
+                .ledger
+                .summarize(now + 90, &[], None)
+        };
+        assert!(old_file(now + 1, 7).unclassified_by_day.is_empty());
+        assert_eq!(std::fs::read(&original).unwrap(), bytes);
+        std::fs::remove_file(&backup).unwrap();
+        for (time, n) in [(now - 1, 7), (now + 1, 3), (now + 1, 7)] {
+            atomic_write_private(&backup, &bytes).unwrap();
+            let s = old_file(time, n);
+            assert_eq!(s.today.proxy_down, n);
+            assert_eq!(!s.unclassified_by_day.is_empty(), time >= now && n >= 7);
+            assert!(!s.subscription_usages.contains_key("deleted"));
+        }
     }
 
     #[test]
