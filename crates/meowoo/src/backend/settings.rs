@@ -56,7 +56,11 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
-    pub(super) async fn edit_rule(&mut self, edit: RuleEdit<'_>) -> Option<usize> {
+    pub(super) async fn edit_rule(
+        &mut self,
+        edit: RuleEdit<'_>,
+        revision: Option<u64>,
+    ) -> Option<usize> {
         let Some(core) = self.client.clone() else {
             self.emit
                 .toast(ToastLevel::Warning, "内核未运行，无法修改规则", None);
@@ -70,6 +74,17 @@ impl<
                 return None;
             }
         };
+        if revision.is_some_and(|rev| {
+            rev != before.edit_revision(self.settings.active_subscription_id.as_deref())
+        }) {
+            self.emit.send(BackendEvent::Rules(before));
+            self.emit.toast(
+                ToastLevel::Warning,
+                "规则列表已变化，未应用修改",
+                Some("请核对最新列表后重试".into()),
+            );
+            return None;
+        }
         let result = self.commit_rule_edit(&core, &before, edit).await;
         match result {
             Ok((live, index)) => {

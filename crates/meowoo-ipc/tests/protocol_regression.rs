@@ -257,11 +257,17 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         },
         UiCommand::CloseAllConnections,
         UiCommand::ToggleRule {
+            revision: 42,
             index: 3,
             disabled: true,
         },
-        UiCommand::ReorderRule { from: 4, to: 1 },
+        UiCommand::ReorderRule {
+            revision: 42,
+            from: 4,
+            to: 1,
+        },
         UiCommand::AppendRule {
+            subscription_id: Some("sub-a".into()),
             rule: "DOMAIN-SUFFIX,example.org,DIRECT".into(),
         },
         UiCommand::RefreshRuleProvider("reject-list".into()),
@@ -1134,6 +1140,7 @@ fn framing_handles_partial_reads_and_coalesced_sticky_packets() {
         },
     ];
     let trailing_msg = IpcMessage::command(UiCommand::AppendRule {
+        subscription_id: Some("sub-a".into()),
         rule: "DOMAIN,example.com,DIRECT".into(),
     });
     let trailing_wire = encode_frame(&trailing_msg).unwrap();

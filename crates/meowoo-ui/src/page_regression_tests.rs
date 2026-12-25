@@ -132,7 +132,7 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
 
 #[test]
 fn rules_page_filters_adds_toggles_and_refreshes_providers() {
-    let (mut rt, cmd_rx) = make_runtime(Page::Rules);
+    let (mut rt, cmd_rx, tx) = make_event_runtime(Page::Rules);
 
     assert!(rt.find("page-Rules").is_some());
     assert!(rt.find("rule-add-form").is_none());
@@ -155,11 +155,26 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     assert_eq!(
         cmd_rx.try_recv().expect("AppendRule dispatched"),
         UiCommand::AppendRule {
+            subscription_id: rt.state.app.settings.active_subscription_id.clone(),
             rule: "DOMAIN-SUFFIX,rust-lang.org,节点选择".into()
         }
     );
 
-    // Toggle first rule switch and refresh all rule providers.
+    click_key(&mut rt, "rule-sw-0", 0.27);
+    click_key(&mut rt, "rule-up-0", 0.28);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "ignore index-based edits until the insertion completes"
+    );
+    tx.send(BackendEvent::RuleSaved {
+        rule: "DOMAIN-SUFFIX,rust-lang.org,节点选择".into(),
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.29);
     click_key(&mut rt, "rule-sw-0", 0.30);
     assert!(matches!(
         cmd_rx.try_recv().expect("ToggleRule dispatched"),
@@ -11052,17 +11067,35 @@ fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
     );
 
     // The first managed rule (index 2) moves DOWN to index 3 rather than up into prefix row 1.
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
     click_key(&mut rt, "rule-up-2", 0.30);
     assert_eq!(
         cmd_rx.try_recv().expect("first managed rule moves down"),
-        UiCommand::ReorderRule { from: 2, to: 3 }
+        UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 3
+        }
     );
 
     // Subsequent managed rules (index 3) move UP to index 2 (staying below locked prefix).
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
     click_key(&mut rt, "rule-up-3", 0.35);
     assert_eq!(
         cmd_rx.try_recv().expect("managed rule moves up safely"),
-        UiCommand::ReorderRule { from: 3, to: 2 }
+        UiCommand::ReorderRule {
+            revision,
+            from: 3,
+            to: 2
+        }
     );
 
     // Managed rule switches remain interactive.
@@ -11950,10 +11983,19 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
         ];
     });
     rt.frame(0.1);
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
     click_key(&mut rt, "rule-before-1", 0.2);
     assert_eq!(
         rx.try_recv().unwrap(),
-        UiCommand::ReorderRule { from: 1, to: 0 }
+        UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0
+        }
     );
     click_key(&mut rt, "rule-add-open", 0.3);
     assert!(
@@ -11967,7 +12009,10 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     click_key(&mut rt, "add-rule-submit", 0.5);
     assert_eq!(
         rx.try_recv().unwrap(),
-        UiCommand::AppendRule { rule: raw.into() }
+        UiCommand::AppendRule {
+            subscription_id: rt.state.app.settings.active_subscription_id.clone(),
+            rule: raw.into()
+        }
     );
     click_key(&mut rt, "rule-add-open", 0.61);
     tx.send(BackendEvent::RuleSaved {

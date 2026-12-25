@@ -1375,14 +1375,29 @@ impl<
                     }
                 }
             }
-            UiCommand::ToggleRule { index, disabled } => {
-                self.edit_rule(RuleEdit::Toggle { index, disabled }).await;
+            UiCommand::ToggleRule {
+                revision,
+                index,
+                disabled,
+            } => {
+                self.edit_rule(RuleEdit::Toggle { index, disabled }, Some(revision))
+                    .await;
             }
-            UiCommand::ReorderRule { from, to } => {
-                self.edit_rule(RuleEdit::Move { from, to }).await;
+            UiCommand::ReorderRule { revision, from, to } => {
+                self.edit_rule(RuleEdit::Move { from, to }, Some(revision))
+                    .await;
             }
-            UiCommand::AppendRule { rule } => {
-                let index = self.edit_rule(RuleEdit::Add(rule.trim())).await;
+            UiCommand::AppendRule {
+                subscription_id,
+                rule,
+            } => {
+                let index = if subscription_id == self.settings.active_subscription_id {
+                    self.edit_rule(RuleEdit::Add(rule.trim()), None).await
+                } else {
+                    self.emit
+                        .toast(ToastLevel::Warning, "当前订阅已切换，未添加规则", None);
+                    None
+                };
                 self.emit.send(BackendEvent::RuleSaved { rule, index });
             }
             UiCommand::RefreshRuleProvider(name) => {

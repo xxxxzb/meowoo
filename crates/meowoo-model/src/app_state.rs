@@ -142,6 +142,19 @@ pub struct CoreUpdateInfo {
     pub is_newer: bool,
 }
 
+impl RulesSnapshot {
+    #[must_use]
+    pub fn edit_revision(&self, subscription: Option<&str>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut state = DefaultHasher::new();
+        subscription.hash(&mut state);
+        for r in &self.rules {
+            (&r.rule_type, &r.payload, &r.proxy, r.extra.disabled).hash(&mut state);
+        }
+        state.finish()
+    }
+}
+
 /// Commands dispatched from the Rune UI thread to the Tokio backend actor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiCommand {
@@ -177,14 +190,17 @@ pub enum UiCommand {
         domain: String,
     },
     ToggleRule {
+        revision: u64,
         index: usize,
         disabled: bool,
     },
     ReorderRule {
+        revision: u64,
         from: usize,
         to: usize,
     },
     AppendRule {
+        subscription_id: Option<String>,
         rule: String,
     },
     RefreshRuleProvider(String),

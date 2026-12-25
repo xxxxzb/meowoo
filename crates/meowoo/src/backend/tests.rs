@@ -2538,11 +2538,17 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            subscription_id: Some(sub_id.clone()),
             rule: "DOMAIN,rollback.test,DIRECT".into(),
         })
         .unwrap();
+    let revision = wait_edited_revision(&ev_rx, Some(&sub_id), |rules| {
+        rules.first().is_some_and(|r| r.payload == "rollback.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
@@ -4964,6 +4970,27 @@ fn rule_summary(rules: &meowoo_model::RulesSnapshot) -> Vec<(String, String, Str
         .collect()
 }
 
+async fn wait_edited_revision(
+    rx: &mpsc::Receiver<BackendEvent>,
+    subscription: Option<&str>,
+    matches: impl Fn(&[meowoo_model::RuleEntry]) -> bool,
+) -> u64 {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                if let BackendEvent::Rules(snapshot) = ev
+                    && matches(&snapshot.rules)
+                {
+                    return snapshot.edit_revision(subscription);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for edited rules")
+}
+
 async fn wait_for_rules_match(
     ev_rx: &mpsc::Receiver<BackendEvent>,
     expected: &[(String, String, String, bool)],
@@ -5031,11 +5058,12 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     // Wait for core startup + initial bootstrap rule.
     let initial_expected = vec![("Match".into(), "".into(), "节点选择".into(), false)];
-    let _ = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
+    let original = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
 
     // Invalid rule must be rejected by core and never persisted to settings.json.
     cmd_tx
         .send(UiCommand::AppendRule {
+            subscription_id: None,
             rule: "NOT_A_VALID_RULE".into(),
         })
         .expect("send invalid rule");
@@ -5064,11 +5092,13 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     // Newly added rules are immediately reachable before MATCH.
     cmd_tx
         .send(UiCommand::AppendRule {
+            subscription_id: None,
             rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
         })
         .expect("append alpha");
     cmd_tx
         .send(UiCommand::AppendRule {
+            subscription_id: None,
             rule: "DOMAIN,beta.test,节点选择".into(),
         })
         .expect("append beta");
@@ -5087,13 +5117,36 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         ),
         ("Match".into(), "".into(), "节点选择".into(), false),
     ];
-    let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    let snapshot = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    let revision = snapshot.edit_revision(None);
+    for stale in [
+        original.edit_revision(None),
+        snapshot.edit_revision(Some("other")),
+    ] {
+        cmd_tx
+            .send(UiCommand::ToggleRule {
+                revision: stale,
+                index: 0,
+                disabled: true,
+            })
+            .unwrap();
+        let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    }
 
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 1, to: 0 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0,
+        })
         .expect("reorder beta to top");
+    let revision = wait_edited_revision(&ev_rx, None, |rules| {
+        rules.first().is_some_and(|r| r.payload == "beta.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
@@ -5369,14 +5422,28 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            subscription_id: Some(id_a.clone()),
             rule: "DOMAIN-SUFFIX,only-a.test,DIRECT".into(),
         })
         .expect("append only-a");
+    let revision = wait_edited_revision(&ev_rx, Some(&id_a), |rules| {
+        rules.get(2).is_some_and(|r| r.payload == "only-a.test")
+    })
+    .await;
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 0 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 0,
+        })
         .expect("move only-a to top");
+    let revision = wait_edited_revision(&ev_rx, Some(&id_a), |rules| {
+        rules.first().is_some_and(|r| r.payload == "only-a.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 2,
             disabled: true,
         })
@@ -11444,7 +11511,9 @@ async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
         .await
         .unwrap();
     client.set_rule_disabled(0, true).await.unwrap();
-    let before = rule_summary(&client.rules().await.unwrap());
+    let snapshot = client.rules().await.unwrap();
+    let revision = snapshot.edit_revision(None);
+    let before = rule_summary(&snapshot);
     assert!(before[0].3);
     let (emit, rx) = test_emitter();
     let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
@@ -11455,12 +11524,18 @@ async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
         std::os::unix::fs::symlink(&backup, path).unwrap();
         let mut commands = vec![
             UiCommand::AppendRule {
+                subscription_id: None,
                 rule: "DOMAIN,new.test,DIRECT".into(),
             },
-            UiCommand::ReorderRule { from: 0, to: 1 },
+            UiCommand::ReorderRule {
+                revision,
+                from: 0,
+                to: 1,
+            },
         ];
         if path == &dirs.settings_json {
             commands.push(UiCommand::ToggleRule {
+                revision,
                 index: 0,
                 disabled: false,
             });
@@ -11543,6 +11618,7 @@ async fn rule_append_rollback_never_claims_recovery_when_disable_patch_is_ignore
         }
     });
     rt.handle_command(UiCommand::AppendRule {
+        subscription_id: None,
         rule: "DOMAIN,new.test,DIRECT".into(),
     })
     .await;
@@ -11659,13 +11735,27 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
         emit: Arc::clone(&emit),
     };
 
+    let revision = rt
+        .client
+        .as_ref()
+        .unwrap()
+        .rules()
+        .await
+        .unwrap()
+        .edit_revision(None);
     for cmd in [
         UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         },
-        UiCommand::ReorderRule { from: 1, to: 0 },
+        UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0,
+        },
         UiCommand::AppendRule {
+            subscription_id: None,
             rule: "DOMAIN,added.example,DIRECT".into(),
         },
         UiCommand::SetMixedPort(port),
@@ -13663,16 +13753,30 @@ rules:
         vec!["127.0.0.1", "corp.local"]
     );
 
+    let revision = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap())
+        .rules()
+        .await
+        .unwrap()
+        .edit_revision(Some("sub-1"));
     // 4. Toggle & Reorder a user rule with /etc/hosts prefix present (index 0 is api.dev.test,
     //    index 1 is alpha.test, index 2 is beta.test, index 3 is MATCH).
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 1,
             disabled: true,
         })
         .expect("toggle alpha.test");
+    let revision = wait_edited_revision(&ev_rx, Some("sub-1"), |rules| {
+        rules.get(1).is_some_and(|r| r.extra.disabled)
+    })
+    .await;
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 1,
+        })
         .expect("move beta.test above alpha.test");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -13865,19 +13969,29 @@ rules:
     let secret = ensure_secret_file(&dirs).expect("secret");
     let client = make_core_client(&dirs, secret);
 
+    let revision = client.rules().await.unwrap().edit_revision(Some(sub_id));
     // 1. Attempting to disable or cross `/etc/hosts` prefix rules must be rejected without
     //    mutating live meow or corrupting RuleOverlay.
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 1,
+        })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 0, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 0,
+            to: 1,
+        })
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut info_toasts = 0usize;
@@ -13920,10 +14034,19 @@ rules:
     // 2. Valid managed-rule reorder (beta 3 -> 2) and disable (beta at 2) stay consistent across
     //    live meow, RuleOverlay, and config.yaml.
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 3, to: 2 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 3,
+            to: 2,
+        })
         .unwrap();
+    let revision = wait_edited_revision(&ev_rx, Some(sub_id), |rules| {
+        rules.get(2).is_some_and(|r| r.payload == "beta.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 2,
             disabled: true,
         })

@@ -428,6 +428,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let visible: Vec<&RuleEntry> = filtered.into_iter().take(s.rule_limit).collect();
     let row_count = visible.len();
     let row_ctx = RuleRowCtx {
+        revision: s
+            .app
+            .rules
+            .edit_revision(s.app.settings.active_subscription_id.as_deref()),
+        saving: s.pending_rule.is_some(),
         fallback,
         max_hits,
         total_rules,
@@ -500,6 +505,8 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 
 #[derive(Clone, Copy)]
 struct RuleRowCtx {
+    revision: u64,
+    saving: bool,
     fallback: Option<usize>,
     max_hits: u64,
     total_rules: usize,
@@ -517,6 +524,7 @@ fn submit_new_rule(st: &mut UiState) {
     }
     if !trimmed.is_empty()
         && st.dispatch(UiCommand::AppendRule {
+            subscription_id: st.app.settings.active_subscription_id.clone(),
             rule: trimmed.clone(),
         })
     {
@@ -528,6 +536,8 @@ fn submit_new_rule(st: &mut UiState) {
 
 fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let RuleRowCtx {
+        revision,
+        saving,
         fallback,
         max_hits,
         total_rules,
@@ -588,7 +598,7 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let is_first_managed = idx == locked_prefix;
     let reorder_glyph = if is_first_managed { "↓" } else { "↑" };
 
-    let reorder_btn = if is_filtered || is_locked_hosts_rule || managed_rules <= 1 {
+    let reorder_btn = if saving || is_filtered || is_locked_hosts_rule || managed_rules <= 1 {
         el().key(format!("rule-up-{idx}"))
             .w(24.0)
             .center()
@@ -614,11 +624,13 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             .on_press(move |st: &mut UiState| {
                 if !is_first_managed {
                     st.dispatch(UiCommand::ReorderRule {
+                        revision,
                         from: idx,
                         to: idx - 1,
                     });
                 } else if idx + 1 < total_rules {
                     st.dispatch(UiCommand::ReorderRule {
+                        revision,
                         from: idx,
                         to: idx + 1,
                     });
@@ -688,18 +700,29 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             ),
         );
     }
-    row_el = row_el.child(if is_locked_hosts_rule {
-        locked_rule_switch(format!("rule-sw-{idx}"), !disabled, p)
+    row_el = row_el.child(if is_locked_hosts_rule || saving {
+        locked_rule_switch(
+            format!("rule-sw-{idx}"),
+            !disabled,
+            if is_locked_hosts_rule {
+                "系统 /etc/hosts 规则已锁定"
+            } else {
+                "正在保存规则"
+            },
+            p,
+        )
     } else {
         switch_control(format!("rule-sw-{idx}"), !disabled, true, p, move |st| {
             st.dispatch(UiCommand::ToggleRule {
+                revision,
                 index: idx,
                 disabled: !disabled,
             });
         })
     });
 
-    if !disabled
+    if !saving
+        && !disabled
         && !is_locked_hosts_rule
         && let Some(to) = fallback.filter(|to| *to < idx && *to >= locked_prefix)
     {
@@ -721,7 +744,11 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
                     "移到兜底前",
                     p,
                     move |st| {
-                        st.dispatch(UiCommand::ReorderRule { from: idx, to });
+                        st.dispatch(UiCommand::ReorderRule {
+                            revision,
+                            from: idx,
+                            to,
+                        });
                     },
                 )),
         );
@@ -735,12 +762,12 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     row_el
 }
 
-fn locked_rule_switch(key: String, on: bool, p: &Palette) -> El {
+fn locked_rule_switch(key: String, on: bool, reason: &'static str, p: &Palette) -> El {
     let (w, h, knob) = (26.0, 15.0, 11.0);
     let left = if on { w - knob - 2.0 } else { 2.0 };
     el().key(key)
         .role("switch")
-        .label("系统 /etc/hosts 规则已锁定")
+        .label(reason)
         .checked(on)
         .size(w, h)
         .radius(h * 0.5)
