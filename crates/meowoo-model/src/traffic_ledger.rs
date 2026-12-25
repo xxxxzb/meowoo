@@ -246,6 +246,8 @@ pub struct SubscriptionUsageRecord {
     hourly: BTreeMap<u64, SubscriptionHour>,
     intervals: BTreeMap<u64, SubscriptionHour>,
     anchor_slot_delta: Option<u64>,
+    // A delayed response can split a quarter-hour already sampled in this process.
+    recent_weighted: BTreeMap<u64, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -698,6 +700,10 @@ impl TrafficLedger {
             bucket.upload = bucket.upload.saturating_add(split.proxy_up);
             bucket.download = bucket.download.saturating_add(split.proxy_down);
             bucket.weighted = bucket.weighted.saturating_add(proxy_weighted_bytes);
+            if proxy_weighted_bytes > 0 {
+                let bytes = record.recent_weighted.entry(now_unix).or_default();
+                *bytes = bytes.saturating_add(proxy_weighted_bytes);
+            }
             let cal = &mut record.calibration;
             let anchor = cal.calibrated_at_unix;
             if anchor == 0 {
@@ -743,6 +749,9 @@ impl TrafficLedger {
         removed += prune_while(&mut self.intervals, old_slot);
         removed += prune_while(&mut self.daily_ranks, |day| day < first_day);
         for record in self.subscription_usage.values_mut() {
+            prune_while(&mut record.recent_weighted, |ts| {
+                ts < now_unix.saturating_sub(SLOT)
+            });
             removed += prune_while(&mut record.hourly, old_hour);
             removed += prune_while(&mut record.intervals, old_slot);
         }
@@ -798,9 +807,7 @@ impl TrafficLedger {
         self.updated_at_unix = now_unix;
     }
 
-    /// Anchors a fresh authoritative provider `subscription-userinfo` baseline at `now_unix`,
-    /// resetting `delta_since_calibration_bytes` to `0` so subsequent weighted proxy traffic
-    /// accumulates strictly after this snapshot without double-counting historical traffic.
+    /// The provider baseline includes samples through the second the header arrived.
     pub fn anchor_provider_subscription(
         &mut self,
         subscription_id: &str,
@@ -815,49 +822,50 @@ impl TrafficLedger {
             .or_default();
         record.config.enabled = true;
         record.config.reset_day = Some(effective_reset);
-        record.anchor_slot_delta = Some(0);
+        let after_header = record
+            .recent_weighted
+            .range(now_unix..)
+            .take_while(|(ts, _)| **ts / SLOT == now_unix / SLOT)
+            .filter(|(ts, _)| **ts > now_unix)
+            .fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        record.anchor_slot_delta = Some(after_header);
         record.calibration = SubscriptionUsageCalibration {
             baseline_used_bytes: used_bytes,
             calibrated_at_unix: now_unix,
-            delta_since_calibration_bytes: 0,
-            cycle_key: Some(
-                record
-                    .config
-                    .reset_offset
-                    .cycle_key(now_unix, effective_reset),
-            ),
             source: LedgerCalibrationSource::ProviderHeader,
-            post_calibration_daily_weighted: Vec::new(),
+            ..Default::default()
         };
+        let updated = self.updated_at_unix.max(now_unix);
+        record.calibration =
+            record.calibration_for(updated, effective_reset, record.config.reset_offset);
         self.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
-        self.updated_at_unix = now_unix;
+        self.updated_at_unix = updated;
     }
 
-    /// Seeds a provider anchor once when migrating/loading a subscription that has cached
-    /// `used_bytes` but no persisted calibration anchor yet in the ledger.
-    ///
-    /// Returns `true` if a new anchor was seeded. Never overwrites an existing anchor.
-    pub fn ensure_provider_anchor_seeded(
+    /// Settings may have committed a newer snapshot just before a failed ledger write.
+    pub fn reconcile_provider_anchor(
         &mut self,
-        subscription_id: &str,
-        used_bytes: u64,
+        sub: &SubscriptionMeta,
         reset_day: u8,
-        synced_at_unix: u64,
         now_unix: u64,
     ) -> bool {
-        if self
-            .subscription_usage
-            .get(subscription_id)
-            .is_some_and(|r| r.calibration.calibrated_at_unix > 0)
-        {
+        let Some(used) = sub.used_bytes else {
             return false;
-        }
-        let anchor_ts = if synced_at_unix > 0 {
-            synced_at_unix
-        } else {
-            now_unix
         };
-        self.anchor_provider_subscription(subscription_id, used_bytes, reset_day, anchor_ts);
+        let received = sub.userinfo_synced_at_unix.filter(|ts| *ts > 0);
+        if let Some(record) = self.subscription_usage.get(&sub.id) {
+            let cal = &record.calibration;
+            if cal.calibrated_at_unix > 0
+                && (cal.source != LedgerCalibrationSource::ProviderHeader
+                    || received.is_none_or(|ts| {
+                        ts < cal.calibrated_at_unix
+                            || (ts == cal.calibrated_at_unix && used == cal.baseline_used_bytes)
+                    }))
+            {
+                return false;
+            }
+        }
+        self.anchor_provider_subscription(&sub.id, used, reset_day, received.unwrap_or(now_unix));
         self.updated_at_unix = now_unix;
         true
     }

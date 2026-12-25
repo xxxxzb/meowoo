@@ -219,6 +219,9 @@ async fn sync_refresh_and_edit_keep_the_header_cycle_across_month_rollover() {
         assert_eq!(sub.updated_at_unix, Some(downloaded));
         let ledger: meowoo_model::TrafficLedger =
             serde_json::from_slice(&std::fs::read(&rt.dirs.traffic_ledger_json).unwrap()).unwrap();
+        let anchor = &ledger.subscription_usage[&sub.id].calibration;
+        assert_eq!(anchor.calibrated_at_unix, received);
+        assert_eq!(anchor.baseline_used_bytes, 920);
         let summary = ledger.summarize_with_settings(now, &saved);
         let usage = &summary.subscription_usages["remote"];
         assert_eq!(usage.calibration.calibrated_at_unix, received);
