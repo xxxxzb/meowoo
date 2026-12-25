@@ -637,6 +637,12 @@ impl IpcServerHandle {
         self.shared.tray_traffic_snapshot()
     }
 
+    pub fn update_background_usage(&self, summary: &meowoo_model::TrafficAccountingSummary) {
+        if let Ok(mut hub) = self.shared.hub.lock() {
+            hub.state.traffic_accounting.clone_from(summary);
+        }
+    }
+
     #[must_use]
     pub fn tray_menu_snapshot(&self) -> Option<meowoo_tray::TrayMenuSnapshot> {
         self.shared

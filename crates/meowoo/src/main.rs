@@ -708,6 +708,15 @@ fn main() {
                 let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
                 backend::run_backend_with_launch(
                     backend::BackendLaunch {
+                        tray_usage: if no_tray {None} else {
+                            let server=Arc::downgrade(&ipc_server);
+                            Some(Box::new(move |summary|{
+                                if let Some(server)=server.upgrade() {
+                                    server.update_background_usage(summary);
+                                    tray_for_backend.schedule(&server,None,false);
+                                }
+                            }))
+                        },
                         after_app_update,
                         dirs,
                         settings,

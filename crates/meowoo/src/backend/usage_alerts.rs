@@ -40,10 +40,17 @@ pub(super) fn refresh(
         return;
     };
     let result = record(dirs, settings, &summary);
-    if !matches!(reason, UsageRefresh::AfterSync)
-        && emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
-        && result.is_ok()
-    {
+    let delivered = match reason {
+        UsageRefresh::AfterSync => false,
+        UsageRefresh::Sample if !visible => {
+            if let Some(tray) = &accounting.tray_usage {
+                tray(&summary);
+            }
+            true
+        }
+        _ => emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone()))),
+    };
+    if delivered && result.is_ok() {
         accounting.mark_emitted(summary);
     }
     let alerts = match result {
@@ -201,6 +208,12 @@ mod tests {
         let now = unix_now();
         let cycle = billing_cycle_key_utc(now, 1);
         let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
+        let (updates, background) = mpsc::channel();
+        accounting.tray_usage = Some(Box::new(move |snapshot| {
+            updates
+                .send(snapshot.subscription_usages["active"].estimated_used_bytes)
+                .unwrap();
+        }));
         accounting.calibrate_subscription("active", 799, now);
         refresh(
             &dirs,
@@ -211,9 +224,7 @@ mod tests {
             &emit,
             |_| panic!("below threshold"),
         );
-        assert!(
-            matches!(rx.try_recv(),Ok(BackendEvent::TrafficAccounting(snapshot)) if snapshot.subscription_usages["active"].estimated_used_bytes==799)
-        );
+        assert_eq!(background.try_recv().unwrap(), 799);
         assert!(rx.try_recv().is_err());
         assert!(!dirs.settings_json.exists());
 
@@ -242,13 +253,7 @@ mod tests {
             sent,
             [r#"display notification "套餐用量已达 90%" with title "Meowoo""#]
         );
-        let BackendEvent::TrafficAccounting(snapshot) = rx.try_recv().unwrap() else {
-            panic!("missing tray snapshot");
-        };
-        assert_eq!(
-            snapshot.subscription_usages["active"].estimated_used_bytes,
-            920
-        );
+        assert_eq!(background.try_recv().unwrap(), 920);
         assert!(matches!(rx.try_recv(), Ok(BackendEvent::Settings(saved)) if *saved == settings));
         assert!(
             rx.try_recv().is_err(),
@@ -267,9 +272,6 @@ mod tests {
             UsageRefresh::Sample,
             &emit,
             |_| panic!("replayed after restart"),
-        );
-        assert!(
-            matches!(rx.try_recv(),Ok(BackendEvent::TrafficAccounting(snapshot)) if snapshot.subscription_usages["active"].estimated_used_bytes==920)
         );
         assert!(rx.try_recv().is_err());
         refresh(

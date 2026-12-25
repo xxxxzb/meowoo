@@ -133,6 +133,7 @@ pub(crate) fn has_pending_app_handoff(dirs: &AppDirs) -> bool {
 
 /// Production launch configuration for [`run_backend_with_launch`].
 pub struct BackendLaunch {
+    pub tray_usage: Option<crate::traffic_accounting::TrayUsage>,
     pub after_app_update: bool,
     pub dirs: AppDirs,
     pub settings: AppSettings,
@@ -263,6 +264,7 @@ pub async fn run_backend_with_launch(
         },
         launch.system_hosts_path,
         launch.after_app_update,
+        launch.tray_usage,
         cmd_rx,
         ev_tx,
         waker,
@@ -282,7 +284,7 @@ async fn run_backend_with_deps<
     waker: SharedWaker,
 ) {
     let isolated_hosts = deps.dirs.root.join("system-hosts.isolated");
-    run_backend_with_deps_and_hosts(deps, isolated_hosts, false, cmd_rx, ev_tx, waker).await;
+    run_backend_with_deps_and_hosts(deps, isolated_hosts, false, None, cmd_rx, ev_tx, waker).await;
 }
 
 async fn run_backend_with_deps_and_hosts<
@@ -293,6 +295,7 @@ async fn run_backend_with_deps_and_hosts<
     deps: BackendDeps<B, H, K>,
     system_hosts_path: PathBuf,
     after_app_update: bool,
+    tray_usage: Option<crate::traffic_accounting::TrayUsage>,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
@@ -317,6 +320,7 @@ async fn run_backend_with_deps_and_hosts<
     let store = CoreStore::new(dirs.clone(), bundled);
     let mut accounting =
         TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    accounting.tray_usage = tray_usage;
     accounting.seed_subscription_anchors_from_settings(&settings, unix_now());
 
     // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)

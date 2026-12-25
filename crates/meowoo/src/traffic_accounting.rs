@@ -33,8 +33,11 @@ pub(crate) struct AccountingCheckpoint {
     needs_baseline: bool,
 }
 
+pub(crate) type TrayUsage = Box<dyn Fn(&TrafficAccountingSummary) + Send + Sync>;
+
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
 pub(crate) struct TrafficAccountingRuntime {
+    pub(crate) tray_usage: Option<TrayUsage>,
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sampler: TrafficSampler,
@@ -71,6 +74,7 @@ impl TrafficAccountingRuntime {
 
         let pruned = ledger.prune_older_than_retention(now_unix);
         let mut rt = Self {
+            tray_usage: None,
             ledger_path,
             ledger,
             sampler: TrafficSampler::new(),

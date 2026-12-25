@@ -2253,6 +2253,7 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
 
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -2411,6 +2412,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -4231,6 +4233,7 @@ async fn sysproxy_isolation_sentinel_child() {
 
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -4468,6 +4471,7 @@ rules:
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -5005,6 +5009,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -5200,6 +5205,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let actor2 = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings: reloaded_settings,
@@ -5266,6 +5272,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -8177,6 +8184,7 @@ rules:
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
             BackendLaunch {
+                tray_usage: None,
                 after_app_update: false,
                 dirs: actor_dirs,
                 settings,
@@ -8610,6 +8618,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
             BackendLaunch {
+                tray_usage: None,
                 after_app_update: false,
                 dirs: actor_dirs,
                 settings: actor_settings,
@@ -12301,6 +12310,7 @@ async fn live_backend_update_adopts_real_core_and_quits_it_normally() {
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12371,6 +12381,7 @@ async fn live_backend_update_quit_while_waiting_leaves_foreign_system_proxy_unto
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12430,6 +12441,7 @@ async fn live_backend_update_waits_past_old_deadline_and_restores_only_on_saved_
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12694,6 +12706,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -13387,6 +13400,7 @@ rules:
         },
         hosts_path.clone(),
         false,
+        None,
         cmd_rx,
         ev_tx,
         waker,
@@ -13670,6 +13684,7 @@ rules:
         },
         hosts_path,
         false,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -14171,6 +14186,7 @@ rules:
         },
         hosts_path.clone(),
         false,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -14845,6 +14861,7 @@ rules:
     let (events, rx) = mpsc::sync_channel(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
