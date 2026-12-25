@@ -1,8 +1,9 @@
 use super::*;
 use meowoo_model::{
-    RuleEntry, RulesSnapshot,
-    rule_overlay::apply_meow_rule_overlay,
-    rule_overlay::{first_fallback, is_fallback},
+    ResolvedRules, RuleEntry, RuleOverlay, RulesSnapshot,
+    rule_overlay::{
+        apply_legacy_meow_rule_overlay, apply_meow_rule_overlay, first_fallback, is_fallback,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -18,6 +19,79 @@ fn disabled_indices(rules: &[RuleEntry]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, r)| r.extra.disabled.then_some(i))
         .collect()
+}
+
+fn ordered_rule_slots(expected: &ResolvedRules, rules: &[RuleEntry]) -> Option<Vec<LiveRuleSlot>> {
+    if rules.len() != expected.meow_rule_count()
+        || rules
+            .iter()
+            .enumerate()
+            .any(|(i, r)| r.index != i || r.rule_type.eq_ignore_ascii_case("final"))
+    {
+        return None;
+    }
+    expected.align_slots_with_live(rules).into_iter().collect()
+}
+
+fn matching_rule_slots(expected: &ResolvedRules, rules: &[RuleEntry]) -> Option<Vec<LiveRuleSlot>> {
+    let slots = ordered_rule_slots(expected, rules)?;
+    (disabled_indices(rules) == expected.live_disabled_indices(rules)).then_some(slots)
+}
+
+fn handoff_moves(
+    overlay: &RuleOverlay,
+    legacy: &ResolvedRules,
+    current: &ResolvedRules,
+) -> Option<Vec<(usize, usize)>> {
+    let moved: std::collections::HashSet<_> = overlay.moves.iter().map(|m| &m.rule).collect();
+    let mut order: Vec<_> = legacy.entries.iter().map(|r| &r.id).collect();
+    let target: Vec<_> = current.entries.iter().map(|r| &r.id).collect();
+    let mut moves = Vec::new();
+    // Unmoved rules keep their relative order. Place only moved IDs after their new predecessor.
+    for (i, id) in target.iter().enumerate() {
+        if !moved.contains(id) {
+            continue;
+        }
+        let from = order.iter().position(|r| r == id)?;
+        let item = order.remove(from);
+        let to = if i == 0 {
+            0
+        } else {
+            order.iter().position(|r| *r == target[i - 1])? + 1
+        };
+        order.insert(to, item);
+        if from != to {
+            moves.push((from, to));
+        }
+    }
+    (order == target).then_some(moves)
+}
+
+async fn confirm_rule_state(core: &CoreClient, expected: &ResolvedRules) -> Result<(), String> {
+    let live = core.rules().await.map_err(|err| err.to_string())?;
+    if matching_rule_slots(expected, &live.rules).is_none() {
+        return Err("内核规则顺序或禁用状态不一致".into());
+    }
+    Ok(())
+}
+
+async fn move_adopted_rule(
+    core: &CoreClient,
+    expected: &mut ResolvedRules,
+    from: usize,
+    to: usize,
+) -> Result<(), String> {
+    // Meow 0.30 indexes /rules/reorder by YAML position, including FINAL lines omitted by GET /rules.
+    let prefix = expected.prefix_rules.len();
+    let reply = core.reorder_rule(prefix + from, prefix + to).await;
+    let rule = expected.entries.remove(from);
+    expected.entries.insert(to, rule);
+    if let Err(reason) = confirm_rule_state(core, expected).await {
+        let rule = expected.entries.remove(to);
+        expected.entries.insert(from, rule);
+        return Err(reply.err().map_or(reason, |e| e.to_string()));
+    }
+    Ok(())
 }
 
 async fn checked_rules(
@@ -108,6 +182,90 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) async fn sync_adopted_rules(
+        &self,
+        core: &CoreClient,
+        eff: &AppSettings,
+    ) -> Result<(), String> {
+        let Some(overlay) = eff.active_rule_overlay() else {
+            return Ok(());
+        };
+        let may_have_lost_anchor = !overlay.has_insertions()
+            && overlay
+                .moves
+                .iter()
+                .any(|m| matches!(m.placement, RulePlacement::Before { .. }));
+        if !may_have_lost_anchor && overlay.disabled_rules.is_empty() {
+            return Ok(());
+        }
+        let profile = load_active_profile_yaml(&self.dirs, eff)?;
+        let base = extract_base_rules(profile.as_deref()).map_err(|e| e.to_string())?;
+        let current = apply_meow_rule_overlay(&base, Some(overlay))
+            .with_prefix_rules(self.system_hosts.direct_rules());
+        let live = core.rules().await.map_err(|e| e.to_string())?;
+        if ordered_rule_slots(&current, &live.rules).is_some() {
+            let saved = current.live_disabled_indices(&live.rules);
+            let actual = disabled_indices(&live.rules);
+            if actual == saved || actual.iter().any(|i| saved.binary_search(i).is_err()) {
+                return Ok(());
+            }
+            let missing: Vec<_> = saved
+                .into_iter()
+                .filter(|&i| !live.rules[i].extra.disabled)
+                .map(|i| (i, true))
+                .collect();
+            core.set_rules_disabled(&missing)
+                .await
+                .map_err(|e| e.to_string())?;
+            return confirm_rule_state(core, &current).await;
+        }
+        if !may_have_lost_anchor {
+            return Ok(());
+        }
+        let mut legacy = apply_legacy_meow_rule_overlay(&base, Some(overlay))
+            .with_prefix_rules(self.system_hosts.direct_rules());
+        if legacy == current || matching_rule_slots(&legacy, &live.rules).is_none() {
+            return Ok(());
+        }
+        let moves = handoff_moves(overlay, &legacy, &current).ok_or("无法确定规则移动位置")?;
+        let previous =
+            std::fs::read_to_string(&self.dirs.config_yaml).map_err(|e| e.to_string())?;
+        let saved = meowoo_helper_proto::parse_yaml_no_duplicate_keys(&previous)?;
+        if saved["rules"] != serde_json::json!(legacy.raw_rules()) {
+            return Err("运行配置与接管的规则不符".into());
+        }
+        let yaml = build_runtime_config_with_system_hosts(
+            eff,
+            self.mode,
+            core_is_under_helper(&self.machine) && self.helper.tun_desired,
+            profile.as_deref(),
+            &self.system_hosts,
+        )
+        .map_err(|e| e.to_string())?;
+        confirm_rule_state(core, &legacy).await?;
+        let mut applied = 0;
+        let commit = async {
+            for &(from, to) in &moves {
+                move_adopted_rule(core, &mut legacy, from, to).await?;
+                applied += 1;
+            }
+            if std::fs::read_to_string(&self.dirs.config_yaml).map_err(|e| e.to_string())?
+                != previous
+            {
+                return Err("运行配置已变化".into());
+            }
+            atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes()).map_err(|e| e.to_string())
+        }
+        .await;
+        if commit.is_err() && applied > 0 {
+            confirm_rule_state(core, &legacy).await?;
+            for &(from, to) in moves[..applied].iter().rev() {
+                move_adopted_rule(core, &mut legacy, to, from).await?;
+            }
+        }
+        commit
+    }
+
     pub(super) async fn edit_rule(
         &mut self,
         edit: RuleEdit<'_>,
@@ -176,10 +334,14 @@ impl<
                 .with_prefix_rules(self.system_hosts.direct_rules())
         };
         let current = resolve(&self.settings);
-        let slots = current.align_slots_with_live(&before.rules);
+        let Some(slots) = matching_rule_slots(&current, &before.rules) else {
+            self.emit
+                .toast(ToastLevel::Warning, "规则列表已变化，请重新加载配置", None);
+            return Err(());
+        };
         let managed = |i: usize| match slots.get(i) {
-            Some(Some(LiveRuleSlot::Managed(id))) => Ok(id.clone()),
-            Some(Some(LiveRuleSlot::SystemHostsPrefix)) => {
+            Some(LiveRuleSlot::Managed(id)) => Ok(id.clone()),
+            Some(LiveRuleSlot::SystemHostsPrefix) => {
                 self.emit.toast(
                     ToastLevel::Info,
                     "系统 /etc/hosts 规则默认置顶直连，不支持修改",
@@ -210,7 +372,7 @@ impl<
                 let placement = if from > to
                     && slots
                         .iter()
-                        .position(|s| matches!(s, Some(LiveRuleSlot::Managed(_))))
+                        .position(|s| matches!(s, LiveRuleSlot::Managed(_)))
                         == Some(to)
                 {
                     RulePlacement::Top
@@ -245,11 +407,6 @@ impl<
                 added = Some(fallback.unwrap_or(before.rules.len()));
                 overlay.insert_user_rule(raw, &base);
             }
-        }
-        if slots.iter().any(Option::is_none) {
-            self.emit
-                .toast(ToastLevel::Warning, "规则列表已变化，请重新加载配置", None);
-            return Err(());
         }
         next.prune_empty_rule_overlay(self.settings.active_subscription_id.as_deref());
         let desired = resolve(&next);

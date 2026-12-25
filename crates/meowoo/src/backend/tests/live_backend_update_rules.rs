@@ -1,0 +1,382 @@
+use super::*;
+use meowoo_model::{RuleRef, RulesSnapshot};
+
+const SUB: &str = "work";
+const BASE: &str = "DOMAIN,example.test,DIRECT";
+const USER: &str = "DOMAIN,one.test,DIRECT";
+const NEW: &str = "DOMAIN,unrelated.test,REJECT";
+
+fn old_settings() -> AppSettings {
+    let mut settings = AppSettings {
+        mixed_port: pick_free_port(),
+        subscriptions: vec![SubscriptionMeta {
+            id: SUB.into(),
+            ..Default::default()
+        }],
+        active_subscription_id: Some(SUB.into()),
+        ..Default::default()
+    };
+    let overlay = settings.active_rule_overlay_mut();
+    overlay.record_append(USER);
+    overlay.record_move(
+        RuleRef::new(USER, 0),
+        RulePlacement::Before {
+            anchor: RuleRef::new("MATCH,REJECT", 0),
+        },
+        &[BASE.into(), "MATCH,REJECT".into()],
+    );
+    settings
+}
+
+fn payloads(snapshot: &RulesSnapshot) -> Vec<&str> {
+    snapshot.rules.iter().map(|r| r.payload.as_str()).collect()
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn repairs_lost_fallback_before_first_edit() {
+    use meowoo_platform::{InMemoryCredentialStore, InMemorySystemProxy};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping rule handoff: no meow binary installed");
+        return;
+    };
+    let settings = old_settings();
+    save_settings(&dirs, &settings).unwrap();
+    let profile = format!("proxies: []\nrules: ['{BASE}', 'MATCH,DIRECT']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let legacy = format!("proxies: []\nrules: ['{BASE}', 'MATCH,DIRECT', '{USER}']\n");
+    let yaml = meowoo_core_manager::build_runtime_config_with_overlay(
+        &settings,
+        OutboundMode::Rule,
+        false,
+        Some(&legacy),
+        None,
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    let core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    let pid = core.pid().unwrap();
+    health_check(&client, settings.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    let initial = client.rules().await.unwrap();
+    assert_eq!(payloads(&initial), ["example.test", "", "one.test"]);
+    assert!(initial.rules.iter().enumerate().all(|(i, r)| i == r.index));
+
+    let (cmd, rx) = mpsc::sync_channel(32);
+    let (tx, events) = mpsc::sync_channel(256);
+    core.detach_for_update();
+    let actor = tokio::spawn(run_backend_with_deps_and_hosts(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::new(SystemProxyService::new(InMemorySystemProxy::new())),
+            helper: isolated_helper(),
+            keychain: Arc::new(InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
+        },
+        dirs.root.join("system-hosts.isolated"),
+        true,
+        None,
+        rx,
+        tx,
+        Arc::new(Mutex::new(None)),
+    ));
+    let mut state = meowoo_model::AppState::default();
+    state.update_restore = UpdateRestore::Restoring;
+    let first_edit = tokio::time::timeout(Duration::from_secs(10), async {
+        while state.update_restore.is_active() || state.rules.rules.is_empty() {
+            for event in events.try_iter() {
+                state.apply_event(event);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        cmd.send(UiCommand::AppendRule {
+            request_id: 1,
+            subscription_id: Some(SUB.into()),
+            rule: NEW.into(),
+        })
+        .unwrap();
+        loop {
+            for event in events.try_iter() {
+                if let BackendEvent::RuleSaved {
+                    request_id: 1,
+                    index,
+                } = event
+                {
+                    return index;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let live = client.rules().await;
+    let peer = tokio::net::UnixStream::connect(&dirs.control_sock)
+        .await
+        .unwrap()
+        .peer_cred()
+        .unwrap();
+    cmd.send(UiCommand::Quit).unwrap();
+    tokio::time::timeout(Duration::from_secs(8), actor)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!dirs.pid_file.exists() && !dirs.control_sock.exists());
+    assert_eq!(state.update_restore, UpdateRestore::Idle);
+    assert_eq!(state.core_status.running_pid(), Some(pid));
+    assert_eq!(peer.pid(), Some(i32::try_from(pid).unwrap()));
+    assert_eq!(first_edit.unwrap(), Some(2));
+    assert_eq!(payloads(&state.rules), ["example.test", "one.test", ""]);
+    let live = live.unwrap();
+    assert_eq!(
+        payloads(&live),
+        ["example.test", "one.test", "unrelated.test", ""]
+    );
+    assert_eq!(live.rules[2].proxy, "REJECT");
+    assert_eq!(live.rules[3].rule_type, "Match");
+    assert_eq!(
+        std::fs::read_to_string(dirs.profile_path(SUB)).unwrap(),
+        profile
+    );
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(
+        saved.active_rule_overlay().unwrap().added_rules,
+        [USER, NEW]
+    );
+}
+
+#[tokio::test]
+async fn moves_disabled_rules_and_rolls_back_failed_config_write() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping rule handoff rollback: no meow binary installed");
+        return;
+    };
+    let mut settings = old_settings();
+    let second = "DOMAIN,two.test,REJECT";
+    let overlay = settings.active_rule_overlay_mut();
+    overlay.record_append(second);
+    overlay.record_move(
+        RuleRef::new(second, 0),
+        RulePlacement::Before {
+            anchor: RuleRef::new("MATCH,REJECT", 0),
+        },
+        &[BASE.into(), "MATCH,REJECT".into()],
+    );
+    overlay.set_disabled(RuleRef::new(USER, 0), true);
+    let (emit, _events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    rt.system_hosts.routing_domains.push("host.test".into());
+    let profile = format!("rules: ['{BASE}', 'FINAL,REJECT', 'MATCH,DIRECT']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let legacy =
+        format!("rules: ['{BASE}', 'FINAL,REJECT', 'MATCH,DIRECT', '{USER}', '{second}']\n");
+    let yaml = build_runtime_config_with_overlay_and_system_hosts(
+        &settings,
+        OutboundMode::Rule,
+        false,
+        Some(&legacy),
+        None,
+        &rt.system_hosts,
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, settings.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    client.set_rule_disabled(3, true).await.unwrap();
+    let before = client.rules().await.unwrap();
+    assert_eq!(
+        payloads(&before),
+        ["host.test", "example.test", "", "one.test", "two.test"]
+    );
+    let backup = dirs.root.join("backup.yaml");
+    std::fs::rename(&dirs.config_yaml, &backup).unwrap();
+    std::os::unix::fs::symlink(&backup, &dirs.config_yaml).unwrap();
+    let error = rt.sync_adopted_rules(&client, &settings).await.unwrap_err();
+    assert!(error.contains("symlink"), "{error}");
+    assert_eq!(
+        rule_summary(&client.rules().await.unwrap()),
+        rule_summary(&before)
+    );
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), yaml);
+    std::fs::remove_file(&dirs.config_yaml).unwrap();
+    std::fs::rename(&backup, &dirs.config_yaml).unwrap();
+
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    let after = client.rules().await.unwrap();
+    assert_eq!(
+        payloads(&after),
+        ["host.test", "example.test", "one.test", "two.test", ""]
+    );
+    assert!(after.rules[2].extra.disabled);
+    assert!(!after.rules[3].extra.disabled);
+    let updated =
+        format!("rules: ['{BASE}', 'FINAL,REJECT', '{USER}', '{second}', 'MATCH,DIRECT']\n");
+    atomic_write_private(&dirs.profile_path(SUB), updated.as_bytes()).unwrap();
+    let normal = settings.active_rule_overlay_mut();
+    normal.moves.clear();
+    normal.added_rules.clear();
+    client
+        .set_rules_disabled(&[(2, false), (3, true)])
+        .await
+        .unwrap();
+    let unexpected = client.rules().await.unwrap();
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    assert_eq!(
+        rule_summary(&client.rules().await.unwrap()),
+        rule_summary(&unexpected)
+    );
+    client.set_rule_disabled(3, false).await.unwrap();
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    assert_eq!(
+        rule_summary(&client.rules().await.unwrap()),
+        rule_summary(&after)
+    );
+    core.stop_gracefully().await;
+    let saved = std::fs::read_to_string(&dirs.config_yaml).unwrap();
+    assert_eq!(
+        extract_base_rules(Some(&saved)).unwrap(),
+        [
+            "DOMAIN,host.test,DIRECT",
+            BASE,
+            "FINAL,REJECT",
+            USER,
+            second,
+            "MATCH,DIRECT"
+        ]
+    );
+    assert!(!dirs.settings_json.exists());
+}
+
+#[tokio::test]
+async fn handoff_and_edits_never_write_unknown_lists() {
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let settings = old_settings();
+    save_settings(&dirs, &settings).unwrap();
+    let profile = format!("rules: ['{BASE}', 'MATCH,DIRECT']\n");
+    let yaml = format!("rules: ['{BASE}', 'MATCH,DIRECT', '{USER}']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    rt.client = Some(client.clone());
+    let current: RulesSnapshot = serde_json::from_value(json!({"rules":[
+        {"index":0,"type":"Domain","payload":"example.test","proxy":"DIRECT"},
+        {"index":1,"type":"Domain","payload":"one.test","proxy":"DIRECT"},
+        {"index":2,"type":"Match","proxy":"DIRECT"}
+    ]}))
+    .unwrap();
+    let mut legacy = current.clone();
+    legacy.rules.swap(1, 2);
+    let responses = Arc::new(Mutex::new(vec![current.clone()]));
+    let snapshots = Arc::clone(&responses);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&writes);
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            if !buf[..n].starts_with(b"GET /rules ") {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            let body = {
+                let mut states = snapshots.lock().unwrap();
+                let reply = serde_json::to_string(&states[0]).unwrap();
+                if states.len() > 1 {
+                    states.remove(0);
+                }
+                reply
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    let mut wrong_target = legacy.clone();
+    wrong_target.rules[1].proxy = "REJECT".into();
+    let mut wrong_order = legacy.clone();
+    wrong_order.rules.swap(0, 1);
+    let mut missing = current.clone();
+    missing.rules.pop();
+    let mut extra = legacy.clone();
+    extra.rules.push(current.rules[0].clone());
+    let mut disabled = legacy.clone();
+    disabled.rules[2].extra.disabled = true;
+    let mut disabled_current = current;
+    disabled_current.rules[1].extra.disabled = true;
+    for mut snapshot in [
+        wrong_target,
+        wrong_order,
+        missing,
+        extra,
+        disabled,
+        disabled_current,
+    ] {
+        for (i, rule) in snapshot.rules.iter_mut().enumerate() {
+            rule.index = i;
+        }
+        *responses.lock().unwrap() = vec![snapshot.clone()];
+        rt.sync_adopted_rules(&client, &settings).await.unwrap();
+        let revision = snapshot.edit_revision(Some(SUB));
+        for command in [
+            UiCommand::ToggleRule {
+                revision,
+                index: 0,
+                disabled: true,
+            },
+            UiCommand::ReorderRule {
+                revision,
+                from: 0,
+                to: 1,
+            },
+            UiCommand::AppendRule {
+                request_id: 2,
+                subscription_id: Some(SUB.into()),
+                rule: NEW.into(),
+            },
+        ] {
+            rt.handle_command(command).await;
+            assert!(
+                drain_events(&events).iter().any(|e| matches!(e,
+                BackendEvent::Toast(t) if t.title.contains("规则列表已变化"))),
+                "{snapshot:?}"
+            );
+        }
+    }
+    legacy.rules[1].index = 1;
+    legacy.rules[2].index = 2;
+    *responses.lock().unwrap() = vec![legacy, RulesSnapshot::default()];
+    assert!(rt.sync_adopted_rules(&client, &settings).await.is_err());
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    assert_eq!(rt.settings, settings);
+    assert_eq!(crate::load_settings_with_env(&dirs, false, None), settings);
+    assert_eq!(std::fs::read_to_string(&dirs.config_yaml).unwrap(), yaml);
+    server.abort();
+}

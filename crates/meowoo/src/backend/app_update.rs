@@ -701,7 +701,8 @@ impl<
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
         self.sync_streams_taking_over();
-        self.execute_effects(effects).await;
+        self.execute_effects_with_rules(effects, RuleRestore::Adopt)
+            .await;
     }
 
     fn save_update_session(&mut self) -> std::io::Result<()> {
