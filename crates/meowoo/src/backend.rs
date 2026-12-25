@@ -934,6 +934,7 @@ async fn run_backend_with_deps_and_hosts<
         // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
         rt.teardown_core_and_proxy().await;
     }
+    rt.accounting.save_rollback_snapshot();
 }
 
 fn delayed_interval(period: Duration) -> tokio::time::Interval {

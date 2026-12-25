@@ -1,4 +1,4 @@
-//! Files kept open in place for locking or appending.
+//! Application-owned files opened without following links.
 
 use std::fs::{File, Permissions};
 use std::io;
@@ -31,13 +31,32 @@ fn open_private(path: &Path, access: OFlags) -> io::Result<File> {
     Ok(file)
 }
 
-pub fn enforce_private_mode(file: &File) -> io::Result<()> {
+pub fn open_read_only(path: &Path) -> io::Result<File> {
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
+    validate_owner(&meta)?;
+    if meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "expected a private file",
+        ));
+    }
+    Ok(file)
+}
+
+fn validate_owner(meta: &std::fs::Metadata) -> io::Result<()> {
     if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "expected an owned, singly linked regular file",
         ));
     }
+    Ok(())
+}
+
+pub fn enforce_private_mode(file: &File) -> io::Result<()> {
+    validate_owner(&file.metadata()?)?;
     file.set_permissions(Permissions::from_mode(0o600))
 }
