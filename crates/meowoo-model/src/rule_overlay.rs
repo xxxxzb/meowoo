@@ -25,7 +25,7 @@ fn is_zero(v: &usize) -> bool {
     *v == 0
 }
 
-/// Stable identity for a single rule occurrence within a base+added rule list.
+/// Insertions reserve their occurrence permanently. Upstream copies use the remaining slots.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RuleRef {
     pub rule: String,
@@ -54,9 +54,14 @@ impl RuleRef {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RulePlacement {
     Top,
+    /// Original insertion record. Later moves can override its position but must retain its ID.
     BeforeFirstFallback,
-    Before { anchor: RuleRef },
-    After { anchor: RuleRef },
+    Before {
+        anchor: RuleRef,
+    },
+    After {
+        anchor: RuleRef,
+    },
 }
 
 impl RulePlacement {
@@ -111,11 +116,22 @@ impl RuleOverlay {
         if raw.is_empty() {
             return;
         }
-        let occurrence = base
+        let mut occurrence = base
             .iter()
             .chain(&self.added_rules)
             .filter(|r| r.trim() == raw)
             .count();
+        let referenced: HashSet<_> = self
+            .moves
+            .iter()
+            .flat_map(|mv| std::iter::once(&mv.rule).chain(mv.placement.anchor()))
+            .chain(&self.disabled_rules)
+            .filter(|id| id.rule == raw)
+            .map(|id| id.occurrence)
+            .collect();
+        while referenced.contains(&occurrence) {
+            occurrence += 1;
+        }
         self.record_append(raw);
         self.moves.push(RuleMove {
             rule: RuleRef::new(raw, occurrence),
@@ -128,15 +144,16 @@ impl RuleOverlay {
         if placement.anchor() == Some(&rule) {
             return;
         }
-        // Any earlier move of `rule` that is not referenced as an anchor by a later move has no
-        // observable effect once `rule` is repositioned again.
         let mut remove_indices = Vec::new();
         for (idx, mv) in self.moves.iter().enumerate().rev() {
+            if mv.placement == RulePlacement::BeforeFirstFallback
+                && (mv.rule == rule || rule.is_fallback())
+            {
+                break;
+            }
             if mv.rule == rule {
                 remove_indices.push(idx);
-            } else if mv.placement.anchor() == Some(&rule)
-                || (mv.placement == RulePlacement::BeforeFirstFallback && rule.is_fallback())
-            {
+            } else if mv.placement.anchor() == Some(&rule) {
                 break;
             }
         }
@@ -145,14 +162,16 @@ impl RuleOverlay {
         }
         self.moves.push(RuleMove { rule, placement });
 
-        let unmoved = build_base_with_added(base_rules, &self.added_rules);
-        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules);
-        if moved == unmoved
-            && !self
-                .moves
-                .iter()
-                .any(|mv| mv.placement == RulePlacement::BeforeFirstFallback)
+        if self
+            .moves
+            .iter()
+            .any(|mv| mv.placement == RulePlacement::BeforeFirstFallback)
         {
+            return;
+        }
+        let unmoved = build_base_with_added(base_rules, self);
+        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules);
+        if moved == unmoved {
             self.moves.clear();
         }
     }
@@ -398,7 +417,7 @@ impl ResolvedRules {
 pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) -> ResolvedRules {
     let empty = RuleOverlay::default();
     let ov = overlay.unwrap_or(&empty);
-    let tagged = build_base_with_added(base_rules, &ov.added_rules);
+    let tagged = build_base_with_added(base_rules, ov);
     let ordered = apply_moves(tagged, &ov.moves, &ov.disabled_rules);
     let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
     let entries = ordered
@@ -415,19 +434,46 @@ pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) 
     }
 }
 
-fn build_base_with_added(base_rules: &[String], added_rules: &[String]) -> Vec<RuleRef> {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut out = Vec::with_capacity(base_rules.len() + added_rules.len());
-    for raw in base_rules.iter().chain(added_rules.iter()) {
+fn build_base_with_added(base_rules: &[String], overlay: &RuleOverlay) -> Vec<RuleRef> {
+    let mut insertions = BTreeMap::<&str, Vec<usize>>::new();
+    for mv in &overlay.moves {
+        if mv.placement == RulePlacement::BeforeFirstFallback {
+            insertions
+                .entry(&mv.rule.rule)
+                .or_default()
+                .push(mv.rule.occurrence);
+        }
+    }
+    // Match from the end so legacy appends predating insertion records keep their old numbering.
+    let added = &overlay.added_rules;
+    let mut assigned = vec![None; added.len()];
+    let mut reserved = HashSet::new();
+    for (raw, slot) in added.iter().zip(&mut assigned).rev() {
+        let key = raw.trim();
+        if let Some(n) = insertions.get_mut(key).and_then(Vec::pop)
+            && reserved.insert((key, n))
+        {
+            *slot = Some(n);
+        }
+    }
+    let mut counts = BTreeMap::<&str, usize>::new();
+    let mut out = Vec::with_capacity(base_rules.len() + added.len());
+    let base = base_rules.iter().map(|raw| (raw, None));
+    for (raw, slot) in base.chain(added.iter().zip(assigned)) {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let key = trimmed.to_string();
-        let occ = counts.entry(key.clone()).or_insert(0);
-        let id = RuleRef::new(key, *occ);
-        *occ += 1;
-        out.push(id);
+        let occurrence = slot.unwrap_or_else(|| {
+            let next = counts.entry(trimmed).or_default();
+            while reserved.contains(&(trimmed, *next)) {
+                *next += 1;
+            }
+            let occurrence = *next;
+            *next += 1;
+            occurrence
+        });
+        out.push(RuleRef::new(trimmed, occurrence));
     }
     out
 }
@@ -698,6 +744,144 @@ mod tests {
                 ])
             );
         }
+    }
+
+    #[test]
+    fn user_rule_keeps_its_position_and_disabled_state_when_upstream_copies_change() {
+        let rule = "DOMAIN,x.test,DIRECT";
+        let mut overlay = RuleOverlay::default();
+        let base = strs(&["MATCH,A", rule]);
+        overlay.insert_user_rule(rule, &base);
+        let initial = apply_rule_overlay(&base, Some(&overlay));
+        assert_eq!(initial.raw_rules(), [rule, "MATCH,A", rule]);
+        let user = initial.entries[0].id.clone();
+        let upstream = initial.entries[2].id.clone();
+        assert_ne!(user, upstream);
+        assert_eq!(
+            apply_rule_overlay(&base[..1], Some(&overlay)).raw_rules(),
+            [rule, "MATCH,A"]
+        );
+        overlay.set_disabled(user.clone(), true);
+
+        for copies in [0, 2, 1] {
+            let mut refreshed = strs(&["MATCH,A"]);
+            refreshed.resize(copies + 1, rule.into());
+            let merged = apply_rule_overlay(&refreshed, Some(&overlay));
+            assert_eq!(merged.entries[0].id, user);
+            assert!(merged.entries[0].disabled);
+            assert_eq!(merged.entries[1].raw, "MATCH,A");
+            assert!(merged.entries[1..].iter().all(|e| !e.disabled));
+            if copies > 0 {
+                assert_eq!(merged.entries[2].id, upstream);
+            }
+        }
+    }
+
+    #[test]
+    fn new_upstream_copy_cannot_take_the_manually_moved_user_rule() {
+        let rule = "DOMAIN,x.test,DIRECT";
+        let mut overlay = RuleOverlay::default();
+        let base = strs(&["DOMAIN,a.test,DIRECT", "MATCH,A"]);
+        overlay.insert_user_rule(rule, &base);
+        let user = apply_rule_overlay(&base, Some(&overlay)).entries[1]
+            .id
+            .clone();
+        overlay.record_move(user.clone(), RulePlacement::Top, &base);
+        overlay.set_disabled(user.clone(), true);
+        let tail = "DOMAIN,b.test,DIRECT";
+        let refreshed = strs(&[&base[0], "MATCH,A", rule, tail]);
+        let resolved = apply_rule_overlay(&refreshed, Some(&overlay));
+        assert_eq!(
+            resolved.raw_rules(),
+            [rule, &base[0], "MATCH,A", rule, tail]
+        );
+        assert_eq!(resolved.entries[0].id, user);
+        assert!(resolved.entries[0].disabled);
+        assert_ne!(resolved.entries[3].id, user);
+        assert!(!resolved.entries[3].disabled);
+    }
+
+    #[test]
+    fn repeated_insertions_and_manual_anchors_stay_distinct_across_refreshes() {
+        let rule = "DOMAIN,x.test,DIRECT";
+        let marker = "DOMAIN,marker.test,DIRECT";
+        let mut overlay = RuleOverlay::default();
+        let base = strs(&[marker, "MATCH,A", rule]);
+        overlay.insert_user_rule(rule, &base);
+        let initial = apply_rule_overlay(&base, Some(&overlay));
+        let first = initial.entries[1].id.clone();
+        let upstream = initial.entries[3].id.clone();
+        overlay.set_disabled(first.clone(), true);
+
+        let removed = &base[..2];
+        overlay.insert_user_rule(rule, removed);
+        let repeated = apply_rule_overlay(removed, Some(&overlay));
+        assert_eq!(repeated.raw_rules(), [marker, rule, rule, "MATCH,A"]);
+        let second = repeated.entries[2].id.clone();
+        assert_ne!(first, second);
+        assert_ne!(second, upstream);
+        overlay.record_move(second.clone(), RulePlacement::Top, removed);
+        overlay.record_move(
+            RuleRef::new(marker, 0),
+            RulePlacement::After {
+                anchor: first.clone(),
+            },
+            removed,
+        );
+        overlay.record_move(
+            first.clone(),
+            RulePlacement::After {
+                anchor: RuleRef::new("MATCH,A", 0),
+            },
+            removed,
+        );
+        let refreshed = strs(&[marker, "MATCH,A", rule, rule]);
+        let merged = apply_rule_overlay(&refreshed, Some(&overlay));
+        assert_eq!(
+            merged.raw_rules(),
+            [rule, marker, "MATCH,A", rule, rule, rule]
+        );
+        assert_eq!(merged.entries[0].id, second);
+        assert_eq!(merged.entries[3].id, first);
+        assert_eq!(merged.entries[4].id, upstream);
+        let live = [
+            entry(0, "Domain", "x.test", "DIRECT"),
+            entry(1, "Domain", "marker.test", "DIRECT"),
+            entry(2, "Match", "", "A"),
+            entry(3, "Domain", "x.test", "DIRECT"),
+            entry(4, "Domain", "x.test", "DIRECT"),
+            entry(5, "Domain", "x.test", "DIRECT"),
+        ];
+        assert_eq!(merged.live_disabled_indices(&live), [3]);
+        assert_eq!(merged.rule_ref_at(Some(&live), 3), Some(first.clone()));
+        overlay.set_disabled(first, false);
+        assert!(!apply_rule_overlay(&base, Some(&overlay)).has_disabled());
+    }
+
+    #[test]
+    fn legacy_appends_and_absent_upstream_disables_do_not_capture_new_rules() {
+        let rule = "DOMAIN,x.test,DIRECT";
+        let legacy = RuleRef::new(rule, 0);
+        let absent = RuleRef::new(rule, 1);
+        let mut overlay = RuleOverlay {
+            added_rules: strs(&[rule]),
+            moves: vec![RuleMove {
+                rule: legacy.clone(),
+                placement: RulePlacement::Top,
+            }],
+            disabled_rules: vec![legacy.clone(), absent],
+        };
+        let base = strs(&["MATCH,A"]);
+        overlay.insert_user_rule(rule, &base);
+        let resolved = apply_rule_overlay(&base, Some(&overlay));
+        assert_eq!(resolved.raw_rules(), [rule, rule, "MATCH,A"]);
+        assert_eq!(resolved.entries[0].id, legacy);
+        assert!(resolved.entries[0].disabled);
+        assert!(!resolved.entries[1].disabled);
+        let user = resolved.entries[1].id.clone();
+        let refreshed = apply_rule_overlay(&strs(&["MATCH,A", rule, rule]), Some(&overlay));
+        assert_eq!(refreshed.entries[1].id, user);
+        assert!(!refreshed.entries[1].disabled);
     }
 
     #[test]
