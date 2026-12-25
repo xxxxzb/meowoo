@@ -1064,6 +1064,131 @@ mod tests {
     }
 
     #[test]
+    fn rule_rollback_retries_missing_profile_and_recovers_stable_occurrences() {
+        use meowoo_model::rule_overlay::apply_meow_rule_overlay;
+        use meowoo_model::{RuleOverlay, RuleRef};
+
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().to_owned());
+        dirs.ensure_layout().unwrap();
+        let user = "DOMAIN,x.test,REJECT";
+        let raw = serde_json::json!({
+            "subscriptions": [{"id":"office", "name":"Office"}],
+            "rule_overlays": {"office":{
+                "added_rules": [user],
+                "moves": [{"rule":{"rule":user, "occurrence":1},
+                           "placement":{"kind":"before_first_fallback"}}],
+                "disabled_rules":[{"rule":user}]
+            }}
+        });
+        std::fs::write(&dirs.settings_json, raw.to_string()).unwrap();
+        let saved_overlay = || {
+            let saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&dirs.settings_json).unwrap()).unwrap();
+            saved["rule_overlays"]["office"].clone()
+        };
+        for yaml in [None, Some("rules: [")] {
+            if let Some(yaml) = yaml {
+                std::fs::write(dirs.profile_path("office"), yaml).unwrap();
+            }
+            load_settings_with_env(&dirs, false, None);
+            let wire = saved_overlay();
+            let mv = &wire["moves"][0];
+            assert_eq!(mv["placement"]["kind"], "before");
+            assert_eq!(mv["placement"]["anchor"], mv["rule"]);
+            let pending: RuleOverlay = serde_json::from_value(wire).unwrap();
+            assert!(pending.needs_fallback_migration());
+        }
+
+        std::fs::write(dirs.profile_path("office"), "rules:\n  - MATCH,DIRECT\n").unwrap();
+        load_settings_with_env(&dirs, false, None);
+        let mut wire = saved_overlay();
+        let restored: RuleOverlay = serde_json::from_value(wire.clone()).unwrap();
+        assert!(!restored.needs_fallback_migration());
+        assert_eq!(restored.moves[0].rule, RuleRef::new(user, 1));
+        assert_eq!(restored.disabled_rules, [RuleRef::new(user, 0)]);
+        assert_eq!(
+            wire["moves"][0]["placement"]["anchor"]["rule"],
+            "MATCH,DIRECT"
+        );
+        wire.as_object_mut().unwrap().remove("stable_occurrences");
+        wire["moves"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("follow_fallback");
+        let old: RuleOverlay = serde_json::from_value(wire).unwrap();
+        let base = ["MATCH,DIRECT".to_owned()];
+        let resolved = apply_meow_rule_overlay(&base, Some(&old));
+        assert_eq!(resolved.raw_rules(), [user, "MATCH,DIRECT"]);
+        assert!(!resolved.has_disabled());
+    }
+
+    #[test]
+    fn rule_rollback_remaps_duplicate_moves_anchors_and_disabled_references() {
+        use meowoo_model::rule_overlay::{apply_legacy_meow_rule_overlay, apply_meow_rule_overlay};
+        use meowoo_model::{ResolvedRules, RuleOverlay, RulePlacement, RuleRef};
+
+        let user = "DOMAIN,x.test,REJECT";
+        let marker = "DOMAIN,marker.test,DIRECT";
+        let base = [
+            marker.to_owned(),
+            "MATCH,DIRECT".into(),
+            user.into(),
+            user.into(),
+            user.into(),
+        ];
+        let mut overlay = RuleOverlay::default();
+        overlay.insert_user_rule(user, &base[..3]);
+        overlay.insert_user_rule(user, &base[..2]);
+        overlay.set_disabled(RuleRef::new(user, 0), true);
+        overlay.set_disabled(RuleRef::new(user, 2), true);
+        overlay.record_move(RuleRef::new(user, 2), RulePlacement::Top, &base);
+        overlay.record_move(
+            RuleRef::new(marker, 0),
+            RulePlacement::After {
+                anchor: RuleRef::new(user, 1),
+            },
+            &base,
+        );
+        overlay.record_move(
+            RuleRef::new(user, 0),
+            RulePlacement::Before {
+                anchor: RuleRef::new(user, 3),
+            },
+            &base,
+        );
+        let rows = |rules: ResolvedRules| {
+            rules
+                .entries
+                .into_iter()
+                .map(|e| (e.raw, e.disabled))
+                .collect::<Vec<_>>()
+        };
+        for count in [0, 3, 1, 2] {
+            let profile = &base[..2 + count];
+            overlay.refresh_fallback_anchors(profile);
+            let expected = rows(apply_meow_rule_overlay(profile, Some(&overlay)));
+            let mut wire = serde_json::to_value(&overlay).unwrap();
+            assert_eq!(
+                serde_json::from_value::<RuleOverlay>(wire.clone()).unwrap(),
+                overlay
+            );
+            wire.as_object_mut().unwrap().remove("stable_occurrences");
+            for mv in wire["moves"].as_array_mut().unwrap() {
+                mv.as_object_mut().unwrap().remove("follow_fallback");
+            }
+            let old: RuleOverlay = serde_json::from_value(wire).unwrap();
+            assert_eq!(old.moves[0].rule, RuleRef::new(user, count));
+            assert_eq!(old.moves[1].rule, RuleRef::new(user, count + 1));
+            assert_eq!(
+                rows(apply_legacy_meow_rule_overlay(profile, Some(&old))),
+                expected
+            );
+            assert_eq!(rows(apply_meow_rule_overlay(profile, Some(&old))), expected);
+        }
+    }
+
+    #[test]
     fn rule_rollback_saves_concrete_anchors_and_preserves_manual_moves() {
         use meowoo_model::rule_overlay::{apply_legacy_meow_rule_overlay, apply_meow_rule_overlay};
         use meowoo_model::{RuleOverlay, RulePlacement, RuleRef};

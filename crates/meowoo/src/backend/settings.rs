@@ -942,8 +942,18 @@ pub(crate) fn migrate_rule_placements(dirs: &AppDirs, settings: &mut AppSettings
                 .ok()
                 .and_then(|yaml| extract_base_rules(Some(&yaml)).ok())
         };
-        overlay.refresh_fallback_anchors(&base.unwrap_or_default());
-        changed = true;
+        if let Some(base) = base {
+            overlay.refresh_fallback_anchors(&base);
+            changed = true;
+        } else {
+            // Store a readable placeholder once. Missing occurrence metadata keeps migration pending.
+            changed |= overlay.moves.iter().any(|mv| {
+                matches!(
+                    mv.placement,
+                    RulePlacement::BeforeFirstFallback { anchor: None }
+                )
+            });
+        }
     }
     if changed && let Err(err) = save_settings(dirs, settings) {
         warn!(error = %err, "failed to migrate rule placements");
