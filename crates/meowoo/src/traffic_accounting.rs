@@ -99,7 +99,10 @@ impl TrafficAccountingRuntime {
             && let Ok(snapshot) =
                 serde_json::from_reader(BufReader::new(file.take(16 * 1024 * 1024)))
         {
-            dirty |= ledger.restore_quarter_hours(snapshot, now_unix);
+            let zone = TimeZone::system();
+            dirty |= ledger.restore_quarter_hours_with_local_time(snapshot, now_unix, |ts| {
+                offset_at(&zone, ts)
+            });
         }
         if dirty {
             ledger.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
@@ -1130,7 +1133,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ledger.json");
         let now = 20_500 * 86_400 + 18 * SECS_PER_HOUR;
-        for reset in [false, true] {
+        for (reset, elapsed) in [
+            (false, 2 * 86400),
+            (false, 86400),
+            (true, 2 * 86400),
+            (true, 60),
+        ] {
             let mut ledger = TrafficLedger::default();
             if !reset {
                 ledger.record_delta(
@@ -1150,7 +1158,7 @@ mod tests {
             ledger.record_sample(now, sample, None, 1, Default::default(), 0);
             atomic_write_private(&path, &serde_json::to_vec(&ledger).unwrap()).unwrap();
             TrafficAccountingRuntime::load(path.clone(), now).save_rollback_snapshot();
-            let later = now + 2 * 86400;
+            let later = now + elapsed;
             let old = if reset {
                 serde_json::json!({"updated_at_unix": later, "hourly_buckets":{(later / 3600).to_string():{"direct_up":1}}})
             } else {

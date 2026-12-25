@@ -172,17 +172,44 @@ impl TrafficLedger {
     }
 
     /// Split only bytes present in the hourly totals. v2 may have added new quarters.
-    pub fn restore_quarter_hours(&mut self, mut snapshot: QuarterHourSnapshot, now: u64) -> bool {
+    pub fn restore_quarter_hours(&mut self, snapshot: QuarterHourSnapshot, now: u64) -> bool {
+        self.restore_quarter_hours_with_local_time(snapshot, now, |_| 0)
+    }
+
+    pub fn restore_quarter_hours_with_local_time(
+        &mut self,
+        mut snapshot: QuarterHourSnapshot,
+        now: u64,
+        offset_at: impl Fn(u64) -> i32,
+    ) -> bool {
         if self.updated_at_unix < snapshot.updated_at_unix
             || self.schema_version >= TRAFFIC_LEDGER_SCHEMA_VERSION && self.has_quarter_hours()
         {
             return false;
         }
-        // v1 prunes without updating its last sample timestamp.
+        // v1 drops whole hours, v2 prunes by local day. Neither advances the sample clock.
         let oldest_hour = (now / SECS_PER_HOUR).saturating_sub(TRAFFIC_RETENTION_HOURS);
-        snapshot
-            .split
-            .retain(|&slot, _| slot / SLOTS_PER_HOUR >= oldest_hour);
+        let first_day = first_retained_day(local_day(now, offset_at(now)));
+        let retained = |hour: u64, present: bool| {
+            let ts = hour.saturating_mul(SECS_PER_HOUR);
+            hour >= oldest_hour && (present || local_day(ts, offset_at(ts)) >= first_day)
+        };
+        snapshot.split.retain(|&slot, _| {
+            let hour = slot / SLOTS_PER_HOUR;
+            retained(hour, self.hourly_buckets.contains_key(&hour))
+        });
+        // An unclassified-only snapshot leaves explicit zero totals in the legacy file.
+        if !snapshot.split.is_empty()
+            && snapshot.split.iter().all(|(&slot, sample)| {
+                sample.split.is_zero()
+                    && !self
+                        .hourly_buckets
+                        .get(&(slot / SLOTS_PER_HOUR))
+                        .is_some_and(|h| h.is_zero())
+            })
+        {
+            return false;
+        }
         let mut hours = self.hourly_buckets.clone();
         for (&slot, sample) in &snapshot.split {
             let Some(hour) = hours.get_mut(&(slot / SLOTS_PER_HOUR)) else {
@@ -212,7 +239,10 @@ impl TrafficLedger {
         }
         for (id, mut intervals) in snapshot.usage {
             if let Some(record) = self.subscription_usage.get_mut(&id) {
-                intervals.retain(|&slot, _| slot / SLOTS_PER_HOUR >= oldest_hour);
+                intervals.retain(|&slot, _| {
+                    let hour = slot / SLOTS_PER_HOUR;
+                    retained(hour, record.hourly.contains_key(&hour))
+                });
                 record.restore_quarter_hours(intervals);
             }
         }
