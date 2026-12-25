@@ -5,11 +5,11 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::{format_count, format_relative_time, format_updated_at};
-use meowoo_model::{RuleEntry, UiCommand};
+use meowoo_model::{OutboundMode, RuleEntry, UiCommand, rule_overlay::first_fallback};
 use rune::{Cursor, El, ScrollSpec, Transition, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{PendingRule, UiState, next_request_id};
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
     TableEmptyReason, button_ghost, button_primary, button_tonal, card, chip,
@@ -103,7 +103,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
         })
         .collect();
 
-    let mut page = col().w_full().h_full().min_h(0.0).gap(16.0);
+    let mut page = col()
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .gap(if narrow { 10.0 } else { 16.0 });
     if !provider_cards.is_empty() {
         let provider_count = provider_cards.len();
         let cols = provider_grid_cols(provider_count, narrow);
@@ -196,10 +200,17 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                 .rule_policy_filter
                 .as_deref()
                 .is_none_or(|f| r.proxy == f);
-            let q_ok = trimmed_search.is_empty()
-                || contains_ascii_case_insensitive(&r.rule_type, trimmed_search)
-                || contains_ascii_case_insensitive(&r.payload, trimmed_search)
-                || contains_ascii_case_insensitive(&r.proxy, trimmed_search);
+            let q_ok = if let Some(id) = trimmed_search
+                .strip_prefix('#')
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                id == r.index + 1
+            } else {
+                trimmed_search.is_empty()
+                    || contains_ascii_case_insensitive(&r.rule_type, trimmed_search)
+                    || contains_ascii_case_insensitive(&r.payload, trimmed_search)
+                    || contains_ascii_case_insensitive(&r.proxy, trimmed_search)
+            };
             pol_ok && q_ok
         })
         .collect();
@@ -291,10 +302,43 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 
     page = page.child(tools);
 
+    let fallback = first_fallback(&s.app.rules.rules);
     if s.app.add_rule_open {
+        let position = fallback.map_or_else(
+            || format!("末尾第 {} 条", total_rules + 1),
+            |i| format!("第 {} 条 · 兜底规则之前", i + 1),
+        );
+        let mode = if s.app.mode == OutboundMode::Rule {
+            "仅影响新连接"
+        } else {
+            "切回规则模式后生效"
+        };
+        let scope = if s.app.active_subscription().is_some() {
+            "当前订阅"
+        } else {
+            "默认配置"
+        };
+        let duplicate = fallback.is_some()
+            && s.add_rule_edit
+                .text
+                .split_once(',')
+                .is_some_and(|(kind, _)| meowoo_model::rule_overlay::is_fallback(kind));
+        let hint = if duplicate {
+            "已有启用的兜底规则，请先停用原规则".to_string()
+        } else {
+            format!("{scope} · {position} · {mode}")
+        };
         page = page.child(
             card(p)
                 .key("rule-add-form")
+                .gap(8.0)
+                .child(
+                    text(hint)
+                        .key("rule-position")
+                        .font(sans(12.0, 500.0))
+                        .color(if duplicate { p.bad_ink } else { p.ink2 })
+                        .wrap(),
+                )
                 .w_full()
                 .px(16.0)
                 .py(12.0)
@@ -381,9 +425,15 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     }
     header = header.child(el().w(34.0));
 
-    let visible: Vec<&RuleEntry> = filtered.into_iter().take(150).collect();
+    let visible: Vec<&RuleEntry> = filtered.into_iter().take(s.rule_limit).collect();
     let row_count = visible.len();
     let row_ctx = RuleRowCtx {
+        revision: s
+            .app
+            .rules
+            .edit_revision(s.app.settings.active_subscription_id.as_deref()),
+        saving: s.pending_rule.is_some(),
+        fallback,
         max_hits,
         total_rules,
         locked_prefix: s.app.system_hosts_rule_count.min(total_rules),
@@ -391,7 +441,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
         narrow,
         is_filtered,
     };
-    let rows: Vec<El> = if visible.is_empty() {
+    let mut rows: Vec<El> = if visible.is_empty() {
         let reason = if total_rules == 0 {
             TableEmptyReason::NoData("暂无规则")
         } else {
@@ -415,6 +465,15 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             .collect()
     };
 
+    if row_count < filtered_count {
+        rows.push(button_tonal(
+            "rule-load-more",
+            None,
+            "加载更多规则",
+            p,
+            |st| st.rule_limit += 150,
+        ));
+    }
     let rows_scroll = col()
         .key("rule-list-scroll")
         .w_full()
@@ -446,6 +505,9 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 
 #[derive(Clone, Copy)]
 struct RuleRowCtx {
+    revision: u64,
+    saving: bool,
+    fallback: Option<usize>,
     max_hits: u64,
     total_rules: usize,
     locked_prefix: usize,
@@ -456,7 +518,24 @@ struct RuleRowCtx {
 
 fn submit_new_rule(st: &mut UiState) {
     let trimmed = st.add_rule_edit.text.trim().to_string();
-    if !trimmed.is_empty() && st.dispatch(UiCommand::AppendRule { rule: trimmed }) {
+    if st.pending_rule.is_some() {
+        st.show_toast(meowoo_model::ToastLevel::Info, "上一条规则正在保存", None);
+        return;
+    }
+    let request_id = next_request_id();
+    if !trimmed.is_empty()
+        && st.dispatch(UiCommand::AppendRule {
+            request_id,
+            subscription_id: st.app.settings.active_subscription_id.clone(),
+            rule: trimmed.clone(),
+        })
+    {
+        st.pending_rule = Some(PendingRule {
+            request_id,
+            draft: trimmed,
+            subscription_id: st.app.settings.active_subscription_id.clone(),
+            submitted_at: std::time::Instant::now(),
+        });
         st.add_rule_edit.clear();
         st.app.add_rule_open = false;
     }
@@ -464,6 +543,9 @@ fn submit_new_rule(st: &mut UiState) {
 
 fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let RuleRowCtx {
+        revision,
+        saving,
+        fallback,
         max_hits,
         total_rules,
         locked_prefix,
@@ -523,7 +605,7 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     let is_first_managed = idx == locked_prefix;
     let reorder_glyph = if is_first_managed { "↓" } else { "↑" };
 
-    let reorder_btn = if is_filtered || is_locked_hosts_rule || managed_rules <= 1 {
+    let reorder_btn = if saving || is_filtered || is_locked_hosts_rule || managed_rules <= 1 {
         el().key(format!("rule-up-{idx}"))
             .w(24.0)
             .center()
@@ -549,11 +631,13 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             .on_press(move |st: &mut UiState| {
                 if !is_first_managed {
                     st.dispatch(UiCommand::ReorderRule {
+                        revision,
                         from: idx,
                         to: idx - 1,
                     });
                 } else if idx + 1 < total_rules {
                     st.dispatch(UiCommand::ReorderRule {
+                        revision,
                         from: idx,
                         to: idx + 1,
                     });
@@ -623,17 +707,59 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
             ),
         );
     }
-    row_el = row_el.child(if is_locked_hosts_rule {
-        locked_rule_switch(format!("rule-sw-{idx}"), !disabled, p)
+    row_el = row_el.child(if is_locked_hosts_rule || saving {
+        locked_rule_switch(
+            format!("rule-sw-{idx}"),
+            !disabled,
+            if is_locked_hosts_rule {
+                "系统 /etc/hosts 规则已锁定"
+            } else {
+                "正在保存规则"
+            },
+            p,
+        )
     } else {
         switch_control(format!("rule-sw-{idx}"), !disabled, true, p, move |st| {
             st.dispatch(UiCommand::ToggleRule {
+                revision,
                 index: idx,
                 disabled: !disabled,
             });
         })
     });
 
+    if !saving
+        && !disabled
+        && !is_locked_hosts_rule
+        && let Some(to) = fallback.filter(|to| *to < idx && *to >= locked_prefix)
+    {
+        return col().w_full().child(row_el).child(
+            row()
+                .w_full()
+                .px(16.0)
+                .pb(8.0)
+                .items_center()
+                .gap(12.0)
+                .child(
+                    text(format!("第 {} 条已兜底，此规则不会执行", to + 1))
+                        .font(sans(11.0, 500.0))
+                        .color(p.warn_ink),
+                )
+                .child(button_tonal(
+                    format!("rule-before-{idx}"),
+                    None,
+                    "移到兜底前",
+                    p,
+                    move |st| {
+                        st.dispatch(UiCommand::ReorderRule {
+                            revision,
+                            from: idx,
+                            to,
+                        });
+                    },
+                )),
+        );
+    }
     if !is_last {
         row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
     }
@@ -643,12 +769,12 @@ fn rule_row(r: &RuleEntry, ctx: RuleRowCtx, is_last: bool, p: &Palette) -> El {
     row_el
 }
 
-fn locked_rule_switch(key: String, on: bool, p: &Palette) -> El {
+fn locked_rule_switch(key: String, on: bool, reason: &'static str, p: &Palette) -> El {
     let (w, h, knob) = (26.0, 15.0, 11.0);
     let left = if on { w - knob - 2.0 } else { 2.0 };
     el().key(key)
         .role("switch")
-        .label("系统 /etc/hosts 规则已锁定")
+        .label(reason)
         .checked(on)
         .size(w, h)
         .radius(h * 0.5)

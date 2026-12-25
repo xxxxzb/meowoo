@@ -7,6 +7,12 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 - `menubar-rate-refresh`: keeps speed-only updates independent of the full app state and retains pending menu changes when updates coalesce (`cargo test -p meowoo --bin meowoo rate_refresh_skips_menu_work_and_preserves_queued_checks`).
 - `menubar-status-item`: monochrome `M` + stacked `↑`/`↓` rates during traffic takeover (kept alive over `/traffic`-only stream while main window is closed); dimmed `M` without rates when off (hibernated).
 - `menubar-native-menu`: unified left/right-click native `NSMenu` with status summary, checkable `系统代理` / `TUN 模式`, `出站模式` submenu, dynamic `策略组` node submenu, app update action, `打开 Meowoo`, and `退出 Meowoo`.
+- `menubar-subscription` shows the active subscription, resolved exit node and latency, remaining quota, risk, source and daily budget when available. `切换订阅` sends the subscription ID and waits for the backend to confirm the checkmark. Selecting a different plan on the Stats page leaves the menu unchanged.
+  - With usage alerts enabled, the menu shows the highest threshold currently reached alongside the forecast, even with the window closed or system notifications off. Check that `用量已达 90%` remains visible with `预计够用` or `暂无预测` and clears when usage drops below all thresholds.
+- `menubar-shortcuts` gives `常用节点` and `最近使用` a first-choice preview and a checked list for the active route. Direct mode, removed nodes and candidates belonging only to other groups do not offer a shortcut. Screenshot privacy replaces names with numbered labels and hides the exit IP throughout the menu.
+  - `策略组`, `常用节点`, `最近使用` and the main window bind each node choice to the subscription shown when it was rendered. If the subscription changes, the backend rejects a queued choice even when both plans share the same group and node names. Reopen the menu to select a node on the new plan.
+- `menubar-proxy-copy` writes the local HTTP address or a shell export command for HTTP, HTTPS and SOCKS to the macOS pasteboard. It reads the serving mixed port again at click time and disables both actions while the port is unknown or the core is unavailable or restoring.
+- `menubar-exit-check` distinguishes an untested exit, an in-flight check, a failed check with retry and the last successful result. Opening the menu does not start a probe.
 - `menubar-window-lifecycle`: `打开 Meowoo` (or relaunching `meowoo`) spawns/focuses `meowoo-window`; `Cmd+W` exits `meowoo-window` cleanly while resident `meowoo` and `meow` stay running; `Cmd+Q` or `退出 Meowoo` shuts down both binaries and `meow`.
 - `menubar-background-launch`: `meowoo --background` (or `MEOWOO_NO_WINDOW=1`) starts silently as an `Accessory` process with `NSStatusItem` and `ui.sock`, no Dock icon, and zero `meowoo-window`.
 - `menubar-preview-cards`: headless `--scene menubar*` scenes cover active/light/off, local usage estimate, TUN/helper states, external-app conflict & inline takeover confirmation, and app update footers.
@@ -14,13 +20,18 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 ## How to get to it (user POV)
 
 - Left-click or right-click the Meowoo icon in the macOS menu bar to open the native `NSMenu`.
+- Choose a plan under `切换订阅`, then open `常用节点` or `最近使用` to select a node on the current route. Reopen the menu to check the confirmed selection, exit latency and remaining budget.
+- Select `检测当前出口` to request a fresh check. Use `复制当前代理地址` or `复制终端代理命令` and paste into a plain-text editor to inspect the local endpoint.
 - With the window closed, apply a ready update from the menu. The app should return in the background without raising a window. With a window open it should return to its last page. Run `cargo test -p meowoo --test ipc_runtime update_window_opens` and `cargo test -p meowoo --bin meowoo relaunch_restores` for the isolated checks.
 - During an app update the status line shows recovery or the specific port it is waiting for. The two proxy controls display `恢复中` until confirmed. A core update shows its current stage and keeps the app restart action disabled until it finishes.
 - Choose `打开 Meowoo` to open/focus the main window; press `Cmd+W` to close the window while keeping the proxy running; press `Cmd+Q` or choose `退出 Meowoo` to quit completely.
 
 ## Driving it with verify-meowoo
 
+- Change the first enabled unconditional rule from `MATCH,出口B` to `MATCH,DIRECT`. Check that the menu updates immediately and removes shortcuts for the previous route. Repeat with `REJECT` and a fixed node. Only visible selectable groups on the active path can receive shortcut actions.
+
 - Run `cargo test -p meowoo-tray tray_distinguishes_update_recovery_from_core_upgrade`. Check the port, disabled actions, observed proxy and TUN checkmarks, and the transition back to the running summary.
+- Run `cargo test -p meowoo-tray quick_actions`, `cargo test -p meowoo --bin meowoo tests::tray_` and `cargo test -p meowoo --test ipc_runtime tray_menu_reads_live_backend_events_without_a_window` for the shortcut, budget, privacy, copy, command and background snapshot regressions. Run `cargo test -p meowoo-ipc --test protocol_regression` after changing exit events or commands.
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
@@ -33,10 +44,16 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Real macOS status item (isolated manual session):**
   - Foreground: `MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-live MEOWOO_MIXED_PORT=17990 target/debug/meowoo &`
   - Background: `MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-menubar-bg MEOWOO_MIXED_PORT=17991 target/debug/meowoo --background &`
+  - With two test subscriptions, close the window, switch subscriptions and confirm that the active checkmark, usage and node lists follow the backend. Change the selected node in Rule and Global modes, then check the full `策略组` submenu and exit summary. Confirm the window stays closed.
+  - Verify the copied address and all three exported URLs use the actual port shown in the status line, including after a fallback port is assigned. With privacy on, inspect all submenus and the last exit result for raw names, domains and IPs.
+  - With automatic exit checks off, open the menu and confirm there is no request. Request one check, verify repeat clicks are disabled while pending, then verify success and failure followed by retry.
   - Verify layer-25 `NSStatusItem` via `Quartz` (`CGWindowListCopyWindowInfo`), test left/right-click native `NSMenu`, `Cmd+W` (0 `meowoo-window` while `meowoo` + `meow` stay up), reopen via `打开 Meowoo`, and `退出 Meowoo` clean teardown (`meow.pid`, `controller.sock`, `ui.sock` removed).
+
+- Simulate a successful subscription switch followed by a failed node-list request. Check that the new subscription has no shortcuts from the previous list and that new shortcuts only appear after a fresh snapshot arrives.
 
 ## Gotchas
 
 - Automated `live-e2e` sets `MEOWOO_NO_TRAY=1` so CI does not pollute the host menu bar.
+- The menu uses the latest resident accounting snapshot. Rate-only ticks do not recompute quota. Missing cycle data suppresses a daily estimate. Check the real status item for these actions because the headless preview has its own controls.
 - Always pass `--crop menubar-flyout` on `--scene menubar*` scenes, and do not run `chrome-audit` on them (they have no window traffic lights).
 - Never test against production `~/Library/Application Support/Meowoo` or kill unrelated processes.

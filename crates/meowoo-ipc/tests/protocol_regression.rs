@@ -49,6 +49,11 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::TestChainDelay { .. } => "TestChainDelay",
         UiCommand::TestGroupDelay { .. } => "TestGroupDelay",
         UiCommand::CloseConnection(_) => "CloseConnection",
+        UiCommand::SetPrivacyMode(_) => "SetPrivacyMode",
+        UiCommand::RefreshExit => "RefreshExit",
+        UiCommand::SetDomainHistory(_) => "SetDomainHistory",
+        UiCommand::CloseConnections(_) => "CloseConnections",
+        UiCommand::DiagnoseSite { .. } => "DiagnoseSite",
         UiCommand::CloseAllConnections => "CloseAllConnections",
         UiCommand::ToggleRule { .. } => "ToggleRule",
         UiCommand::ReorderRule { .. } => "ReorderRule",
@@ -75,6 +80,9 @@ fn ui_command_tag(cmd: &UiCommand) -> &'static str {
         UiCommand::CheckCoreUpdate => "CheckCoreUpdate",
         UiCommand::StartCoreUpgrade { .. } => "StartCoreUpgrade",
         UiCommand::ReloadConfig => "ReloadConfig",
+        UiCommand::PreviewSubscription { .. } => "PreviewSubscription",
+        UiCommand::ConfirmSubscription { .. } => "ConfirmSubscription",
+        UiCommand::DiscardSubscriptionPreview(_) => "DiscardSubscriptionPreview",
         UiCommand::AddRemoteSubscription { .. } => "AddRemoteSubscription",
         UiCommand::AddLocalProfile { .. } => "AddLocalProfile",
         UiCommand::AddProxyLinks { .. } => "AddProxyLinks",
@@ -122,6 +130,11 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::SystemProxyTakeoverRequired(_) => "SystemProxyTakeoverRequired",
         BackendEvent::Tun(_) => "Tun",
         BackendEvent::HelperService(_) => "HelperService",
+        BackendEvent::SiteDiagnosis(_) => "SiteDiagnosis",
+        BackendEvent::RuleSaved { .. } => "RuleSaved",
+        BackendEvent::PrivacyMode { .. } => "PrivacyMode",
+        BackendEvent::RouteChanged { .. } => "RouteChanged",
+        BackendEvent::ExitChecking(_) => "ExitChecking",
         BackendEvent::ExitIp { .. } => "ExitIp",
         BackendEvent::CoreUpdateChecked(_) => "CoreUpdateChecked",
         BackendEvent::CoreUpdateChecking(_) => "CoreUpdateChecking",
@@ -130,6 +143,8 @@ fn backend_event_tag(ev: &BackendEvent) -> &'static str {
         BackendEvent::AppUpdateStatus(_) => "AppUpdateStatus",
         BackendEvent::RequestAppQuitForUpdate => "RequestAppQuitForUpdate",
         BackendEvent::Subscriptions(_, _) => "Subscriptions",
+        BackendEvent::SubscriptionPreview { .. } => "SubscriptionPreview",
+        BackendEvent::SubscriptionImportResult { .. } => "SubscriptionImportResult",
         BackendEvent::SubscriptionImportFinished { .. } => "SubscriptionImportFinished",
         BackendEvent::SubscriptionSourceLoaded { .. } => "SubscriptionSourceLoaded",
         BackendEvent::SubscriptionEditFinished { .. } => "SubscriptionEditFinished",
@@ -161,7 +176,7 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 
 #[test]
 fn all_ui_command_variants_roundtrip_through_ipc_framing() {
-    let custom_settings = AppSettings {
+    let mut custom_settings = AppSettings {
         theme: ThemePreference::Light,
         mixed_port: Port::try_new(17890).unwrap(),
         allow_lan: true,
@@ -174,6 +189,14 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         auto_check_app_update: false,
         update_channel: UpdateChannel::Alpha,
         active_subscription_id: Some("sub-1".into()),
+        usage_estimates: BTreeMap::from([(
+            "sub-1".into(),
+            meowoo_model::StatsUsageConfig {
+                system_notifications_enabled: true,
+                fired_alerts_by_cycle: BTreeMap::from([("2026-12-01".into(), vec![80])]),
+                ..Default::default()
+            },
+        )]),
         subscriptions: vec![SubscriptionMeta {
             id: "sub-1".into(),
             name: "示例订阅".into(),
@@ -188,14 +211,18 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             updated_at_unix: None,
             userinfo_synced_at_unix: Some(1_765_000_000),
             usage_sync_error: None,
+            display_number: Some(2),
         }],
         ..AppSettings::default()
     };
 
+    custom_settings.toggle_favorite_node("香港 01");
+    custom_settings.record_recent_node("日本 02");
     let usage_cfg = SubscriptionUsageConfig {
         enabled: true,
         quota_bytes: Some(200 * 1_073_741_824),
         reset_day: Some(15),
+        reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
     };
 
     let samples = vec![
@@ -206,6 +233,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::InstallHelper,
         UiCommand::UninstallHelper,
         UiCommand::SelectProxy {
+            subscription_id: Some("sub-1".into()),
             group: "节点选择".into(),
             node: "香港 01".into(),
         },
@@ -215,19 +243,36 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             front: Some("香港".into()),
         },
         UiCommand::TestChainDelay {
+            subscription_id: Some("sub".into()),
             exit: "住宅".into(),
         },
         UiCommand::TestGroupDelay {
+            subscription_id: Some("sub".into()),
             group: "节点选择".into(),
         },
         UiCommand::CloseConnection("conn-42".into()),
+        UiCommand::SetPrivacyMode(true),
+        UiCommand::RefreshExit,
+        UiCommand::SetDomainHistory(true),
+        UiCommand::CloseConnections(vec!["test-id".into()]),
+        UiCommand::DiagnoseSite {
+            request: 2,
+            domain: "example.test".into(),
+        },
         UiCommand::CloseAllConnections,
         UiCommand::ToggleRule {
+            revision: 42,
             index: 3,
             disabled: true,
         },
-        UiCommand::ReorderRule { from: 4, to: 1 },
+        UiCommand::ReorderRule {
+            revision: 42,
+            from: 4,
+            to: 1,
+        },
         UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: Some("sub-a".into()),
             rule: "DOMAIN-SUFFIX,example.org,DIRECT".into(),
         },
         UiCommand::RefreshRuleProvider("reject-list".into()),
@@ -255,6 +300,16 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             channel: UpdateChannel::Stable,
         },
         UiCommand::ReloadConfig,
+        UiCommand::PreviewSubscription {
+            request_id: 42,
+            source: "proxies: []".into(),
+        },
+        UiCommand::ConfirmSubscription {
+            request_id: 42,
+            name: "demo".into(),
+            activate: false,
+        },
+        UiCommand::DiscardSubscriptionPreview(42),
         UiCommand::AddRemoteSubscription {
             name: "主订阅".into(),
             url: "https://example.invalid/feed.yaml".into(),
@@ -308,7 +363,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
     }
-    assert_eq!(seen_tags.len(), 55, "expected all 55 UiCommand variants");
+    assert_eq!(seen_tags.len(), 63, "expected all 63 UiCommand variants");
 }
 
 #[test]
@@ -366,6 +421,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             enabled: true,
             quota_bytes: Some(100_000_000),
             reset_day: Some(1),
+            reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
         },
         calibration: SubscriptionUsageCalibration {
             baseline_used_bytes: 10_000_000,
@@ -422,6 +478,24 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             direct_down: 12_000,
         },
         hourly_bucket_count: 24,
+        local_offset_seconds: 28_800,
+        unclassified_by_day: vec![(20_427, 55)],
+        domain_history_enabled: true,
+        sampled_rankings: BTreeMap::from([(
+            meowoo_model::StatsRange::Days30,
+            meowoo_model::traffic_ledger::PeriodRankings {
+                apps: meowoo_model::traffic_ledger::SampledRanking {
+                    days: 1,
+                    sampled_bytes: 200,
+                    items: vec![meowoo_model::SplitRankItem {
+                        name: "Browser".into(),
+                        bytes: 200,
+                        ..Default::default()
+                    }],
+                },
+                ..Default::default()
+            },
+        )]),
         daily_history: vec![DailyTrafficBucket {
             day_epoch: 20_427,
             date: "2026-12-06".into(),
@@ -582,8 +656,24 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         }),
         BackendEvent::Tun(TunStatus::Running),
         BackendEvent::HelperService(HelperServiceState::Installed),
+        BackendEvent::SiteDiagnosis(Default::default()),
+        BackendEvent::RuleSaved {
+            request_id: 78,
+            index: Some(1),
+        },
+        BackendEvent::PrivacyMode {
+            enabled: true,
+            persisted: false,
+        },
+        BackendEvent::RouteChanged {
+            selection_complete: true,
+        },
+        BackendEvent::ExitChecking(1),
         BackendEvent::ExitIp {
-            ip: "203.0.113.10".into(),
+            request: 1,
+            checked_at: 42,
+            country: None,
+            ip: Some("203.0.113.10".into()),
             location: Some("Hong Kong".into()),
         },
         BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
@@ -619,9 +709,23 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             }],
             Some("sub-1".into()),
         ),
+        BackendEvent::SubscriptionPreview {
+            request_id: 42,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind: meowoo_model::SubscriptionSourceInputKind::Yaml,
+                source_label: "YAML".into(),
+                suggested_name: "demo".into(),
+                node_count: 3,
+            }),
+        },
+        BackendEvent::SubscriptionImportResult {
+            request_id: 42,
+            result: Ok("sub-2".into()),
+        },
         BackendEvent::SubscriptionImportFinished {
             ok: false,
             error: Some("订阅下载超时".into()),
@@ -656,10 +760,18 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let decoded = roundtrip_message(&msg);
         assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
     }
-    assert_eq!(seen_tags.len(), 37, "expected all 37 BackendEvent variants");
+    assert_eq!(seen_tags.len(), 44, "expected all 44 BackendEvent variants");
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
+        BackendEvent::SubscriptionPreview {
+            request_id: 42,
+            result: Err("读取失败".into()),
+        },
+        BackendEvent::SubscriptionImportResult {
+            request_id: 42,
+            result: Err("保存失败".into()),
+        },
         BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort),
         BackendEvent::UpdateRestore(UpdateRestore::Reconnecting),
         BackendEvent::UpdateRestore(UpdateRestore::Idle),
@@ -733,6 +845,22 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             expected: 2,
         }),
     ];
+    for kind in [
+        meowoo_model::SubscriptionSourceInputKind::RemoteUrl,
+        meowoo_model::SubscriptionSourceInputKind::LocalPath,
+        meowoo_model::SubscriptionSourceInputKind::ProxyLinks,
+    ] {
+        let msg = IpcMessage::event(BackendEvent::SubscriptionPreview {
+            request_id: u64::MAX,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind,
+                source_label: "demo".into(),
+                suggested_name: "测试订阅".into(),
+                node_count: 1,
+            }),
+        });
+        assert_eq!(roundtrip_message(&msg), msg);
+    }
     for ev in extra_events {
         let msg = IpcMessage::event(ev);
         assert_eq!(roundtrip_message(&msg), msg);
@@ -1018,6 +1146,8 @@ fn framing_handles_partial_reads_and_coalesced_sticky_packets() {
         },
     ];
     let trailing_msg = IpcMessage::command(UiCommand::AppendRule {
+        request_id: 78,
+        subscription_id: Some("sub-a".into()),
         rule: "DOMAIN,example.com,DIRECT".into(),
     });
     let trailing_wire = encode_frame(&trailing_msg).unwrap();

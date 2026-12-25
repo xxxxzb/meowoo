@@ -167,10 +167,26 @@ pub struct ProxyNode {
     pub icon: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DelayStatus {
+    Untested,
+    Testing,
+    Failed,
+    Timeout,
+    Success(u16),
+}
+
 impl ProxyNode {
     #[must_use]
     pub fn is_group(&self) -> bool {
         self.all.is_some()
+    }
+
+    #[must_use]
+    pub fn is_leaf_node(&self) -> bool {
+        !self.is_group()
+            && !self.is_builtin()
+            && !matches!(self.proxy_type.as_str(), "Direct" | "Reject")
     }
 
     #[must_use]
@@ -202,11 +218,37 @@ impl ProxyNode {
     }
 
     #[must_use]
-    pub fn latest_delay_ms(&self) -> Option<u16> {
-        if let Some(d) = self.delay.filter(|&d| d > 0) {
-            return Some(d);
+    pub fn delay_status(&self, testing: bool) -> DelayStatus {
+        if testing {
+            return DelayStatus::Testing;
         }
-        self.history.last().map(|h| h.delay).filter(|&d| d > 0)
+        let sample = self.history.last().map(|entry| entry.delay);
+        if sample == Some(0) {
+            return DelayStatus::Timeout;
+        }
+        match self.delay.or(sample) {
+            None => DelayStatus::Untested,
+            Some(0) => DelayStatus::Failed,
+            Some(ms) => DelayStatus::Success(ms),
+        }
+    }
+
+    #[must_use]
+    pub fn last_success_time(&self) -> Option<&str> {
+        self.history
+            .iter()
+            .rev()
+            .find(|entry| entry.delay > 0)
+            .map(|entry| entry.time.as_str())
+            .filter(|time| !time.is_empty())
+    }
+
+    #[must_use]
+    pub fn latest_delay_ms(&self) -> Option<u16> {
+        match self.delay_status(false) {
+            DelayStatus::Success(ms) => Some(ms),
+            _ => None,
+        }
     }
 
     /// Computes observed delay-test pass rate from `history` (`delay > 0` counts as pass).
@@ -281,10 +323,7 @@ impl ProxiesSnapshot {
     /// Counts non-group, non-builtin leaf proxy nodes.
     #[must_use]
     pub fn leaf_node_count(&self) -> usize {
-        self.proxies
-            .values()
-            .filter(|p| !p.is_group() && !p.is_builtin())
-            .count()
+        self.proxies.values().filter(|p| p.is_leaf_node()).count()
     }
 
     /// Follows `now` links from `start_group` until reaching a leaf node, breaking any cycle.
@@ -1245,6 +1284,33 @@ pub struct ConnectionMetadata {
         assert_eq!(violations.len(), 1, "{violations:?}");
         assert!(violations[0].contains("ConnectionMetadata::destination_ip"));
         assert!(violations[0].contains("deserialize_null_default"));
+    }
+
+    #[test]
+    fn proxy_delay_distinguishes_missing_samples_failures_and_timeouts() {
+        let mut node = ProxyNode::default();
+        assert_eq!(node.delay_status(false), DelayStatus::Untested);
+        assert_eq!(node.delay_status(true), DelayStatus::Testing);
+        assert_eq!(node.last_success_time(), None);
+        node.delay = Some(0);
+        assert_eq!(node.delay_status(false), DelayStatus::Failed);
+        node.delay = Some(41);
+        assert_eq!(node.delay_status(false), DelayStatus::Success(41));
+        assert_eq!(node.last_success_time(), None);
+        node.history = vec![
+            DelayHistoryEntry {
+                time: "2026-12-02T12:26:00Z".into(),
+                delay: 41,
+            },
+            DelayHistoryEntry {
+                time: "2026-12-02T12:27:00Z".into(),
+                delay: 0,
+            },
+        ];
+        assert_eq!(node.delay_status(false), DelayStatus::Timeout);
+        assert_eq!(node.latest_delay_ms(), None);
+        assert_eq!(node.delay_status(true), DelayStatus::Testing);
+        assert_eq!(node.last_success_time(), Some("2026-12-02T12:26:00Z"));
     }
 
     #[test]

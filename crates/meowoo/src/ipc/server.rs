@@ -300,7 +300,21 @@ impl SharedServer {
         let Ok(mut hub) = self.hub.lock() else {
             return None;
         };
+        let now = jiff::Zoned::now();
+        let local = now
+            .timestamp()
+            .as_second()
+            .saturating_add(i64::from(now.offset().seconds()));
         let mut snapshot = hub.state.clone();
+        let summary = &mut snapshot.traffic_accounting;
+        if local.div_euclid(86400) != summary.local_day_epoch() as i64
+            || now.offset().seconds() != summary.local_offset_seconds
+        {
+            *summary = meowoo_model::TrafficAccountingSummary {
+                domain_history_enabled: summary.domain_history_enabled,
+                ..Default::default()
+            };
+        }
         // Only apply `pending_page` to this connecting window's initial snapshot (never mutate
         // `hub.state.page`) and only while the in-flight spawn TTL has not expired.
         let pending_page = hub.open_window.pending_page.take();
@@ -635,6 +649,35 @@ impl IpcServerHandle {
     #[must_use]
     pub fn tray_traffic_snapshot(&self) -> (bool, u64, u64) {
         self.shared.tray_traffic_snapshot()
+    }
+
+    pub fn update_background_usage(&self, summary: &meowoo_model::TrafficAccountingSummary) {
+        if let Ok(mut hub) = self.shared.hub.lock() {
+            let current = &mut hub.state.traffic_accounting;
+            if current.local_day_epoch() != summary.local_day_epoch()
+                || current.local_offset_seconds != summary.local_offset_seconds
+            {
+                current.clone_from(summary);
+                return;
+            }
+            current.local_offset_seconds = summary.local_offset_seconds;
+            current.as_of_unix = summary.as_of_unix;
+            current
+                .subscription_usages
+                .clone_from(&summary.subscription_usages);
+            current
+                .active_subscription_usage
+                .clone_from(&summary.active_subscription_usage);
+            current
+                .subscription_daily_history
+                .clone_from(&summary.subscription_daily_history);
+            current.domain_history_enabled = summary.domain_history_enabled;
+            if !current.domain_history_enabled {
+                for ranking in current.sampled_rankings.values_mut() {
+                    ranking.domains = Default::default();
+                }
+            }
+        }
     }
 
     #[must_use]

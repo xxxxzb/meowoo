@@ -248,6 +248,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
         .unwrap();
     conn.command_tx
         .send(UiCommand::SelectProxy {
+            subscription_id: Some("sub-a".into()),
             group: "Proxy".to_string(),
             node: "US-01".to_string(),
         })
@@ -259,6 +260,7 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
     assert_eq!(
         recv_cmd_timeout(&cmd_rx, Duration::from_secs(2)),
         UiCommand::SelectProxy {
+            subscription_id: Some("sub-a".into()),
             group: "Proxy".to_string(),
             node: "US-01".to_string(),
         }
@@ -266,9 +268,13 @@ async fn full_snapshot_sync_and_bidirectional_command_event_bridge_with_real_ui_
 
     // Backend -> UI live event broadcast triggers waker and updates `AppState`.
     let wakes_before = wake_count.load(Ordering::SeqCst);
+    ev_tx.send(BackendEvent::ExitChecking(1)).unwrap();
     ev_tx
         .send(BackendEvent::ExitIp {
-            ip: "203.0.113.42".to_string(),
+            request: 1,
+            checked_at: 42,
+            country: None,
+            ip: Some("203.0.113.42".to_string()),
             location: Some("Tokyo".to_string()),
         })
         .unwrap();
@@ -1017,7 +1023,10 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
 
     // 5. Event arriving BEFORE `on_waker_ready` triggers an immediate wake upon registration (no lost wakeup).
     server.publish_event(BackendEvent::ExitIp {
-        ip: "198.51.100.7".to_string(),
+        request: 1,
+        checked_at: 42,
+        country: None,
+        ip: Some("198.51.100.7".to_string()),
         location: None,
     });
     assert!(
@@ -1063,6 +1072,119 @@ async fn pending_page_does_not_pollute_hub_state_and_ttl_cancel_and_distinct_pag
     drop(cmd_tx);
     drop(conn2.event_rx);
     threads.disconnect_and_join();
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tray_menu_reads_live_backend_events_without_a_window() {
+    use meowoo_model::{SubscriptionMeta, TrafficAccountingSummary, TrafficLedger};
+    use meowoo_tray::TrayCopy;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel(8);
+    let server = spawn_ipc_server(
+        IpcServerConfig::for_data_dir(tmp.path()),
+        AppState::default(),
+        cmd_tx,
+        Some(Arc::new(|_| panic!("tray refresh opened a window"))),
+    )
+    .unwrap();
+    server.publish_event(BackendEvent::CoreStatus(CoreStatus::Running {
+        version: "0.30.0".into(),
+        pid: Some(1234),
+        started_at_unix: 1_700_000_000,
+        under_helper: false,
+    }));
+    server.publish_event(BackendEvent::ActivePort(Port::DEV_MIXED));
+    server.publish_event(BackendEvent::Subscriptions(
+        vec![SubscriptionMeta {
+            id: "active".into(),
+            name: "测试订阅".into(),
+            used_bytes: Some(10 << 30),
+            total_bytes: Some(100 << 30),
+            ..Default::default()
+        }],
+        Some("active".into()),
+    ));
+    server.publish_event(BackendEvent::Proxies(sample_proxies_snapshot()));
+    let initial = server.tray_menu_snapshot().unwrap().quick;
+    assert!(initial.subscriptions.title.contains("测试订阅"));
+    assert!(initial.exit_line.contains("JP-01"));
+    assert!(initial.usage_line.contains("余 90.00 GB"));
+    assert_eq!(initial.copy_port, Some(Port::DEV_MIXED));
+    assert!(initial.budget.is_none());
+
+    server.publish_event(BackendEvent::TrafficAccounting(Box::new(
+        TrafficAccountingSummary {
+            as_of_unix: 1_700_000_000,
+            ..Default::default()
+        },
+    )));
+    server.publish_event(BackendEvent::ActivePort(Port::try_new(28732).unwrap()));
+    server.publish_event(BackendEvent::ExitChecking(42));
+    assert!(
+        server
+            .tray_menu_snapshot()
+            .unwrap()
+            .quick
+            .check_title
+            .contains("正在检测")
+    );
+    server.publish_event(BackendEvent::ExitIp {
+        request: 42,
+        checked_at: 1,
+        country: None,
+        ip: Some("203.0.113.58".into()),
+        location: None,
+    });
+    let next = server.tray_menu_snapshot().unwrap().quick;
+    assert!(next.budget.is_some());
+    assert!(next.check_title.contains("203.0.113.58"));
+    assert_eq!(
+        TrayCopy::Address.text(next.copy_port.unwrap()),
+        "http://127.0.0.1:28732"
+    );
+    let mut ledger = TrafficLedger::default();
+    ledger.calibrate_subscription("active", 91 << 30, 1_700_000_000);
+    server.update_background_usage(&ledger.summarize(1_700_000_000, &[], Some("active")));
+    let crossed = server.tray_menu_snapshot().unwrap().quick;
+    assert!(crossed.usage_line.contains("余 9.00 GB"));
+    assert!(crossed.usage_line.contains("用量已达 90%"));
+    assert!(crossed.usage_line.contains("暂无预测"));
+    assert!(crossed.budget.is_some());
+    let mut current = ledger.summarize(1_700_000_000, &[], Some("active"));
+    current.today.proxy_down = 987;
+    current
+        .sampled_rankings
+        .entry(meowoo_model::StatsRange::Days7)
+        .or_default();
+    server.publish_event(BackendEvent::TrafficAccounting(Box::new(current)));
+    assert!(
+        !server
+            .state_snapshot()
+            .traffic_accounting
+            .sampled_rankings
+            .is_empty()
+    );
+    server.update_background_usage(&ledger.summarize(1_700_000_010, &[], Some("active")));
+    assert_eq!(
+        server.state_snapshot().traffic_accounting.today.proxy_down,
+        987
+    );
+    server.update_background_usage(&ledger.summarize(1_700_086_400, &[], Some("active")));
+    assert_eq!(
+        server.state_snapshot().traffic_accounting.today.proxy_down,
+        0
+    );
+    assert!(
+        server
+            .state_snapshot()
+            .traffic_accounting
+            .sampled_rankings
+            .is_empty()
+    );
+    assert_eq!(server.connected_ui_count(), 0);
+    assert!(cmd_rx.try_recv().is_err());
     server.shutdown().await;
 }
 

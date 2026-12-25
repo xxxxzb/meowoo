@@ -46,6 +46,9 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     cx.foreground(p.ink);
     cx.focus_ring(2.5, 1.0, p.focus_ring_color());
 
+    if s.app.settings.privacy_mode {
+        return privacy_summary(s, &p);
+    }
     if s.menubar_only {
         return el()
             .key("menubar-scene-root")
@@ -209,7 +212,12 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    root
+    if s.app.page == Page::Settings
+        && let Some(dialog) = pages::settings::delete_confirmation(s, &p)
+    {
+        root = root.child(dialog);
+    }
+    root.on_drop_files(crate::on_drop_files)
 }
 
 const NAV_ITEM_HEIGHT: f32 = 34.0;
@@ -677,6 +685,99 @@ fn proxy_toggles(s: &UiState, p: &Palette) -> El {
         .child(tun_cluster)
 }
 
+fn privacy_summary(s: &UiState, p: &Palette) -> El {
+    let rate = |label: &str, speed| {
+        col()
+            .grow(1.0)
+            .gap(6.0)
+            .child(text(label).font(sans(12.0, 500.0)).color(p.ink3))
+            .child(
+                text(format_rate_inline(speed))
+                    .font(mono(21.0, 500.0))
+                    .color(p.ink),
+            )
+    };
+    col()
+        .key("privacy-root")
+        .w_full()
+        .h_full()
+        .fill(p.win)
+        .center()
+        .padding(18.0)
+        .child(
+            crate::widgets::card(p)
+                .key("privacy-summary")
+                .w_full()
+                .padding(24.0)
+                .gap(18.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .child(text("Meowoo").font(sans(21.0, 600.0)).color(p.ink))
+                        .child(crate::widgets::button_tonal(
+                            "privacy-end",
+                            None,
+                            "退出隐私模式",
+                            p,
+                            |st| {
+                                st.dispatch(UiCommand::SetPrivacyMode(false));
+                            },
+                        )),
+                )
+                .child(
+                    text(format!("{} · {}模式", route_status(s), s.app.mode.label()))
+                        .font(sans(14.0, 500.0))
+                        .color(p.ink2)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .child(rate("下载", s.app.current_down_bps))
+                        .child(rate("上传", s.app.current_up_bps)),
+                )
+                .child(
+                    text(if s.privacy_unconfirmed {
+                        "当前窗口已遮蔽。尚未确认隐私偏好已保存，截图前请检查菜单栏。".to_owned()
+                    } else {
+                        format!(
+                            "{} 条活跃连接 · 已隐藏地址、订阅、节点和消息详情",
+                            s.app.connections.connections.len()
+                        )
+                    })
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3)
+                    .wrap(),
+                )
+                .into_el()
+                .max_w(600.0),
+        )
+}
+
+pub(crate) fn route_status(s: &UiState) -> &'static str {
+    if !s.app.core_is_serving() {
+        return s.app.core_status.status_label();
+    }
+    if s.app.tun_status.is_active() {
+        if s.app.system_proxy.is_ours() {
+            "TUN 与系统代理已开启"
+        } else {
+            "TUN 已开启"
+        }
+    } else if s.app.system_proxy.is_ours() {
+        "系统代理已开启"
+    } else if s.app.system_proxy.other_app_endpoint().is_some() {
+        "系统代理由其他应用管理"
+    } else if s.app.settings.subscriptions.is_empty() && s.app.proxies.leaf_node_count() == 0 {
+        "未添加订阅 · 仅本地端口"
+    } else {
+        "仅本地端口 · 未接管系统流量"
+    }
+}
+
 fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
     let subtitle = match s.app.page {
         Page::Overview => {
@@ -685,7 +786,7 @@ fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
             } else if s.app.update_restore.is_active() {
                 "正在确认代理状态".into()
             } else if s.app.core_status.is_running() {
-                format!("一切正常 · {}模式运行中", s.app.mode.label())
+                format!("{} · {}模式", route_status(s), s.app.mode.label())
             } else {
                 s.app.core_status.status_label().into()
             }

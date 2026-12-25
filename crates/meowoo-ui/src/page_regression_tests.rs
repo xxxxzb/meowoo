@@ -4,6 +4,8 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
+mod subscription_import;
+
 use std::sync::mpsc;
 
 use meowoo_model::{
@@ -22,8 +24,30 @@ use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT};
 use crate::{UiBridge, UiState, on_key, shell};
 
 fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
+    let (rt, commands, _) = make_event_runtime(page);
+    (rt, commands)
+}
+
+fn make_event_runtime(
+    page: Page,
+) -> (
+    Runtime<UiState>,
+    mpsc::Receiver<UiCommand>,
+    mpsc::SyncSender<BackendEvent>,
+) {
+    make_sized_event_runtime(page, (1280.0, 820.0))
+}
+
+fn make_sized_event_runtime(
+    page: Page,
+    size: (f32, f32),
+) -> (
+    Runtime<UiState>,
+    mpsc::Receiver<UiCommand>,
+    mpsc::SyncSender<BackendEvent>,
+) {
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
-    let (_ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(32);
     let bridge = UiBridge {
         command_tx: cmd_tx,
         event_rx: ev_rx,
@@ -36,11 +60,11 @@ fn make_runtime(page: Page) -> (Runtime<UiState>, mpsc::Receiver<UiCommand>) {
     let mut rt = Runtime::new(
         UiState::new(app, Some(bridge)),
         shell::view,
-        (1280.0, 820.0),
+        size,
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    (rt, cmd_rx)
+    (rt, cmd_rx, ev_tx)
 }
 
 fn click_key(rt: &mut Runtime<UiState>, key: &str, t: f64) {
@@ -81,17 +105,34 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
     rt.frame(0.25);
     assert!(rt.find("conn-drawer").is_none());
 
-    // Close-all button dispatches CloseAllConnections.
+    let ids = rt
+        .state
+        .app
+        .connections
+        .connections
+        .iter()
+        .map(|c| c.id.clone())
+        .collect();
     click_key(&mut rt, "cx-close-all", 0.30);
-    assert_eq!(
-        cmd_rx.try_recv().expect("CloseAllConnections dispatched"),
-        UiCommand::CloseAllConnections
-    );
+    assert!(cmd_rx.try_recv().is_err());
+    rt.update(|s, _| {
+        s.app
+            .connections
+            .connections
+            .push(meowoo_model::ConnectionEntry {
+                id: "late".into(),
+                ..Default::default()
+            })
+    });
+    rt.frame(0.32);
+    click_key(&mut rt, "cx-confirm", 0.35);
+    assert_eq!(cmd_rx.try_recv().unwrap(), UiCommand::CloseConnections(ids));
+    assert_eq!(rt.state.app.connections.connections[0].id, "late");
 }
 
 #[test]
 fn rules_page_filters_adds_toggles_and_refreshes_providers() {
-    let (mut rt, cmd_rx) = make_runtime(Page::Rules);
+    let (mut rt, cmd_rx, tx) = make_event_runtime(Page::Rules);
 
     assert!(rt.find("page-Rules").is_some());
     assert!(rt.find("rule-add-form").is_none());
@@ -111,14 +152,35 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     });
     rt.frame(0.20);
     click_key(&mut rt, "add-rule-submit", 0.25);
+    let UiCommand::AppendRule {
+        request_id,
+        subscription_id,
+        rule,
+    } = cmd_rx.try_recv().expect("AppendRule dispatched")
+    else {
+        panic!("append rule")
+    };
     assert_eq!(
-        cmd_rx.try_recv().expect("AppendRule dispatched"),
-        UiCommand::AppendRule {
-            rule: "DOMAIN-SUFFIX,rust-lang.org,节点选择".into()
-        }
+        subscription_id,
+        rt.state.app.settings.active_subscription_id
     );
+    assert_eq!(rule, "DOMAIN-SUFFIX,rust-lang.org,节点选择");
 
-    // Toggle first rule switch and refresh all rule providers.
+    click_key(&mut rt, "rule-sw-0", 0.27);
+    click_key(&mut rt, "rule-up-0", 0.28);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "ignore index-based edits until the insertion completes"
+    );
+    tx.send(BackendEvent::RuleSaved {
+        request_id,
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.29);
     click_key(&mut rt, "rule-sw-0", 0.30);
     assert!(matches!(
         cmd_rx.try_recv().expect("ToggleRule dispatched"),
@@ -304,6 +366,7 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
             UiCommand::ToggleTun,
             UiCommand::SetMode(OutboundMode::Global),
             UiCommand::SelectProxy {
+                subscription_id: Some("nebula".into()),
                 group: "节点选择".into(),
                 node: "东京 02".into(),
             },
@@ -313,6 +376,7 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
 
     // Off state renders compactly without sparkline while keeping toggles accessible.
     rt.update(|s, _| {
+        s.app.set_proxy_mode(OutboundMode::Rule);
         s.app.system_proxy = SystemProxyState::Off;
     });
     rt.frame(0.75);
@@ -343,6 +407,7 @@ fn menubar_preview_long_primary_group_keeps_all_nodes_inside_340pt_card() {
         .proxies
         .retain(|k, p| k == "GLOBAL" || !p.is_group());
     app.proxies.proxies.insert(LONG_GROUP.into(), primary);
+    app.rules.rules.last_mut().unwrap().proxy = LONG_GROUP.into();
     assert_eq!(app.primary_group_name().as_deref(), Some(LONG_GROUP));
 
     let (mut rt, _cmd_rx) = make_menubar_preview_runtime(app, (340.0, 720.0), true);
@@ -497,8 +562,12 @@ fn overview_dual_memory_updates_on_core_stop_while_keeping_client_and_peak() {
         on_quit: None,
     };
 
+    let mut app = AppState::default();
+    app.settings.subscriptions = AppState::demo_fixture(ThemePreference::Dark, false)
+        .settings
+        .subscriptions;
     let mut rt = Runtime::new(
-        UiState::new(AppState::default(), Some(bridge)),
+        UiState::new(app, Some(bridge)),
         shell::view,
         (960.0, 640.0),
         Env::new(true, 2.0),
@@ -581,15 +650,9 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     rt.frame(0.0);
 
     // 1. Fresh non-demo state before core startup: no fabricated 99.8%, no fake 0.30.0 version, no fake "最近 1 小时".
-    assert_eq!(texts_under_key(&rt, "ov-exit-ip"), vec!["出口 IP", "—"]);
-    assert_eq!(
-        texts_under_key(&rt, "ov-exit-location"),
-        vec!["所在地", "—"]
-    );
-    assert_eq!(
-        texts_under_key(&rt, "ov-exit-stability"),
-        vec!["稳定性", "—"]
-    );
+    assert!(rt.find("ov-welcome").is_some());
+    assert!(rt.find("ov-add-sub").is_some());
+    assert!(rt.find("ov-traffic-chart").is_none());
     let all_initial_texts: Vec<String> = rt
         .elements()
         .into_iter()
@@ -682,9 +745,13 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     ev_tx
         .send(BackendEvent::Proxies(snap.clone()))
         .expect("send tested proxies");
+    ev_tx.send(BackendEvent::ExitChecking(1)).unwrap();
     ev_tx
         .send(BackendEvent::ExitIp {
-            ip: "198.51.100.42".into(),
+            request: 1,
+            checked_at: 42,
+            country: None,
+            ip: Some("198.51.100.42".into()),
             location: Some("日本 · 东京".into()),
         })
         .expect("send exit ip");
@@ -3898,6 +3965,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
             SubscriptionMeta {
                 id: "local-snapshot".into(),
@@ -3913,6 +3981,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
         ];
     });
@@ -3975,6 +4044,7 @@ fn settings_local_file_subscription_shows_refresh_only_when_source_linked_and_di
         updated_at_unix: None,
         userinfo_synced_at_unix: None,
         usage_sync_error: None,
+        display_number: None,
     }];
     let mut rt_small = Runtime::new(
         UiState::new(app_small, None),
@@ -4068,6 +4138,508 @@ fn assert_card_bounds_invariant(
     );
 
     ([ox, oy, ow, oh], [ix, iy, iw, ih])
+}
+
+#[test]
+fn primary_rule_drives_overview_switch_group_badge_and_menu_command() {
+    let (mut rt, _, events) = make_event_runtime(Page::Overview);
+    let mut proxies = rt.state.app.proxies.clone();
+    proxies.proxies.insert(
+        "出口B".into(),
+        ProxyNode {
+            name: "出口B".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["香港 01".into(), "东京 01".into()]),
+            now: Some("香港 01".into()),
+            ..Default::default()
+        },
+    );
+    events.send(BackendEvent::Proxies(proxies)).unwrap();
+    let mut rules = rt.state.app.rules.clone();
+    rules.rules.last_mut().unwrap().proxy = "出口B".into();
+    events.send(BackendEvent::Rules(rules.clone())).unwrap();
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.1, tx);
+    });
+    rt.frame(0.1);
+    let card = texts_under_key(&rt, "ov-exit-card");
+    assert!(
+        card.contains(&"出口B".into()) && card.contains(&"香港 01".into()),
+        "{card:?}"
+    );
+    let (mut menu, commands) =
+        make_menubar_preview_runtime(rt.state.app.popover_snapshot(), (340.0, 800.0), true);
+    click_key(&mut menu, "mb-node-东京 01", 0.15);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            subscription_id: Some("nebula".into()),
+            group: "出口B".into(),
+            node: "东京 01".into()
+        }
+    );
+    click_key(&mut rt, "ov-switch-exit", 0.2);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["出口B"]);
+    assert!(texts_under_key(&rt, "px-group-header").contains(&"主策略".into()));
+    click_key(&mut rt, "grp-节点选择", 0.3);
+    assert!(texts_under_key(&rt, "px-group-header").contains(&"仅此服务".into()));
+    rt.update(|s, _| s.go(Page::Overview));
+    rules.rules.last_mut().unwrap().proxy = "REJECT".into();
+    events.send(BackendEvent::Rules(rules)).unwrap();
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.4, tx);
+    });
+    rt.frame(0.4);
+    assert!(texts_under_key(&rt, "ov-exit-card").contains(&"REJECT".into()));
+    assert!(rt.find("ov-switch-exit").is_none());
+}
+
+#[test]
+fn stale_proxy_card_cannot_select_a_same_named_node_after_a_subscription_change() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    rt.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
+    rt.frame(0.1);
+    let (x, y) = rt.find("node-节点选择-香港 01").unwrap();
+    rt.pointer_down(x, y);
+    rt.update(|s, _| {
+        let same_named = s.app.proxies.clone();
+        s.app.apply_event(BackendEvent::Subscriptions(
+            s.app.settings.subscriptions.clone(),
+            Some("backup-local".into()),
+        ));
+        assert!(s.app.proxies.proxies.is_empty());
+        s.app.apply_event(BackendEvent::Proxies(same_named));
+        s.go_to_proxy_group(Some("节点选择".into()));
+    });
+    rt.pointer_up(x, y);
+    rt.frame(0.2);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(
+        rt.state.app.proxies.proxies["节点选择"].now.as_deref(),
+        Some("自动选择")
+    );
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().level,
+        ToastLevel::Warning
+    );
+    click_key(&mut rt, "node-节点选择-香港 01", 0.3);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            subscription_id: Some("backup-local".into()),
+            group: "节点选择".into(),
+            node: "香港 01".into(),
+        }
+    );
+}
+
+#[test]
+fn held_proxy_press_cannot_follow_a_same_named_node_across_a_redraw() {
+    let (mut main, main_commands) = make_runtime(Page::Proxies);
+    main.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
+    main.frame(0.1);
+    let mut preview = main.state.app.popover_snapshot();
+    preview.set_proxy_mode(OutboundMode::Global);
+    let (menu, menu_commands) = make_menubar_preview_runtime(preview, (340.0, 800.0), true);
+    for (mut rt, commands, key) in [
+        (main, main_commands, "node-节点选择-香港 01"),
+        (menu, menu_commands, "mb-node-东京 02"),
+    ] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.update(|s, _| {
+            s.app.settings.active_subscription_id = Some("backup-local".into());
+        });
+        rt.frame(0.2);
+        rt.pointer_up(x, y);
+        rt.frame(0.3);
+        assert!(commands.try_recv().is_err(), "stale press on {key}");
+        click_key(&mut rt, key, 0.4);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(UiCommand::SelectProxy { subscription_id: Some(id), .. }) if id == "backup-local"
+        ));
+    }
+}
+
+#[test]
+fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order() {
+    let (mut rt, commands) = make_runtime(Page::Overview);
+    rt.update(|s, _| {
+        s.app.proxies.proxies.insert(
+            "GLOBAL".into(),
+            ProxyNode {
+                name: "GLOBAL".into(),
+                proxy_type: "Selector".into(),
+                all: Some(vec!["自动选择".into(), "DIRECT".into(), "东京 01".into()]),
+                now: Some("DIRECT".into()),
+                ..Default::default()
+            },
+        );
+        s.app.mode = OutboundMode::Global;
+        s.app.proxy_search = "旧搜索".into();
+        s.proxy_search_edit.replace_text("旧搜索");
+        s.app.proxy_region = meowoo_model::RegionFilter::Region(meowoo_model::RegionCode::Us);
+        s.go_to_proxy_group(None);
+    });
+    for i in 1..=30 {
+        rt.frame(f64::from(i) / 60.0);
+    }
+    assert_eq!(rt.state.app.page, Page::Proxies);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    assert!(rt.state.proxy_search_edit.text.is_empty());
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["3 个选项 · 1 个节点"]
+    );
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "全局出口")
+    );
+    assert!(rt.find("px-favorite-DIRECT").is_none());
+    assert!(rt.find("px-favorite-自动选择").is_none());
+    let global_y = rt.find("grp-GLOBAL").unwrap().1;
+    let before: Vec<_> = rt
+        .state
+        .app
+        .ordered_groups()
+        .iter()
+        .map(|g| g.name.clone())
+        .collect();
+    let (x, y) = rt.find(&format!("grp-{}", before[0])).unwrap();
+    assert!(global_y < y);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x, y + 54.0);
+    rt.frame(0.55);
+    rt.pointer_up(x, y + 54.0);
+    rt.frame(0.60);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("expected group order")
+    };
+    let mut expected = before;
+    expected.swap(0, 1);
+    assert_eq!(saved.proxy_group_order(), expected);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    click_key(&mut rt, "node-GLOBAL-东京 01", 0.65);
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::SelectProxy {
+            subscription_id: Some("nebula".into()),
+            group: "GLOBAL".into(),
+            node: "东京 01".into()
+        }
+    );
+    assert!(rt.state.app.settings.recent_nodes().is_empty());
+    click_key(&mut rt, "grp-OpenAI", 0.75);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("OpenAI"));
+    click_key(&mut rt, "grp-GLOBAL", 0.8);
+    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    rt.update(|s, _| {
+        s.app.set_proxy_mode(OutboundMode::Rule);
+        s.go_to_proxy_group(Some("OpenAI".into()));
+    });
+    rt.frame(0.9);
+    assert!(rt.find("grp-GLOBAL").is_none());
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["OpenAI"]);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "仅此服务")
+    );
+    rt.update(|s, _| s.go_to_proxy_group(Some("不存在".into())));
+    rt.frame(1.0);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["兜底"]);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "主策略")
+    );
+    rt.update(|s, _| s.go_to_proxy_group(Some("自动选择".into())));
+    rt.frame(1.1);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "主策略")
+    );
+    rt.update(|s, _| {
+        s.app.proxies.proxies.get_mut("节点选择").unwrap().now = Some("香港 01".into());
+    });
+    rt.frame(1.2);
+    assert!(
+        texts_under_key(&rt, "px-group-header")
+            .iter()
+            .any(|t| t == "仅此服务")
+    );
+}
+
+#[test]
+fn proxies_jump_reveals_the_group_header_once_after_scrolling() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Settings;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("content-scroll", 0.0, 520.0));
+    rt.frame(0.05);
+    rt.update(|s, _| s.go_to_proxy_group(Some("OpenAI".into())));
+    rt.frame(0.1);
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.15, tx);
+    });
+    rt.frame(0.15);
+    let header_y = |rt: &Runtime<UiState>| rt.presented("px-group-header").unwrap().0[1];
+    assert!(
+        header_y(&rt) >= TOOLBAR_HEIGHT,
+        "header offscreen at {}",
+        header_y(&rt)
+    );
+    rt.update(|_, tx| tx.scroll_to_instant("content-scroll", 0.0, 520.0));
+    rt.frame(0.2);
+    rt.update(|s, tx| {
+        crate::on_poll(s, 0.25, tx);
+    });
+    rt.frame(0.25);
+    assert!(header_y(&rt) < 0.0, "manual scroll must be preserved");
+}
+
+#[test]
+fn proxies_favorites_recent_and_low_multiplier_filters_target_real_members_only() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    let subscription = rt.state.app.active_subscription().unwrap().name.clone();
+    assert!(texts_under_key(&rt, "px-subscription").contains(&subscription));
+    click_key(&mut rt, "px-favorite-香港 01", 0.05);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("expected favorite save")
+    };
+    assert_eq!(saved.favorite_nodes(), ["香港 01"]);
+    assert!(
+        commands.try_recv().is_err(),
+        "favoriting must not switch nodes"
+    );
+    click_key(&mut rt, "px-favorites", 0.1);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
+    assert!(rt.find("node-自动选择-香港 01").is_some());
+    click_key(&mut rt, "px-favorite-香港 01", 0.15);
+    assert!(rt.state.app.settings.favorite_nodes().is_empty());
+    assert!(rt.find("px-nodes-empty").is_some());
+    click_key(&mut rt, "px-clear-filter", 0.2);
+    assert!(rt.find("node-自动选择-香港 02").is_some());
+    rt.update(|s, _| {
+        for name in ["香港 01", "东京 01", "DIRECT", "已移除"] {
+            s.app.settings.record_recent_node(name);
+        }
+    });
+    rt.frame(0.25);
+    click_key(&mut rt, "px-recent", 0.3);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["2 个选项 · 2 个节点"]
+    );
+    assert!(
+        rt.find("node-自动选择-东京 01").unwrap().0 < rt.find("node-自动选择-香港 01").unwrap().0
+    );
+    click_key(&mut rt, "region-香港", 0.35);
+    assert!(rt.find("node-自动选择-东京 01").is_none());
+
+    rt.update(|s, _| {
+        let name = "香港 低倍率 [0.2x]";
+        let nodes = &mut s.app.proxies.proxies;
+        nodes.insert(
+            name.into(),
+            ProxyNode {
+                name: name.into(),
+                proxy_type: "Trojan".into(),
+                ..Default::default()
+            },
+        );
+        nodes
+            .get_mut("OpenAI")
+            .unwrap()
+            .all
+            .as_mut()
+            .unwrap()
+            .push(name.into());
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.4);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["OpenAI"]);
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
+    let card = texts_under_key(&rt, "node-OpenAI-香港 低倍率 [0.2x]");
+    for label in ["香港", "倍率 0.2x", "未测"] {
+        assert!(card.iter().any(|t| t == label), "{card:?}");
+    }
+    click_key(&mut rt, "px-low-multiplier", 0.45);
+    assert!(rt.find("node-OpenAI-香港 01").is_some());
+    click_key(&mut rt, "px-low-multiplier", 0.5);
+    rt.update(|s, _| {
+        s.app.rules.rules.last_mut().unwrap().proxy = "节点选择".into();
+        s.go_to_proxy_group(None);
+    });
+    rt.frame(0.55);
+    assert!(rt.find("node-节点选择-自动选择").is_some());
+    rt.update(|s, _| {
+        let id = s.app.settings.active_subscription_id.clone();
+        let cfg = s.app.settings.usage_estimate_mut(id.as_deref());
+        cfg.auto_parse_multiplier = false;
+        cfg.node_multiplier_overrides
+            .insert("香港 01".into(), meowoo_model::NodeMultiplier::ONE);
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.6);
+    assert!(rt.find("px-nodes-empty").is_some());
+    rt.update(|s, _| {
+        let id = s.app.settings.active_subscription_id.clone();
+        let cfg = s.app.settings.usage_estimate_mut(id.as_deref());
+        cfg.node_multiplier_overrides.insert(
+            "香港 01".into(),
+            meowoo_model::NodeMultiplier::from_milli(500),
+        );
+        s.go_to_low_multiplier_nodes();
+    });
+    rt.frame(0.65);
+    assert_eq!(texts_under_key(&rt, "px-group-title"), ["节点选择"]);
+    assert!(
+        texts_under_key(&rt, "node-节点选择-香港 01")
+            .iter()
+            .any(|label| label == "倍率 0.5x")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "px-member-count"),
+        ["1 个选项 · 1 个节点"]
+    );
+}
+
+#[test]
+fn proxies_long_names_expand_within_cards_and_leave_controls_reachable() {
+    let group = "与其他策略组同名的超长服务选择器-日本节点-东京线路".repeat(3);
+    let name = "TokyoServerWithAnUnbrokenLongIdentifier".repeat(3);
+    let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+    app.page = Page::Proxies;
+    app.settings.subscriptions[0].name = "长订阅名称".repeat(12);
+    app.proxies.proxies.insert(
+        group.clone(),
+        ProxyNode {
+            name: group.clone(),
+            proxy_type: "Selector".into(),
+            all: Some(vec![name.clone()]),
+            now: Some(name.clone()),
+            ..Default::default()
+        },
+    );
+    app.proxies.proxies.insert(
+        name.clone(),
+        ProxyNode {
+            name: name.clone(),
+            proxy_type: "Shadowsocks".into(),
+            ..Default::default()
+        },
+    );
+    app.selected_group = Some(group.clone());
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (960.0, 640.0),
+        Env::new(false, 2.0),
+    );
+    for i in 0..=60 {
+        rt.frame(f64::from(i) / 60.0);
+    }
+    let node_key = format!("node-{group}-{name}");
+    let height = |rt: &Runtime<UiState>, key: &str| rt.presented(key).unwrap().0[3];
+    let title_h = height(&rt, "px-group-title");
+    let node_h = height(&rt, &node_key);
+    for expanded in [false, true] {
+        assert_eq!(rt.state.proxy_names_expanded, expanded);
+        assert_card_bounds_invariant(&rt, "px-groups-card", "long names");
+        for key in ["px-group-header", &node_key, "px-subscription"] {
+            let ([x, _, w, _], _) = rt.presented(key).unwrap();
+            assert!(x + w <= 960.0 - 23.5, "{key} outside viewport");
+            for el in rt
+                .elements()
+                .iter()
+                .filter(|el| !el.exiting && el.path.contains(&format!("/{key}/")))
+            {
+                let [left, _, width, _] = el.rect;
+                assert!(
+                    left >= x - 0.5 && left + width <= x + w + 0.5,
+                    "{} outside {key} [{x}, {w}] at [{left}, {width}]",
+                    el.path
+                );
+            }
+        }
+        assert!(rt.find("px-test").is_some());
+        assert!(rt.find("px-sort").is_some());
+        if !expanded {
+            click_key(&mut rt, "px-expand-names", 1.05);
+            for i in 1..=60 {
+                rt.frame(1.05 + f64::from(i) / 60.0);
+            }
+        }
+    }
+    assert!(height(&rt, "px-group-title") > title_h);
+    assert!(height(&rt, &node_key) > node_h);
+    click_key(&mut rt, "px-expand-names", 2.1);
+    for i in 1..=60 {
+        rt.frame(2.1 + f64::from(i) / 60.0);
+    }
+    assert_eq!(height(&rt, &node_key), node_h);
+}
+
+#[test]
+fn proxies_latency_uses_real_samples_and_retains_last_success_during_retests() {
+    let (mut rt, _) = make_runtime(Page::Proxies);
+    let key = "node-自动选择-香港 01";
+    rt.update(|s, _| {
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.history.clear();
+        node.delay = None;
+        node.alive = false;
+    });
+    rt.frame(0.05);
+    let labels = texts_under_key(&rt, key);
+    assert!(labels.iter().any(|t| t == "未测"));
+    assert!(!labels.iter().any(|t| t == "超时" || t.contains("最近成功")));
+    rt.update(|s, _| s.app.proxies.proxies.get_mut("香港 01").unwrap().delay = Some(0));
+    rt.frame(0.1);
+    assert!(texts_under_key(&rt, key).iter().any(|t| t == "失败"));
+    rt.update(|s, _| {
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.delay = None;
+        node.history.push(DelayHistoryEntry {
+            time: "2020-03-03T08:45:00Z".into(),
+            delay: 24,
+        });
+    });
+    rt.frame(0.15);
+    assert!(texts_under_key(&rt, key).iter().any(|t| t == "24 ms"));
+    rt.update(|s, _| s.app.testing_group = Some("自动选择".into()));
+    rt.frame(0.2);
+    let testing = texts_under_key(&rt, key);
+    assert!(testing.iter().any(|t| t == "测速中"));
+    assert!(testing.iter().any(|t| t == "最近成功 2020-03-03"));
+    rt.update(|s, _| {
+        s.app.testing_group = None;
+        let node = s.app.proxies.proxies.get_mut("香港 01").unwrap();
+        node.history.push(DelayHistoryEntry {
+            time: "2020-03-04T08:45:00Z".into(),
+            delay: 0,
+        });
+    });
+    rt.frame(0.25);
+    let timeout = texts_under_key(&rt, key);
+    assert!(timeout.iter().any(|t| t == "超时"));
+    assert!(timeout.iter().any(|t| t == "最近成功 2020-03-03"));
 }
 
 #[test]
@@ -4498,7 +5070,7 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                         "stats-kpi-total",
                         "stats-kpi-proxy",
                         "stats-kpi-direct",
-                        "stats-kpi-blocked",
+                        "stats-kpi-unclassified",
                     ];
                     let mut first_kpi_h: Option<f32> = None;
                     for key in kpi_keys {
@@ -4755,20 +5327,15 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
 
     // 1. User enters an unreachable URL on empty Proxies onboarding page and clicks add.
     rt.update(|s, _| {
-        s.empty_sub_url_edit
+        s.sub_source_edit
             .replace_text("http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42");
     });
     rt.frame(0.02);
     click_key(&mut rt, "pe-add-btn", 0.04);
-    assert_eq!(
-        cmd_rx
-            .try_recv()
-            .expect("initial AddRemoteSubscription dispatched"),
-        UiCommand::AddRemoteSubscription {
-            name: "127.0.0.1:19999".into(),
-            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
-        }
-    );
+    let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
+        panic!("expected URL preview");
+    };
+    assert_eq!(source, rt.state.sub_source_edit.text);
 
     // 2. Backend returns structured Chinese summary + redacted raw diagnostic detail.
     let summary =
@@ -4783,9 +5350,9 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
         )))
         .expect("send toast");
     ev_tx
-        .send(BackendEvent::SubscriptionImportFinished {
-            ok: false,
-            error: Some(summary.into()),
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Err(summary.into()),
         })
         .expect("send import finished");
     rt.update(|s, _| {
@@ -4829,15 +5396,16 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     click_key(&mut rt, "toast-more", 0.24);
     assert!(rt.state.app.toast_details_open);
     click_key(&mut rt, "pe-add-btn", 0.28);
-    assert_eq!(
-        cmd_rx
-            .try_recv()
-            .expect("retry AddRemoteSubscription dispatched while toast visible"),
-        UiCommand::AddRemoteSubscription {
-            name: "127.0.0.1:19999".into(),
-            url: "http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42".into(),
-        }
-    );
+    let UiCommand::PreviewSubscription {
+        request_id: retry,
+        source: retry_source,
+    } = cmd_rx.try_recv().unwrap()
+    else {
+        panic!("expected retry while toast visible");
+    };
+    assert_ne!(request_id, retry);
+    assert_eq!(retry_source, source);
+    let request_id = retry;
     ev_tx
         .send(BackendEvent::Toast(ToastNotice::new(
             ToastLevel::Error,
@@ -4847,9 +5415,9 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
         )))
         .expect("send retry toast");
     ev_tx
-        .send(BackendEvent::SubscriptionImportFinished {
-            ok: false,
-            error: Some(summary.into()),
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Err(summary.into()),
         })
         .expect("send retry finished");
     rt.update(|s, _| {
@@ -5493,7 +6061,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         app.page = Page::Proxies;
         app.proxies = ProxiesSnapshot::default();
         let mut ui = UiState::new(app, None);
-        ui.empty_sub_url_edit
+        ui.sub_source_edit
             .replace_text("https://sub.example.com/demo");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
@@ -6397,6 +6965,317 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
 }
 
 #[test]
+fn stats_split_keeps_sampled_totals_after_close_and_marks_live_domain_scope() {
+    use meowoo_model::{
+        CivilDate, ConnectionEntry, ConnectionsSnapshot, OutboundMode, TrafficLedger,
+        TrafficSampler, WeightedConnectionSampleOutcome,
+    };
+    let (mut rt, _) = make_runtime(Page::Stats);
+    let ts = CivilDate::try_new(2026, 12, 25).unwrap().start_local_secs() as u64 - 8 * 3600 + 60;
+    let mut conn = ConnectionEntry {
+        id: "open".into(),
+        chains: vec!["DIRECT".into()],
+        download: 2 * 1024 * 1024,
+        ..Default::default()
+    };
+    conn.metadata.process = "LocalBrowser".into();
+    conn.metadata.host = "active.example".into();
+    let snap = ConnectionsSnapshot {
+        download_total: conn.download,
+        connections: vec![
+            conn,
+            ConnectionEntry {
+                id: "block".into(),
+                chains: vec!["REJECT".into()],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut sampler = TrafficSampler::new();
+    let WeightedConnectionSampleOutcome::Complete(sample) =
+        sampler.sample_connections_weighted(&snap, OutboundMode::Rule, None)
+    else {
+        panic!("sample should be attributable");
+    };
+    let mut ledger = TrafficLedger::default();
+    ledger.record_sample(ts, sample, None, 1, Default::default(), 8 * 3600);
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting =
+            ledger.summarize_with_local_time(ts, &s.app.settings, |_| 8 * 3600);
+        s.app.connections = snap;
+    });
+    rt.frame(0.1);
+    assert!(
+        texts_under_key(&rt, "stats-retention-note")
+            .join("")
+            .contains("UTC+08:00")
+    );
+    assert!(texts_under_key(&rt, "stats-split-bar-chart").contains(&"12/25".to_owned()));
+    let active = texts_under_key(&rt, "stats-active-connections").join("");
+    assert!(active.contains("当前活跃连接 2 条") && active.contains("拦截标记 1 条"));
+    assert!(active.contains("未记录"));
+    click_key(&mut rt, "stats-rank-domain", 0.2);
+    let title = texts_under_key(&rt, "stats-rank-scope").join("");
+    assert!(title.contains("域名仅实时显示"));
+    click_key(&mut rt, "stats-range-30d", 0.3);
+    assert_eq!(texts_under_key(&rt, "stats-rank-scope").join(""), title);
+    assert_eq!(
+        texts_under_key(&rt, "stats-active-connections").join(""),
+        active
+    );
+    assert!(texts_under_key(&rt, "stats-split-rank-card").contains(&"active.example".to_owned()));
+    let total = texts_under_key(&rt, "stats-kpi-total");
+    assert!(!total.join("").contains("新建"));
+    rt.update(|s, _| s.app.connections.connections.clear());
+    rt.frame(0.4);
+    assert_eq!(texts_under_key(&rt, "stats-kpi-total"), total);
+    assert!(
+        texts_under_key(&rt, "stats-rank-empty")
+            .join("")
+            .contains("没有活跃连接")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-split-rank-card")
+            .join("")
+            .contains("前 0 项")
+    );
+    click_key(&mut rt, "stats-rank-history", 0.5);
+    assert!(texts_under_key(&rt, "stats-rank-row-0").contains(&"LocalBrowser".to_owned()));
+    assert!(
+        texts_under_key(&rt, "stats-rank-scope")
+            .join("")
+            .contains("采样覆盖 1 个本地日")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-rank-row-0")
+            .join("")
+            .contains("连接")
+    );
+}
+
+#[test]
+fn stats_domain_consent_is_explicit_and_follows_confirmed_ledger_state() {
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-rank-domain", 0.1);
+    assert!(
+        texts_under_key(&rt, "stats-domain-history")
+            .join("")
+            .contains("开启域名历史")
+    );
+    click_key(&mut rt, "stats-domain-history", 0.2);
+    assert!(
+        commands
+            .try_iter()
+            .any(|c| c == UiCommand::SetDomainHistory(true))
+    );
+    assert!(!rt.state.app.traffic_accounting.domain_history_enabled);
+    rt.update(|s, _| s.app.traffic_accounting.domain_history_enabled = true);
+    rt.frame(0.3);
+    assert!(
+        texts_under_key(&rt, "stats-domain-history")
+            .join("")
+            .contains("关闭并清空")
+    );
+    click_key(&mut rt, "stats-rank-live", 0.4);
+    click_key(&mut rt, "stats-rank-history", 0.5);
+    assert_eq!(rt.state.app.stats.rank_dim, StatsRankDimension::Domain);
+    click_key(&mut rt, "stats-domain-history", 0.6);
+    assert!(
+        commands
+            .try_iter()
+            .any(|c| c == UiCommand::SetDomainHistory(false))
+    );
+}
+
+#[test]
+fn stats_domain_rank_admits_a_late_large_host_and_marks_only_truncated_history() {
+    use meowoo_model::{
+        SECS_PER_DAY, TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
+    };
+
+    let now = 20_000 * SECS_PER_DAY;
+    let snap = ConnectionsSnapshot {
+        download_total: 10_064,
+        connections: (0..=64)
+            .map(|i| ConnectionEntry {
+                id: format!("{i:02}"),
+                metadata: ConnectionMetadata {
+                    host: format!("site{i}.example"),
+                    process: "Browser".into(),
+                    ..Default::default()
+                },
+                chains: vec!["DIRECT".into()],
+                download: if i == 64 { 10_000 } else { 1 },
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut ledger = TrafficLedger::default();
+    ledger.set_domain_history(true);
+    let WeightedConnectionSampleOutcome::Complete(sample) =
+        TrafficSampler::new().sample_with_history(&snap, OutboundMode::Rule, None, true)
+    else {
+        panic!("unexpected fallback");
+    };
+    ledger.record_sample(now, sample, None, 1, Default::default(), 0);
+    let summary = ledger.summarize(now + SECS_PER_DAY, &[], None);
+    let ranks = &summary.sampled_rankings[&StatsRange::Days7];
+    assert_eq!(ranks.domains.sampled_bytes, 10_063);
+    assert_eq!(ranks.domains.items[0].bytes, 10_000);
+    assert_eq!(ranks.apps.sampled_bytes, 10_064);
+    assert_eq!(summary.last_7d.direct_down, 10_064);
+    let (mut rt, _) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.stats.range = StatsRange::Days7;
+        s.app.traffic_accounting = summary;
+    });
+    rt.frame(0.1);
+    let scope = |rt: &Runtime<UiState>| texts_under_key(rt, "stats-rank-scope").join("");
+    assert!(!scope(&rt).contains("截断"));
+    click_key(&mut rt, "stats-rank-domain", 0.2);
+    assert!(texts_under_key(&rt, "stats-rank-row-0").contains(&"site64.example".to_owned()));
+    assert!(scope(&rt).contains("每日最多 64 项，排行已截断"));
+    click_key(&mut rt, "stats-range-today", 0.3);
+    assert!(!scope(&rt).contains("截断"));
+    click_key(&mut rt, "stats-range-7d", 0.4);
+    click_key(&mut rt, "stats-rank-live", 0.5);
+    assert!(!scope(&rt).contains("截断"));
+}
+
+#[test]
+fn stats_dense_ranges_group_equal_local_day_spans_and_label_each_start() {
+    use meowoo_model::{CivilDate, TrafficLedger, TrafficSplitBytes};
+    let (mut rt, _) = make_runtime(Page::Stats);
+    let mut ledger = TrafficLedger::default();
+    let local = 8 * 3600;
+    let first = CivilDate::try_new(2026, 12, 2).unwrap().start_local_secs() as u64 - local + 60;
+    for day in [0, 1, 2, 3, 4, 5, 6, 7, 29] {
+        ledger.record_delta(
+            first + day * 86400,
+            TrafficSplitBytes {
+                direct_up: 2,
+                proxy_down: 1,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+    rt.update(|s, _| {
+        s.app.stats.split_by_range.clear();
+        s.app.traffic_accounting =
+            ledger.summarize_with_local_time(first + 29 * 86400, &s.app.settings, |_| local as i32);
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "stats-range-30d", 0.2);
+    let period = rt.state.app.resolved_split_period();
+    assert_eq!(period.total_bytes, 27);
+    assert_eq!(
+        period
+            .buckets
+            .iter()
+            .map(|b| b.proxy_bytes)
+            .collect::<Vec<_>>(),
+        [5, 3, 0, 0, 0, 1]
+    );
+    assert_eq!(period.buckets[0].label, "12/02");
+    assert_eq!(period.buckets[5].label, "12/27");
+    assert!(
+        texts_under_key(&rt, "stats-split-bar-card")
+            .join("")
+            .contains("每柱 5 天，标首日")
+    );
+    click_key(&mut rt, "stats-range-90d", 0.3);
+    let period = rt.state.app.resolved_split_period();
+    assert_eq!(
+        period
+            .buckets
+            .iter()
+            .map(|b| b.direct_bytes)
+            .collect::<Vec<_>>(),
+        [0, 0, 0, 0, 16, 2]
+    );
+    assert_eq!(period.buckets[4].label, "12/02");
+    assert!(
+        texts_under_key(&rt, "stats-split-bar-card")
+            .join("")
+            .contains("每柱 15 天，标首日")
+    );
+}
+
+#[test]
+fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
+    use meowoo_model::{CivilDate, TrafficLedger};
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.1);
+    click_key(&mut rt, "stats-sub-backup-local", 0.2);
+    click_key(&mut rt, "stats-usage-settings-btn", 0.3);
+    assert!(rt.find("stats-modal-zone-in").is_some());
+    assert_eq!(rt.state.stats_modal_zone_edit.text, "+00:00");
+    rt.update(|s, _| s.stats_modal_zone_edit.replace_text("+14:15"));
+    rt.frame(0.4);
+    click_key(&mut rt, "stats-modal-save", 0.5);
+    assert!(rt.state.stats_config_modal_open);
+    assert!(
+        texts_under_key(&rt, "stats-modal-error")
+            .join("")
+            .contains("时区")
+    );
+    assert!(commands.try_recv().is_err());
+    rt.update(|s, _| {
+        s.stats_modal_zone_edit.replace_text("+05:45");
+        s.stats_modal_reset_edit.replace_text("31");
+    });
+    rt.frame(0.6);
+    click_key(&mut rt, "stats-modal-save", 0.7);
+    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+        panic!("settings");
+    };
+    let cfg = saved.usage_estimate_for(Some("backup-local"));
+    assert_eq!(cfg.reset_offset.to_string(), "UTC+05:45");
+    assert_eq!(
+        saved
+            .usage_estimate_for(Some("nebula"))
+            .reset_offset
+            .to_string(),
+        "UTC+00:00"
+    );
+    let UiCommand::ConfigureSubscriptionUsage {
+        subscription_id,
+        config,
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("ledger config");
+    };
+    assert_eq!(subscription_id, "backup-local");
+    assert_eq!(config.reset_offset, cfg.reset_offset);
+    let now = CivilDate::try_new(2026, 2, 28).unwrap().start_local_secs() as u64 - 345 * 60 + 60;
+    rt.update(|s, _| {
+        s.app.stats.usage_telemetry_by_sub.clear();
+        s.app.traffic_accounting = TrafficLedger::default().summarize_with_settings(now, &saved);
+    });
+    rt.frame(0.8);
+    assert!(
+        texts_under_key(&rt, "stats-cycle-meta")
+            .join("")
+            .contains("UTC+05:45")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-today-axis"),
+        ["今天 02/28 · 第 1 天"]
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-curve-range-axis")[1],
+        "下次重置 03/31 · UTC+05:45"
+    );
+    click_key(&mut rt, "stats-usage-settings-btn", 0.9);
+    assert_eq!(rt.state.stats_modal_zone_edit.text, "+05:45");
+}
+
+#[test]
 fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
 
@@ -6429,7 +7308,7 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
         "stats-kpi-total",
         "stats-kpi-proxy",
         "stats-kpi-direct",
-        "stats-kpi-blocked",
+        "stats-kpi-unclassified",
         "stats-split-bar-chart",
         "stats-split-donut-chart",
         "stats-donut-proxy",
@@ -6492,6 +7371,134 @@ fn stats_page_split_tab_ranges_ranks_retention_no_export_and_empty_state() {
 }
 
 #[test]
+fn stats_usage_compares_same_name_plans_without_switching_the_active_subscription() {
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        for sub in &mut s.app.settings.subscriptions {
+            sub.name = "同名套餐".into();
+        }
+    });
+    rt.frame(0.01);
+    click_key(&mut rt, "stats-tab-usage", 0.05);
+    click_key(&mut rt, "stats-sub-backup-local", 0.10);
+    assert!(commands.try_recv().is_err());
+    assert_eq!(rt.state.app.active_subscription().unwrap().id, "nebula");
+    assert_eq!(
+        rt.state.app.stats_target_subscription().unwrap().id,
+        "backup-local"
+    );
+    let active = texts_under_key(&rt, "stats-sub-nebula");
+    let backup = texts_under_key(&rt, "stats-sub-backup-local");
+    assert!(active.iter().any(|text| text == "同名套餐 · 1"));
+    assert!(active.iter().any(|text| text == "使用中"));
+    assert!(!active.iter().any(|text| text == "正在查看"));
+    assert!(backup.iter().any(|text| text == "同名套餐 · 2"));
+    assert!(backup.iter().any(|text| text == "正在查看"));
+    assert!(!backup.iter().any(|text| text == "使用中"));
+    assert_eq!(
+        texts_under_key(&rt, "stats-plan-balance-backup-local"),
+        ["剩余 36.00 GB"]
+    );
+    assert_eq!(
+        rt.state
+            .app
+            .resolved_stats_usage()
+            .budget_label()
+            .as_deref(),
+        Some("约 4 天用完 · 3 GB/天")
+    );
+    assert_eq!(
+        rt.state
+            .app
+            .popover_snapshot()
+            .resolved_active_subscription_usage()
+            .budget_label(),
+        rt.state
+            .app
+            .resolved_active_subscription_usage()
+            .budget_label()
+    );
+    let primary_bytes = rt
+        .state
+        .app
+        .resolved_active_subscription_usage()
+        .remaining_bytes
+        .unwrap();
+    assert_eq!(
+        texts_under_key(&rt, "stats-plan-balance-nebula"),
+        [format!(
+            "剩余 {}",
+            meowoo_model::format::format_bytes(primary_bytes)
+        )]
+    );
+    let advice = texts_under_key(&rt, "stats-usage-budget").join("");
+    assert!(
+        advice.contains("约 4 天用完")
+            && advice.contains("余下 12 天")
+            && advice.contains("每天可用约 3 GB")
+    );
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(note.contains("本机估算") && note.contains("其他设备"));
+    click_key(&mut rt, "stats-usage-settings-btn", 0.2);
+    assert!(
+        texts_under_key(&rt, "stats-usage-modal")
+            .join("")
+            .contains("同名套餐 · 2")
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn stats_demo_calibration_previews_each_crossing_only_once_without_a_backend() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    app.stats.tab = StatsTab::Usage;
+    app.stats.selected_subscription_id = Some("backup-local".into());
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    for (i, (amount, level, message)) in [
+        ("184", ToastLevel::Warning, "90%"),
+        ("188", ToastLevel::Success, "已校准"),
+        ("206", ToastLevel::Error, "超出"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.update(|s, _| {
+            s.app.toast = None;
+            s.stats_calibrate_edit.replace_text(amount);
+        });
+        rt.frame(i as f64 + 0.1);
+        click_key(&mut rt, "stats-calibrate-btn", i as f64 + 0.2);
+        let notice = rt.state.app.toast.as_ref().expect("calibration notice");
+        assert_eq!(notice.level, level);
+        assert!(notice.title.contains(message));
+    }
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("已超额")
+    );
+}
+
+fn confirm_usage_calibration(rt: &mut Runtime<UiState>, id: &str, gb: u64, time: f64) {
+    rt.update(|s, _| {
+        let now = s.app.traffic_accounting.as_of_unix.max(1_796_390_400);
+        let mut ledger = meowoo_model::TrafficLedger::default();
+        ledger.calibrate_subscription(id, gb << 30, now);
+        let summary = ledger.summarize_with_settings(now, &s.app.settings);
+        s.app
+            .apply_event(BackendEvent::TrafficAccounting(Box::new(summary)));
+    });
+    rt.frame(time);
+}
+
+#[test]
 fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     let (mut rt, cmd_rx) = make_runtime(Page::Stats);
 
@@ -6550,28 +7557,29 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert!(rt.find("stats-calibrate-err").is_some());
     assert!(cmd_rx.try_recv().is_err());
 
-    // Valid calibration to 184 GB (92%) crosses 80% & 90% -> fires ONE Warning toast for 90%.
+    // Only the backend can claim thresholds when the window is connected.
     rt.update(|s, _| {
         s.stats_calibrate_edit.replace_text("184");
     });
     rt.frame(0.30);
     click_key(&mut rt, "stats-calibrate-btn", 0.35);
     assert!(rt.state.stats_calibrate_error.is_none());
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings after local calibration"),
-        UiCommand::SaveSettings(_)
-    ));
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("CalibrateSubscriptionUsage after local calibration"),
-        UiCommand::CalibrateSubscriptionUsage { ref subscription_id, .. } if subscription_id == "backup-local"
-    ));
-    let first_toast = rt.state.app.toast.clone().expect("90% alert toast emitted");
-    assert_eq!(first_toast.level, ToastLevel::Warning);
-    assert!(first_toast.title.contains("90%"));
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 184 << 30
+        }
+    );
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(rt.state.app.toast.as_ref().unwrap().level, ToastLevel::Info);
+    assert_eq!(rt.state.app.toast.as_ref().unwrap().title, "校准请求已提交");
+    assert_ne!(rt.state.app.resolved_stats_usage().used_bytes, 184 << 30);
+    confirm_usage_calibration(&mut rt, "backup-local", 184, 0.36);
+    assert_eq!(
+        rt.state.app.resolved_stats_usage().alert_level,
+        UsageAlertLevel::Warning { threshold_pct: 90 }
+    );
 
     // Re-calibrating to 188 GB (94%) in the SAME cycle must NOT re-fire 80% or 90% alert toast.
     rt.update(|s, _| {
@@ -6580,32 +7588,38 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     });
     rt.frame(0.40);
     click_key(&mut rt, "stats-calibrate-btn", 0.45);
-    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
-    let _ = cmd_rx
-        .try_recv()
-        .expect("CalibrateSubscriptionUsage dispatched");
-    let second_toast = rt
-        .state
-        .app
-        .toast
-        .clone()
-        .expect("calibration success toast");
-    assert_eq!(second_toast.level, ToastLevel::Success);
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 188 << 30
+        }
+    );
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "backup-local", 188, 0.46);
+    assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 188 << 30);
 
-    // Calibrating to 206 GB (103%) crosses 100% -> fires Critical Error toast once.
+    // Highlight an overage once the backend confirms the calibration.
     rt.update(|s, _| {
         s.app.toast = None;
         s.stats_calibrate_edit.replace_text("206");
     });
     rt.frame(0.50);
     click_key(&mut rt, "stats-calibrate-btn", 0.55);
-    let _ = cmd_rx.try_recv().expect("SaveSettings dispatched");
-    let _ = cmd_rx
-        .try_recv()
-        .expect("CalibrateSubscriptionUsage dispatched");
-    let crit_toast = rt.state.app.toast.clone().expect("100% critical toast");
-    assert_eq!(crit_toast.level, ToastLevel::Error);
-    assert!(crit_toast.title.contains("超出"));
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::CalibrateSubscriptionUsage {
+            subscription_id: "backup-local".into(),
+            used_bytes: 206 << 30
+        }
+    );
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "backup-local", 206, 0.56);
+    assert!(
+        texts_under_key(&rt, "stats-usage-remaining")
+            .join("")
+            .contains("已超出")
+    );
     assert_eq!(
         rt.state.app.resolved_stats_usage().alert_level,
         UsageAlertLevel::Critical { threshold_pct: 100 }
@@ -6615,6 +7629,13 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     click_key(&mut rt, "stats-usage-settings-btn", 0.60);
     assert!(rt.state.stats_config_modal_open);
     assert!(rt.find("stats-usage-modal").is_some());
+    assert!(!switch_checked(&rt, "stats-modal-system-notifications"));
+    click_key(&mut rt, "stats-modal-system-notifications", 0.61);
+    click_key(&mut rt, "stats-thresh-80", 0.62);
+    click_key(&mut rt, "stats-modal-alerts", 0.63);
+    assert!(rt.find("stats-modal-system-notifications").is_none());
+    click_key(&mut rt, "stats-modal-alerts", 0.64);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
 
     // Invalid reset day shows inline modal error.
     rt.update(|s, _| {
@@ -6656,10 +7677,18 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     assert_eq!(saved_est.reset_day, 15);
     assert_eq!(saved_est.quota_bytes, Some(500 * 1_073_741_824));
     assert!(!saved_est.auto_parse_multiplier);
+    assert!(saved_est.system_notifications_enabled);
+    assert_eq!(saved_est.alert_thresholds_pct, vec![90, 100]);
+    assert!(
+        !saved_cfg
+            .usage_estimate_for(Some("nebula"))
+            .system_notifications_enabled
+    );
 
     // 4. Open modal again and dismiss via Escape; reopen and clear local config -> Unconfigured state.
     click_key(&mut rt, "stats-usage-settings-btn", 0.95);
     assert!(rt.state.stats_config_modal_open);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
     rt.update(|s, tx| {
         let handled = on_key(
             s,
@@ -6713,7 +7742,7 @@ fn stats_page_dark_light_and_sizes_have_no_overflow_clip_or_traffic_light_overla
             for key in [
                 "page-Stats",
                 "stats-kpi-total",
-                "stats-kpi-blocked",
+                "stats-kpi-unclassified",
                 "stats-split-bar-card",
                 "stats-split-donut-card",
                 "stats-split-rank-card",
@@ -6812,7 +7841,12 @@ fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
     ledger.calibrate_subscription("active", 900 * 1024 * 1024, 1_796_390_401);
     runtime.update(|s, _| {
         s.app.traffic_accounting = ledger.summarize_with_settings(1_796_390_401, &s.app.settings);
-        s.evaluate_live_usage_alerts();
+        let active = s.app.resolved_active_subscription_usage();
+        let (threshold, notice) = active
+            .take_usage_alert(s.app.settings.usage_estimate_mut(Some("active")))
+            .expect("80% on the active plan");
+        assert_eq!(threshold, 80);
+        s.app.apply_event(BackendEvent::Toast(notice));
     });
     assert!(
         runtime
@@ -6916,16 +7950,28 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     assert!(rt.find("stats-kpi-total").is_some());
     assert!(rt.find("stats-split-bar-chart").is_some());
 
-    // Live 80% threshold alert fired automatically and persisted SaveSettings.
+    // Only the resident claims thresholds. A raw snapshot never writes settings or replays a toast.
+    assert!(rt.state.app.toast.is_none());
+    assert!(cmd_rx.try_recv().is_err());
+    let send_alert = |rt: &mut Runtime<UiState>| {
+        let usage = rt.state.app.resolved_active_subscription_usage();
+        let mut saved = rt.state.app.settings.clone();
+        if let Some((_, toast)) = usage.take_usage_alert(saved.usage_estimate_mut(Some("live-sub")))
+        {
+            ev_tx.send(BackendEvent::Settings(Box::new(saved))).unwrap();
+            ev_tx.send(BackendEvent::Toast(toast)).unwrap();
+            rt.update(|s, _| assert!(s.drain_backend_events()));
+        }
+    };
+    send_alert(&mut rt);
     let t80 = rt.state.app.toast.clone().expect("80% live alert toast");
     assert_eq!(t80.level, ToastLevel::Warning);
     assert!(t80.title.contains("80%"));
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings persisted fired alert"),
-        UiCommand::SaveSettings(_)
-    ));
+    assert!(cmd_rx.try_recv().is_err());
+    assert_eq!(
+        rt.state.app.settings.usage_estimates["live-sub"].fired_alerts_by_cycle["2026-12-01"],
+        vec![80]
+    );
 
     // Real billing cycle computed from as_of_unix (Dec 18 / 31 days -> NOT hardcoded elapsed=1 30x blowup!).
     let usage = rt.state.app.resolved_stats_usage();
@@ -6951,6 +7997,7 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     rt.update(|s, _| {
         s.drain_backend_events();
     });
+    send_alert(&mut rt);
     assert!(rt.state.app.toast.is_none());
     assert!(cmd_rx.try_recv().is_err());
 
@@ -6977,6 +8024,9 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     rt.update(|s, _| {
         s.drain_backend_events();
     });
+    assert!(rt.state.app.toast.is_none());
+    send_alert(&mut rt);
+    assert!(cmd_rx.try_recv().is_err());
     let next_toast = rt
         .state
         .app
@@ -6991,7 +8041,15 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
 fn stats_toggling_auto_multiplier_after_calibration_preserves_used_and_future_delta() {
     const GIB: u64 = 1_073_741_824;
 
-    let (mut rt, _cmd_rx) = make_runtime(Page::Stats);
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.10);
 
@@ -7126,7 +8184,9 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
             assert_eq!(texts_under_key(&rt, "ov-host-route-4"), vec!["拦截"]);
             let rule_texts = texts_under_key(&rt, "ov-rule-hits-card");
             assert!(
-                rule_texts.iter().any(|t| t.contains("今天 · 按连接数")),
+                rule_texts
+                    .iter()
+                    .any(|t| t.contains("当前活跃连接 · 按连接数")),
                 "{label}: rule hits card must indicate today's connection-count basis: {rule_texts:?}"
             );
             assert!(
@@ -7296,6 +8356,7 @@ fn subscription_usage_consistency_across_overview_menubar_settings_and_stats() {
     rt.frame(0.05);
     click_key(&mut rt, "stats-calibrate-btn", 0.10);
 
+    confirm_usage_calibration(&mut rt, "backup-local", 155, 0.11);
     let cal_expected = format!(
         "{} / {}",
         format_bytes(155 * 1_073_741_824),
@@ -7364,6 +8425,7 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
             enabled: true,
             quota_bytes: Some(quota),
             reset_day: Some(1),
+            reset_offset: Default::default(),
         },
         calibration: SubscriptionUsageCalibration {
             baseline_used_bytes: baseline,
@@ -7539,16 +8601,12 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     rt.frame(0.20);
     click_key(&mut rt, "stats-calibrate-btn", 0.25);
     assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("SaveSettings after manual calibration"),
-        UiCommand::SaveSettings(_)
-    ));
-    assert!(matches!(
         cmd_rx.try_recv().expect("CalibrateSubscriptionUsage after manual calibration"),
         UiCommand::CalibrateSubscriptionUsage { ref subscription_id, used_bytes }
             if subscription_id == "nebula" && used_bytes == 105 * GIB
     ));
+    assert!(cmd_rx.try_recv().is_err());
+    confirm_usage_calibration(&mut rt, "nebula", 105, 0.26);
     assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 105 * GIB);
     assert!(rt.state.stats_syncing_sub_id.is_none());
     assert!(rt.find("stats-sync-shimmer").is_none());
@@ -8378,7 +9436,7 @@ fn proxies_test_button_guards_core_stopped_and_busy_and_node_grid_memo_skips_unr
     click_key(&mut rt, "px-test", 0.20);
     assert!(matches!(
         cmd_rx.try_recv().expect("TestGroupDelay dispatched"),
-        UiCommand::TestGroupDelay { .. }
+        UiCommand::TestGroupDelay { subscription_id, .. } if subscription_id == rt.state.app.settings.active_subscription_id
     ));
     assert!(rt.state.app.testing_group.is_some());
     assert!(
@@ -8420,7 +9478,7 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
         },
     };
 
-    let (mut rt, cmd_rx) = make_runtime(Page::Settings);
+    let (mut rt, cmd_rx, events) = make_event_runtime(Page::Settings);
     click_key(&mut rt, "sub-add-btn", 0.05);
     click_key(&mut rt, "sub-name-in", 0.08);
     rt.key(KeyEvent {
@@ -8456,7 +9514,11 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
 
     rt.key(cmd_z.clone());
     rt.frame(0.17);
-    assert_eq!(rt.state.sub_source_edit.text, "https://secret.example");
+    assert!(rt.state.sub_source_edit.is_secure());
+    assert_eq!(
+        rt.state.sub_source_edit.text, "https://secret.example/sub?token=topsecret",
+        "secure editors have no undo history"
+    );
     rt.key(cmd_shift_z.clone());
     rt.frame(0.18);
     assert_eq!(
@@ -8465,10 +9527,44 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     );
 
     click_key(&mut rt, "sub-save", 0.20);
-    assert!(matches!(
-        cmd_rx.try_recv().expect("AddRemoteSubscription"),
-        UiCommand::AddRemoteSubscription { .. }
-    ));
+    let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
+        panic!("expected URL preview");
+    };
+    assert_eq!(source, rt.state.sub_source_edit.text);
+    events
+        .send(BackendEvent::SubscriptionPreview {
+            request_id,
+            result: Ok(meowoo_model::SubscriptionPreview {
+                kind: meowoo_model::SubscriptionSourceInputKind::RemoteUrl,
+                source_label: "https://secret.example".into(),
+                suggested_name: "secret.example".into(),
+                node_count: 10,
+            }),
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.21);
+    click_key(&mut rt, "sub-import-activate", 0.22);
+    assert_eq!(
+        cmd_rx.try_recv().unwrap(),
+        UiCommand::ConfirmSubscription {
+            request_id,
+            name: "Corp VPN".into(),
+            activate: true,
+        }
+    );
+    events
+        .send(BackendEvent::SubscriptionImportResult {
+            request_id,
+            result: Ok("corp".into()),
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.23);
     assert!(rt.state.sub_name_edit.text.is_empty());
     assert!(rt.state.sub_source_edit.text.is_empty());
 
@@ -10117,17 +11213,35 @@ fn rules_page_locks_system_hosts_prefix_rows_from_toggle_and_reorder() {
     );
 
     // The first managed rule (index 2) moves DOWN to index 3 rather than up into prefix row 1.
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
     click_key(&mut rt, "rule-up-2", 0.30);
     assert_eq!(
         cmd_rx.try_recv().expect("first managed rule moves down"),
-        UiCommand::ReorderRule { from: 2, to: 3 }
+        UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 3
+        }
     );
 
     // Subsequent managed rules (index 3) move UP to index 2 (staying below locked prefix).
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
     click_key(&mut rt, "rule-up-3", 0.35);
     assert_eq!(
         cmd_rx.try_recv().expect("managed rule moves up safely"),
-        UiCommand::ReorderRule { from: 3, to: 2 }
+        UiCommand::ReorderRule {
+            revision,
+            from: 3,
+            to: 2
+        }
     );
 
     // Managed rule switches remain interactive.
@@ -10401,7 +11515,15 @@ fn stats_today_marker_centers_the_label_and_clamps_at_cycle_edges() {
 
 #[test]
 fn stats_usage_distinguishes_full_quota_from_overage() {
-    let (mut rt, _commands) = make_runtime(Page::Stats);
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+    app.page = Page::Stats;
+    let mut rt = Runtime::new(
+        UiState::new(app, None),
+        shell::view,
+        (1280.0, 820.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
     click_key(&mut rt, "stats-tab-usage", 0.05);
     click_key(&mut rt, "stats-sub-backup-local", 0.15);
     rt.update(|s, _| s.stats_calibrate_edit.replace_text("200"));
@@ -10412,6 +11534,11 @@ fn stats_usage_distinguishes_full_quota_from_overage() {
         ["已达套餐上限"]
     );
     assert_eq!(texts_under_key(&rt, "stats-usage-remaining"), ["剩余 0 B"]);
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("已用完")
+    );
     assert!(
         rt.state
             .app
@@ -10451,23 +11578,42 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     assert_eq!(texts_under_key(&rt, "stats-usage-used-val"), vec!["185.00"]);
     assert!(rt.find("stats-usage-projection-badge").is_none());
     assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("等待计费周期数据")
+    );
+    assert!(
         texts_under_key(&rt, "stats-cycle-meta")
             .join("")
             .contains("等待周期数据")
     );
     rt.update(|s, _| s.app.traffic_accounting.as_of_unix = 1_798_718_400);
     rt.frame(0.2);
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("明日重置")
+    );
+    assert!(
+        !texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("每天")
+    );
     assert_eq!(
         texts_under_key(&rt, "stats-curve-today-axis"),
         vec!["今天 12/31 · 第 31 天"]
     );
     assert_eq!(
         texts_under_key(&rt, "stats-curve-range-axis")[1],
-        "下次重置 01/01"
+        "下次重置 01/01 · UTC+00:00"
     );
     for key in [
         "stats-sub-second",
         "stats-sub-third",
+        "stats-plan-balance-second",
+        "stats-plan-active",
+        "stats-plan-viewing",
+        "stats-usage-view-hint",
         "stats-usage-settings-btn",
         "stats-usage-alert-badge",
         "stats-cycle-meta",
@@ -10480,6 +11626,63 @@ fn stats_usage_cycle_labels_wait_for_accounting_and_keep_controls_visible() {
     }
     click_key(&mut rt, "stats-usage-settings-btn", 0.4);
     assert!(rt.state.stats_config_modal_open);
+    let ([close_x, _, close_w, _], _) = rt.presented("stats-modal-close").expect("close");
+    let ([modal_x, _, modal_w, _], _) = rt.presented("stats-usage-modal").expect("modal");
+    assert!(close_x + close_w <= modal_x + modal_w);
+    click_key(&mut rt, "stats-modal-system-notifications", 0.5);
+    rt.update(|s, _| s.stats_modal_reset_edit.replace_text("32"));
+    rt.frame(0.55);
+    click_key(&mut rt, "stats-modal-save", 0.6);
+    assert!(switch_checked(&rt, "stats-modal-system-notifications"));
+    for key in ["stats-usage-modal", "stats-modal-error", "stats-modal-save"] {
+        let ([_, y, _, height], _) = rt.presented(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!(
+            y >= 46.0 && y + height <= 640.5,
+            "{key} at {y} height {height}"
+        );
+    }
+}
+
+#[test]
+fn stats_usage_explains_sync_failure_and_sparse_history() {
+    let mut state = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+    let (_, load) = crate::SCENES
+        .iter()
+        .find(|(name, _)| *name == "stats-usage-degraded")
+        .unwrap();
+    load(&mut state);
+    let mut rt = Runtime::new(state, shell::view, (960.0, 640.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(
+        note.contains("同步失败") && note.contains("上次同步 昨天") && note.contains("本机估算"),
+        "{note}"
+    );
+    rt.update(|s, _| {
+        s.app
+            .traffic_accounting
+            .subscription_daily_history
+            .get_mut("nebula")
+            .unwrap()
+            .clear();
+        s.app
+            .traffic_accounting
+            .subscription_usages
+            .get_mut("nebula")
+            .unwrap()
+            .cycle_daily_weighted_bytes
+            .clear();
+    });
+    rt.frame(0.1);
+    let advice = texts_under_key(&rt, "stats-usage-budget").join("");
+    assert!(
+        advice.contains("样本不足") && advice.contains("每天可用") && !advice.contains("够用"),
+        "{advice}"
+    );
+    assert_eq!(
+        texts_under_key(&rt, "stats-usage-projection-badge"),
+        ["样本不足"]
+    );
 }
 
 #[test]
@@ -10497,6 +11700,11 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
     rt.frame(0.0);
 
     assert_eq!(texts_under_key(&rt, "stats-source-badge"), vec!["手动校准"]);
+    let note = texts_under_key(&rt, "stats-usage-budget-note").join("");
+    assert!(
+        note.contains("同步失败") && note.contains("手动校准值") && note.contains("本机新增"),
+        "{note}"
+    );
     let cal_status = texts_under_key(&rt, "stats-calibrate-status").join(" ");
     assert!(
         cal_status.contains("手动校准已生效")
@@ -10555,6 +11763,10 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
     );
 
     assert!(rt.find("stats-usage-details-panel").is_none());
+    let ([_, y, _, h], _) = rt
+        .presented("stats-usage-details-toggle")
+        .expect("details toggle");
+    assert!(y + h <= 820.0, "details toggle below viewport: {y} + {h}");
     click_key(&mut rt, "stats-usage-details-toggle", 0.10);
     assert!(rt.find("stats-usage-details-panel").is_some());
     assert!(
@@ -10806,6 +12018,7 @@ fn overview_chain_editor_filters_cycles_and_dispatches_scoped_changes_and_probe(
     assert_eq!(
         rx.try_recv().unwrap(),
         UiCommand::TestChainDelay {
+            subscription_id: Some("nebula".into()),
             exit: "东京 01".into()
         }
     );
@@ -10822,5 +12035,465 @@ fn overview_chain_editor_filters_cycles_and_dispatches_scoped_changes_and_probe(
             exit: "香港 01".into(),
             front: None
         }
+    );
+}
+
+#[test]
+fn filtered_bulk_close_targets_only_matches_and_never_empty_sets() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.app.connections.connections = (0..7)
+            .map(|n| ConnectionEntry {
+                id: n.to_string(),
+                metadata: ConnectionMetadata {
+                    host: format!("target{n}.test"),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .collect();
+        s.app.conn_search = "target4".into();
+        s.conn_search_edit.replace_text("target4");
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        texts_under_key(&rt, "cx-close-matched"),
+        ["断开匹配的 1 条"]
+    );
+    click_key(&mut rt, "cx-close-all", 0.2);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "cx-cancel", 0.3);
+    assert!(rx.try_recv().is_err());
+    click_key(&mut rt, "cx-close-matched", 0.4);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnections(vec!["4".into()])
+    );
+    assert_eq!(rt.state.app.connections.connections.len(), 6);
+    assert!(rt.find("cx-close-matched").is_none());
+}
+
+#[test]
+fn drawer_prefills_investigations_and_preserves_connection_search() {
+    for (action, target) in [
+        ("drawer-locate-rule", Page::Rules),
+        ("drawer-dns", Page::Dns),
+        ("drawer-logs", Page::Logs),
+        ("drawer-add-rule", Page::Rules),
+    ] {
+        let (mut rt, rx) = make_runtime(Page::Connections);
+        click_key(&mut rt, "conn-c2", 0.1);
+        rt.update(|s, _| s.app.conn_search = "prev".into());
+        rt.frame(0.7);
+        let conn = rt
+            .state
+            .app
+            .connections
+            .connections
+            .iter()
+            .find(|c| c.id == "c2")
+            .unwrap()
+            .clone();
+        let host = conn.metadata.display_host();
+        click_key(&mut rt, action, 0.8);
+        assert_eq!(rt.state.app.page, target, "{action}");
+        match action {
+            "drawer-add-rule" => assert!(rt.state.add_rule_edit.text.contains(host)),
+            "drawer-locate-rule" => assert!(!rt.state.app.rule_search.is_empty()),
+            "drawer-dns" => assert_eq!(rx.try_recv().unwrap(), UiCommand::QueryDns(host.into())),
+            _ => assert_eq!(rt.state.app.log_search, host),
+        }
+        rt.update(|s, _| s.go(Page::Connections));
+        assert_eq!(rt.state.app.conn_search, "prev");
+    }
+}
+
+#[test]
+fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
+    let (mut rt, rx) = make_runtime(Page::Rules);
+    let (tx, events) = mpsc::sync_channel(4);
+    rt.update(|s, _| {
+        s.bridge.as_mut().unwrap().event_rx = events;
+        s.app.rules.rules = vec![
+            meowoo_model::RuleEntry {
+                rule_type: "Match".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+            meowoo_model::RuleEntry {
+                index: 1,
+                rule_type: "DOMAIN".into(),
+                payload: "a.test".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+        ];
+    });
+    rt.frame(0.1);
+    let revision = rt
+        .state
+        .app
+        .rules
+        .edit_revision(rt.state.app.settings.active_subscription_id.as_deref());
+    click_key(&mut rt, "rule-before-1", 0.2);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0
+        }
+    );
+    click_key(&mut rt, "rule-add-open", 0.3);
+    assert!(
+        texts_under_key(&rt, "rule-position")
+            .join("")
+            .contains("第 2 条")
+    );
+    let raw = "DOMAIN,example.test,DIRECT";
+    rt.update(|s, _| s.add_rule_edit.replace_text(raw));
+    rt.frame(0.4);
+    click_key(&mut rt, "add-rule-submit", 0.5);
+    let UiCommand::AppendRule {
+        request_id,
+        subscription_id,
+        rule,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("append rule")
+    };
+    assert_eq!(
+        subscription_id,
+        rt.state.app.settings.active_subscription_id
+    );
+    assert_eq!(rule, raw);
+    click_key(&mut rt, "rule-add-open", 0.61);
+    tx.send(BackendEvent::RuleSaved {
+        request_id,
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(rt.state.app.add_rule_open);
+    assert_eq!(rt.state.add_rule_edit.text, raw);
+    rt.frame(0.7);
+    click_key(&mut rt, "add-rule-submit", 0.8);
+    let UiCommand::AppendRule {
+        request_id: retry, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("retry rule")
+    };
+    assert_ne!(retry, request_id);
+    tx.send(BackendEvent::RuleSaved {
+        request_id,
+        index: None,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+        assert!(!s.app.add_rule_open);
+        assert_eq!(s.pending_rule.as_ref().unwrap().request_id, retry);
+    });
+    tx.send(BackendEvent::RuleSaved {
+        request_id: retry,
+        index: Some(1),
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert_eq!(rt.state.app.rule_search, "#2");
+}
+
+#[test]
+fn pause_keeps_new_logs_and_redacted_preview_hides_sensitive_suffix() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    rt.update(|s,_| {
+        s.app.logs.clear();
+        s.app.apply_event(BackendEvent::LogsBatch((1..=155).map(|id| meowoo_model::LogEntry{
+            id,level:LogLevel::Info,message:"connect https://user:pass@example.test/key?token=secret path /private/name/file".into(),..Default::default()
+        }).collect()));
+    });
+    rt.frame(0.1);
+    assert!(rt.find("log-load-more").is_some());
+    assert!(
+        texts_under_key(&rt, "log-count-summary")
+            .join("")
+            .contains("150 / 155")
+    );
+    click_key(&mut rt, "log-155", 0.2);
+    let preview = texts_under_key(&rt, "log-preview").join("");
+    assert!(preview.contains("connect"));
+    assert!(!preview.contains("pass") && !preview.contains("secret") && !preview.contains("name"));
+    click_key(&mut rt, "log-pause", 0.3);
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::LogsBatch(vec![meowoo_model::LogEntry {
+                id: 156,
+                level: LogLevel::Info,
+                message: "arrived".into(),
+                ..Default::default()
+            }]))
+    });
+    rt.frame(0.4);
+    assert!(rt.find("log-156").is_none());
+    click_key(&mut rt, "log-pause", 0.5);
+    assert!(rt.find("log-156").is_some());
+}
+
+#[test]
+fn privacy_view_never_mounts_underlying_page_drawer_or_notice() {
+    for page in Page::ALL {
+        let (mut rt, rx) = make_runtime(page);
+        rt.update(|s, _| {
+            s.app.settings.privacy_mode = true;
+            s.app.selected_conn_id = Some("c2".into());
+            s.app.exit_ip = Some("192.0.2.80".into());
+            s.show_toast(
+                ToastLevel::Info,
+                "private.example",
+                Some("my-private-node".into()),
+            );
+        });
+        rt.frame(0.1);
+        rt.frame(1.0);
+        let texts = rt
+            .elements()
+            .into_iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| el.text)
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(texts.contains("退出隐私模式"));
+        assert!(!texts.contains("private") && !texts.contains("192.0.2.80"));
+        assert!(rt.find("conn-drawer").is_none() && rt.find("window-stage").is_none());
+        click_key(&mut rt, "privacy-end", 1.1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(UiCommand::SetPrivacyMode(false))
+        ));
+    }
+}
+
+#[test]
+fn site_diagnosis_uses_bare_hostname_and_discards_late_results() {
+    use meowoo_model::diagnosis::{SiteDiagnosis, SiteResult};
+    let (mut rt, rx) = make_runtime(Page::Dns);
+    let (tx, events) = mpsc::sync_channel(4);
+    rt.update(|s, _| {
+        s.bridge.as_mut().unwrap().event_rx = events;
+        s.dns_query_edit
+            .replace_text("https://example.test/private");
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "dns-diagnose", 0.2);
+    assert!(rx.try_recv().is_err());
+    rt.update(|s, _| {
+        s.app.toast = None;
+        s.dns_query_edit.replace_text("example.test");
+    });
+    rt.frame(0.3);
+    click_key(&mut rt, "dns-diagnose", 0.4);
+    let UiCommand::DiagnoseSite { request, domain } = rx.try_recv().unwrap() else {
+        panic!("missing site check")
+    };
+    assert_eq!(domain, "example.test");
+    for id in [request, request + 1] {
+        tx.send(BackendEvent::SiteDiagnosis(SiteDiagnosis {
+            request: id,
+            domain: domain.clone(),
+            result: SiteResult::Http(if id == request { 405 } else { 502 }),
+            ..Default::default()
+        }))
+        .unwrap();
+    }
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.5);
+    let shown = texts_under_key(&rt, "dns-site-card").join("");
+    assert!(shown.contains("HTTP 405") && shown.contains("已收到网站响应"));
+}
+
+#[test]
+fn connection_paging_counts_unloaded_rows_before_bulk_close() {
+    let (mut rt, _rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.app.connections.connections = (0..123)
+            .map(|i| ConnectionEntry {
+                id: i.to_string(),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    assert!(rt.find("cx-load-more").is_some());
+    click_key(&mut rt, "cx-close-all", 0.2);
+    let (ids, hidden) = rt.state.confirm_connections.as_ref().unwrap();
+    assert_eq!((ids.len(), *hidden), (123, 3));
+    click_key(&mut rt, "cx-cancel", 0.3);
+    rt.update(|s, _| s.conn_limit += 120);
+    rt.frame(0.5);
+    assert!(rt.find("cx-load-more").is_none());
+    click_key(&mut rt, "cx-close-all", 0.6);
+    assert_eq!(rt.state.confirm_connections.as_ref().unwrap().1, 0);
+}
+
+#[test]
+fn drawer_uses_sniffed_host_and_avoids_fake_ip_and_missing_targets() {
+    for (sniff, dest, expected) in [
+        ("sniffed.test", "198.18.0.1", "DOMAIN,sniffed.test,"),
+        ("", "198.19.1.1", ""),
+        ("", "", ""),
+        ("", "192.0.2.1", "IP-CIDR,192.0.2.1/32,"),
+    ] {
+        let (mut rt, _rx) = make_runtime(Page::Connections);
+        rt.update(|s, _| {
+            let conn = s
+                .app
+                .connections
+                .connections
+                .iter_mut()
+                .find(|c| c.id == "c2")
+                .unwrap();
+            conn.metadata.host.clear();
+            conn.metadata.sniff_host = sniff.into();
+            conn.metadata.destination_ip = dest.into();
+            s.app.selected_conn_id = Some(conn.id.clone());
+        });
+        rt.frame(0.1);
+        rt.frame(0.7);
+        click_key(&mut rt, "drawer-add-rule", 0.8);
+        if expected.is_empty() {
+            assert_eq!(rt.state.app.page, Page::Connections);
+            assert!(rt.state.add_rule_edit.text.is_empty());
+        } else {
+            assert!(rt.state.add_rule_edit.text.starts_with(expected));
+        }
+    }
+}
+
+#[test]
+fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error() {
+    let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
+    rt.update(|s, _| {
+        s.app.active_port = None;
+        s.app.empty_sub_error = Some("请修正订阅地址".into());
+    });
+    rt.frame(0.1);
+    assert!(rt.find("ov-copy-proxy").is_none());
+    tx.send(BackendEvent::Proxies(rt.state.app.proxies.clone()))
+        .unwrap();
+    tx.send(BackendEvent::ActivePort(Port::try_new(15432).unwrap()))
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.3);
+    assert!(
+        texts_under_key(&rt, "ov-copy-proxy")
+            .join("")
+            .contains("15432")
+    );
+    assert!(rt.state.app.empty_sub_error.is_some());
+}
+
+#[test]
+fn privacy_stays_masked_across_old_settings_and_failed_save_until_explicit_exit() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Overview);
+    let old = rt.state.app.settings.clone();
+    rt.frame(0.1);
+    click_key(&mut rt, "ov-privacy", 0.2);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(true));
+    tx.send(BackendEvent::Settings(Box::new(old))).unwrap();
+    tx.send(BackendEvent::PrivacyMode {
+        enabled: true,
+        persisted: false,
+    })
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.5);
+    assert!(rt.find("window-stage").is_none());
+    assert!(
+        texts_under_key(&rt, "privacy-summary")
+            .join("")
+            .contains("截图前请检查菜单栏")
+    );
+    click_key(&mut rt, "privacy-end", 0.7);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(false));
+    rt.frame(1.1);
+    assert!(rt.find("window-stage").is_some());
+}
+
+#[test]
+fn delayed_probe_start_and_result_cannot_cross_selection_or_profile_reload() {
+    let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
+    let finish = |request| BackendEvent::ExitIp {
+        request,
+        checked_at: 42,
+        country: None,
+        ip: Some("192.0.2.5".into()),
+        location: None,
+    };
+    rt.update(|s, _| {
+        s.app.settings.manual_exit_check = true;
+        assert!(s.dispatch(UiCommand::SelectProxy {
+            subscription_id: s.app.settings.active_subscription_id.clone(),
+            group: "PROXY".into(),
+            node: "A".into()
+        }));
+        assert!(s.dispatch(UiCommand::SelectProxy {
+            subscription_id: s.app.settings.active_subscription_id.clone(),
+            group: "PROXY".into(),
+            node: "B".into()
+        }));
+    });
+    for request in 1..=2 {
+        tx.send(BackendEvent::ExitChecking(request)).unwrap();
+        tx.send(finish(request)).unwrap();
+        rt.update(|s, _| {
+            s.drain_backend_events();
+        });
+        assert!(rt.state.app.exit_ip.is_none());
+        tx.send(BackendEvent::RouteChanged {
+            selection_complete: true,
+        })
+        .unwrap();
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+    }
+    tx.send(BackendEvent::ExitChecking(3)).unwrap();
+    tx.send(finish(3)).unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+        assert!(s.app.exit_ip.is_some());
+        s.site_request = Some(19);
+        s.site_report = Some(Default::default());
+    });
+    tx.send(BackendEvent::RouteChanged {
+        selection_complete: false,
+    })
+    .unwrap();
+    tx.send(finish(3)).unwrap();
+    tx.send(BackendEvent::SiteDiagnosis(
+        meowoo_model::diagnosis::SiteDiagnosis {
+            request: 19,
+            ..Default::default()
+        },
+    ))
+    .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(
+        rt.state.app.exit_ip.is_none()
+            && rt.state.site_request.is_none()
+            && rt.state.site_report.is_none()
     );
 }

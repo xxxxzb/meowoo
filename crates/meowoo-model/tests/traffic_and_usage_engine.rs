@@ -751,18 +751,20 @@ fn unified_routing_classification_excludes_dns_global_empty_and_never_double_cou
     assert_eq!(sampled.proxy_weighted_bytes, 2_000);
 
     let mut ledger = TrafficLedger::default();
-    ledger.record_delta_weighted(
-        ts,
-        sampled.split,
-        sampled.proxy_weighted_bytes,
-        Some("sub-1"),
-        1,
-    );
+    assert_eq!(sampled.unclassified_bytes, 600);
+    ledger.record_sample(ts, sampled, Some("sub-1"), 1, Default::default(), 0);
     let summary = ledger.summarize(ts, &[], Some("sub-1"));
     let period = build_split_period_from_accounting(StatsRange::Today, &summary, &snap);
     assert_eq!(period.proxy_bytes, 1_000);
     assert_eq!(period.direct_bytes, 900);
     assert_eq!(period.unclassified_bytes, 600);
+    let closed = build_split_period_from_accounting(
+        StatsRange::Today,
+        &summary,
+        &ConnectionsSnapshot::default(),
+    );
+    assert_eq!(closed.total_bytes, period.total_bytes);
+    assert_eq!(closed.unclassified_bytes, 600);
     assert_eq!(
         period.total_bytes, 2_500,
         "proxy(1000) + direct(900) + unclassified(600) must equal 2500 with zero double-counting"
@@ -1314,4 +1316,331 @@ fn unanchored_local_estimate_and_zero_traffic_curves_never_fabricate_history() {
     assert!(view.curve.points[..15].iter().all(|&p| p == Some(0)));
     assert_eq!(view.curve.points[15], Some(2 * GIB));
     assert_eq!(view.curve.points[16], Some(5 * GIB));
+}
+
+#[test]
+fn local_midnight_and_utc_midnight_roll_only_the_matching_calendars() {
+    use meowoo_model::{StatsRange, TrafficSplitBytes, build_split_period_from_accounting};
+
+    let before = local_ts(d(2026, 12, 31), 23, 59, UTC8) as u64;
+    let after = before + 120;
+    let midnight_utc = local_ts(d(2027, 1, 1), 0, 0, 0) as u64;
+    let mut ledger = TrafficLedger::default();
+    let mut settings = AppSettings::default();
+    for id in ["east", "utc"] {
+        let cfg = settings.usage_estimate_mut(Some(id));
+        cfg.quota_bytes = Some(1000);
+        if id == "east" {
+            cfg.reset_offset = "+08:00".parse().unwrap();
+        }
+        ledger.configure_subscription(id, cfg.to_ledger_config(), before);
+        for (ts, bytes) in [(before, 100), (after, 40)] {
+            ledger.record_delta(
+                ts,
+                TrafficSplitBytes {
+                    proxy_down: bytes,
+                    ..Default::default()
+                },
+                Some(id),
+            );
+        }
+    }
+    let summary = ledger.summarize_with_local_time(after, &settings, |_| UTC8);
+    assert_eq!(summary.today.proxy_total(), 80);
+    assert_eq!(summary.last_7d.proxy_total(), 280);
+    assert_eq!(summary.daily_history[0].date, "2026-12-31");
+    assert_eq!(summary.daily_history[1].date, "2027-01-01");
+    let period =
+        build_split_period_from_accounting(StatsRange::Today, &summary, &Default::default());
+    assert_eq!(period.buckets.len(), 1);
+    assert_eq!(period.buckets[0].label, "01/01");
+    assert_eq!(period.buckets[0].proxy_bytes, 80);
+    assert_eq!(summary.subscription_usages["east"].estimated_used_bytes, 40);
+    assert_eq!(summary.subscription_usages["utc"].estimated_used_bytes, 140);
+    assert_eq!(summary.subscription_daily_history["east"].len(), 2);
+    assert_eq!(summary.subscription_daily_history["utc"].len(), 1);
+
+    let moved = ledger.summarize_with_local_time(after, &settings, |_| UTC_MINUS_5);
+    assert_eq!(moved.today.proxy_total(), 280);
+    assert_eq!(moved.last_90d, summary.last_90d);
+    assert_eq!(moved.subscription_usages, summary.subscription_usages);
+
+    let midnight = ledger.summarize_with_local_time(midnight_utc, &settings, |_| UTC8);
+    assert_eq!(midnight.today, summary.today);
+    assert_eq!(
+        midnight.subscription_usages["east"].estimated_used_bytes,
+        40
+    );
+    assert_eq!(midnight.subscription_usages["utc"].estimated_used_bytes, 0);
+}
+
+#[test]
+fn fractional_offsets_split_a_single_utc_hour_and_clamp_the_month_end_reset() {
+    use meowoo_model::{BillingOffset, TrafficSplitBytes};
+
+    for bad in [
+        "", "14:15", "+25", "+-1:00", "0:60", "-12:15", "8:20", "1:2", "5:30:00",
+    ] {
+        assert!(bad.parse::<BillingOffset>().is_err(), "{bad}");
+    }
+    assert_eq!(
+        "−0:30".parse::<BillingOffset>().unwrap().to_string(),
+        "UTC-00:30"
+    );
+    let offset = 5 * 3600 + 45 * 60;
+    let before = local_ts(d(2026, 2, 27), 23, 59, offset) as u64;
+    let after = before + 120;
+    let mut settings = AppSettings::default();
+    let scope = AppSettings::rule_scope_key(None);
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.reset_day = 31;
+    cfg.reset_offset = "UTC+05:45".parse().unwrap();
+    cfg.quota_bytes = Some(999);
+    let mut ledger = TrafficLedger::default();
+    ledger.configure_subscription(scope, cfg.to_ledger_config(), before);
+    ledger.calibrate_subscription(scope, 75, before);
+    ledger.record_delta(
+        before,
+        TrafficSplitBytes {
+            proxy_up: 10,
+            ..Default::default()
+        },
+        Some(scope),
+    );
+    ledger.record_delta(
+        after,
+        TrafficSplitBytes {
+            proxy_up: 20,
+            ..Default::default()
+        },
+        Some(scope),
+    );
+    let summary = ledger.summarize_with_local_time(after, &settings, |_| offset);
+    assert_eq!(summary.today.proxy_total(), 20);
+    assert_eq!(summary.last_30d.proxy_total(), 30);
+    assert_eq!(summary.hourly_bucket_count, 1);
+    let view = resolve_usage_view(
+        None,
+        &settings.usage_estimate_for(None),
+        None,
+        Some(&summary),
+        None,
+    );
+    assert_eq!(view.cycle_key, "2026-02-28");
+    assert_eq!(view.curve.cycle_end_label, "03/31");
+    assert_eq!(view.curve.points, [Some(20)]);
+    assert_eq!(view.raw_proxy_bytes, 20);
+    assert_eq!(view.used_bytes, 20);
+    assert!(!view.is_manual_calibrated());
+}
+
+#[test]
+fn switching_reset_zone_recovers_anchor_and_only_the_true_post_anchor_delta() {
+    use meowoo_model::{BillingOffset, TrafficSplitBytes};
+    let before = local_ts(d(2026, 12, 31), 23, 59, UTC8) as u64;
+    let after = before + 120;
+    let scope = AppSettings::rule_scope_key(None);
+    let mut settings = AppSettings::default();
+    let mut ledger = TrafficLedger::default();
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.quota_bytes = Some(1000);
+    cfg.reset_offset = BillingOffset::from(480);
+    ledger.configure_subscription(scope, cfg.to_ledger_config(), before);
+    let record = |ledger: &mut TrafficLedger, ts, amount| {
+        ledger.record_delta_weighted(
+            ts,
+            TrafficSplitBytes {
+                proxy_down: amount,
+                ..Default::default()
+            },
+            amount * 2,
+            Some(scope),
+            1,
+        );
+    };
+    record(&mut ledger, before - 15, 200);
+    ledger.calibrate_subscription(scope, 700, before);
+    record(&mut ledger, before + 10, 5);
+    record(&mut ledger, after, 10);
+    for (zone, expected, delta) in [(480, 20, 0), (0, 730, 30), (480, 20, 0), (-300, 730, 30)] {
+        let cfg = settings.usage_estimate_mut(None);
+        cfg.reset_offset = BillingOffset::from(zone);
+        ledger.configure_subscription(scope, cfg.to_ledger_config(), after);
+        let summary = ledger.summarize_with_local_time(after, &settings, |_| UTC8);
+        let view = resolve_usage_view(
+            None,
+            &settings.usage_estimate_for(None),
+            None,
+            Some(&summary),
+            None,
+        );
+        assert_eq!(view.used_bytes, expected);
+        assert_eq!(view.post_anchor_delta_bytes, delta);
+        assert_eq!(view.curve.points.last(), Some(&Some(expected)));
+        assert_eq!(
+            summary.subscription_usages[scope].estimated_used_bytes,
+            expected
+        );
+        assert_eq!(summary.today.proxy_total(), 10);
+        assert_eq!(summary.last_7d.proxy_total(), 215);
+    }
+}
+
+#[test]
+fn reset_zone_controls_provider_staleness_anchor_date_and_once_per_cycle_alerts() {
+    use meowoo_model::stats::evaluate_usage_alert_at;
+    use meowoo_model::{BillingOffset, TrafficSplitBytes};
+
+    let before = local_ts(d(2026, 12, 31), 23, 59, UTC8) as u64;
+    let after = before + 120;
+    let sub = SubscriptionMeta {
+        id: "remote".into(),
+        kind: SubscriptionKind::Remote,
+        used_bytes: Some(85),
+        total_bytes: Some(100),
+        userinfo_synced_at_unix: Some(before),
+        ..Default::default()
+    };
+    let mut ledger = TrafficLedger::default();
+    let mut settings = AppSettings {
+        subscriptions: vec![sub.clone()],
+        ..Default::default()
+    };
+    ledger.anchor_provider_subscription(&sub.id, 85, 1, before);
+    ledger.record_delta(
+        after,
+        TrafficSplitBytes {
+            proxy_down: 81,
+            ..Default::default()
+        },
+        Some(&sub.id),
+    );
+    for (offset, used, should_alert) in [
+        (480, 81, true),
+        (0, 166, true),
+        (480, 81, false),
+        (0, 166, false),
+    ] {
+        settings.usage_estimate_mut(Some(&sub.id)).reset_offset = BillingOffset::from(offset);
+        let summary = ledger.summarize_with_settings(after, &settings);
+        let cfg = settings.usage_estimate_mut(Some(&sub.id));
+        let view = resolve_usage_view(Some(&sub), cfg, None, Some(&summary), None);
+        assert_eq!(view.used_bytes, used);
+        assert_eq!(
+            view.curve.anchor_date_label.as_deref(),
+            (offset == 0).then_some("12/31")
+        );
+        assert_eq!(
+            view.source_state == UsageSourceState::ProviderData,
+            offset == 0
+        );
+        let alert = evaluate_usage_alert_at(
+            "Remote",
+            &view.cycle_key,
+            used,
+            view.quota_bytes,
+            cfg,
+            after,
+        );
+        assert_eq!(alert.is_some(), should_alert);
+    }
+    let cfg = settings.usage_estimate_mut(Some(&sub.id));
+    assert!(
+        evaluate_usage_alert_at(
+            "Remote",
+            "2027-01-01",
+            81,
+            Some(100),
+            cfg,
+            after + 2 * 86400
+        )
+        .is_none()
+    );
+    assert_eq!(cfg.fired_alerts_by_cycle.len(), 1);
+}
+
+#[test]
+fn rollups_use_each_samples_system_offset_and_exactly_ninety_civil_days() {
+    use meowoo_model::{SECS_PER_DAY, TrafficSplitBytes};
+    let mut ledger = TrafficLedger::default();
+    let now = local_ts(d(2026, 4, 1), 9, 0, -4 * 3600) as u64;
+    let first = now - 90 * SECS_PER_DAY;
+    let last_winter_evening = local_ts(d(2026, 3, 7), 23, 59, UTC_MINUS_5) as u64;
+    for (ts, bytes) in [
+        (first, 100),
+        (first + SECS_PER_DAY, 20),
+        (last_winter_evening, 5),
+        (now, 1),
+    ] {
+        ledger.record_delta(
+            ts,
+            TrafficSplitBytes {
+                direct_down: bytes,
+                ..Default::default()
+            },
+            None,
+        );
+    }
+    let summary = ledger.summarize_with_local_time(now, &AppSettings::default(), |ts| {
+        if ts <= last_winter_evening {
+            UTC_MINUS_5
+        } else {
+            -4 * 3600
+        }
+    });
+    assert_eq!(summary.last_90d.direct_total(), 26);
+    assert_eq!(summary.last_30d.direct_total(), 6);
+    assert_eq!(summary.daily_history[1].date, "2026-03-07");
+}
+
+#[test]
+fn imported_settings_anchor_excludes_traffic_that_moves_into_the_cycle_before_calibration() {
+    use meowoo_model::{BillingOffset, TrafficSplitBytes, UsageCalibration};
+
+    let scope = AppSettings::rule_scope_key(None);
+    let anchor = local_ts(d(2027, 1, 1), 1, 32, 0) as u64;
+    let now = anchor + 86400;
+    let mut ledger = TrafficLedger::default();
+    for (ts, bytes) in [
+        (anchor - 5 * 3600, 80),
+        (anchor - 60, 15),
+        (anchor + 60, 3),
+        (now, 7),
+    ] {
+        ledger.record_delta(
+            ts,
+            TrafficSplitBytes {
+                proxy_down: bytes,
+                ..Default::default()
+            },
+            Some(scope),
+        );
+    }
+    let mut settings = AppSettings::default();
+    let cfg = settings.usage_estimate_mut(None);
+    cfg.quota_bytes = Some(500);
+    cfg.calibration = Some(UsageCalibration {
+        cycle_key: "2027-01-01".into(),
+        calibrated_used_bytes: 50,
+        baseline_weighted_bytes: 15,
+        anchored_at_unix: anchor,
+        ..Default::default()
+    });
+    assert!(ledger.sync_subscription_clocks(&settings, now));
+    assert!(!ledger.sync_subscription_clocks(&settings, now));
+    for minutes in [480, 0, 345] {
+        let cfg = settings.usage_estimate_mut(None);
+        cfg.reset_offset = BillingOffset::from(minutes);
+        ledger.configure_subscription(scope, cfg.to_ledger_config(), now);
+        let summary = ledger.summarize_with_settings(now, &settings);
+        let view = resolve_usage_view(
+            None,
+            &settings.usage_estimate_for(None),
+            None,
+            Some(&summary),
+            None,
+        );
+        assert_eq!(view.post_anchor_delta_bytes, 10);
+        assert_eq!(view.curve.points, [Some(53), Some(60)]);
+    }
 }

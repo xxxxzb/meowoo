@@ -11,6 +11,9 @@ use meowoo_model::{
     SystemProxyState, TunStatus,
 };
 
+use crate::bridge::TrayInputs;
+use crate::quick_actions::{TrayQuickActions, menu_name};
+
 /// Default logical width (in points) of the Meowoo menu bar flyout popover.
 pub const DEFAULT_POPOVER_WIDTH_PT: f32 = 340.0;
 
@@ -512,6 +515,7 @@ impl StatusBarRateSmoother {
 #[derive(Debug, PartialEq, Eq)]
 pub struct TrayMenuSnapshot {
     pub status_line: TrayStatusLine,
+    pub quick: TrayQuickActions,
     pub checks: TrayMenuChecks,
     pub tun: TrayTunItem,
     pub mode: OutboundMode,
@@ -522,6 +526,10 @@ pub struct TrayMenuSnapshot {
 impl TrayMenuSnapshot {
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
+        Self::with_inputs(app, &TrayInputs::from_app(app))
+    }
+
+    pub(crate) fn with_inputs(app: &AppState, inputs: &TrayInputs<'_>) -> Self {
         let mut tun = TrayTunItem::from_status(&app.tun_status, app.helper_service);
         if app.update_restore.is_active() {
             tun.enabled = false;
@@ -543,10 +551,11 @@ impl TrayMenuSnapshot {
         };
         Self {
             status_line: TrayStatusLine::from_app(app),
+            quick: TrayQuickActions::from_app(app, inputs),
             checks: TrayMenuChecks::from_app(app),
             tun,
             mode: app.mode,
-            groups: TrayProxyGroupsSnapshot::from_app(app),
+            groups: TrayProxyGroupsSnapshot::with_privacy(app, inputs.privacy),
             update,
         }
     }
@@ -699,10 +708,12 @@ impl TrayStatusLine {
                 _ => "未接管流量",
             },
         };
-        let port = app.active_mixed_port().get();
         let title = match &app.core_status {
             CoreStatus::Running { .. } => {
-                format!("内核运行中 · {mode_label} · {takeover_label} · :{port}")
+                let port = app
+                    .active_port
+                    .map_or_else(|| "端口待确认".into(), |p| format!(":{p}"));
+                format!("内核运行中 · {mode_label} · {takeover_label} · {port}")
             }
             CoreStatus::Starting { .. } => "内核启动中…".to_string(),
             CoreStatus::Stopped => format!("内核已停止 · {mode_label}"),
@@ -713,7 +724,10 @@ impl TrayStatusLine {
             {
                 format!("原内核已退出 · {}", stage.label())
             }
-            CoreStatus::Upgrading { stage, .. } => format!("{} · 端口 {port}", stage.label()),
+            CoreStatus::Upgrading { stage, .. } => match app.active_port {
+                Some(port) => format!("{} · 端口 {port}", stage.label()),
+                None => stage.label().into(),
+            },
             CoreStatus::RollingBack { .. } => "正在回滚代理内核…".to_string(),
         };
         Self { title }
@@ -743,20 +757,22 @@ pub enum ProxyMenuSyncAction {
     Noop,
     /// Group and node topology match; update titles, labels, and checkmarks in-place.
     UpdateInPlace,
-    /// Group or node list structure changed; tear down and rebuild the submenu.
+    /// Subscription or group/node structure changed; tear down and rebuild the submenu.
     Rebuild,
 }
 
 /// Diffable snapshot of selectable proxy groups for the native tray `策略组` submenu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayProxyGroupsSnapshot {
+    pub subscription_id: Option<String>,
     pub groups: Vec<TrayProxyGroupItem>,
 }
 
 impl TrayProxyGroupsSnapshot {
     #[must_use]
     pub fn has_same_structure(&self, other: &Self) -> bool {
-        self.groups.len() == other.groups.len()
+        self.subscription_id == other.subscription_id
+            && self.groups.len() == other.groups.len()
             && self.groups.iter().zip(&other.groups).all(|(a, b)| {
                 a.name == b.name
                     && a.nodes.len() == b.nodes.len()
@@ -769,11 +785,11 @@ impl TrayProxyGroupsSnapshot {
 
     #[must_use]
     pub fn diff_action(&self, next: &Self, force_checks: bool) -> ProxyMenuSyncAction {
+        if self.groups.is_empty() && next.groups.is_empty() {
+            return ProxyMenuSyncAction::Noop;
+        }
         if !self.has_same_structure(next) {
             return ProxyMenuSyncAction::Rebuild;
-        }
-        if self.groups.is_empty() {
-            return ProxyMenuSyncAction::Noop;
         }
         if force_checks || self != next {
             ProxyMenuSyncAction::UpdateInPlace
@@ -784,6 +800,10 @@ impl TrayProxyGroupsSnapshot {
 
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
+        Self::with_privacy(app, TrayInputs::from_app(app).privacy)
+    }
+
+    fn with_privacy(app: &AppState, privacy: bool) -> Self {
         let mut ordered: Vec<&ProxyNode> = Vec::new();
         if app.mode == OutboundMode::Global
             && let Some(global) = app.proxies.proxies.get("GLOBAL")
@@ -799,27 +819,37 @@ impl TrayProxyGroupsSnapshot {
 
         let groups = ordered
             .into_iter()
-            .filter_map(|group| {
+            .enumerate()
+            .filter_map(|(index, group)| {
                 let candidates = group.all.as_ref()?;
                 if candidates.is_empty() {
                     return None;
                 }
-                let title = match group.now.as_deref().filter(|s| !s.is_empty()) {
-                    Some(now) => format!("{} ({now})", group.name),
-                    None => group.name.clone(),
+                let title = if privacy {
+                    format!("策略组 {}", index + 1)
+                } else if let Some(now) = group.now.as_deref().filter(|s| !s.is_empty()) {
+                    format!("{} ({})", menu_name(&group.name), menu_name(now))
+                } else {
+                    menu_name(&group.name)
                 };
                 let nodes = candidates
                     .iter()
-                    .map(|node_name| {
+                    .enumerate()
+                    .map(|(index, node_name)| {
                         let selected = group.now.as_deref() == Some(node_name.as_str());
                         let delay_ms = app
                             .proxies
                             .proxies
                             .get(node_name)
                             .and_then(ProxyNode::latest_delay_ms);
+                        let display = if privacy {
+                            format!("选项 {}", index + 1)
+                        } else {
+                            menu_name(node_name)
+                        };
                         let label = match delay_ms {
-                            Some(ms) => format!("{node_name}  ({ms} ms)"),
-                            None => node_name.clone(),
+                            Some(ms) => format!("{display}  ({ms} ms)"),
+                            None => display,
                         };
                         TrayProxyNodeItem {
                             name: node_name.clone(),
@@ -836,7 +866,10 @@ impl TrayProxyGroupsSnapshot {
             })
             .collect();
 
-        Self { groups }
+        Self {
+            subscription_id: app.settings.active_subscription_id.clone(),
+            groups,
+        }
     }
 }
 
@@ -2324,6 +2357,7 @@ mod tests {
         assert_eq!(empty.diff_action(&empty, true), ProxyMenuSyncAction::Noop);
 
         let base = TrayProxyGroupsSnapshot {
+            subscription_id: Some("a".into()),
             groups: vec![TrayProxyGroupItem {
                 name: "节点选择".into(),
                 title: "节点选择 (香港 01)".into(),

@@ -18,11 +18,20 @@ pub enum SubscriptionKind {
     LocalFile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubscriptionSourceInputKind {
     RemoteUrl,
     ProxyLinks,
+    Yaml,
     LocalPath,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriptionPreview {
+    pub kind: SubscriptionSourceInputKind,
+    pub source_label: String,
+    pub suggested_name: String,
+    pub node_count: usize,
 }
 
 pub const PROXY_URI_SCHEMES: &[&str] = &[
@@ -37,16 +46,83 @@ pub const PROXY_URI_SCHEMES: &[&str] = &[
 
 #[must_use]
 pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
-    let lower = raw.trim().to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        SubscriptionSourceInputKind::RemoteUrl
-    } else if PROXY_URI_SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
+    use SubscriptionSourceInputKind as Kind;
+    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    let first = raw
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with('#'))
+        .unwrap_or("");
+    let starts = |scheme: &str| {
+        first
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    };
+    if starts("http://") || starts("https://") {
+        Kind::RemoteUrl
+    } else if PROXY_URI_SCHEMES.iter().any(|scheme| starts(scheme)) {
+        Kind::ProxyLinks
+    } else if !raw.contains('\n') && raw.trim_matches(['\'', '"']).starts_with(['/', '~', '.']) {
+        Kind::LocalPath
+    } else if raw.contains('\n')
+        || raw.starts_with('{')
+        || first.contains(": ")
+        || first.ends_with(':')
     {
-        SubscriptionSourceInputKind::ProxyLinks
+        Kind::Yaml
     } else {
-        SubscriptionSourceInputKind::LocalPath
+        Kind::LocalPath
+    }
+}
+
+#[must_use]
+pub fn subscription_name_contains_source(name: &str) -> bool {
+    let name = name.trim().trim_start_matches('\u{feff}').trim();
+    name.contains("://")
+        || name.contains(['\n', '\r'])
+        || (name.starts_with('{') && name.contains(':'))
+        || name.split_once(':').is_some_and(|(key, _)| {
+            matches!(
+                key.trim_matches([' ', '"', '\'']),
+                "proxies" | "proxy-providers" | "proxy-groups" | "rules" | "password"
+            )
+        })
+}
+
+pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputKind, &'static str> {
+    use SubscriptionSourceInputKind as Kind;
+    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    if raw.is_empty() {
+        return Err("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径");
+    }
+    if raw.len() > 2 * 1024 * 1024 {
+        return Err("内容较大，请保存为文件后使用「选择文件」。");
+    }
+    let kind = classify_subscription_source(raw);
+    match kind {
+        Kind::RemoteUrl
+            if raw.contains(char::is_whitespace)
+                || !raw.split_once("://").is_some_and(|(_, rest)| {
+                    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
+                }) =>
+        {
+            Err("请检查订阅链接，每次只能导入一个 HTTP(S) 地址")
+        }
+        Kind::LocalPath => {
+            let path = raw.trim_matches(['\'', '"']);
+            if path.contains("://") {
+                return Err("不支持此链接，请使用 HTTP(S) 订阅或节点分享链接");
+            }
+            if !path.starts_with(['/', '~', '.'])
+                && ![".yaml", ".yml", ".txt", ".conf"]
+                    .iter()
+                    .any(|ext| path.to_ascii_lowercase().ends_with(ext))
+            {
+                return Err("订阅链接需要以 http:// 或 https:// 开头");
+            }
+            Ok(kind)
+        }
+        _ => Ok(kind),
     }
 }
 
@@ -81,6 +157,8 @@ pub struct SubscriptionMeta {
     /// automatically fell back to local estimation using the last known baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_sync_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_number: Option<usize>,
 }
 
 impl SubscriptionMeta {
@@ -135,6 +213,7 @@ impl Default for SubscriptionMeta {
             updated_at_unix: None,
             userinfo_synced_at_unix: None,
             usage_sync_error: None,
+            display_number: None,
         }
     }
 }
@@ -380,6 +459,8 @@ fn sanitize_loaded_system_proxy_bypass(entries: Vec<String>) -> Vec<String> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AppSettings {
+    pub privacy_mode: bool,
+    pub manual_exit_check: bool,
     pub theme: ThemePreference,
     #[serde(default)]
     pub window_material: WindowMaterial,
@@ -420,6 +501,10 @@ pub struct AppSettings {
     /// Proxies page; groups not listed keep their default order after the listed ones.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub proxy_group_orders: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_recents: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
@@ -518,6 +603,8 @@ where
 #[derive(Deserialize)]
 #[serde(default)]
 struct RawAppSettings {
+    privacy_mode: bool,
+    manual_exit_check: bool,
     theme: ThemePreference,
     #[serde(default)]
     window_material: WindowMaterial,
@@ -550,6 +637,10 @@ struct RawAppSettings {
     #[serde(default)]
     proxy_group_orders: BTreeMap<String, Vec<String>>,
     #[serde(default)]
+    node_favorites: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    node_recents: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
     dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
 }
 
@@ -558,6 +649,8 @@ impl Default for RawAppSettings {
         let d = AppSettings::default();
         Self {
             theme: d.theme,
+            privacy_mode: d.privacy_mode,
+            manual_exit_check: d.manual_exit_check,
             window_material: d.window_material,
             mixed_port: d.mixed_port,
             allow_lan: d.allow_lan,
@@ -578,6 +671,8 @@ impl Default for RawAppSettings {
             rule_overlays: d.rule_overlays,
             usage_estimates: d.usage_estimates,
             proxy_group_orders: d.proxy_group_orders,
+            node_favorites: d.node_favorites,
+            node_recents: d.node_recents,
             dialer_overrides: d.dialer_overrides,
         }
     }
@@ -601,6 +696,8 @@ impl<'de> Deserialize<'de> for AppSettings {
         };
         Ok(Self {
             theme: raw.theme,
+            privacy_mode: raw.privacy_mode,
+            manual_exit_check: raw.manual_exit_check,
             window_material: raw.window_material,
             mixed_port: raw.mixed_port,
             allow_lan: raw.allow_lan,
@@ -621,6 +718,8 @@ impl<'de> Deserialize<'de> for AppSettings {
             rule_overlays: raw.rule_overlays,
             usage_estimates: raw.usage_estimates,
             proxy_group_orders: raw.proxy_group_orders,
+            node_favorites: raw.node_favorites,
+            node_recents: raw.node_recents,
             dialer_overrides: raw.dialer_overrides,
         })
     }
@@ -629,6 +728,8 @@ impl<'de> Deserialize<'de> for AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            privacy_mode: false,
+            manual_exit_check: false,
             theme: ThemePreference::Dark,
             window_material: WindowMaterial::Solid,
             mixed_port: Port::DEFAULT_MIXED,
@@ -650,12 +751,102 @@ impl Default for AppSettings {
             rule_overlays: BTreeMap::new(),
             usage_estimates: BTreeMap::new(),
             proxy_group_orders: BTreeMap::new(),
+            node_favorites: BTreeMap::new(),
+            node_recents: BTreeMap::new(),
             dialer_overrides: BTreeMap::new(),
         }
     }
 }
 
 impl AppSettings {
+    #[must_use]
+    pub fn subscription_label(&self, sub: &SubscriptionMeta) -> String {
+        self.subscription_number(sub)
+            .map_or_else(|| sub.name.clone(), |n| format!("{} · {n}", sub.name))
+    }
+
+    fn subscription_number(&self, sub: &SubscriptionMeta) -> Option<usize> {
+        if sub.display_number.is_some() {
+            return sub.display_number;
+        }
+        let same = self.subscriptions.iter().filter(|s| s.name == sub.name);
+        same.clone().nth(1)?;
+        let last = same
+            .clone()
+            .filter_map(|s| s.display_number)
+            .max()
+            .unwrap_or_default();
+        let position = same
+            .filter(|s| s.display_number.is_none())
+            .position(|s| s.id == sub.id)?;
+        Some(last.saturating_add(position + 1))
+    }
+
+    fn pin_subscription_numbers(&mut self, index: usize) {
+        let name = self.subscriptions[index].name.clone();
+        let Some(mut next) = self
+            .subscriptions
+            .iter()
+            .find(|s| s.name == name && s.display_number.is_none())
+            .and_then(|sub| self.subscription_number(sub))
+        else {
+            return;
+        };
+        for sub in self
+            .subscriptions
+            .iter_mut()
+            .filter(|s| s.name == name && s.display_number.is_none())
+        {
+            sub.display_number = Some(next);
+            next = next.saturating_add(1);
+        }
+    }
+
+    pub fn rename_subscription(&mut self, id: &str, name: String) -> Option<&mut SubscriptionMeta> {
+        let index = self.subscriptions.iter().position(|s| s.id == id)?;
+        if self.subscriptions[index].name != name {
+            self.pin_subscription_numbers(index);
+            self.subscriptions[index].name = name;
+            self.subscriptions[index].display_number = None;
+        }
+        self.subscriptions.get_mut(index)
+    }
+
+    pub fn delete_subscription(&mut self, id: &str) {
+        if self.active_subscription_id.as_deref() == Some(id) {
+            self.active_subscription_id =
+                self.subscription_after_deletion(id).map(|s| s.id.clone());
+        }
+        if let Some(index) = self.subscriptions.iter().position(|s| s.id == id) {
+            self.pin_subscription_numbers(index);
+            self.subscriptions.remove(index);
+        }
+        self.remove_subscription_state(id);
+    }
+
+    #[must_use]
+    pub fn unique_subscription_name(&self, base: &str) -> String {
+        let mut name = base.to_owned();
+        let mut number = 1;
+        while self.subscriptions.iter().any(|sub| sub.name == name) {
+            number += 1;
+            name = format!("{base} ({number})");
+        }
+        name
+    }
+
+    #[must_use]
+    pub fn subscription_after_deletion(&self, id: &str) -> Option<&SubscriptionMeta> {
+        let active = self.active_subscription_id.as_deref()?;
+        self.subscriptions.iter().find(|s| {
+            if active == id {
+                s.id != id
+            } else {
+                s.id == active
+            }
+        })
+    }
+
     /// Returns the persisted outbound mode, defaulting to [`OutboundMode::Rule`] for legacy
     /// `settings.json` files that predate `last_session_outbound_mode`.
     #[must_use]
@@ -707,6 +898,42 @@ impl AppSettings {
         }
     }
 
+    #[must_use]
+    pub fn favorite_nodes(&self) -> &[String] {
+        self.node_favorites
+            .get(self.active_rule_scope_key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn toggle_favorite_node(&mut self, name: &str) {
+        let key = self.active_rule_scope_key().to_owned();
+        let nodes = self.node_favorites.entry(key.clone()).or_default();
+        if let Some(index) = nodes.iter().position(|node| node == name) {
+            nodes.remove(index);
+            if nodes.is_empty() {
+                self.node_favorites.remove(&key);
+            }
+        } else {
+            nodes.push(name.to_owned());
+        }
+    }
+
+    #[must_use]
+    pub fn recent_nodes(&self) -> &[String] {
+        self.node_recents
+            .get(self.active_rule_scope_key())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn record_recent_node(&mut self, name: &str) {
+        const LIMIT: usize = 10;
+        let key = self.active_rule_scope_key().to_owned();
+        let nodes = self.node_recents.entry(key).or_default();
+        nodes.retain(|node| node != name);
+        nodes.insert(0, name.to_owned());
+        nodes.truncate(LIMIT);
+    }
+
     pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
         let key = self.active_rule_scope_key().to_string();
         self.rule_overlays.entry(key).or_default()
@@ -750,6 +977,8 @@ impl AppSettings {
         self.rule_overlays.remove(subscription_id);
         self.usage_estimates.remove(subscription_id);
         self.proxy_group_orders.remove(subscription_id);
+        self.node_favorites.remove(subscription_id);
+        self.node_recents.remove(subscription_id);
         self.dialer_overrides.remove(subscription_id);
     }
 
@@ -766,6 +995,8 @@ impl AppSettings {
         self.rule_overlays.retain(|k, _| is_live(k));
         self.usage_estimates.retain(|k, _| is_live(k));
         self.proxy_group_orders.retain(|k, _| is_live(k));
+        self.node_favorites.retain(|k, _| is_live(k));
+        self.node_recents.retain(|k, _| is_live(k));
         self.dialer_overrides.retain(|k, _| is_live(k));
     }
 }
@@ -923,6 +1154,116 @@ impl HelperServiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_import_recognizes_links_profiles_and_paths_before_dispatch() {
+        use SubscriptionSourceInputKind as Kind;
+        for (raw, kind) in [
+            ("HTTPs://user:pw@site.invalid/once", Kind::RemoteUrl),
+            (
+                " # notice\ntrOjan://pw@site.invalid:443#Tokyo\n",
+                Kind::ProxyLinks,
+            ),
+            ("\u{feff}proxies: []", Kind::Yaml),
+            ("---\nproxy-providers:\n  host: {}", Kind::Yaml),
+            ("{rules: ['MATCH,DIRECT']}", Kind::Yaml),
+            ("~/Downloads/Office Profile.yaml", Kind::LocalPath),
+            ("./Office: Home Profile.yaml", Kind::LocalPath),
+            ("'./新配置.yml'", Kind::LocalPath),
+        ] {
+            assert_eq!(validate_subscription_input(raw), Ok(kind));
+        }
+        for scheme in PROXY_URI_SCHEMES {
+            assert_eq!(
+                validate_subscription_input(&format!("{scheme}demo")),
+                Ok(Kind::ProxyLinks)
+            );
+        }
+        for bad in [
+            "",
+            "https://",
+            "site.invalid/path",
+            "ftp://site.invalid",
+            "https://one\nhttps://two",
+        ] {
+            assert!(validate_subscription_input(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn subscription_import_blocks_profile_contents_in_names() {
+        for name in [
+            "proxies: [{password: example}]",
+            "{proxies: []}",
+            "https://user@example.invalid",
+            "Office\nHome",
+            "trojan://pw@node.invalid",
+        ] {
+            assert!(subscription_name_contains_source(name));
+        }
+        for name in ["", "Office: Home", "Tokyo 01", "proxy.example:443"] {
+            assert!(!subscription_name_contains_source(name));
+        }
+    }
+
+    #[test]
+    fn deleting_a_duplicate_keeps_the_promised_replacement_label_across_rename() {
+        let mut cfg = AppSettings::default();
+        for id in ["a", "b", "c"] {
+            cfg.subscriptions.push(SubscriptionMeta {
+                id: id.into(),
+                name: "工作".into(),
+                ..Default::default()
+            });
+        }
+        cfg.active_subscription_id = Some("a".into());
+        let promised = cfg.subscription_label(cfg.subscription_after_deletion("a").unwrap());
+        cfg.delete_subscription("a");
+        assert_eq!(cfg.active_subscription_id.as_deref(), Some("b"));
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), promised);
+        cfg.rename_subscription("c", "家".into());
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), promised);
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "家");
+        cfg.rename_subscription("c", "工作".into());
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "工作 · 3");
+    }
+
+    #[test]
+    fn subscription_import_disambiguates_names_without_rewriting_existing_settings() {
+        let cfg = AppSettings {
+            subscriptions: ["A", "A", "A (2)"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| SubscriptionMeta {
+                    id: i.to_string(),
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[0]), "A · 1");
+        assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "A · 2");
+        assert_eq!(cfg.unique_subscription_name("A"), "A (3)");
+        assert_eq!(cfg.subscriptions[0].name, "A");
+        let mut state = crate::AppState::default();
+        state.settings = cfg;
+        assert!(state.active_subscription().is_none());
+        assert_eq!(
+            state.stats_target_subscription(),
+            state.settings.subscriptions.first()
+        );
+        assert!(state.settings.subscription_after_deletion("0").is_none());
+        state.settings.active_subscription_id = Some("1".into());
+        assert_eq!(
+            state.settings.subscription_after_deletion("1"),
+            state.settings.subscriptions.first()
+        );
+        assert_eq!(
+            state.settings.subscription_after_deletion("0"),
+            state.active_subscription()
+        );
+    }
 
     #[test]
     fn proxy_group_order_is_scoped_to_the_active_subscription() {
@@ -1334,6 +1675,36 @@ mod tests {
     }
 
     #[test]
+    fn node_preferences_follow_the_subscription_and_recent_selection_order() {
+        let mut settings = AppSettings::default();
+        settings.toggle_favorite_node("bootstrap");
+        settings.active_subscription_id = Some("a".into());
+        assert!(settings.favorite_nodes().is_empty());
+        settings.toggle_favorite_node("日本 01");
+        settings.toggle_favorite_node("日本 02");
+        settings.toggle_favorite_node("日本 01");
+        assert_eq!(settings.favorite_nodes(), ["日本 02"]);
+        for i in 0..12 {
+            settings.record_recent_node(&i.to_string());
+        }
+        settings.record_recent_node("8");
+        assert_eq!(
+            settings.recent_nodes(),
+            ["8", "11", "10", "9", "7", "6", "5", "4", "3", "2"]
+        );
+        settings.active_subscription_id = Some("b".into());
+        assert!(settings.favorite_nodes().is_empty());
+        assert!(settings.recent_nodes().is_empty());
+        settings.active_subscription_id = Some("a".into());
+        settings.toggle_favorite_node("日本 02");
+        assert!(!settings.node_favorites.contains_key("a"));
+        assert_eq!(
+            settings.recent_nodes().first().map(String::as_str),
+            Some("8")
+        );
+    }
+
+    #[test]
     fn per_subscription_map_cleanup_and_orphan_pruning_cover_every_map_field() {
         let violations = find_uncleaned_subscription_maps(include_str!("settings.rs"));
         assert!(
@@ -1370,12 +1741,20 @@ mod tests {
             settings
                 .proxy_group_orders
                 .insert(scope.into(), vec!["节点选择".into()]);
+            settings
+                .node_favorites
+                .insert(scope.into(), vec!["日本".into()]);
+            settings
+                .node_recents
+                .insert(scope.into(), vec!["日本".into()]);
         }
 
         settings.remove_subscription_state("sub-gone");
         assert!(!settings.rule_overlays.contains_key("sub-gone"));
         assert!(!settings.usage_estimates.contains_key("sub-gone"));
         assert!(!settings.proxy_group_orders.contains_key("sub-gone"));
+        assert!(!settings.node_favorites.contains_key("sub-gone"));
+        assert!(!settings.node_recents.contains_key("sub-gone"));
         assert!(!settings.dialer_overrides.contains_key("sub-gone"));
         assert!(settings.proxy_group_orders.contains_key("sub-stale"));
 
@@ -1385,12 +1764,16 @@ mod tests {
             assert!(settings.rule_overlays.contains_key(scope));
             assert!(settings.usage_estimates.contains_key(scope));
             assert!(settings.proxy_group_orders.contains_key(scope));
+            assert!(settings.node_favorites.contains_key(scope));
+            assert!(settings.node_recents.contains_key(scope));
             assert!(settings.dialer_overrides.contains_key(scope));
         }
         for orphan in ["sub-gone", "sub-stale"] {
             assert!(!settings.rule_overlays.contains_key(orphan));
             assert!(!settings.usage_estimates.contains_key(orphan));
             assert!(!settings.proxy_group_orders.contains_key(orphan));
+            assert!(!settings.node_favorites.contains_key(orphan));
+            assert!(!settings.node_recents.contains_key(orphan));
             assert!(!settings.dialer_overrides.contains_key(orphan));
         }
 

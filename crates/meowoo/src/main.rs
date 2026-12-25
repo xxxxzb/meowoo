@@ -31,7 +31,7 @@ use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, P
 use meowoo_platform::helper::resolve_helper_endpoint_from_env;
 use meowoo_platform::resolve_system_proxy_policy_from_env;
 use meowoo_tray::{
-    NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, dispatch_to_main,
+    NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, TraySelection, dispatch_to_main,
     run_accessory_app_loop, stop_accessory_app_loop,
 };
 use tokio_util::sync::CancellationToken;
@@ -194,11 +194,34 @@ fn event_affects_tray(event: &BackendEvent, taking_over: bool) -> bool {
         | BackendEvent::HelperService(_)
         | BackendEvent::Config(_)
         | BackendEvent::Proxies(_)
+        | BackendEvent::Rules(_)
+        | BackendEvent::GroupDelayTesting { .. }
+        | BackendEvent::Subscriptions(_, _)
+        | BackendEvent::TrafficAccounting(_)
+        | BackendEvent::PrivacyMode { .. }
+        | BackendEvent::RouteChanged { .. }
+        | BackendEvent::ExitChecking(_)
+        | BackendEvent::ExitIp { .. }
         | BackendEvent::AppUpdateStatus(_)
         | BackendEvent::UpdateRestore(_)
         | BackendEvent::Settings(_) => true,
         BackendEvent::Traffic(_) => taking_over,
         _ => false,
+    }
+}
+
+fn tray_selection_command(selection: TraySelection) -> UiCommand {
+    match selection {
+        TraySelection::SwitchSubscription(id) => UiCommand::SwitchSubscription(id),
+        TraySelection::SelectProxy {
+            subscription_id,
+            group,
+            node,
+        } => UiCommand::SelectProxy {
+            subscription_id,
+            group,
+            node,
+        },
     }
 }
 
@@ -696,6 +719,15 @@ fn main() {
                 let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
                 backend::run_backend_with_launch(
                     backend::BackendLaunch {
+                        tray_usage: if no_tray {None} else {
+                            let server=Arc::downgrade(&ipc_server);
+                            Some(Box::new(move |summary|{
+                                if let Some(server)=server.upgrade() {
+                                    server.update_background_usage(summary);
+                                    tray_for_backend.schedule(&server,None,false);
+                                }
+                            }))
+                        },
                         after_app_update,
                         dirs,
                         settings,
@@ -785,9 +817,26 @@ fn main() {
                     let _ = tray_cmd_tx.try_send(UiCommand::SetMode(mode));
                     tray_sync.schedule(&tray_server, None, true);
                 }
-                NativeTrayEvent::SelectProxy { group, node } => {
-                    let _ = tray_cmd_tx.try_send(UiCommand::SelectProxy { group, node });
+                NativeTrayEvent::Select(target) => {
+                    let _ = tray_cmd_tx.try_send(tray_selection_command(target));
                     tray_sync.schedule(&tray_server, None, true);
+                }
+                NativeTrayEvent::Copy(kind) => {
+                    if let Some(port) = tray_server
+                        .tray_menu_snapshot()
+                        .and_then(|m| m.quick.copy_port)
+                        && !meowoo_tray::copy_proxy(kind, port)
+                    {
+                        warn!("failed to copy local proxy settings to the pasteboard");
+                    }
+                }
+                NativeTrayEvent::RefreshExit => {
+                    if tray_server
+                        .tray_menu_snapshot()
+                        .is_some_and(|m| m.quick.check_enabled)
+                    {
+                        let _ = tray_cmd_tx.try_send(UiCommand::RefreshExit);
+                    }
                 }
                 NativeTrayEvent::AppUpdateAction => match tray_server.state_snapshot().app_update {
                     AppUpdateStatus::ReadyToRestart { .. } => {
@@ -838,6 +887,60 @@ mod tests {
             launch_window(true, None, Some("settings")),
             (true, Some(Page::Settings))
         );
+    }
+
+    #[test]
+    fn tray_selections_send_the_original_ids_instead_of_display_labels() {
+        assert_eq!(
+            tray_selection_command(TraySelection::SwitchSubscription("sub-2".into())),
+            UiCommand::SwitchSubscription("sub-2".into())
+        );
+        let name = "东京 & 香港 · 01";
+        assert_eq!(
+            tray_selection_command(TraySelection::SelectProxy {
+                subscription_id: Some("sub-2".into()),
+                group: "GLOBAL".into(),
+                node: name.into(),
+            }),
+            UiCommand::SelectProxy {
+                subscription_id: Some("sub-2".into()),
+                group: "GLOBAL".into(),
+                node: name.into(),
+            }
+        );
+    }
+
+    #[test]
+    fn tray_updates_usage_exit_and_subscription_even_without_traffic_takeover() {
+        for event in [
+            BackendEvent::Subscriptions(Vec::new(), None),
+            BackendEvent::Rules(Default::default()),
+            BackendEvent::TrafficAccounting(Box::default()),
+            BackendEvent::ExitChecking(1),
+            BackendEvent::ExitIp {
+                request: 1,
+                checked_at: 1,
+                country: None,
+                ip: Some("203.0.113.23".into()),
+                location: None,
+            },
+            BackendEvent::GroupDelayTesting {
+                group: "GLOBAL".into(),
+                testing: true,
+            },
+            BackendEvent::ActivePort(Port::DEV_MIXED),
+            BackendEvent::Settings(Box::default()),
+        ] {
+            assert!(event_affects_tray(&event, false), "{event:?}");
+        }
+        assert!(!event_affects_tray(
+            &BackendEvent::Connections(Default::default()),
+            true
+        ));
+        assert!(!event_affects_tray(
+            &BackendEvent::Traffic(Default::default()),
+            false
+        ));
     }
 
     #[test]

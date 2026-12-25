@@ -10,13 +10,18 @@ Proxies and subscriptions guide first-time users from an empty node list through
 
 - `proxies-groups-card-layout`: left strategy-group card (`px-groups-card`) tightly frames all `grp-*` rows at `1280x820` and `960x640` in dark and light modes.
 - `proxies-group-reorder`: dragging a `grp-*` row (`px-groups-reorder-hint`) reorders and persists per subscription without changing selection; plain tap selects.
-- `proxies-empty-onboarding`: `px-empty` validates URLs on `pe-add-btn`, pastes via `pe-paste`, and opens local file import via `pe-import-file`.
+- `proxies-target-group` opens a requested policy or falls back to the primary policy. It reveals the header once and preserves subsequent scrolling. In rule mode, groups on the active primary path show `主策略`. Global mode pins the selectable `grp-GLOBAL` above the draggable groups. The header distinguishes options from real nodes and the sidebar shows the active subscription.
+- In rule mode, follow the first enabled unconditional `MATCH` or `FINAL` through the selected groups. With both `节点选择` and `出口B`, verify that `MATCH,出口B` sends Overview’s `切换` to `出口B`. The demo path starts at `兜底` and continues through `节点选择` and `自动选择`. A group name or saved order supplies a fallback only while the rule list is empty.
+- `proxies-node-preferences` combines region and search with favorites, recent selections or low multipliers. The active subscription owns its favorites and ten most recent distinct successful leaf selections.
+- `proxies-node-details` shows region, multiplier, delay and the last successful measurement. Expand names to read the complete policy, current selection, subscription and node names.
+- `proxies-empty-onboarding`: `px-empty` previews URLs, node links, YAML and paths on `pe-add-btn`, pastes via `pe-paste` and accepts a file via `pe-import-file` or drop. See [Settings](settings.md) for import choices and system proxy actions.
 - `proxies-subscription-error-toast`: shows wrapped Chinese summary (`toast-summary`) and inline error (`pe-msg`), hiding raw redacted diagnostics behind `toast-more` / `toast-copy` / `toast-collapse` without leaking URL paths/tokens.
 - `proxies-nomatch-reset`: `px-clear-filter` clears active region/search filters and restores node cards.
 
 ## How to get to it (user POV)
 
 - Open `代理` (`nav-Proxies` or `Cmd+2`) with nodes to select/drag groups (`grp-*`), switch nodes, or search (`Cmd+F` / `px-search`).
+- Tap the star on a node to save or remove it without switching. Tap `收藏`, `最近使用` or `低倍率 <1x` to narrow the group and tap the same filter to turn it off. Use `展开名称` and `收起名称` to change how names wrap.
 - With no nodes, use `pe-url-in`, `pe-paste`, `pe-add-btn`, or `pe-import-file` inside `px-empty`.
 - When filters match nothing, click `px-clear-filter`.
 
@@ -32,12 +37,17 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 
 - **Group card framing:** drive `--scene proxies` and `--scene proxies-light` at `1280x820` and `960x640` with `--chrome`; assert `px-groups-card` is present and encloses all `grp-*` rows in both tree bounds and PNGs.
 - **Drag reorder:** on `--scene proxies`, drag `grp-OpenAI` (`{"t": 0.3, "type": "drag", "key": "grp-OpenAI", "dy": 100, "dur": 1.0}`) with `mark:mid` (`t=0.95`) and `mark:end` (`t=2.4`); verify lifted shadow mid-drag and reordered list with `自动选择` still selected at `mark:end`.
-- **Empty onboarding & inline validation:** drive `--scene proxies-empty --chrome` (assert `px-empty`, `pe-add-btn`, `pe-paste`, `pe-import-file` present; `px-search` absent), then tap `pe-add-btn` (`t=0.1`, `mark:end` at `t=0.3`) and confirm `先粘贴一个订阅链接` appears in tree and PNG.
+- **Favorites and filters** — On `--scene proxies` tap `px-favorite-香港 01` and `px-favorites`. Check `px-member-count` reads `1 个选项 · 1 个节点` and the current selection is unchanged. Unstar the node, tap `px-clear-filter` and verify all options return. Check `px-recent` and `px-low-multiplier` against a live profile with successful selections and explicit multiplier labels.
+- **Global and long names** — In an isolated live run with one node, an automatic group and DIRECT in a selector, check `px-member-count` shows three options and one node. Switch to global mode, tap `grp-GLOBAL`, choose a real node and verify the new current selection. At 960×640 toggle `px-expand-names` with long names and check `px-group-title`, `px-current-member` and `px-subscription` stay in bounds. Run `cargo test -p meowoo-ui --lib proxies_` for mode changes, focused navigation, filters and measurement labels.
+- **Empty onboarding & inline validation:** drive `--scene proxies-empty --chrome` (assert `px-empty`, `pe-add-btn`, `pe-paste`, `pe-import-file` present; `px-search` absent), then tap `pe-add-btn` (`t=0.1`, `mark:end` at `t=0.3`) and confirm `请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径` appears in tree and PNG.
 - **No-match reset:** on `--scene proxies-nomatch`, tap `px-clear-filter` (`t=0.1`, `mark:end` at `t=0.3`) and assert `px-nodes-empty` is absent.
 - **Unreachable subscription & redacted retry (`live-e2e`):** bind and close an ephemeral loopback port `CLOSED_PORT`, then script `nav-Proxies` -> paste `http://127.0.0.1:${CLOSED_PORT}/api/v1/subscribe?token=secret-demo` -> tap `pe-add-btn` (`mark:first_fail`) -> tap `pe-add-btn` (`mark:retry_collapsed`) -> tap `toast-more` (`mark:retry_expanded`). Assert `toast-summary` & `toast-more` present and `toast-detail-box` absent when collapsed, `toast-detail-box` / `toast-copy` / `toast-collapse` present when expanded, and zero token/query leakage in `.tree.json` and `.png`.
+
+- Queue a group or chain latency test on one subscription, then deliver it after switching to another with the same names. Expect a warning and no probe on the new subscription.
 
 ## Gotchas
 
 - `--scene proxies` initializes with `ThemePreference::Dark`, so `--theme light` alone does not switch it; use `--scene proxies-light` or tap `tb-theme`.
 - In pure `--scene` headless mode without a backend bridge, submitting a valid URL stays in `sub_importing` busy state; use `live-backend` / `live-e2e` to verify fetch completion.
 - `Cmd+F` on `proxies-empty` intentionally does nothing while `px-search` is hidden.
+- A missing measurement is `未测`. A zero history sample indicates `超时` and a standalone zero delay displays `失败`. During `测速中` the most recent positive history sample still supplies the success time. Low multipliers use the active subscription's overrides or automatic parsing and exclude unknown rates.

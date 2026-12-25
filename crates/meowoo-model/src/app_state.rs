@@ -13,6 +13,7 @@ use crate::api::{
 use crate::app_update_machine::AppUpdateStatus;
 use crate::core_machine::{CoreStatus, UpgradeStage};
 use crate::format::{classify_region, country_badge, is_fake_ip};
+use crate::rule_overlay::is_fallback;
 use crate::settings::{
     AppSettings, DnsConfigStrategy, HelperServiceState, SubscriptionKind, SubscriptionMeta,
     SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
@@ -141,6 +142,19 @@ pub struct CoreUpdateInfo {
     pub is_newer: bool,
 }
 
+impl RulesSnapshot {
+    #[must_use]
+    pub fn edit_revision(&self, subscription: Option<&str>) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut state = DefaultHasher::new();
+        subscription.hash(&mut state);
+        for r in &self.rules {
+            (&r.rule_type, &r.payload, &r.proxy, r.extra.disabled).hash(&mut state);
+        }
+        state.finish()
+    }
+}
+
 /// Commands dispatched from the Rune UI thread to the Tokio backend actor.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiCommand {
@@ -151,6 +165,7 @@ pub enum UiCommand {
     InstallHelper,
     UninstallHelper,
     SelectProxy {
+        subscription_id: Option<String>,
         group: String,
         node: String,
     },
@@ -160,22 +175,36 @@ pub enum UiCommand {
         front: Option<String>,
     },
     TestChainDelay {
+        subscription_id: Option<String>,
         exit: String,
     },
     TestGroupDelay {
+        subscription_id: Option<String>,
         group: String,
     },
     CloseConnection(String),
     CloseAllConnections,
+    CloseConnections(Vec<String>),
+    RefreshExit,
+    SetPrivacyMode(bool),
+    SetDomainHistory(bool),
+    DiagnoseSite {
+        request: u64,
+        domain: String,
+    },
     ToggleRule {
+        revision: u64,
         index: usize,
         disabled: bool,
     },
     ReorderRule {
+        revision: u64,
         from: usize,
         to: usize,
     },
     AppendRule {
+        request_id: u64,
+        subscription_id: Option<String>,
         rule: String,
     },
     RefreshRuleProvider(String),
@@ -203,6 +232,16 @@ pub enum UiCommand {
         channel: UpdateChannel,
     },
     ReloadConfig,
+    PreviewSubscription {
+        request_id: u64,
+        source: String,
+    },
+    ConfirmSubscription {
+        request_id: u64,
+        name: String,
+        activate: bool,
+    },
+    DiscardSubscriptionPreview(u64),
     AddRemoteSubscription {
         name: String,
         url: String,
@@ -292,8 +331,24 @@ pub enum BackendEvent {
     SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt),
     Tun(TunStatus),
     HelperService(HelperServiceState),
+    SiteDiagnosis(crate::diagnosis::SiteDiagnosis),
+    RuleSaved {
+        request_id: u64,
+        index: Option<usize>,
+    },
+    PrivacyMode {
+        enabled: bool,
+        persisted: bool,
+    },
+    RouteChanged {
+        selection_complete: bool,
+    },
+    ExitChecking(u64),
     ExitIp {
-        ip: String,
+        request: u64,
+        checked_at: u64,
+        country: Option<String>,
+        ip: Option<String>,
         location: Option<String>,
     },
     CoreUpdateChecked(CoreUpdateInfo),
@@ -313,6 +368,14 @@ pub enum BackendEvent {
     UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
+    SubscriptionPreview {
+        request_id: u64,
+        result: Result<crate::settings::SubscriptionPreview, String>,
+    },
+    SubscriptionImportResult {
+        request_id: u64,
+        result: Result<String, String>,
+    },
     SubscriptionImportFinished {
         ok: bool,
         error: Option<String>,
@@ -389,6 +452,12 @@ pub struct AppState {
     pub logs: VecDeque<LogEntry>,
     pub exit_ip: Option<String>,
     pub exit_location: Option<String>,
+    pub exit_country: Option<String>,
+    pub exit_checked_at: Option<u64>,
+    pub exit_pending: bool,
+    pub exit_failed: bool,
+    pub exit_request: Option<u64>,
+    pub route_revision: u64,
     pub core_update: Option<CoreUpdateInfo>,
 
     // Per-page UI state
@@ -485,6 +554,12 @@ impl Default for AppState {
             logs: VecDeque::new(),
             exit_ip: None,
             exit_location: None,
+            exit_country: None,
+            exit_checked_at: None,
+            exit_pending: false,
+            exit_failed: false,
+            exit_request: None,
+            route_revision: 0,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,
@@ -532,7 +607,12 @@ impl AppState {
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
             BackendEvent::UpdateRestore(state) => self.update_restore = state,
-            BackendEvent::CoreStatus(status) => self.apply_core_status(status),
+            BackendEvent::CoreStatus(status) => {
+                if !status.is_running() {
+                    self.invalidate_route();
+                }
+                self.apply_core_status(status);
+            }
             BackendEvent::Capabilities {
                 capabilities,
                 dns_stats,
@@ -588,22 +668,40 @@ impl AppState {
                 self.session_up_bytes = self.session_up_bytes.max(stats.upload_total);
                 self.statistics = stats;
             }
-            BackendEvent::ProxyDialers(dialers) => self.proxy_dialers = dialers,
-            BackendEvent::Proxies(snap) => {
-                if self
-                    .selected_group
-                    .as_deref()
-                    .is_none_or(|g| !snap.proxies.contains_key(g))
-                {
-                    self.selected_group = snap
-                        .visible_groups_in(self.settings.proxy_group_order())
-                        .first()
-                        .map(|g| g.name.clone());
+            BackendEvent::ProxyDialers(dialers) => {
+                if self.proxy_dialers != dialers {
+                    self.invalidate_route();
                 }
-                if snap.leaf_node_count() > 0 {
-                    self.empty_sub_error = None;
+                self.proxy_dialers = dialers;
+            }
+            BackendEvent::Proxies(snap) => {
+                let had_global = self.global_proxy_group().is_some();
+                if snap.proxies.iter().any(|(key, node)| {
+                    node.now.as_ref()
+                        != self
+                            .proxies
+                            .proxies
+                            .get(key)
+                            .and_then(|old| old.now.as_ref())
+                }) || self
+                    .proxies
+                    .proxies
+                    .keys()
+                    .any(|key| !snap.proxies.contains_key(key))
+                {
+                    self.invalidate_route();
                 }
                 self.proxies = snap;
+                if !had_global && self.global_proxy_group().is_some() {
+                    self.selected_group = Some("GLOBAL".into());
+                } else if self
+                    .selected_group
+                    .as_deref()
+                    .and_then(|name| self.proxy_page_group(name))
+                    .is_none()
+                {
+                    self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
+                }
             }
             BackendEvent::GroupDelayTesting { group, testing } => {
                 if testing {
@@ -655,9 +753,6 @@ impl AppState {
                 self.dns_answer = Some(answer);
             }
             BackendEvent::LogsBatch(batch) => {
-                if self.log_paused {
-                    return;
-                }
                 for entry in batch {
                     self.logs.push_front(entry);
                     while self.logs.len() > MAX_LOG_ENTRIES {
@@ -666,7 +761,13 @@ impl AppState {
                 }
             }
             BackendEvent::Config(cfg) => {
-                self.mode = OutboundMode::parse_lenient(&cfg.mode);
+                let mode = OutboundMode::parse_lenient(&cfg.mode);
+                if self.mode != mode
+                    || (cfg.mixed_port != 0 && self.active_mixed_port().get() != cfg.mixed_port)
+                {
+                    self.invalidate_route();
+                }
+                self.set_proxy_mode(mode);
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
                     self.active_port = Some(port);
                     self.port_draft = port.to_string();
@@ -678,10 +779,22 @@ impl AppState {
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
             BackendEvent::Settings(settings) => {
+                if self.settings.active_subscription_id != settings.active_subscription_id {
+                    self.invalidate_subscription_snapshots();
+                } else if self.settings.manual_exit_check != settings.manual_exit_check
+                    || self.settings.active_rule_overlay() != settings.active_rule_overlay()
+                {
+                    self.invalidate_route();
+                }
                 self.select_update_channel(settings.update_channel);
+                let privacy = self.settings.privacy_mode;
                 self.settings = *settings;
+                self.settings.privacy_mode = privacy;
             }
             BackendEvent::ActivePort(port) => {
+                if self.active_mixed_port() != port {
+                    self.invalidate_route();
+                }
                 self.active_port = Some(port);
                 self.port_draft = port.to_string();
                 if let Some(prompt) = &mut self.sysproxy_takeover {
@@ -724,9 +837,30 @@ impl AppState {
             BackendEvent::HelperService(state) => {
                 self.helper_service = state;
             }
-            BackendEvent::ExitIp { ip, location } => {
-                self.exit_ip = Some(ip);
-                self.exit_location = location;
+            BackendEvent::SiteDiagnosis(_) | BackendEvent::RuleSaved { .. } => {}
+            BackendEvent::PrivacyMode { enabled, .. } => self.settings.privacy_mode = enabled,
+            BackendEvent::RouteChanged { .. } => self.invalidate_route(),
+            BackendEvent::ExitChecking(id) => {
+                self.invalidate_exit();
+                self.exit_pending = true;
+                self.exit_request = Some(id);
+            }
+            BackendEvent::ExitIp {
+                request,
+                ip,
+                location,
+                country,
+                checked_at,
+            } => {
+                if self.exit_request == Some(request) {
+                    self.exit_request = None;
+                    self.exit_pending = false;
+                    self.exit_failed = ip.is_none();
+                    self.exit_checked_at = Some(checked_at);
+                    self.exit_ip = ip;
+                    self.exit_location = location;
+                    self.exit_country = country;
+                }
             }
             BackendEvent::CoreUpdateChecked(info) => {
                 if info.channel == self.settings.update_channel {
@@ -761,6 +895,9 @@ impl AppState {
             }
             BackendEvent::RequestAppQuitForUpdate => {}
             BackendEvent::Subscriptions(subs, active_id) => {
+                if self.settings.active_subscription_id != active_id {
+                    self.invalidate_subscription_snapshots();
+                }
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;
             }
@@ -772,7 +909,9 @@ impl AppState {
                     self.empty_sub_error = error;
                 }
             }
-            BackendEvent::SubscriptionSourceLoaded { .. }
+            BackendEvent::SubscriptionPreview { .. }
+            | BackendEvent::SubscriptionImportResult { .. }
+            | BackendEvent::SubscriptionSourceLoaded { .. }
             | BackendEvent::SubscriptionEditFinished { .. } => {}
             BackendEvent::ConfigPath(path) => {
                 self.config_path_display = path;
@@ -785,6 +924,31 @@ impl AppState {
                 self.toast_details_open = false;
             }
         }
+    }
+
+    fn invalidate_subscription_snapshots(&mut self) {
+        self.invalidate_route();
+        self.proxies = ProxiesSnapshot::default();
+        self.selected_group = None;
+        self.testing_group = None;
+        self.proxy_dialers.clear();
+        self.rules = RulesSnapshot::default();
+        self.rule_providers = RuleProvidersSnapshot::default();
+    }
+
+    fn invalidate_route(&mut self) {
+        self.route_revision = self.route_revision.wrapping_add(1);
+        self.invalidate_exit();
+    }
+
+    pub fn invalidate_exit(&mut self) {
+        self.exit_request = None;
+        self.exit_pending = false;
+        self.exit_failed = false;
+        self.exit_ip = None;
+        self.exit_country = None;
+        self.exit_location = None;
+        self.exit_checked_at = None;
     }
 
     #[must_use]
@@ -873,15 +1037,10 @@ impl AppState {
         (total_bps, 0)
     }
 
-    /// Returns the currently active subscription (explicit `active_subscription_id`, or first).
     #[must_use]
     pub fn active_subscription(&self) -> Option<&SubscriptionMeta> {
-        if let Some(id) = self.settings.active_subscription_id.as_deref()
-            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
-        {
-            return Some(sub);
-        }
-        self.settings.subscriptions.first()
+        let id = self.settings.active_subscription_id.as_deref()?;
+        self.settings.subscriptions.iter().find(|s| s.id == id)
     }
 
     /// Returns the subscription currently targeted on the Subscription Usage tab.
@@ -893,6 +1052,7 @@ impl AppState {
             return Some(sub);
         }
         self.active_subscription()
+            .or_else(|| self.settings.subscriptions.first())
     }
 
     /// Resolves the split-routing dataset for the active window, preferring explicit fixture data
@@ -1039,8 +1199,7 @@ impl AppState {
         self.dns_results.shrink_to_fit();
     }
 
-    /// Builds a trimmed snapshot for the menu bar popover, skipping connections, logs, rules,
-    /// rule providers, and DNS tables.
+    /// Keep at most one rule so a snapshot without a fallback stays distinct from missing rules.
     #[must_use]
     pub fn popover_snapshot(&self) -> Self {
         let take_tail = |src: &VecDeque<u64>| -> VecDeque<u64> {
@@ -1078,8 +1237,22 @@ impl AppState {
             direct_history: take_tail(&self.direct_history),
             traffic_accounting: self.traffic_accounting.clone(),
             proxies: self.proxies.clone(),
+            rules: RulesSnapshot {
+                rules: self
+                    .primary_rule()
+                    .or_else(|| self.rules.rules.first())
+                    .cloned()
+                    .into_iter()
+                    .collect(),
+            },
             exit_ip: self.exit_ip.clone(),
             exit_location: self.exit_location.clone(),
+            exit_country: self.exit_country.clone(),
+            exit_checked_at: self.exit_checked_at,
+            exit_pending: self.exit_pending,
+            exit_failed: self.exit_failed,
+            exit_request: self.exit_request,
+            route_revision: self.route_revision,
             stats: popover_stats,
             popover_node_raw_bytes,
             ..Self::empty_popover()
@@ -1138,6 +1311,12 @@ impl AppState {
             logs: VecDeque::new(),
             exit_ip: None,
             exit_location: None,
+            exit_country: None,
+            exit_checked_at: None,
+            exit_pending: false,
+            exit_failed: false,
+            exit_request: None,
+            route_revision: 0,
             core_update: None,
             selected_group: None,
             proxy_region: RegionFilter::All,
@@ -1216,7 +1395,7 @@ impl AppState {
         if self.mode == OutboundMode::Direct {
             return ExitInfo {
                 name: "DIRECT".into(),
-                badge: "CN".into(),
+                badge: self.exit_country.clone().unwrap_or_else(|| "--".into()),
                 subtitle: "直连模式 · 不经过代理节点".into(),
                 delay_ms: None,
                 route_hops: vec!["DIRECT".into()],
@@ -1225,41 +1404,48 @@ impl AppState {
                 stability: None,
             };
         }
-        let primary = self.primary_group_name();
-        let Some(start) = primary else {
+        let Some((start, rule)) = self.primary_target() else {
             return ExitInfo {
-                name: "DIRECT".into(),
+                name: "—".into(),
                 badge: "--".into(),
-                subtitle: "未配置策略组".into(),
+                subtitle: "暂无主策略".into(),
                 delay_ms: None,
-                route_hops: vec!["DIRECT".into()],
+                route_hops: Vec::new(),
                 exit_ip: self.exit_ip.clone(),
                 location: self.exit_location.clone(),
                 stability: None,
             };
         };
-        let chain = self.proxies.resolve_chain(&start);
-        let leaf_name = chain.last().cloned().unwrap_or_else(|| start.clone());
+        let chain = self.proxies.resolve_chain(start);
+        let leaf_name = chain.last().cloned().unwrap_or_else(|| start.into());
         let leaf = self.proxies.proxies.get(&leaf_name);
-        let badge = country_badge(&leaf_name).to_string();
-        let subtitle = leaf.map_or_else(
-            || "代理节点".into(),
-            |node| {
-                let mut parts = vec![node.proxy_type.clone()];
-                if node.udp {
-                    parts.push("UDP".into());
-                }
-                parts.join(" · ")
-            },
-        );
+        let badge = if leaf_name.eq_ignore_ascii_case("DIRECT") {
+            self.exit_country.clone().unwrap_or_else(|| "--".into())
+        } else {
+            country_badge(&leaf_name).to_string()
+        };
+        let subtitle = match leaf_name.as_str() {
+            "DIRECT" => "直连 · 不经过代理节点".into(),
+            "REJECT" | "REJECT-DROP" => "拒绝连接".into(),
+            _ => leaf.map_or_else(
+                || "代理节点".into(),
+                |node| {
+                    let mut parts = vec![node.proxy_type.clone()];
+                    if node.udp {
+                        parts.push("UDP".into());
+                    }
+                    parts.join(" · ")
+                },
+            ),
+        };
         let delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
         let stability = leaf.and_then(ProxyNode::stability_display);
         let mut route_hops = Vec::with_capacity(chain.len() + 1);
-        route_hops.push(if self.mode == OutboundMode::Global {
-            "GLOBAL".into()
-        } else {
-            "MATCH".into()
-        });
+        if let Some(kind) = rule {
+            route_hops.push(kind.to_ascii_uppercase());
+        } else if self.mode == OutboundMode::Global && start != "GLOBAL" {
+            route_hops.push("GLOBAL".into());
+        }
         route_hops.extend(chain);
         ExitInfo {
             name: leaf_name,
@@ -1273,17 +1459,54 @@ impl AppState {
         }
     }
 
-    #[must_use]
-    pub fn primary_group_name(&self) -> Option<String> {
+    fn primary_rule(&self) -> Option<&RuleEntry> {
+        self.rules.rules.iter().find(|r| {
+            !r.extra.disabled
+                && r.payload.trim().is_empty()
+                && is_fallback(&r.rule_type)
+                && !r.proxy.trim().is_empty()
+        })
+    }
+
+    fn primary_target(&self) -> Option<(&str, Option<&str>)> {
+        if self.mode == OutboundMode::Direct {
+            return None;
+        }
+        if self.mode == OutboundMode::Rule && !self.rules.rules.is_empty() {
+            return self
+                .primary_rule()
+                .map(|r| (r.proxy.trim(), Some(r.rule_type.trim())));
+        }
         if self.mode == OutboundMode::Global && self.proxies.proxies.contains_key("GLOBAL") {
-            return Some("GLOBAL".into());
+            return Some(("GLOBAL", None));
         }
         for preferred in ["节点选择", "PROXY", "Proxy", "Select"] {
-            if self.proxies.proxies.contains_key(preferred) {
-                return Some(preferred.into());
+            if self
+                .proxy_page_group(preferred)
+                .is_some_and(ProxyNode::is_selectable)
+            {
+                return Some((preferred, None));
             }
         }
-        self.ordered_groups().first().map(|g| g.name.clone())
+        self.ordered_groups()
+            .into_iter()
+            .find(|g| g.is_selectable())
+            .map(|g| (g.name.as_str(), None))
+    }
+
+    #[must_use]
+    pub fn primary_chain(&self) -> Vec<String> {
+        self.primary_target()
+            .map(|(start, _)| self.proxies.resolve_chain(start))
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn primary_group_name(&self) -> Option<String> {
+        let (target, _) = self.primary_target()?;
+        self.proxy_page_group(target)
+            .filter(|g| g.is_selectable())
+            .map(|g| g.name.clone())
     }
 
     /// Visible strategy groups in the user's manual order for the active subscription.
@@ -1291,6 +1514,50 @@ impl AppState {
     pub fn ordered_groups(&self) -> Vec<&ProxyNode> {
         self.proxies
             .visible_groups_in(self.settings.proxy_group_order())
+    }
+
+    pub fn set_proxy_mode(&mut self, mode: OutboundMode) {
+        if self.mode != mode {
+            self.mode = mode;
+            if mode == OutboundMode::Global || self.selected_group.as_deref() == Some("GLOBAL") {
+                self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
+                self.proxy_region = RegionFilter::All;
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn global_proxy_group(&self) -> Option<&ProxyNode> {
+        self.proxies
+            .proxies
+            .get("GLOBAL")
+            .filter(|g| self.mode == OutboundMode::Global && g.is_selectable())
+    }
+
+    #[must_use]
+    pub fn proxy_page_group(&self, name: &str) -> Option<&ProxyNode> {
+        if name == "GLOBAL" {
+            return self.global_proxy_group();
+        }
+        self.proxies
+            .proxies
+            .get(name)
+            .filter(|g| g.is_group() && !g.hidden.unwrap_or(false))
+    }
+
+    #[must_use]
+    pub fn default_proxy_group(&self) -> Option<&ProxyNode> {
+        self.primary_group_name()
+            .and_then(|name| self.proxy_page_group(&name))
+            .or_else(|| self.ordered_groups().into_iter().next())
+    }
+
+    #[must_use]
+    pub fn selected_proxy_group(&self) -> Option<&ProxyNode> {
+        self.selected_group
+            .as_deref()
+            .and_then(|name| self.proxy_page_group(name))
+            .or_else(|| self.default_proxy_group())
     }
 
     /// Returns the top 5 fastest/preferred options inside the primary selector group for the menubar flyout.
@@ -1581,17 +1848,19 @@ impl AppState {
     /// Region counts for the currently selected group's members.
     #[must_use]
     pub fn selected_group_region_counts(&self) -> Vec<(RegionFilter, usize)> {
-        let Some(group_name) = &self.selected_group else {
-            return Vec::new();
-        };
-        let Some(group) = self.proxies.proxies.get(group_name) else {
-            return Vec::new();
-        };
-        let Some(all) = &group.all else {
+        let Some(all) = self.selected_proxy_group().and_then(|g| g.all.as_deref()) else {
             return Vec::new();
         };
         let mut by_region = [0usize; crate::types::RegionCode::ORDER.len()];
         for name in all {
+            if !self
+                .proxies
+                .proxies
+                .get(name)
+                .is_some_and(ProxyNode::is_leaf_node)
+            {
+                continue;
+            }
             match classify_region(name) {
                 crate::types::RegionCode::Hk => by_region[0] += 1,
                 crate::types::RegionCode::Jp => by_region[1] += 1,
@@ -2214,6 +2483,7 @@ impl AppState {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
             SubscriptionMeta {
                 id: "backup-local".into(),
@@ -2229,6 +2499,7 @@ impl AppState {
                 updated_at_unix: None,
                 userinfo_synced_at_unix: None,
                 usage_sync_error: None,
+                display_number: None,
             },
         ];
 
@@ -2364,6 +2635,45 @@ mod tests {
     }
 
     #[test]
+    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode_and_snapshots() {
+        let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
+        let mut snapshot = state.proxies.clone();
+        let global = ProxyNode {
+            name: "GLOBAL".into(),
+            proxy_type: "Selector".into(),
+            all: Some(vec!["自动选择".into(), "DIRECT".into(), "香港 02".into()]),
+            now: Some("自动选择".into()),
+            ..Default::default()
+        };
+        snapshot.proxies.insert("GLOBAL".into(), global);
+        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        assert!(state.global_proxy_group().is_none());
+        state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
+            mode: "global".into(),
+            ..Default::default()
+        }));
+        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        assert!(state.ordered_groups().iter().all(|g| g.name != "GLOBAL"));
+        assert_eq!(
+            state.selected_group_region_counts(),
+            [
+                (RegionFilter::All, 3),
+                (RegionFilter::Region(crate::RegionCode::Hk), 1),
+            ]
+        );
+        state.selected_group = Some("OpenAI".into());
+        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        assert_eq!(state.selected_group.as_deref(), Some("OpenAI"));
+        snapshot.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
+        state.apply_event(BackendEvent::Proxies(snapshot));
+        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        state.set_proxy_mode(OutboundMode::Rule);
+        assert_eq!(state.selected_group.as_deref(), Some("兜底"));
+        assert!(state.proxy_page_group("GLOBAL").is_none());
+        assert!(state.proxy_page_group("香港 02").is_none());
+    }
+
+    #[test]
     fn demo_fixture_provides_deterministic_dual_memory_with_valid_peak() {
         let state = AppState::demo_fixture(ThemePreference::Dark, false);
         assert!(state.client_memory_bytes.is_some_and(|b| b > 0));
@@ -2443,6 +2753,69 @@ mod tests {
             port: 17890,
         }));
         assert!(state.sysproxy_takeover.is_none());
+    }
+
+    #[test]
+    fn primary_rule_follows_the_first_enabled_unconditional_target_in_snapshot_order() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["MATCH", "兜底", "节点选择", "自动选择", "东京 03"]
+        );
+        let rule = |kind: &str, proxy: &str| RuleEntry {
+            rule_type: kind.into(),
+            proxy: proxy.into(),
+            ..Default::default()
+        };
+        app.rules.rules = vec![
+            rule("Match", "节点选择"),
+            RuleEntry {
+                payload: "condition".into(),
+                ..rule("FINAL", "DIRECT")
+            },
+            rule(" Final ", " OpenAI "),
+            rule("MATCH", "流媒体"),
+        ];
+        app.rules.rules[0].extra.disabled = true;
+        assert_eq!(app.primary_group_name().as_deref(), Some("OpenAI"));
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["FINAL", "OpenAI", "洛杉矶 01"]
+        );
+        app.rules.rules[2].extra.disabled = true;
+        assert_eq!(app.primary_group_name().as_deref(), Some("流媒体"));
+        app.rules.rules[3].extra.disabled = true;
+        assert_eq!(app.primary_group_name(), None);
+        assert!(app.popover_snapshot().primary_chain().is_empty());
+        app.rules.rules.clear();
+        assert_eq!(app.primary_group_name().as_deref(), Some("节点选择"));
+        assert_eq!(
+            app.resolved_exit().route_hops,
+            ["节点选择", "自动选择", "东京 03"]
+        );
+    }
+
+    #[test]
+    fn primary_rule_fixed_targets_and_unselectable_groups_never_switch_unrelated_nodes() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.proxies.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
+        app.proxies.proxies.get_mut("流媒体").unwrap().proxy_type = "LoadBalance".into();
+        for (target, leaf) in [
+            ("DIRECT", "DIRECT"),
+            ("REJECT", "REJECT"),
+            ("香港 01", "香港 01"),
+            ("OpenAI", "洛杉矶 01"),
+            ("流媒体", "新加坡 01"),
+        ] {
+            app.rules.rules.last_mut().unwrap().proxy = target.into();
+            assert_eq!(app.primary_group_name(), None);
+            assert!(app.quick_switch_nodes().is_empty());
+            assert_eq!(app.resolved_exit().name, leaf);
+            assert_eq!(app.popover_snapshot().resolved_exit(), app.resolved_exit());
+        }
+        app.mode = OutboundMode::Direct;
+        assert_eq!(app.resolved_exit().route_hops, ["DIRECT"]);
+        assert!(app.quick_switch_nodes().is_empty());
     }
 
     #[test]
@@ -2629,7 +3002,8 @@ mod tests {
         assert_eq!(snap.connections.connections.capacity(), 0);
         assert!(snap.logs.is_empty());
         assert_eq!(snap.logs.capacity(), 0);
-        assert!(snap.rules.rules.is_empty());
+        assert_eq!(snap.rules.rules.len(), 1);
+        assert_eq!(snap.rules.rules.first(), state.rules.rules.last());
         assert!(snap.rule_providers.providers.is_empty());
         assert!(snap.dns_results.is_empty());
         assert!(snap.dns_answer.is_none());

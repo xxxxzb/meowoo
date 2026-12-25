@@ -168,16 +168,21 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             .collect()
     };
 
-    col().w_full().gap(18.0).child(top).child(
-        col().w_full().gap(12.0).child(records_bar).child(
-            card(p)
-                .key("dns-table-card")
-                .w_full()
-                .child(header)
-                .children(rows)
-                .into_el(),
-        ),
-    )
+    col()
+        .w_full()
+        .gap(18.0)
+        .child(top)
+        .child(site_card(s, p))
+        .child(
+            col().w_full().gap(12.0).child(records_bar).child(
+                card(p)
+                    .key("dns-table-card")
+                    .w_full()
+                    .child(header)
+                    .children(rows)
+                    .into_el(),
+            ),
+        )
 }
 
 fn build_query_card(s: &UiState, p: &Palette) -> El {
@@ -473,6 +478,179 @@ fn build_cache_card(s: &UiState, p: &Palette) -> El {
                 ),
         )
         .into_el()
+}
+
+fn start_site_check(st: &mut UiState) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let Some(domain) = meowoo_model::diagnosis::hostname(&st.dns_query_edit.text) else {
+        st.show_toast(
+            meowoo_model::ToastLevel::Warning,
+            "请输入域名，例如 example.com",
+            Some("请移除协议、路径、端口与查询参数".into()),
+        );
+        return;
+    };
+    if !st.app.core_is_serving() {
+        st.show_toast(meowoo_model::ToastLevel::Warning, "请先启动内核", None);
+        return;
+    }
+    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+    st.app.dns_query_draft = domain.clone();
+    if st.dispatch(UiCommand::DiagnoseSite { request, domain }) {
+        st.site_request = Some(request);
+        st.site_report = None;
+    }
+}
+
+fn site_card(s: &UiState, p: &Palette) -> El {
+    use meowoo_model::{
+        OutboundMode,
+        diagnosis::{SiteResult, preview_rule},
+    };
+    let busy = s.site_request.is_some();
+    let mut panel=card(p).key("dns-site-card").w_full().padding(18.0).gap(10.0)
+        .child(row().w_full().items_center().gap(12.0)
+            .child(col().grow(1.0).min_w(0.0).gap(4.0)
+                .child(text("网站诊断").font(sans(14.0,600.0)).color(p.ink))
+                .child(text("使用上方域名，经本机代理查询 DNS 并发送 HTTPS HEAD 请求，不跟随跳转。").font(sans(11.5,400.0)).color(p.ink3).wrap()))
+            .child(button_tonal("dns-diagnose",None,if busy{"重新检测"}else if s.site_report.is_some(){"重测"}else{"开始诊断"},p,start_site_check)));
+    if busy {
+        panel = panel.child(
+            text(format!("正在检测 {} …", s.app.dns_query_draft))
+                .font(sans(12.0, 500.0))
+                .color(p.ink2)
+                .wrap(),
+        );
+    } else if let Some(report) = &s.site_report {
+        let dns = report
+            .dns
+            .as_ref()
+            .and_then(|a| {
+                a.answer.as_ref().map(|ip| {
+                    format!(
+                        "{ip}{} · {:.0} ms",
+                        if a.is_fake_ip { " (Fake-IP)" } else { "" },
+                        a.elapsed_ms
+                    )
+                })
+            })
+            .unwrap_or_else(|| "无解析结果".into());
+        let (result, suggestion) = match report.result {
+            SiteResult::Http(status) if status >= 400 => (
+                format!("HTTP {status}"),
+                "已收到网站响应。检查访问权限、网站状态或是否支持 HEAD。",
+            ),
+            SiteResult::Http(status) => (
+                format!("HTTP {status}"),
+                "网站可达。若应用仍打不开，请检查应用是否使用了相同的代理。",
+            ),
+            SiteResult::Timeout => ("请求超时".into(), "检查当前节点延迟，或切换节点后重测。"),
+            SiteResult::Unreachable
+                if report
+                    .dns
+                    .as_ref()
+                    .and_then(|a| a.answer.as_ref())
+                    .is_none() =>
+            {
+                ("未连通".into(), "请先检查 DNS 上游和域名拼写。")
+            }
+            SiteResult::Unreachable => (
+                "未连通".into(),
+                "检查规则是否拦截该网站、证书是否有效，或更换节点后重测。",
+            ),
+        };
+        let route = if let Some(rule) = &report.rule {
+            format!("同期新连接 · {rule} · {}", report.chains.join(" → "))
+        } else if s.app.mode != OutboundMode::Rule {
+            format!(
+                "当前{}模式 · 所选出口 {}",
+                s.app.mode.label(),
+                s.app.resolved_exit().name
+            )
+        } else if let Some((rule, uncertain)) = preview_rule(&report.domain, &s.app.rules.rules) {
+            let qualifier = if uncertain {
+                "前面有动态条件，仅供参考"
+            } else {
+                "未捕获实际连接"
+            };
+            format!(
+                "规则推测 · #{} {} {} → {}（{qualifier}）",
+                rule.index + 1,
+                rule.rule_type,
+                rule.payload,
+                rule.proxy
+            )
+        } else {
+            "未捕获实际连接，无法确定策略".into()
+        };
+        let target = if s.app.mode == OutboundMode::Rule {
+            report
+                .chains
+                .iter()
+                .rev()
+                .find(|name| {
+                    s.app
+                        .proxy_page_group(name)
+                        .is_some_and(|g| g.is_selectable())
+                })
+                .cloned()
+                .or_else(|| {
+                    if report.rule.is_some() {
+                        return None;
+                    }
+                    let (rule, false) = preview_rule(&report.domain, &s.app.rules.rules)? else {
+                        return None;
+                    };
+                    s.app.proxy_page_group(&rule.proxy).map(|g| g.name.clone())
+                })
+        } else {
+            None
+        };
+        panel = panel
+            .child(
+                text(format!(
+                    "{} · {result} · {} ms",
+                    report.domain, report.elapsed_ms
+                ))
+                .font(sans(13.0, 600.0))
+                .color(p.ink)
+                .wrap(),
+            )
+            .child(
+                text(format!("DNS · {dns}"))
+                    .font(mono(12.0, 400.0))
+                    .color(p.ink2)
+                    .wrap(),
+            )
+            .child(text(route).font(sans(12.0, 400.0)).color(p.ink2).wrap())
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .child(
+                        text(suggestion)
+                            .font(sans(12.0, 400.0))
+                            .color(p.ink2)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap(),
+                    )
+                    .child(button_tonal(
+                        "dns-switch",
+                        None,
+                        "切换节点",
+                        p,
+                        move |st| {
+                            st.go_to_proxy_group(
+                                target.clone().or_else(|| st.app.primary_group_name()),
+                            )
+                        },
+                    )),
+            );
+    }
+    panel.into_el()
 }
 
 fn submit_dns_query(st: &mut UiState) {

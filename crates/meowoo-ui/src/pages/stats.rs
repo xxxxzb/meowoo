@@ -1,16 +1,16 @@
 //! Stats page (`Page::Stats`):
-//! - 「分流」: 90-day local retention (Today/7d/30d/90d, no export), 4 KPIs (including blocked count &
-//!   ratio of new connections), Rune vector proxy/direct stacked bar chart + donut ring (with
-//!   unclassified slice), and App/Domain/Rule/Node rankings.
+//! - 「分流」: locally retained traffic, sampled rankings and a separate active connection snapshot.
 //! - 「订阅用量」: ProviderData / LocalEstimate / Unconfigured three-state view, cumulative curve +
 //!   dashed cycle extrapolation + quota cap line, node-multiplier estimation breakdown, one-click
 //!   calibration, alert card highlight + per-cycle deduplicated Toast, and usage config modal.
 
-use meowoo_model::format::{format_bytes, format_bytes_parts, format_count};
+use meowoo_model::format::{format_bytes, format_bytes_parts, format_count, format_relative_unix};
+use meowoo_model::stats::UsageOutlook;
+use meowoo_model::traffic_ledger::DAILY_RANK_LIMIT;
 use meowoo_model::{
-    MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitPeriodData, SplitRankItem,
-    StatsRange, StatsRankDimension, StatsTab, USAGE_ALERT_THRESHOLDS, UsageAlertLevel,
-    UsageAnchorSource, UsageNodeBreakdownScope, UsageSourceState,
+    BillingOffset, MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitPeriodData,
+    SplitRankItem, StatsRange, StatsRankDimension, StatsTab, USAGE_ALERT_THRESHOLDS,
+    UsageAlertLevel, UsageAnchorSource, UsageNodeBreakdownScope, UsageSourceState,
 };
 use rune::{Cursor, El, Shadow, Transition, col, el, icon, row, text};
 
@@ -53,6 +53,13 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 
     let right_controls = match s.app.stats.tab {
         StatsTab::Split => {
+            let accounting = &s.app.traffic_accounting;
+            let local = if accounting.as_of_unix > 0 {
+                let zone = BillingOffset::from((accounting.local_offset_seconds / 60) as i16);
+                format!("本地 {zone}")
+            } else {
+                "系统本地时间".into()
+            };
             let range_items = StatsRange::ALL
                 .into_iter()
                 .map(|r| {
@@ -78,9 +85,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                         .border(1.0, p.line)
                         .center()
                         .child(
-                            text(format!("保留最近 {STATS_RETENTION_DAYS} 天"))
-                                .font(sans(11.0, 400.0))
-                                .color(p.ink3),
+                            text(format!(
+                                "{local} · 保留 {STATS_RETENTION_DAYS} 天（含今天）"
+                            ))
+                            .font(sans(11.0, 400.0))
+                            .color(p.ink3),
                         ),
                 )
                 .child(range_seg)
@@ -94,27 +103,12 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                 .items_center()
                 .gap(8.0);
             if s.app.settings.subscriptions.len() > 1 {
-                let target_id = s.app.stats_target_subscription().map(|sub| sub.id.clone());
-                for sub in &s.app.settings.subscriptions {
-                    let active = target_id.as_deref() == Some(sub.id.as_str());
-                    let id_clone = sub.id.clone();
-                    right = right.child(
-                        chip(
-                            format!("stats-sub-{}", sub.id),
-                            &sub.name,
-                            None,
-                            active,
-                            p,
-                            move |st| {
-                                st.app.stats.selected_subscription_id = Some(id_clone.clone());
-                                st.stats_calibrate_error = None;
-                                st.stats_calibrate_edit.clear();
-                                st.stats_usage_details_expanded = false;
-                            },
-                        )
-                        .max_w(200.0),
-                    );
-                }
+                right = right.child(
+                    text("查看套餐不会切换线路")
+                        .key("stats-usage-view-hint")
+                        .font(sans(11.5, 400.0))
+                        .color(p.ink3),
+                );
             }
             right.child(button_tonal(
                 "stats-usage-settings-btn",
@@ -152,21 +146,15 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
 
 fn split_tab_view(s: &UiState, p: &Palette, content_w: f32) -> El {
     let split = s.app.resolved_split_period();
-    if split.is_empty() {
-        return split_empty_view(s.app.stats.range, p);
-    }
-
-    let kpi_row = split_kpi_row(&split, p);
-    let charts_row = split_charts_row(&split, p, content_w);
-    let rank_card = split_rank_card(s, &split, p, content_w);
-
-    col()
-        .key("stats-split-view")
-        .w_full()
-        .gap(16.0)
-        .child(kpi_row)
-        .child(charts_row.enter_delay(0.025))
-        .child(rank_card.enter_delay(0.050))
+    let body = col().key("stats-split-view").w_full().gap(16.0);
+    let body = if split.is_empty() {
+        body.child(split_empty_view(s.app.stats.range, p))
+    } else {
+        let days = s.app.stats.range.days_per_bar(&s.app.traffic_accounting);
+        body.child(split_kpi_row(&split, s.app.stats.range, p))
+            .child(split_charts_row(&split, days, p, content_w).enter_delay(0.025))
+    };
+    body.child(split_rank_card(s, &split, p, content_w).enter_delay(0.050))
 }
 
 fn split_empty_view(range: StatsRange, p: &Palette) -> El {
@@ -194,7 +182,7 @@ fn split_empty_view(range: StatsRange, p: &Palette) -> El {
                 )
                 .child(
                     text(format!(
-                        "产生代理或直连连接后，Meowoo 将在本地按时段汇总流量与拦截记录，自动保留最近 {STATS_RETENTION_DAYS} 天。"
+                        "Meowoo 按系统本地日期汇总流量，保留最近 {STATS_RETENTION_DAYS} 天。可在下方查看当前活跃连接。"
                     ))
                     .font(sans(12.0, 400.0).lh(18.0))
                     .color(p.ink3)
@@ -205,12 +193,11 @@ fn split_empty_view(range: StatsRange, p: &Palette) -> El {
         .into_el()
 }
 
-fn split_kpi_row(split: &SplitPeriodData, p: &Palette) -> El {
+fn split_kpi_row(split: &SplitPeriodData, range: StatsRange, p: &Palette) -> El {
     let (total_val, total_unit) = format_bytes_parts(split.total_bytes);
     let (proxy_val, proxy_unit) = format_bytes_parts(split.proxy_bytes);
     let (direct_val, direct_unit) = format_bytes_parts(split.direct_bytes);
-    let blocked_val = format_count(split.blocked_connections);
-    let blocked_ratio = split.blocked_ratio_pct();
+    let (other_val, other_unit) = format_bytes_parts(split.unclassified_bytes);
 
     let kpi_card = |key: &str,
                     label: &str,
@@ -271,7 +258,7 @@ fn split_kpi_row(split: &SplitPeriodData, p: &Palette) -> El {
             "总流量",
             total_val,
             total_unit,
-            format!("新建连接 {} 次", format_count(split.new_connections)),
+            format!("{}累计 · 上传和下载", range.label()),
             p.ink,
             None,
         ))
@@ -294,17 +281,22 @@ fn split_kpi_row(split: &SplitPeriodData, p: &Palette) -> El {
             Some(p.up),
         ))
         .child(kpi_card(
-            "stats-kpi-blocked",
-            "拦截次数",
-            blocked_val,
-            "次",
-            format!("占新建连接 {blocked_ratio:.1}%"),
+            "stats-kpi-unclassified",
+            "未归类流量",
+            other_val,
+            other_unit,
+            format!("占比 {:.1}%", split.unclassified_share_pct()),
             p.ink,
-            Some(p.bad),
+            Some(p.warn),
         ))
 }
 
-fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
+fn split_charts_row(split: &SplitPeriodData, days: u64, p: &Palette, content_w: f32) -> El {
+    let title = if days > 1 {
+        format!("流量趋势 · 每柱 {days} 天，标首日")
+    } else {
+        "代理 / 直连流量趋势".into()
+    };
     let legend = row()
         .items_center()
         .gap(12.0)
@@ -335,11 +327,7 @@ fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El 
                 .items_center()
                 .justify_between()
                 .gap(8.0)
-                .child(
-                    text("代理 / 直连流量趋势")
-                        .font(sans(12.5, 500.0))
-                        .color(p.ink2),
-                )
+                .child(text(title).font(sans(12.5, 500.0)).color(p.ink2))
                 .child(legend),
         )
         .child(split_stacked_bar_chart(&split.buckets, p))
@@ -431,71 +419,217 @@ fn split_charts_row(split: &SplitPeriodData, p: &Palette, content_w: f32) -> El 
 }
 
 fn split_rank_card(s: &UiState, split: &SplitPeriodData, p: &Palette, content_w: f32) -> El {
-    let dim = s.app.stats.rank_dim;
+    let stats = &s.app.stats;
+    let dim = stats.rank_dim;
+    let enabled = s.app.traffic_accounting.domain_history_enabled;
+    let live_only = dim == StatsRankDimension::Domain && !enabled;
+    let live = stats.rank_live || live_only;
     let dim_items = StatsRankDimension::ALL
         .into_iter()
         .map(|d| {
             seg_item(
                 format!("stats-rank-{}", d.slug()),
-                d.label(),
+                if d == StatsRankDimension::Domain && !enabled {
+                    "域名 · 实时"
+                } else {
+                    d.label()
+                },
                 dim == d,
                 p,
                 move |st| st.app.stats.rank_dim = d,
             )
         })
         .collect();
-    let dim_seg = seg_container("stats:rank-seg", p, dim_items);
+    let scope_seg = seg_container(
+        "stats:rank-scope-seg",
+        p,
+        vec![
+            seg_item("stats-rank-history", "区间排行", !live, p, |st| {
+                st.app.stats.rank_live = false;
+                if st.app.stats.rank_dim == StatsRankDimension::Domain
+                    && !st.app.traffic_accounting.domain_history_enabled
+                {
+                    st.app.stats.rank_dim = StatsRankDimension::App;
+                }
+            }),
+            seg_item("stats-rank-live", "实时排行", live, p, |st| {
+                st.app.stats.rank_live = true
+            }),
+        ],
+    );
 
-    let items = split.ranking(dim);
+    let demo_live = stats.active_split().map(|_| {
+        meowoo_model::build_split_period_from_accounting(
+            StatsRange::Today,
+            &Default::default(),
+            &s.app.connections,
+        )
+    });
+    let active = demo_live.as_ref().unwrap_or(split);
+    let period = s.app.traffic_accounting.sampled_rankings.get(&stats.range);
+    let sampled = period.map(|period| match dim {
+        StatsRankDimension::App => &period.apps,
+        StatsRankDimension::Rule => &period.rules,
+        StatsRankDimension::Node => &period.nodes,
+        StatsRankDimension::Domain => &period.domains,
+    });
+    let (items, scope) = if live {
+        let note = if live_only {
+            "域名仅实时显示，不保存历史"
+        } else {
+            "不受日期筛选影响"
+        };
+        (
+            active.ranking(dim),
+            format!("当前活跃连接 · 从建立至今的流量 · {note}"),
+        )
+    } else if stats.active_split().is_some() && dim != StatsRankDimension::Domain {
+        (
+            split.ranking(dim),
+            format!(
+                "{} · 本地采样流量 · 按采样时的本地日期汇总",
+                stats.range.label()
+            ),
+        )
+    } else if let Some(rank) = sampled.filter(|r| !r.items.is_empty()) {
+        let label = if dim == StatsRankDimension::Rule {
+            "规则类型"
+        } else {
+            dim.label()
+        };
+        let note = if period.is_some_and(|r| r.truncated.contains(&dim)) {
+            format!("每日最多 {DAILY_RANK_LIMIT} 项，排行已截断，流量可能偏低")
+        } else {
+            "短连接可能遗漏".into()
+        };
+        (
+            rank.items.as_slice(),
+            format!(
+                "{} · 按{label}汇总 · 采样覆盖 {} 个本地日，已记录 {} · {note}",
+                stats.range.label(),
+                rank.days,
+                format_bytes(rank.sampled_bytes)
+            ),
+        )
+    } else {
+        (
+            &[][..],
+            format!(
+                "{} · 仅统计采样时能识别的代理和直连流量",
+                stats.range.label()
+            ),
+        )
+    };
     let max_bytes = items.iter().map(|i| i.bytes).max().unwrap_or(1).max(1);
     let bar_w = if content_w >= 860.0 { 164.0 } else { 108.0 };
-
     let rows_el: El = if items.is_empty() {
+        let message = if live {
+            "当前没有活跃连接".into()
+        } else {
+            format!("这段时间没有采到可用于{}排行的流量", dim.label())
+        };
         el().key("stats-rank-empty")
             .w_full()
-            .py(28.0)
+            .py(24.0)
             .center()
-            .child(
-                text(format!("当前时段暂无{}排行数据", dim.label()))
-                    .font(sans(12.5, 400.0))
-                    .color(p.ink3),
-            )
+            .child(text(message).font(sans(12.5, 400.0)).color(p.ink3))
     } else {
         let rows: Vec<El> = items
             .iter()
             .enumerate()
-            .map(|(idx, item)| split_rank_row(idx, item, dim, max_bytes, bar_w, p))
+            .map(|(idx, item)| split_rank_row(idx, item, dim, max_bytes, bar_w, live, p))
             .collect();
         col().w_full().children(rows)
     };
 
-    card(p)
+    let mut ranking = card(p)
         .key("stats-split-rank-card")
         .w_full()
         .child(
             row()
+                .key("stats-active-connections")
                 .w_full()
                 .px(16.0)
-                .py(12.0)
+                .py(11.0)
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+                .child(
+                    text(format!(
+                        "当前活跃连接 {} 条 · 其中拦截标记 {} 条",
+                        format_count(active.new_connections),
+                        format_count(active.blocked_connections)
+                    ))
+                    .font(sans(12.0, 500.0))
+                    .color(p.ink2),
+                )
+                .child(
+                    text("不随日期变化 · 历史新建与拦截次数未记录")
+                        .font(sans(11.0, 400.0))
+                        .color(p.ink3),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(16.0)
+                .pt(12.0)
                 .items_center()
                 .justify_between()
                 .gap(12.0)
-                .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                .child(
-                    row()
-                        .items_center()
-                        .gap(8.0)
-                        .child(text("流量排行").font(sans(12.5, 500.0)).color(p.ink2))
-                        .child(
-                            text(format!("按{} · 前 {} 项", dim.label(), items.len()))
-                                .font(sans(11.0, 400.0))
-                                .color(p.ink3),
-                        ),
-                )
-                .child(dim_seg),
+                .child(scope_seg)
+                .child(seg_container("stats:rank-seg", p, dim_items)),
         )
-        .child(rows_el)
-        .into_el()
+        .child(
+            text(scope)
+                .key("stats-rank-scope")
+                .w_full()
+                .wrap()
+                .px(16.0)
+                .py(9.0)
+                .font(sans(11.0, 400.0))
+                .color(p.ink3),
+        );
+    if dim == StatsRankDimension::Domain {
+        ranking = ranking.child(
+            row()
+                .px(16.0)
+                .pb(8.0)
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(8.0)
+                .child(
+                    text(if enabled {
+                        "本机只保留最近 90 天（含今天）的域名和流量。关闭后清空。"
+                    } else {
+                        "开启后才记录域名和流量，仅在本机保留最近 90 天（含今天）。"
+                    })
+                    .font(sans(11.5, 400.0))
+                    .color(p.ink2)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                )
+                .child(button_tonal(
+                    "stats-domain-history",
+                    None,
+                    if enabled {
+                        "关闭并清空域名历史"
+                    } else {
+                        "开启域名历史"
+                    },
+                    p,
+                    move |st| {
+                        if st.dispatch(meowoo_model::UiCommand::SetDomainHistory(!enabled)) {
+                            st.app.stats.rank_live = false;
+                        }
+                    },
+                )),
+        );
+    }
+    ranking.child(rows_el).into_el()
 }
 
 fn split_rank_row(
@@ -504,6 +638,7 @@ fn split_rank_row(
     dim: StatsRankDimension,
     max_bytes: u64,
     bar_w: f32,
+    live: bool,
     p: &Palette,
 ) -> El {
     let ratio = item.bytes as f32 / max_bytes as f32;
@@ -564,11 +699,15 @@ fn split_rank_row(
                     .min_w(0.0),
             )
             .child(
-                text(&item.subtitle)
-                    .font(sans(11.0, 400.0))
-                    .color(p.ink3)
-                    .truncate()
-                    .min_w(0.0),
+                text(if live {
+                    item.subtitle.as_str()
+                } else {
+                    "区间采样流量"
+                })
+                .font(sans(11.0, 400.0))
+                .color(p.ink3)
+                .truncate()
+                .min_w(0.0),
             ),
     )
     .child(
@@ -585,40 +724,149 @@ fn split_rank_row(
                     .font(mono(12.0, 500.0))
                     .color(p.ink),
             )
-            .child(
-                text(format!("{} 次连接", format_count(item.connections)))
+            .child(if live {
+                text(format!("{} 条活跃连接", format_count(item.connections)))
                     .font(sans(10.5, 400.0))
-                    .color(p.ink3),
-            ),
+                    .color(p.ink3)
+            } else {
+                el()
+            }),
     )
 }
 
 fn usage_tab_view(s: &UiState, p: &Palette, _content_w: f32) -> El {
-    let resolved = s.app.resolved_stats_usage();
-
-    if resolved.source_state == UsageSourceState::Unconfigured {
-        return usage_unconfigured_view(&resolved, p);
+    let mut resolved = s.app.resolved_stats_usage();
+    if let Some(sub) = s.app.stats_target_subscription() {
+        resolved.subscription_name = s.app.settings.subscription_label(sub);
     }
 
-    col()
-        .key("stats-usage-view")
-        .w_full()
-        .gap(12.0)
-        .child(usage_hero_card(s, &resolved, p))
-        .child(usage_curve_card(&resolved, p))
-        .child(usage_breakdown_card(s, &resolved, p))
+    let mut view = col().key("stats-usage-view").w_full().gap(12.0);
+    if s.app.settings.subscriptions.len() > 1 {
+        view = view.child(usage_plan_comparison(s, &resolved, p));
+    }
+    if resolved.source_state == UsageSourceState::Unconfigured {
+        return view.child(usage_unconfigured_view(&resolved, p));
+    }
+
+    let view = view.child(usage_hero_card(s, &resolved, p));
+    let breakdown = usage_breakdown_card(s, &resolved, p);
+    let curve = usage_curve_card(&resolved, p);
+    if resolved.anchor_baseline_bytes.is_some() {
+        view.child(breakdown).child(curve)
+    } else {
+        view.child(curve).child(breakdown)
+    }
+}
+
+fn usage_plan_comparison(s: &UiState, selected: &ResolvedUsageView, p: &Palette) -> El {
+    let active = s.app.active_subscription().map(|sub| sub.id.as_str());
+    let mut plans = row().key("stats-usage-plans").w_full().flex_wrap().gap(8.0);
+    for sub in &s.app.settings.subscriptions {
+        let viewing = sub.id == selected.subscription_id;
+        let in_use = Some(sub.id.as_str()) == active;
+        let other;
+        let usage = if viewing {
+            selected
+        } else {
+            other = s.app.resolve_subscription_usage_view(Some(sub));
+            &other
+        };
+        let name = s.app.settings.subscription_label(sub);
+        let (balance, color) = match usage.quota_bytes {
+            Some(quota) if usage.used_bytes > quota => (
+                format!("超出 {}", format_bytes(usage.used_bytes - quota)),
+                p.bad_ink,
+            ),
+            Some(_) if usage.remaining_bytes == Some(0) => ("已用完".into(), p.bad_ink),
+            Some(quota) => (
+                format!("剩余 {}", format_bytes(quota - usage.used_bytes)),
+                p.ink2,
+            ),
+            None => ("未设置套餐".into(), p.ink3),
+        };
+        let mut title = row().w_full().items_center().gap(6.0).child(
+            text(&name)
+                .key(format!("stats-sub-name-{}", sub.id))
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate_middle()
+                .font(sans(12.0, 500.0))
+                .color(p.ink),
+        );
+        if in_use {
+            title = title.child(
+                text("使用中")
+                    .key("stats-plan-active")
+                    .font(sans(11.0, 500.0))
+                    .color(p.good_ink),
+            );
+        }
+        if viewing {
+            title = title.child(
+                text("正在查看")
+                    .key("stats-plan-viewing")
+                    .font(sans(11.0, 500.0))
+                    .color(p.accent_text),
+            );
+        }
+        let id = sub.id.clone();
+        plans = plans.child(
+            col()
+                .key(format!("stats-sub-{id}"))
+                .role("button")
+                .label(format!("查看 {name}，{balance}"))
+                .w(208.0)
+                .grow(1.0)
+                .gap(4.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
+                .fill(if viewing { p.accent_soft } else { p.tag_bg })
+                .border(1.0, if viewing { p.accent_line } else { p.line })
+                .hover(p.nav_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |st: &mut UiState| {
+                    st.app.stats.selected_subscription_id = Some(id.clone());
+                    st.stats_calibrate_error = None;
+                    st.stats_calibrate_edit.clear();
+                    st.stats_usage_details_expanded = false;
+                })
+                .child(title)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(balance)
+                                .key(format!("stats-plan-balance-{}", sub.id))
+                                .font(sans(11.5, 500.0))
+                                .color(color),
+                        )
+                        .child(
+                            text(usage.source_badge_label())
+                                .shrink()
+                                .truncate()
+                                .font(sans(11.0, 400.0))
+                                .color(p.ink3),
+                        ),
+                ),
+        );
+    }
+    plans
 }
 
 fn usage_unconfigured_view(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let subtitle = if resolved.raw_proxy_bytes > 0 {
         format!(
-            "当前订阅「{}」未返回机场流量头信息（本周期本地已记录代理流量 {}）。设置套餐总额与每月重置日后，即可启用本地估算、外推曲线与阈值提醒。",
+            "正在查看的订阅「{}」未返回机场流量头信息（本周期本地已记录代理流量 {}）。设置套餐总额与每月重置日后，即可启用本地估算、外推曲线与阈值提醒。",
             resolved.subscription_name,
             format_bytes(resolved.raw_proxy_bytes)
         )
     } else {
         format!(
-            "当前订阅「{}」未返回机场流量头信息。设置套餐总额与每月重置日后，Meowoo 将按节点倍率自动估算本周期用量与期末趋势。",
+            "正在查看的订阅「{}」未返回机场流量头信息。设置套餐总额与每月重置日后，Meowoo 将按节点倍率自动估算本周期用量与期末趋势。",
             resolved.subscription_name
         )
     };
@@ -683,10 +931,11 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
         .gap(8.0)
         .child(
             text(&resolved.subscription_name)
+                .key("stats-usage-subscription-name")
                 .font(sans(14.0, 600.0))
                 .color(p.ink)
                 .shrink()
-                .truncate(),
+                .truncate_middle(),
         )
         .child(el().key("stats-source-badge").child(pill(
             resolved.source_badge_label(),
@@ -732,6 +981,8 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
             resolved.reset_day, resolved.elapsed_days, resolved.cycle_days, resolved.days_remaining
         )
     };
+
+    let cycle_meta = format!("{cycle_meta} · {}", resolved.reset_offset);
 
     let (used_num, used_unit) = format_bytes_parts(resolved.used_bytes);
     let ratio = if quota_total > 0 {
@@ -1051,8 +1302,110 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
             ),
     )
     .child(progress_bar_el)
+    .child(usage_budget(s, resolved, p))
     .child(cal_block)
     .into_el()
+}
+
+fn usage_budget(s: &UiState, usage: &ResolvedUsageView, p: &Palette) -> El {
+    let (mut advice, color) = match usage.budget_outlook() {
+        None => ("等待计费周期数据，暂时无法计算日预算。".into(), p.ink2),
+        Some(UsageOutlook::OverQuota) => {
+            ("本周期已超额，建议核对套餐或切换订阅。".into(), p.bad_ink)
+        }
+        Some(UsageOutlook::Exhausted) => ("本周期流量已用完，继续使用可能超额。".into(), p.bad_ink),
+        Some(UsageOutlook::LastDay) => ("今天是本周期最后一天，明日重置。".into(), p.ink),
+        Some(UsageOutlook::ResetToday) => ("今日重置，暂不预测用完时间。".into(), p.ink),
+        Some(UsageOutlook::InsufficientHistory) => {
+            ("用量样本不足，暂不预测用完时间。".into(), p.ink)
+        }
+        Some(UsageOutlook::EnoughUntilReset) => {
+            ("按本周期日均用量，预计够用到重置。".into(), p.good_ink)
+        }
+        Some(UsageOutlook::LessThanOneDay) => {
+            ("按本周期日均用量，余量不足 1 天。".into(), p.warn_ink)
+        }
+        Some(UsageOutlook::JustShortOfReset) => {
+            ("按本周期日均用量，可能在重置前用完。".into(), p.warn_ink)
+        }
+        Some(UsageOutlook::RunsOutIn(days)) => {
+            (format!("按本周期日均用量，约 {days} 天用完。"), p.warn_ink)
+        }
+    };
+    if let Some(daily) = usage.daily_budget_label() {
+        advice.push_str(&format!(
+            "余下 {} 天，平均每天可用约 {daily}。",
+            usage.days_remaining
+        ));
+    }
+
+    let provider_sync = usage.anchor_source == UsageAnchorSource::ProviderSync;
+    let synced = s
+        .app
+        .stats_target_subscription()
+        .and_then(|sub| sub.userinfo_synced_at_unix)
+        .filter(|&ts| ts > 0)
+        .or(usage.anchor_updated_at_unix.filter(|_| provider_sync))
+        .filter(|_| s.app.traffic_accounting.as_of_unix > 0);
+    let basis = match (usage.sync_error.is_some(), usage.is_manual_calibrated()) {
+        (true, true) => "同步失败，按手动校准值和本机新增用量估算",
+        (true, false) => "同步失败，暂按本机估算",
+        (false, true) => "按手动校准值和本机新增用量估算",
+        (false, false) => "按本周期用量在本机估算",
+    };
+    let sync = if let Some(ts) = synced {
+        format!(
+            "上次同步 {} · ",
+            format_relative_unix(ts, s.app.traffic_accounting.as_of_unix)
+        )
+    } else if provider_sync {
+        "同步时间未知 · ".into()
+    } else {
+        String::new()
+    };
+    let details = col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            text(advice)
+                .key("stats-usage-budget")
+                .w_full()
+                .font(sans(12.5, 500.0).lh(18.0))
+                .color(color)
+                .wrap(),
+        )
+        .child(
+            text(format!("{sync}{basis}，未计入其他设备的后续用量。"))
+                .key("stats-usage-budget-note")
+                .w_full()
+                .font(sans(11.5, 400.0).lh(17.0))
+                .color(p.ink3)
+                .wrap(),
+        );
+    if s.app.settings.active_subscription_id.as_deref() == Some(usage.subscription_id.as_str())
+        && matches!(
+            usage.budget_outlook(),
+            Some(
+                UsageOutlook::RunsOutIn(_)
+                    | UsageOutlook::LessThanOneDay
+                    | UsageOutlook::JustShortOfReset
+                    | UsageOutlook::Exhausted
+                    | UsageOutlook::OverQuota
+            )
+        )
+    {
+        details.child(button_ghost(
+            "stats-low-multiplier",
+            None,
+            "查看低倍率节点",
+            true,
+            false,
+            p,
+            UiState::go_to_low_multiplier_nodes,
+        ))
+    } else {
+        details
+    }
 }
 
 fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
@@ -1072,7 +1425,13 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let proj_near_limit = resolved
         .quota_bytes
         .is_some_and(|q| q > 0 && (resolved.projected_end_bytes as f64 / q as f64) >= 0.85);
-    let proj_pill = if resolved.projected_overage_bytes > 0 {
+    let sample_limited =
+        !resolved.has_usage_history || resolved.elapsed_days < 2 || resolved.used_bytes == 0;
+    let proj_pill = if resolved.days_remaining == 0 {
+        pill("本周期最后一天", p.ink2, p.tag_bg, false)
+    } else if sample_limited {
+        pill("样本不足", p.ink2, p.tag_bg, false)
+    } else if resolved.projected_overage_bytes > 0 {
         pill(
             format!(
                 "预计期末 {} · 超出 {}",
@@ -1162,8 +1521,12 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
                 .child(text("套餐上限").font(sans(11.0, 400.0)).color(p.ink3)),
         );
 
-    let projection_basis = if resolved.used_bytes == 0 {
-        "本周期暂无已用流量，产生代理流量后将按本周期日均用量预测期末趋势".into()
+    let projection_basis = if resolved.days_remaining == 0 {
+        "今天的新增流量仍计入本周期。".into()
+    } else if resolved.used_bytes == 0 {
+        "本周期暂无已用流量，记录至少两天的代理流量后再预测用完时间。".into()
+    } else if sample_limited {
+        "还没有两天的本机用量记录。虚线仅按本周期累计值折算，暂不判断能否用到重置。".into()
     } else if resolved.curve.has_pre_anchor_gap() {
         let anchor_ref = match (
             resolved.curve.anchor_date_label.as_deref(),
@@ -1229,7 +1592,10 @@ fn usage_curve_card(resolved: &ResolvedUsageView, p: &Palette) -> El {
     let end_axis_label = if resolved.curve.cycle_end_label.is_empty() {
         format!("第 {} 天 · 期末", resolved.cycle_days)
     } else {
-        format!("下次重置 {}", resolved.curve.cycle_end_label)
+        format!(
+            "下次重置 {} · {}",
+            resolved.curve.cycle_end_label, resolved.reset_offset
+        )
     };
 
     card(p)
@@ -1645,8 +2011,8 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
         .and_then(|id| s.app.settings.subscriptions.iter().find(|sub| sub.id == id))
         .or_else(|| s.app.stats_target_subscription());
     let target_name = target_sub
-        .map(|sub| sub.name.as_str())
-        .unwrap_or("默认配置");
+        .map(|sub| s.app.settings.subscription_label(sub))
+        .unwrap_or_else(|| "默认配置".into());
     let has_saved_quota = s
         .app
         .settings
@@ -1717,7 +2083,13 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
                         .items_center()
                         .gap(8.0)
                         .child(text("用量预估设置").font(sans(14.5, 600.0)).color(p.ink))
-                        .child(tag(target_name, p)),
+                        .child(
+                            text(target_name)
+                                .max_w(230.0)
+                                .truncate()
+                                .font(sans(12.0, 400.0))
+                                .color(p.ink2),
+                        ),
                 )
                 .child(
                     el().key("stats-modal-close")
@@ -1817,6 +2189,50 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
         .child(
             row()
                 .w_full()
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("服务商重置时区").font(sans(12.0, 500.0)).color(p.ink2))
+                        .child(
+                            text("固定 UTC 偏移，如 +08:00，按该时区零点重置")
+                                .font(sans(11.0, 400.0))
+                                .color(p.ink3),
+                        ),
+                )
+                .child(
+                    row()
+                        .w(126.0)
+                        .h(32.0)
+                        .px(10.0)
+                        .radius(7.0)
+                        .continuous_corners()
+                        .fill(p.field_bg)
+                        .border(1.0, p.line2)
+                        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
+                        .items_center()
+                        .gap(6.0)
+                        .child(text("UTC").font(sans(11.5, 400.0)).color(p.ink3))
+                        .child(
+                            themed_text_input(&s.stats_modal_zone_edit, mono(12.5, 400.0), p)
+                                .key("stats-modal-zone-in")
+                                .single_line()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .placeholder("+00:00", p.ink3)
+                                .on_edit(|st: &mut UiState| &mut st.stats_modal_zone_edit)
+                                .on_input_change(|st: &mut UiState, _| st.stats_modal_error = None)
+                                .on_submit(|st: &mut UiState, _| st.save_stats_usage_modal()),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
                 .pt(10.0)
                 .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
                 .items_center()
@@ -1869,7 +2285,7 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
                                 .gap(2.0)
                                 .child(text("用量阈值提醒").font(sans(12.0, 500.0)).color(p.ink2))
                                 .child(
-                                    text("应用内 Toast + 卡片高亮，每计费周期每个阈值仅触发一次")
+                                    text("每个计费周期内，每条提醒线只提醒一次")
                                         .font(sans(11.0, 400.0))
                                         .color(p.ink3)
                                         .wrap()
@@ -1887,12 +2303,47 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
                         )),
                 )
                 .child(if s.stats_modal_alerts_enabled {
-                    row()
+                    col()
                         .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(text("触发阈值").font(sans(11.5, 400.0)).color(p.ink3))
-                        .child(threshold_chips)
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(text("触发阈值").font(sans(11.5, 400.0)).color(p.ink3))
+                                .child(threshold_chips),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    col()
+                                        .gap(2.0)
+                                        .child(
+                                            text("关窗后发送系统通知")
+                                                .font(sans(12.0, 500.0))
+                                                .color(p.ink2),
+                                        )
+                                        .child(
+                                            text("仅显示触发的百分比，需允许 macOS 通知")
+                                                .font(sans(11.0, 400.0))
+                                                .color(p.ink3),
+                                        ),
+                                )
+                                .child(switch_control(
+                                    "stats-modal-system-notifications",
+                                    s.stats_modal_system_notifications,
+                                    false,
+                                    p,
+                                    |st| {
+                                        st.stats_modal_system_notifications =
+                                            !st.stats_modal_system_notifications;
+                                    },
+                                )),
+                        )
                 } else {
                     el()
                 }),

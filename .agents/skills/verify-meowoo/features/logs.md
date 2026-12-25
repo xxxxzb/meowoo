@@ -1,8 +1,11 @@
 # Logs
 
-Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信息`, `警告`, `错误`), search lines, pause/resume streaming, and open the log directory in Finder.
+Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信息`, `警告`, `错误`), search lines, freeze and resume the visible log, and open the log directory in Finder.
 
 ## Sub-features
+
+- Verify the minimum severity labels and the visible count with more than 150 matches. Click `log-load-more` and then expand a row, check `log-preview` for sensitive URLs or local paths, and compare the clipboard from `log-copy` with the preview.
+- Pause freezes the visible list. Send more rows, resume and verify that the bounded buffer contains the newest entries.
 
 - `logs-level-filter`: severity pills `lv-all`, `lv-dbg`, `lv-inf`, `lv-wrn`, `lv-err`, updating `log-count-summary`.
 - `logs-nomatch-reset`: distinguishes truly empty logs (`暂无日志输出`) from filtered no-match (`logs-nomatch`: `log-empty-state` + `log-clear-filter`).

@@ -7,3 +7,4 @@ pub mod proxies;
 pub mod rules;
 pub mod settings;
 pub mod stats;
+pub mod subscription_import;

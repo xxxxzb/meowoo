@@ -337,8 +337,14 @@ impl<
                         .unwrap_or_default();
                     self.emit.send(BackendEvent::ProxyDialers(dialers));
                     if let Some(c) = self.client.clone() {
-                        replay_active_disabled_rules(&c, &self.dirs, &eff, &self.system_hosts)
-                            .await;
+                        replay_active_disabled_rules(
+                            &c,
+                            &self.dirs,
+                            &eff,
+                            &self.system_hosts,
+                            &self.emit,
+                        )
+                        .await;
                         self.streams
                             .reconnect(Some(&c), true, eff.log_level, &self.emit);
                         self.streams
@@ -346,19 +352,14 @@ impl<
                             .store(false, Ordering::Release);
                         let full_bootstrap = self.streams.is_main_visible();
                         let emit_c = Arc::clone(&self.emit);
-                        let mixed_port = eff.mixed_port.get();
                         if full_bootstrap {
                             let cancel = self.streams.begin_bootstrap();
                             let done = Arc::clone(&self.streams.full_bootstrap_done);
                             tokio::spawn(async move {
-                                bootstrap_main_visible_state(
-                                    &c, mixed_port, &emit_c, true, cancel, done,
-                                )
-                                .await;
+                                bootstrap_main_visible_state(&c, &emit_c, true, cancel, done).await;
                             });
                         } else {
-                            self.streams.cancel_bootstrap();
-                            let shutdown = self.shutdown.clone();
+                            let shutdown = self.streams.begin_bootstrap();
                             tokio::spawn(async move {
                                 tokio::select! {
                                     biased;
@@ -372,7 +373,8 @@ impl<
                                 tokio::select! {
                                     biased;
                                     _ = shutdown.cancelled() => {}
-                                    res = c.proxies() => {
+                                    (rules,res) = async {tokio::join!(c.rules(),c.proxies())} => {
+                                        emit_c.send(BackendEvent::Rules(rules.unwrap_or_default()));
                                         if let Ok(proxies) = res {
                                             emit_c.send(BackendEvent::Proxies(proxies));
                                         }
@@ -687,8 +689,14 @@ impl<
         step_supervision_running(&mut self.machine, version, status.core_pid, true);
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-        replay_active_disabled_rules(&control, &self.dirs, &self.settings, &self.system_hosts)
-            .await;
+        replay_active_disabled_rules(
+            &control,
+            &self.dirs,
+            &self.settings,
+            &self.system_hosts,
+            &self.emit,
+        )
+        .await;
         self.streams
             .reconnect(Some(&control), true, self.settings.log_level, &self.emit);
         self.client = Some(control);
@@ -881,8 +889,14 @@ impl<
                 };
 
                 if let Some(c) = self.client.as_ref() {
-                    replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts)
-                        .await;
+                    replay_active_disabled_rules(
+                        c,
+                        &self.dirs,
+                        &self.settings,
+                        &self.system_hosts,
+                        &self.emit,
+                    )
+                    .await;
                     self.streams.reconnect(
                         Some(c),
                         self.machine.status.is_running(),
@@ -906,6 +920,7 @@ impl<
                             &self.dirs,
                             &self.settings,
                             &self.system_hosts,
+                            &self.emit,
                         )
                         .await;
                         let ver = reconcile_helper_status_version(
@@ -982,7 +997,14 @@ impl<
         self.emit
             .send(BackendEvent::CoreStatus(self.machine.status.clone()));
         if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;
+            replay_active_disabled_rules(
+                c,
+                &self.dirs,
+                &self.settings,
+                &self.system_hosts,
+                &self.emit,
+            )
+            .await;
             self.streams.reconnect(
                 Some(c),
                 self.machine.status.is_running(),

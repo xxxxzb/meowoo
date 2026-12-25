@@ -35,8 +35,7 @@ use meowoo_model::{
     ProcessMemorySnapshot, RulePlacement, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
-    classify_subscription_source, merge_effective_system_proxy_bypass,
-    validate_system_proxy_bypass_entries,
+    merge_effective_system_proxy_bypass, validate_system_proxy_bypass_entries,
 };
 use meowoo_platform::app_update::{
     AppUpdateClient, ArchiveExpectation, DEFAULT_APP_UPDATE_MANIFEST_URL,
@@ -70,6 +69,7 @@ mod streams;
 mod subscriptions;
 mod supervisor;
 mod sysproxy;
+mod usage_alerts;
 
 use app_update::*;
 use core_update::*;
@@ -79,6 +79,7 @@ use streams::*;
 use subscriptions::*;
 use supervisor::*;
 use sysproxy::*;
+use usage_alerts::UsageRefresh;
 
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5000;
@@ -90,7 +91,7 @@ const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
 const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
 /// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
 const ACCOUNTING_POLL_INTERVAL: Duration = Duration::from_secs(10);
-/// Periodic atomic flush interval for `traffic_ledger.json` when dirty.
+/// Periodic expiry check and atomic flush for `traffic_ledger.json`.
 const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -132,6 +133,7 @@ pub(crate) fn has_pending_app_handoff(dirs: &AppDirs) -> bool {
 
 /// Production launch configuration for [`run_backend_with_launch`].
 pub struct BackendLaunch {
+    pub tray_usage: Option<crate::traffic_accounting::TrayUsage>,
     pub after_app_update: bool,
     pub dirs: AppDirs,
     pub settings: AppSettings,
@@ -262,6 +264,7 @@ pub async fn run_backend_with_launch(
         },
         launch.system_hosts_path,
         launch.after_app_update,
+        launch.tray_usage,
         cmd_rx,
         ev_tx,
         waker,
@@ -281,7 +284,7 @@ async fn run_backend_with_deps<
     waker: SharedWaker,
 ) {
     let isolated_hosts = deps.dirs.root.join("system-hosts.isolated");
-    run_backend_with_deps_and_hosts(deps, isolated_hosts, false, cmd_rx, ev_tx, waker).await;
+    run_backend_with_deps_and_hosts(deps, isolated_hosts, false, None, cmd_rx, ev_tx, waker).await;
 }
 
 async fn run_backend_with_deps_and_hosts<
@@ -292,6 +295,7 @@ async fn run_backend_with_deps_and_hosts<
     deps: BackendDeps<B, H, K>,
     system_hosts_path: PathBuf,
     after_app_update: bool,
+    tray_usage: Option<crate::traffic_accounting::TrayUsage>,
     cmd_rx: mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
@@ -316,6 +320,7 @@ async fn run_backend_with_deps_and_hosts<
     let store = CoreStore::new(dirs.clone(), bundled);
     let mut accounting =
         TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    accounting.tray_usage = tray_usage;
     accounting.seed_subscription_anchors_from_settings(&settings, unix_now());
 
     // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)
@@ -582,8 +587,8 @@ async fn run_backend_with_deps_and_hosts<
     } else {
         rt.handle_core_event(CoreEvent::StartRequested).await;
     }
+    rt.refresh_usage(UsageRefresh::Sample);
     if rt.streams.is_main_visible() {
-        emit_traffic_accounting(&mut rt.accounting, true, false, &rt.settings, &rt.emit);
         sample_and_emit_memory(
             rt.machine.has_live_core(),
             active_core_pid(rt.managed_core.as_ref(), &rt.helper),
@@ -678,7 +683,7 @@ async fn run_backend_with_deps_and_hosts<
                     }
                     let was_main_visible = rt.streams.is_main_visible();
                     let is_visibility_cmd = matches!(cmd, UiCommand::SetUiVisibility { .. });
-                    if !is_visibility_cmd {
+                    if !is_visibility_cmd && !matches!(cmd, UiCommand::RefreshExit | UiCommand::DiagnoseSite { .. }) {
                         rt.streams.cancel_bootstrap();
                     }
                     rt.handle_command(cmd).await;
@@ -858,30 +863,14 @@ async fn run_backend_with_deps_and_hosts<
                     }
                 }
             }
-            _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() => {
-                if let Some(c) = rt.client.as_ref() {
-                    let now = unix_now();
-                    let _ = rt
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            rt.mode,
-                            &rt.settings,
-                            now,
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                    emit_traffic_accounting(
-                        &mut rt.accounting,
-                        rt.streams.is_main_visible(),
-                        false,
-                        &rt.settings,
-                        &rt.emit,
-                    );
-                }
+            _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() || rt.streams.is_main_visible() => {
+                rt.sample_usage(UsageRefresh::Sample).await;
             }
-            _ = accounting_flush_ticker.tick(), if rt.accounting.is_dirty() => {
+            _ = accounting_flush_ticker.tick() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
+                if !rt.machine.has_live_core() && !rt.streams.is_main_visible() {
+                    rt.refresh_usage(UsageRefresh::Sample);
+                }
             }
             _ = sysproxy_ticker.tick(), if rt.machine.status.is_running() => {
                 if async_cmd_rx.is_empty() {
@@ -1027,6 +1016,35 @@ impl<
         );
     }
 
+    async fn sample_usage(&mut self, reason: UsageRefresh) {
+        if self.machine.has_live_core()
+            && let Some(c) = self.client.as_ref()
+        {
+            self.accounting
+                .sample_from_client(
+                    c,
+                    self.mode,
+                    &self.settings,
+                    unix_now(),
+                    ACCOUNTING_RPC_TIMEOUT,
+                )
+                .await;
+        }
+        self.refresh_usage(reason);
+    }
+
+    fn refresh_usage(&mut self, reason: UsageRefresh) {
+        usage_alerts::refresh(
+            &self.dirs,
+            &mut self.settings,
+            &mut self.accounting,
+            self.streams.is_main_visible(),
+            reason,
+            &self.emit,
+            usage_alerts::notify,
+        );
+    }
+
     pub(super) async fn handle_core_event(&mut self, ev: CoreEvent) {
         if let CoreEvent::UpgradeStageChanged(stage) = ev {
             self.advance_upgrade_stage(stage);
@@ -1121,6 +1139,12 @@ impl<
         }
     }
 
+    fn invalidate_route(&mut self, selection_complete: bool) {
+        self.streams.cancel_probes();
+        self.emit
+            .send(BackendEvent::RouteChanged { selection_complete });
+    }
+
     async fn handle_command(&mut self, cmd: UiCommand) {
         match cmd {
             UiCommand::SetMode(next_mode) => {
@@ -1152,11 +1176,6 @@ impl<
                                 },
                             ));
                         }
-                        spawn_exit_ip_refresh(
-                            self.active_port.get(),
-                            self.shutdown.clone(),
-                            &self.emit,
-                        );
                     }
                 } else {
                     self.mode = next_mode;
@@ -1175,6 +1194,7 @@ impl<
                             ..meowoo_model::CoreConfigSnapshot::default()
                         }));
                 }
+                self.invalidate_route(true);
             }
             UiCommand::ToggleSystemProxy => {
                 // Persist the intended state immediately: quitting before the OS write settles would
@@ -1227,8 +1247,15 @@ impl<
                     &self.emit,
                 );
             }
-            UiCommand::SelectProxy { group, node } => {
-                if let Some(c) = self.client.as_ref() {
+            UiCommand::SelectProxy {
+                subscription_id,
+                group,
+                node,
+            } => {
+                if subscription_id != self.settings.active_subscription_id {
+                    self.emit
+                        .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+                } else if let Some(c) = self.client.as_ref() {
                     ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
                     if let Err(e) = c.select_proxy(&group, &node).await {
                         self.emit
@@ -1238,15 +1265,18 @@ impl<
                         }
                     } else {
                         if let Ok(p) = c.proxies().await {
+                            if p.proxies.get(&node).is_some_and(|n| n.is_leaf_node())
+                                && self.settings.recent_nodes().first() != Some(&node)
+                            {
+                                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                                    next.record_recent_node(&node);
+                                });
+                            }
                             self.emit.send(BackendEvent::Proxies(p));
                         }
-                        spawn_exit_ip_refresh(
-                            self.active_port.get(),
-                            self.shutdown.clone(),
-                            &self.emit,
-                        );
                     }
                 }
+                self.invalidate_route(true);
             }
             UiCommand::SetDialerProxy {
                 subscription_id,
@@ -1306,7 +1336,18 @@ impl<
                     self.emit.toast(ToastLevel::Success, "链式代理已更新", None);
                 }
             }
-            UiCommand::TestChainDelay { exit } => {
+            UiCommand::TestChainDelay {
+                ref subscription_id,
+                ..
+            }
+            | UiCommand::TestGroupDelay {
+                ref subscription_id,
+                ..
+            } if subscription_id != &self.settings.active_subscription_id => {
+                self.emit
+                    .toast(ToastLevel::Warning, "订阅已切换，请重新测速", None);
+            }
+            UiCommand::TestChainDelay { exit, .. } => {
                 spawn_group_delay_test(
                     self.client.as_ref(),
                     &mut self.delay_test,
@@ -1316,7 +1357,7 @@ impl<
                     DelayTestOrigin::Chain,
                 );
             }
-            UiCommand::TestGroupDelay { group } => {
+            UiCommand::TestGroupDelay { group, .. } => {
                 spawn_group_delay_test(
                     self.client.as_ref(),
                     &mut self.delay_test,
@@ -1336,6 +1377,18 @@ impl<
                     }
                 }
             }
+            UiCommand::CloseConnections(ids) => {
+                if let Some(client) = self.client.clone() {
+                    let emit = self.emit.clone();
+                    let shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            _=shutdown.cancelled()=>{},
+                            ()=close_connections(client,ids,emit)=>{},
+                        }
+                    });
+                }
+            }
             UiCommand::CloseAllConnections => {
                 if let Some(c) = self.client.as_ref() {
                     if let Err(e) = c.close_all_connections().await {
@@ -1346,158 +1399,41 @@ impl<
                     }
                 }
             }
-            UiCommand::ToggleRule { index, disabled } => {
-                if let Some(c) = self.client.clone() {
-                    let Ok(active_sub_yaml) =
-                        profile_or_notify(&self.dirs, &self.settings, &self.emit)
-                    else {
-                        return;
-                    };
-                    let resolved_before = resolve_runtime_rules_with_system_hosts(
-                        active_sub_yaml.as_deref(),
-                        self.settings.active_rule_overlay(),
-                        &self.system_hosts,
-                    )
-                    .ok();
-                    let live_before = c.rules().await.ok();
-                    let target_slot = resolved_before.as_ref().and_then(|res| {
-                        res.slot_at(live_before.as_ref().map(|s| s.rules.as_slice()), index)
+            UiCommand::ToggleRule {
+                revision,
+                index,
+                disabled,
+            } => {
+                self.edit_rule(RuleEdit::Toggle { index, disabled }, Some(revision))
+                    .await;
+            }
+            UiCommand::ReorderRule { revision, from, to } => {
+                self.edit_rule(RuleEdit::Move { from, to }, Some(revision))
+                    .await;
+            }
+            UiCommand::AppendRule {
+                request_id,
+                subscription_id,
+                rule,
+            } => {
+                let index = if subscription_id == self.settings.active_subscription_id {
+                    let canonical = rule.trim().split_once(',').and_then(|(kind, policy)| {
+                        kind.trim()
+                            .eq_ignore_ascii_case("final")
+                            .then(|| format!("MATCH,{policy}"))
                     });
-                    if matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix)) {
-                        self.emit.toast(
-                            ToastLevel::Info,
-                            "系统 /etc/hosts 规则默认置顶直连，不支持停用",
-                            None,
-                        );
-                        if let Some(r) = live_before {
-                            self.emit.send(BackendEvent::Rules(r));
-                        } else if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                        return;
-                    }
-                    let target_ref = match target_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    if let Err(e) = c.set_rule_disabled(index, disabled).await {
-                        self.emit
-                            .toast_formatted_error("更新规则状态失败", format_client_error(&e));
-                    } else if let Some(rule_ref) = target_ref {
-                        edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                            let scope_id = next.active_subscription_id.clone();
-                            next.active_rule_overlay_mut()
-                                .set_disabled(rule_ref, disabled);
-                            next.prune_empty_rule_overlay(scope_id.as_deref());
-                        });
-                    }
-                    if let Ok(r) = c.rules().await {
-                        self.emit.send(BackendEvent::Rules(r));
-                    }
-                }
-            }
-            UiCommand::ReorderRule { from, to } => {
-                if let Some(c) = self.client.clone() {
-                    let Ok(active_sub_yaml) =
-                        profile_or_notify(&self.dirs, &self.settings, &self.emit)
-                    else {
-                        return;
-                    };
-                    let base_rules = extract_base_rules(active_sub_yaml.as_deref()).ok();
-                    let resolved_before = resolve_runtime_rules_with_system_hosts(
-                        active_sub_yaml.as_deref(),
-                        self.settings.active_rule_overlay(),
-                        &self.system_hosts,
+                    self.edit_rule(
+                        RuleEdit::Add(canonical.as_deref().unwrap_or(rule.trim())),
+                        None,
                     )
-                    .ok();
-                    let live_before = c.rules().await.ok();
-                    let live_slice = live_before.as_ref().map(|s| s.rules.as_slice());
-                    let moved_slot = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.slot_at(live_slice, from));
-                    let target_slot = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.slot_at(live_slice, to));
-                    if matches!(moved_slot, Some(LiveRuleSlot::SystemHostsPrefix))
-                        || matches!(target_slot, Some(LiveRuleSlot::SystemHostsPrefix))
-                    {
-                        self.emit.toast(
-                            ToastLevel::Info,
-                            "系统 /etc/hosts 规则默认置顶直连，无法调整到其上方",
-                            None,
-                        );
-                        if let Some(r) = live_before {
-                            self.emit.send(BackendEvent::Rules(r));
-                        } else if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                        return;
-                    }
-                    let moved_ref = match moved_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    let target_ref = match target_slot {
-                        Some(LiveRuleSlot::Managed(rule_ref)) => Some(rule_ref),
-                        _ => None,
-                    };
-                    let first_managed = resolved_before
-                        .as_ref()
-                        .and_then(|res| res.first_managed_live_index(live_slice));
-                    if let Err(e) = c.reorder_rule(from, to).await {
-                        self.emit
-                            .toast_formatted_error("调整规则顺序失败", format_client_error(&e));
-                    } else if from != to
-                        && let (Some(base), Some(moved)) = (base_rules, moved_ref)
-                    {
-                        let placement = if from > to && first_managed == Some(to) {
-                            Some(RulePlacement::Top)
-                        } else if from > to {
-                            target_ref.map(|anchor| RulePlacement::Before { anchor })
-                        } else {
-                            target_ref.map(|anchor| RulePlacement::After { anchor })
-                        };
-                        if let Some(placement) = placement {
-                            let saved =
-                                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                    let scope_id = next.active_subscription_id.clone();
-                                    next.active_rule_overlay_mut()
-                                        .record_move(moved, placement, &base);
-                                    next.prune_empty_rule_overlay(scope_id.as_deref());
-                                });
-                            if saved {
-                                self.sync_runtime_config_on_disk();
-                            }
-                        }
-                    }
-                    if let Ok(r) = c.rules().await {
-                        self.emit.send(BackendEvent::Rules(r));
-                    }
-                }
-            }
-            UiCommand::AppendRule { rule } => {
-                if let Some(c) = self.client.clone() {
-                    let trimmed = rule.trim();
-                    if trimmed.is_empty() {
-                        return;
-                    }
-                    if let Err(e) = c.append_rule(trimmed).await {
-                        self.emit
-                            .toast_formatted_error("添加规则失败", format_client_error(&e));
-                    } else {
-                        let saved =
-                            edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                next.active_rule_overlay_mut().record_append(trimmed);
-                            });
-                        if saved {
-                            self.sync_runtime_config_on_disk();
-                            self.emit.toast(ToastLevel::Success, "已添加规则", None);
-                        }
-                        if let Ok(r) = c.rules().await {
-                            self.emit.send(BackendEvent::Rules(r));
-                        }
-                    }
-                }
+                    .await
+                } else {
+                    self.emit
+                        .toast(ToastLevel::Warning, "当前订阅已切换，未添加规则", None);
+                    None
+                };
+                self.emit
+                    .send(BackendEvent::RuleSaved { request_id, index });
             }
             UiCommand::RefreshRuleProvider(name) => {
                 if let Some(c) = self.client.as_ref() {
@@ -1525,6 +1461,65 @@ impl<
                         refresh_all_rule_providers_concurrent(c, cancel, emit_c).await;
                     });
                 }
+            }
+            UiCommand::SetDomainHistory(enabled) => {
+                if !self
+                    .accounting
+                    .set_domain_history(
+                        enabled,
+                        self.client.as_ref(),
+                        self.mode,
+                        &self.settings,
+                        unix_now(),
+                    )
+                    .await
+                {
+                    self.emit.toast(
+                        ToastLevel::Warning,
+                        if enabled {
+                            "无法保存设置，未开启域名历史"
+                        } else {
+                            "已停止记录，磁盘上的域名历史尚未清除"
+                        },
+                        Some("请检查数据目录权限与剩余空间，应用会重试写入。".into()),
+                    );
+                }
+                self.refresh_usage(UsageRefresh::Snapshot);
+            }
+            UiCommand::RefreshExit => {
+                let token = self.shutdown.child_token();
+                if let Some(old) = self.streams.exit_probe.replace(token.clone()) {
+                    old.cancel();
+                }
+                spawn_exit_ip_refresh(
+                    self.active_port.get(),
+                    token,
+                    &self.emit,
+                    self.client.is_some(),
+                );
+            }
+            UiCommand::DiagnoseSite { request, domain } => {
+                let token = self.shutdown.child_token();
+                if let Some(old) = self.streams.site_probe.replace(token.clone()) {
+                    old.cancel();
+                }
+                let result = meowoo_model::diagnosis::SiteDiagnosis {
+                    request,
+                    domain,
+                    ..Default::default()
+                };
+                let Some(client) = self.client.clone() else {
+                    self.emit.send(BackendEvent::SiteDiagnosis(result));
+                    return;
+                };
+                let emit = self.emit.clone();
+                let port = self.active_port.get();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _=token.cancelled()=>{},
+                        done=diagnose_site(client,port,result)=>emit.send(BackendEvent::SiteDiagnosis(done)),
+                    }
+                });
             }
             UiCommand::QueryDns(domain) => {
                 if let Some(c) = self.client.as_ref() {
@@ -1605,6 +1600,7 @@ impl<
                 match self.restart_core_on_port(new_port, old_port).await {
                     Ok(outcome) => {
                         self.active_port = new_port;
+                        self.invalidate_route(false);
                         let saved =
                             edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                                 next.mixed_port = new_port;
@@ -1967,144 +1963,41 @@ impl<
                     self.system_hosts_fingerprint = prev_fp;
                 }
             }
-            UiCommand::AddRemoteSubscription { name, url } => {
-                let fetcher = match SubscriptionFetcher::new() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let formatted = format_config_gen_error(&e);
-                        let inline_err = formatted.summary.clone();
-                        self.emit
-                            .toast_formatted_error("初始化下载器失败", formatted);
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
+            UiCommand::PreviewSubscription { request_id, source } => {
+                self.subscriptions.discard_preview(None);
+                let source = source.trim().trim_start_matches('\u{feff}').trim();
+                match meowoo_model::validate_subscription_input(source) {
+                    Ok(kind) => {
+                        self.start_import(kind, source.to_owned(), String::new(), Some(request_id))
+                            .await
                     }
-                };
-                self.subscriptions
-                    .start(SubscriptionRequest::Import, async move {
-                        let result = fetcher.fetch(&url).await;
-                        Download::Import { name, url, result }
-                    });
+                    Err(error) => self.emit.send(BackendEvent::SubscriptionPreview {
+                        request_id,
+                        result: Err(error.into()),
+                    }),
+                }
+            }
+            UiCommand::ConfirmSubscription {
+                request_id,
+                name,
+                activate,
+            } => {
+                self.confirm_import(request_id, &name, activate).await;
+            }
+            UiCommand::DiscardSubscriptionPreview(id) => {
+                self.subscriptions.discard_preview(Some(id))
+            }
+            UiCommand::AddRemoteSubscription { name, url } => {
+                self.start_import(SubscriptionSourceInputKind::RemoteUrl, url, name, None)
+                    .await;
             }
             UiCommand::AddLocalProfile { name, path } => {
-                let (src, file_name, normalized, node_count) = match self
-                    .read_and_validate_local_profile(&path, None, "本地配置校验失败（未保存）")
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(inline_err) => {
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
-                    }
-                };
-                let id = next_subscription_id("local", &self.settings.subscriptions);
-                let profile_path = self.dirs.profile_path(&id);
-                if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                    let formatted = format_io_error("保存本地配置文件", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("保存本地配置失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                if let Err(e) = write_local_profile_source(&self.dirs, &id, &src) {
-                    let _ = std::fs::remove_file(&profile_path);
-                    let formatted = format_io_error("记录本地源文件路径", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("记录本地源文件路径失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                let meta = SubscriptionMeta {
-                    id,
-                    name,
-                    kind: SubscriptionKind::LocalFile,
-                    source_label: file_name,
-                    has_local_source: true,
-                    node_count,
-                    used_bytes: None,
-                    total_bytes: None,
-                    expire_date: None,
-                    updated_label: Some("刚刚导入".into()),
-                    updated_at_unix: Some(unix_now()),
-                    userinfo_synced_at_unix: None,
-                    usage_sync_error: None,
-                };
-                if self.commit_new_subscription(meta, true).await {
-                    self.subscriptions.preserve_selection();
-                }
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.start_import(SubscriptionSourceInputKind::LocalPath, path, name, None)
+                    .await;
             }
             UiCommand::AddProxyLinks { name, content } => {
-                let (normalized, node_count) = match self
-                    .parse_and_validate_proxy_links(&content, None, "节点配置校验失败（未保存）")
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(inline_err) => {
-                        self.emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some(inline_err),
-                        });
-                        return;
-                    }
-                };
-                let id = next_subscription_id("links", &self.settings.subscriptions);
-                let profile_path = self.dirs.profile_path(&id);
-                if let Err(e) = atomic_write_private(&profile_path, normalized.as_bytes()) {
-                    let formatted = format_io_error("保存节点配置", &e);
-                    let inline_err = formatted.summary.clone();
-                    self.emit
-                        .toast_formatted_error("保存节点配置失败", formatted);
-                    self.emit.send(BackendEvent::SubscriptionImportFinished {
-                        ok: false,
-                        error: Some(inline_err),
-                    });
-                    return;
-                }
-                let meta = SubscriptionMeta {
-                    id,
-                    name,
-                    kind: SubscriptionKind::LocalFile,
-                    source_label: format!("{node_count} 个导入节点"),
-                    has_local_source: false,
-                    node_count,
-                    used_bytes: None,
-                    total_bytes: None,
-                    expire_date: None,
-                    updated_label: Some("本地导入".into()),
-                    updated_at_unix: Some(unix_now()),
-                    userinfo_synced_at_unix: None,
-                    usage_sync_error: None,
-                };
-                if self.commit_new_subscription(meta, true).await {
-                    self.subscriptions.preserve_selection();
-                }
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.start_import(SubscriptionSourceInputKind::ProxyLinks, content, name, None)
+                    .await;
             }
             UiCommand::SwitchSubscription(id) => {
                 let prev_active = self.settings.active_subscription_id.clone();
@@ -2139,10 +2032,12 @@ impl<
                 }
                 let mut next = self.settings.clone();
                 next.active_subscription_id = Some(id);
-                if self
-                    .apply_settings_change_inner(&next, self.streams.visibility(), true)
+                if let Some(applied) = self
+                    .apply_settings_change_inner(
+                        SettingsChange::Switch(&mut next),
+                        self.streams.visibility(),
+                    )
                     .await
-                    .is_some()
                 {
                     self.settings = next;
                     self.subscriptions.preserve_selection();
@@ -2150,14 +2045,10 @@ impl<
                         self.settings.subscriptions.clone(),
                         self.settings.active_subscription_id.clone(),
                     ));
-                    emit_traffic_accounting(
-                        &mut self.accounting,
-                        self.streams.is_main_visible(),
-                        false,
-                        &self.settings,
-                        &self.emit,
-                    );
-                    self.emit.toast(ToastLevel::Success, "已切换订阅", None);
+                    if !applied.usage_alerted {
+                        self.emit.toast(ToastLevel::Success, "已切换订阅", None);
+                    }
+                    self.refresh_usage(UsageRefresh::Snapshot);
                 } else {
                     self.emit.send(BackendEvent::Subscriptions(
                         self.settings.subscriptions.clone(),
@@ -2259,17 +2150,24 @@ impl<
                     return;
                 };
                 let new_name = name.trim().to_string();
-                if new_name.is_empty() {
-                    self.emit.toast(ToastLevel::Error, "请输入订阅名称", None);
+                if new_name.is_empty()
+                    || meowoo_model::settings::subscription_name_contains_source(&new_name)
+                {
+                    let message = if new_name.is_empty() {
+                        "请输入订阅名称"
+                    } else {
+                        "请使用不含链接或配置的订阅名称。"
+                    };
+                    self.emit.toast(ToastLevel::Error, message, None);
                     self.emit.send(BackendEvent::SubscriptionEditFinished {
                         id,
                         ok: false,
-                        error: Some("请输入订阅名称".into()),
+                        error: Some(message.into()),
                     });
                     return;
                 }
                 let new_source = source
-                    .map(|s| s.trim().to_string())
+                    .map(|s| s.trim().trim_start_matches('\u{feff}').trim().to_string())
                     .filter(|s| !s.is_empty());
 
                 self.subscriptions.cancel_edit(&id, &self.emit);
@@ -2284,27 +2182,19 @@ impl<
                         return;
                     }
                     if edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                        if let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) {
-                            sub.name = new_name.clone();
-                        }
+                        next.rename_subscription(&id, new_name);
                     }) {
                         self.emit.send(BackendEvent::Subscriptions(
                             self.settings.subscriptions.clone(),
                             self.settings.active_subscription_id.clone(),
                         ));
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            false,
-                            &self.settings,
-                            &self.emit,
-                        );
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
                         self.emit.toast(ToastLevel::Success, "已更新订阅名称", None);
+                        self.refresh_usage(UsageRefresh::Sample);
                     } else {
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
@@ -2315,11 +2205,22 @@ impl<
                     return;
                 };
 
+                let kind = match meowoo_model::validate_subscription_input(&src) {
+                    Ok(kind) => kind,
+                    Err(message) => {
+                        self.emit.send(BackendEvent::SubscriptionEditFinished {
+                            id,
+                            ok: false,
+                            error: Some(message.into()),
+                        });
+                        return;
+                    }
+                };
                 self.subscriptions.cancel_refresh(&id);
                 self.subscriptions.cancel_usage(&id);
 
                 let prev_was_remote = existing.kind == SubscriptionKind::Remote;
-                match classify_subscription_source(&src) {
+                match kind {
                     SubscriptionSourceInputKind::RemoteUrl => {
                         let fetcher = match SubscriptionFetcher::new() {
                             Ok(f) => f,
@@ -2349,7 +2250,7 @@ impl<
                             },
                         );
                     }
-                    SubscriptionSourceInputKind::ProxyLinks => {
+                    SubscriptionSourceInputKind::ProxyLinks | SubscriptionSourceInputKind::Yaml => {
                         let (normalized, node_count) = match self
                             .parse_and_validate_proxy_links(
                                 &src,
@@ -2368,25 +2269,11 @@ impl<
                                 return;
                             }
                         };
-                        if self.machine.has_live_core()
-                            && let Some(c) = self.client.as_ref()
-                        {
-                            let _ = self
-                                .accounting
-                                .sample_from_client(
-                                    c,
-                                    self.mode,
-                                    &self.settings,
-                                    unix_now(),
-                                    ACCOUNTING_RPC_TIMEOUT,
-                                )
-                                .await;
-                        }
+                        self.sample_usage(UsageRefresh::Sample).await;
                         let mut next = self.settings.clone();
-                        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                        let Some(sub) = next.rename_subscription(&id, new_name) else {
                             return;
                         };
-                        sub.name = new_name;
                         sub.kind = SubscriptionKind::LocalFile;
                         sub.source_label = format!("{node_count} 个导入节点");
                         sub.has_local_source = false;
@@ -2414,19 +2301,13 @@ impl<
                         let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
                         self.accounting
                             .reset_subscription_calibration(&id, unix_now());
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            true,
-                            &self.settings,
-                            &self.emit,
-                        );
+                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        self.refresh_usage(UsageRefresh::Snapshot);
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
-                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                     }
                     SubscriptionSourceInputKind::LocalPath => {
                         let (src_path, file_name, normalized, node_count) = match self
@@ -2447,20 +2328,7 @@ impl<
                                 return;
                             }
                         };
-                        if self.machine.has_live_core()
-                            && let Some(c) = self.client.as_ref()
-                        {
-                            let _ = self
-                                .accounting
-                                .sample_from_client(
-                                    c,
-                                    self.mode,
-                                    &self.settings,
-                                    unix_now(),
-                                    ACCOUNTING_RPC_TIMEOUT,
-                                )
-                                .await;
-                        }
+                        self.sample_usage(UsageRefresh::Sample).await;
                         let prev_local_source = read_local_profile_source(&self.dirs, &id);
                         if let Err(e) = write_local_profile_source(&self.dirs, &id, &src_path) {
                             let formatted = format_io_error("记录本地源文件路径", &e);
@@ -2475,10 +2343,9 @@ impl<
                             return;
                         }
                         let mut next = self.settings.clone();
-                        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+                        let Some(sub) = next.rename_subscription(&id, new_name) else {
                             return;
                         };
-                        sub.name = new_name;
                         sub.kind = SubscriptionKind::LocalFile;
                         sub.source_label = file_name;
                         sub.has_local_source = true;
@@ -2514,19 +2381,13 @@ impl<
                         }
                         self.accounting
                             .reset_subscription_calibration(&id, unix_now());
-                        emit_traffic_accounting(
-                            &mut self.accounting,
-                            self.streams.is_main_visible(),
-                            true,
-                            &self.settings,
-                            &self.emit,
-                        );
+                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
+                        self.refresh_usage(UsageRefresh::Snapshot);
                         self.emit.send(BackendEvent::SubscriptionEditFinished {
                             id,
                             ok: true,
                             error: None,
                         });
-                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
                     }
                 }
             }
@@ -2540,13 +2401,14 @@ impl<
                 let was_active =
                     self.settings.active_subscription_id.as_deref() == Some(id.as_str());
                 let mut next = self.settings.clone();
-                next.subscriptions.retain(|s| s.id != id);
-                next.remove_subscription_state(&id);
+                next.delete_subscription(&id);
                 let committed = if was_active {
-                    next.active_subscription_id = next.subscriptions.first().map(|s| s.id.clone());
-                    self.apply_settings_change_inner(&next, self.streams.visibility(), true)
-                        .await
-                        .is_some()
+                    self.apply_settings_change_inner(
+                        SettingsChange::Switch(&mut next),
+                        self.streams.visibility(),
+                    )
+                    .await
+                    .is_some()
                 } else {
                     save_or_notify(&self.dirs, &next, &self.emit)
                 };
@@ -2590,22 +2452,26 @@ impl<
                     self.settings.subscriptions.clone(),
                     self.settings.active_subscription_id.clone(),
                 ));
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    self.streams.is_main_visible(),
-                    false,
-                    &self.settings,
-                    &self.emit,
-                );
+                let current = self
+                    .settings
+                    .active_subscription_id
+                    .as_ref()
+                    .and_then(|id| self.settings.subscriptions.iter().find(|sub| &sub.id == id))
+                    .map_or_else(
+                        || "默认配置".into(),
+                        |sub| self.settings.subscription_label(sub),
+                    );
+                let summary = Some(format!("正在使用「{current}」"));
                 if cleanup_failed {
                     self.emit.toast(
                         ToastLevel::Warning,
                         "订阅已移除，部分本地文件或钥匙串记录未能清理",
-                        None,
+                        summary,
                     );
                 } else {
-                    self.emit.toast(ToastLevel::Success, "已删除订阅", None);
+                    self.emit.toast(ToastLevel::Success, "已删除订阅", summary);
                 }
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::ConfigureSubscriptionUsage {
                 subscription_id,
@@ -2618,13 +2484,7 @@ impl<
                 }
                 self.accounting
                     .configure_subscription(sub_id, config, unix_now());
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    true,
-                    true,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::CalibrateSubscriptionUsage {
                 subscription_id,
@@ -2635,46 +2495,54 @@ impl<
                     self.emit.toast(ToastLevel::Error, "无效的订阅标识", None);
                     return;
                 }
-                // Drain any pending /connections delta before anchoring calibration so traffic that
-                // occurred prior to calibration is never attributed to `delta_since_calibration_bytes`.
-                if self.machine.has_live_core()
-                    && let Some(c) = self.client.as_ref()
+                if sub_id != meowoo_model::BOOTSTRAP_RULE_SCOPE
+                    && !self.settings.subscriptions.iter().any(|s| s.id == sub_id)
                 {
-                    let _ = self
+                    self.emit.toast(ToastLevel::Error, "未找到对应订阅", None);
+                    return;
+                }
+                if sub_id == self.settings.active_rule_scope_key()
+                    && self.machine.has_live_core()
+                    && let Some(core) = &self.client
+                    && self
                         .accounting
-                        .sample_from_client(
-                            c,
+                        .sample_interval(
+                            core,
                             self.mode,
                             &self.settings,
                             unix_now(),
                             ACCOUNTING_RPC_TIMEOUT,
                         )
-                        .await;
+                        .await
+                        .is_none()
+                {
+                    self.emit
+                        .toast(ToastLevel::Error, "暂时无法核对流量，请重新校准", None);
+                    return;
                 }
                 let now = unix_now();
+                if !self
+                    .accounting
+                    .calibrate_subscription(sub_id, used_bytes, now)
+                {
+                    self.emit
+                        .toast(ToastLevel::Error, "校准未保存，请检查本地存储后重试", None);
+                    return;
+                }
+                self.subscriptions.cancel_usage(sub_id);
                 if self
                     .settings
                     .usage_estimates
                     .get(sub_id)
                     .is_some_and(|cfg| cfg.calibration.is_some())
-                    && !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                {
+                    edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
                         if let Some(cfg) = next.usage_estimates.get_mut(sub_id) {
                             cfg.calibration = None;
                         }
-                    })
-                {
-                    return;
+                    });
                 }
-                self.subscriptions.cancel_usage(sub_id);
-                self.accounting
-                    .calibrate_subscription(sub_id, used_bytes, now);
-                emit_traffic_accounting(
-                    &mut self.accounting,
-                    true,
-                    true,
-                    &self.settings,
-                    &self.emit,
-                );
+                self.refresh_usage(UsageRefresh::Snapshot);
             }
             UiCommand::SyncSubscriptionUsage(id) => {
                 let sub_id = id.trim().to_string();
@@ -2703,20 +2571,7 @@ impl<
 
                 self.subscriptions.cancel_usage(&sub_id);
                 // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
-                if self.machine.has_live_core()
-                    && let Some(c) = self.client.as_ref()
-                {
-                    let _ = self
-                        .accounting
-                        .sample_from_client(
-                            c,
-                            self.mode,
-                            &self.settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
+                self.sample_usage(UsageRefresh::Sample).await;
                 let now = unix_now();
 
                 let url = match meowoo_platform::keychain::load_async(
@@ -2727,15 +2582,8 @@ impl<
                 {
                     Ok(Some(url)) => url,
                     Ok(None) => {
-                        if !degrade_subscription_usage_to_local(
-                            &sub_id,
-                            "未找到订阅链接",
-                            &mut self.settings,
-                            &mut self.accounting,
-                            now,
-                            &self.dirs,
-                            &self.emit,
-                        ) {
+                        if !self.degrade_subscription_usage_to_local(&sub_id, "未找到订阅链接", now)
+                        {
                             return;
                         }
                         self.emit.toast(
@@ -2747,14 +2595,10 @@ impl<
                     }
                     Err(e) => {
                         let formatted = format_keychain_error(&e);
-                        if !degrade_subscription_usage_to_local(
+                        if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             "无法读取订阅链接",
-                            &mut self.settings,
-                            &mut self.accounting,
                             now,
-                            &self.dirs,
-                            &self.emit,
                         ) {
                             return;
                         }
@@ -2776,14 +2620,10 @@ impl<
                     Ok(f) => f,
                     Err(e) => {
                         let formatted = format_config_gen_error(&e);
-                        if !degrade_subscription_usage_to_local(
+                        if !self.degrade_subscription_usage_to_local(
                             &sub_id,
                             "初始化同步请求失败",
-                            &mut self.settings,
-                            &mut self.accounting,
                             now,
-                            &self.dirs,
-                            &self.emit,
                         ) {
                             return;
                         }
@@ -2807,20 +2647,42 @@ impl<
             }
             UiCommand::OpenLogFolder => open_directory(&self.dirs.logs_dir),
             UiCommand::RevealConfigFile => reveal_in_file_manager(&self.dirs.config_yaml),
+            UiCommand::SetPrivacyMode(enabled) => {
+                self.settings.privacy_mode = enabled;
+                let persisted = save_or_notify(&self.dirs, &self.settings, &self.emit);
+                self.emit
+                    .send(BackendEvent::PrivacyMode { enabled, persisted });
+            }
             UiCommand::SaveSettings(next) => {
-                edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
+                if next.manual_exit_check
+                    && !self.settings.manual_exit_check
+                    && let Some(token) = self.streams.exit_probe.take()
+                {
+                    token.cancel();
+                }
+                let usage_changed = self.settings.usage_estimates != next.usage_estimates;
+                if edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
                     new.theme = next.theme;
+                    new.manual_exit_check = next.manual_exit_check;
                     new.window_material = next.window_material;
-                    new.usage_estimates = next.usage_estimates;
+                    usage_alerts::apply_preferences(new, next.usage_estimates);
                     new.proxy_group_orders = next.proxy_group_orders;
+                    new.node_favorites = next.node_favorites;
                     new.prune_orphaned_subscription_state();
-                });
+                }) && usage_changed
+                {
+                    self.refresh_usage(UsageRefresh::Snapshot);
+                }
             }
             UiCommand::SetUiVisibility {
                 main_visible,
                 popover_visible,
             } => {
+                if !main_visible {
+                    self.subscriptions.discard_preview(None);
+                }
                 let core_live = self.machine.has_live_core();
+                let closing = !main_visible && self.streams.is_main_visible();
                 let transition = self.streams.set_visibility(
                     UiVisibility {
                         main_visible,
@@ -2831,28 +2693,20 @@ impl<
                     self.settings.log_level,
                     &self.emit,
                 );
+                if closing {
+                    self.sample_usage(UsageRefresh::Sample).await;
+                }
                 if transition.main_became_visible {
+                    self.sample_usage(UsageRefresh::Reopen).await;
                     if core_live && let Some(c) = self.client.clone() {
-                        let _ = self
-                            .accounting
-                            .sample_from_client(
-                                &c,
-                                self.mode,
-                                &self.settings,
-                                unix_now(),
-                                ACCOUNTING_RPC_TIMEOUT,
-                            )
-                            .await;
                         let need_initial_probes =
                             !self.streams.full_bootstrap_done.load(Ordering::Acquire);
                         let cancel = self.streams.begin_bootstrap();
                         let done = Arc::clone(&self.streams.full_bootstrap_done);
                         let emit_c = Arc::clone(&self.emit);
-                        let mixed_port = self.active_port.get();
                         tokio::spawn(async move {
                             bootstrap_main_visible_state(
                                 &c,
-                                mixed_port,
                                 &emit_c,
                                 need_initial_probes,
                                 cancel,
@@ -2861,13 +2715,6 @@ impl<
                             .await;
                         });
                     }
-                    emit_traffic_accounting(
-                        &mut self.accounting,
-                        true,
-                        true,
-                        &self.settings,
-                        &self.emit,
-                    );
                 } else if transition.popover_became_visible_alone
                     && core_live
                     && let Some(c) = self.client.clone()
@@ -3021,20 +2868,114 @@ fn persist_session_outbound_mode(
     }
 }
 
-fn spawn_exit_ip_refresh(port: u16, shutdown: CancellationToken, emit: &Arc<Emitter>) {
+async fn close_connections(client: CoreClient, ids: Vec<String>, emit: Arc<Emitter>) {
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut failed = None;
+    let mut ids = ids.into_iter().filter(|id| !id.is_empty());
+    loop {
+        while tasks.len() < 8 {
+            let Some(id) = ids.next() else { break };
+            let c = client.clone();
+            tasks.spawn(async move { c.close_connection(&id).await });
+        }
+        match tasks.join_next().await {
+            None => break,
+            Some(Ok(Err(e))) => failed = Some(e),
+            _ => {}
+        }
+    }
+    if let Some(e) = failed {
+        emit.toast_formatted_error("部分连接已结束或断开失败", format_client_error(&e));
+    }
+    if let Ok(snapshot) = client.connections().await {
+        emit.send(BackendEvent::Connections(snapshot));
+    }
+}
+
+async fn diagnose_site(
+    client: CoreClient,
+    port: u16,
+    mut report: meowoo_model::diagnosis::SiteDiagnosis,
+) -> meowoo_model::diagnosis::SiteDiagnosis {
+    use meowoo_model::diagnosis::hostname;
+    let Some(host) = hostname(&report.domain) else {
+        return report;
+    };
+    let before = tokio::time::timeout(Duration::from_millis(500), client.connections())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let check = async {
+        let started = std::time::Instant::now();
+        let result = meowoo_platform::exit_ip::check_site(port, &host).await;
+        (result, started.elapsed().as_millis() as u64)
+    };
+    let probe = async {
+        tokio::join!(
+            check,
+            tokio::time::timeout(Duration::from_secs(5), client.dns_query(&host))
+        )
+    };
+    tokio::pin!(probe);
+    let observe = async {
+        let before = before?;
+        let known: std::collections::HashSet<_> =
+            before.connections.into_iter().map(|c| c.id).collect();
+        for _ in 0..12 {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            let snapshot = client.connections().await.ok()?;
+            if let Some(conn) = snapshot.connections.into_iter().find(|c| {
+                !known.contains(&c.id)
+                    && c.metadata.display_host().eq_ignore_ascii_case(&host)
+                    && c.metadata.destination_port == 443
+            }) {
+                return Some(conn);
+            }
+        }
+        None
+    };
+    let ((result, elapsed), dns) = tokio::select! {
+        completed=&mut probe=>completed,
+        hit=observe=>{
+            if let Some(conn)=hit {
+                report.rule=Some(conn.display_rule());
+                report.chains=conn.chains;
+            }
+            probe.await
+        }
+    };
+    report.result = result;
+    report.elapsed_ms = elapsed;
+    report.dns = dns.ok().and_then(Result::ok);
+    report
+}
+
+fn spawn_exit_ip_refresh(
+    port: u16,
+    shutdown: CancellationToken,
+    emit: &Arc<Emitter>,
+    running: bool,
+) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let request = NEXT.fetch_add(1, Ordering::Relaxed);
+    emit.send(BackendEvent::ExitChecking(request));
     let emit_c = Arc::clone(emit);
     tokio::spawn(async move {
         let exit = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
-            exit = lookup_exit_ip(port) => exit,
+            exit = async {if running {lookup_exit_ip(port).await} else {None}} => exit,
         };
-        if let Some(exit) = exit {
-            emit_c.send(BackendEvent::ExitIp {
-                ip: exit.ip,
-                location: exit.location_label,
-            });
-        }
+        let (ip, location, country) = exit
+            .map(|info| (Some(info.ip), info.location_label, info.country_code))
+            .unwrap_or_default();
+        emit_c.send(BackendEvent::ExitIp {
+            request,
+            checked_at: unix_now(),
+            ip,
+            location,
+            country,
+        });
     });
 }
 
@@ -3077,21 +3018,6 @@ fn emit_memory_if_changed(
         true
     } else {
         false
-    }
-}
-
-fn emit_traffic_accounting(
-    accounting: &mut TrafficAccountingRuntime,
-    main_visible: bool,
-    force: bool,
-    settings: &AppSettings,
-    emit: &Emitter,
-) {
-    if let Some(summary) =
-        accounting.next_summary_to_emit(main_visible, force, unix_now(), settings)
-        && emit.try_send(BackendEvent::TrafficAccounting(Box::new(summary.clone())))
-    {
-        accounting.mark_emitted(summary);
     }
 }
 

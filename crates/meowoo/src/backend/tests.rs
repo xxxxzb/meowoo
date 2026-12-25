@@ -8,6 +8,7 @@ use meowoo_model::{CoreStatus, PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind
 use meowoo_platform::{OsProxySnapshot, ProxyEndpoint};
 
 mod recovery;
+mod subscription_import;
 
 struct MockSystemProxy {
     snapshot: Mutex<OsProxySnapshot>,
@@ -156,13 +157,48 @@ async fn dispatch_isolated(
     jobs: &mut CoreUpdateJobs,
     emit: &Arc<Emitter>,
 ) {
+    dispatch_isolated_with_client(cmd, dirs, settings, credentials, jobs, emit, None).await;
+}
+
+async fn dispatch_isolated_with_client(
+    cmd: UiCommand,
+    dirs: &AppDirs,
+    settings: &mut AppSettings,
+    credentials: &Arc<meowoo_platform::InMemoryCredentialStore>,
+    jobs: &mut CoreUpdateJobs,
+    emit: &Arc<Emitter>,
+    client: Option<CoreClient>,
+) {
+    let mut rt = isolated_runtime(dirs, settings, credentials, emit);
+    rt.client = client;
+    rt.core_updates = std::mem::take(jobs);
+    rt.handle_command(cmd).await;
+    while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
+        if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
+            rt.finish_subscription(download).await;
+        }
+    }
+    *settings = rt.settings;
+    *jobs = rt.core_updates;
+}
+
+fn isolated_runtime(
+    dirs: &AppDirs,
+    settings: &AppSettings,
+    credentials: &Arc<meowoo_platform::InMemoryCredentialStore>,
+    emit: &Arc<Emitter>,
+) -> BackendRuntime<
+    meowoo_platform::InMemorySystemProxy,
+    MacHelperInstaller,
+    meowoo_platform::InMemoryCredentialStore,
+> {
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
     let (tx, _rx) = async_mpsc::channel(8);
     let service = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let mut rt = BackendRuntime {
+    BackendRuntime {
         dirs: dirs.clone(),
         store: CoreStore::new(dirs.clone(), None),
         sysproxy_coord: SysproxyCoordinator::new(service, SystemProxyState::Off),
@@ -185,20 +221,156 @@ async fn dispatch_isolated(
         backoff_deadline: None,
         internal_tx: tx,
         app_updater: AppUpdateRuntime::new(dirs, false, false, emit),
-        core_updates: std::mem::take(jobs),
+        core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
         rule_provider_refresh: None,
         shutdown: CancellationToken::new(),
         emit: Arc::clone(emit),
-    };
-    rt.handle_command(cmd).await;
-    while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
-        if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
-            rt.finish_subscription(download).await;
+    }
+}
+
+#[tokio::test]
+async fn stale_proxy_selection_completes_once_without_contacting_the_core() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+
+    for (source, active) in [
+        (Some("old"), Some("a")),
+        (None, Some("a")),
+        (Some("a"), None),
+    ] {
+        rt.settings.active_subscription_id = active.map(String::from);
+        let command = UiCommand::SelectProxy {
+            subscription_id: source.map(String::from),
+            group: "GLOBAL".into(),
+            node: "A".into(),
+        };
+        tokio::select! {
+            _ = listener.accept() => panic!("stale selection reached the core"),
+            () = rt.handle_command(command) => {}
+        }
+        assert!(rt.settings.recent_nodes().is_empty());
+        assert!(matches!(
+            drain_events(&events).as_slice(),
+            [BackendEvent::Toast(t), BackendEvent::RouteChanged { selection_complete: true }]
+                if t.level == ToastLevel::Warning && t.title.contains("订阅已切换")
+        ));
+        for delay in [
+            UiCommand::TestGroupDelay {
+                subscription_id: source.map(String::from),
+                group: "GLOBAL".into(),
+            },
+            UiCommand::TestChainDelay {
+                subscription_id: source.map(String::from),
+                exit: "A".into(),
+            },
+        ] {
+            rt.handle_command(delay).await;
+            assert!(rt.delay_test.is_none());
+            assert!(matches!(drain_events(&events).as_slice(),
+                [BackendEvent::Toast(t)] if t.level == ToastLevel::Warning && t.title.contains("重新测速")));
         }
     }
-    *settings = rt.settings;
-    *jobs = rt.core_updates;
+}
+
+#[tokio::test]
+async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_stale_saves() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let server = tokio::spawn(async move {
+        for status in [
+            "204 No Content",
+            "400 Bad Request",
+            "204 No Content",
+            "204 No Content",
+        ] {
+            for (path, code, body) in [
+                ("PUT /proxies/GLOBAL ", status, ""),
+                (
+                    "GET /proxies ",
+                    "200 OK",
+                    r#"{"proxies":{"A":{"name":"A","type":"Trojan"},"B":{"name":"B","type":"Trojan"},"Auto":{"name":"Auto","type":"URLTest","all":["A","B"]},"DIRECT":{"name":"DIRECT","type":"Direct"}}}"#,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buffer = [0; 2048];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(String::from_utf8_lossy(&buffer[..count]).starts_with(path));
+                let response = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        }
+    });
+    let (emit, events) = test_emitter();
+    let proxy_sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("a".into()),
+        mixed_port: Port::try_new(proxy_sink.local_addr().unwrap().port()).unwrap(),
+        ..Default::default()
+    };
+    let mut stale = settings.clone();
+    for node in ["A", "B", "Auto", "DIRECT"] {
+        dispatch_isolated_with_client(
+            UiCommand::SelectProxy {
+                subscription_id: Some("a".into()),
+                group: "GLOBAL".into(),
+                node: node.into(),
+            },
+            &dirs,
+            &mut settings,
+            &Default::default(),
+            &mut CoreUpdateJobs::default(),
+            &emit,
+            Some(client.clone()),
+        )
+        .await;
+        assert_eq!(settings.recent_nodes(), ["A"]);
+    }
+    server.await.unwrap();
+    let events = drain_events(&events);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, BackendEvent::Toast(t) if t.title == "切换节点失败"))
+    );
+    assert!(
+        events.iter().any(
+            |event| matches!(event, BackendEvent::Settings(cfg) if cfg.recent_nodes() == ["A"])
+        )
+    );
+    stale.toggle_favorite_node("B");
+    stale
+        .node_favorites
+        .insert("deleted".into(), vec!["A".into()]);
+    dispatch_isolated(
+        UiCommand::SaveSettings(stale),
+        &dirs,
+        &mut settings,
+        &Default::default(),
+        &mut CoreUpdateJobs::default(),
+        &emit,
+    )
+    .await;
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(saved.recent_nodes(), ["A"]);
+    assert_eq!(saved.favorite_nodes(), ["B"]);
+    assert!(!saved.node_favorites.contains_key("deleted"));
 }
 
 #[tokio::test]
@@ -2133,6 +2305,7 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
 
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -2291,6 +2464,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -2416,14 +2590,18 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: Some(sub_id.clone()),
             rule: "DOMAIN,rollback.test,DIRECT".into(),
         })
         .unwrap();
-    cmd_tx
-        .send(UiCommand::ReorderRule { from: 1, to: 0 })
-        .unwrap();
+    let revision = wait_edited_revision(&ev_rx, Some(&sub_id), |rules| {
+        rules.first().is_some_and(|r| r.payload == "rollback.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
@@ -4114,6 +4292,7 @@ async fn sysproxy_isolation_sentinel_child() {
 
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -4351,6 +4530,7 @@ rules:
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -4843,6 +5023,27 @@ fn rule_summary(rules: &meowoo_model::RulesSnapshot) -> Vec<(String, String, Str
         .collect()
 }
 
+async fn wait_edited_revision(
+    rx: &mpsc::Receiver<BackendEvent>,
+    subscription: Option<&str>,
+    matches: impl Fn(&[meowoo_model::RuleEntry]) -> bool,
+) -> u64 {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            while let Ok(ev) = rx.try_recv() {
+                if let BackendEvent::Rules(snapshot) = ev
+                    && matches(&snapshot.rules)
+                {
+                    return snapshot.edit_revision(subscription);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for edited rules")
+}
+
 async fn wait_for_rules_match(
     ev_rx: &mpsc::Receiver<BackendEvent>,
     expected: &[(String, String, String, bool)],
@@ -4888,6 +5089,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -4909,11 +5111,13 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     // Wait for core startup + initial bootstrap rule.
     let initial_expected = vec![("Match".into(), "".into(), "节点选择".into(), false)];
-    let _ = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
+    let original = wait_for_rules_match(&ev_rx, &initial_expected, Duration::from_secs(12)).await;
 
     // Invalid rule must be rejected by core and never persisted to settings.json.
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: None,
             rule: "NOT_A_VALID_RULE".into(),
         })
         .expect("send invalid rule");
@@ -4939,19 +5143,22 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rejected rule must not create/persist settings overlay"
     );
 
-    // 1. Add two rules, reorder both above MATCH, and disable index 0.
+    // Newly added rules are immediately reachable before MATCH.
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: None,
             rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
         })
         .expect("append alpha");
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: None,
             rule: "DOMAIN,beta.test,节点选择".into(),
         })
         .expect("append beta");
     let after_append = vec![
-        ("Match".into(), "".into(), "节点选择".into(), false),
         (
             "DomainSuffix".into(),
             "alpha.test".into(),
@@ -4964,18 +5171,38 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
             "节点选择".into(),
             false,
         ),
+        ("Match".into(), "".into(), "节点选择".into(), false),
     ];
-    let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    let snapshot = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    let revision = snapshot.edit_revision(None);
+    for stale in [
+        original.edit_revision(None),
+        snapshot.edit_revision(Some("other")),
+    ] {
+        cmd_tx
+            .send(UiCommand::ToggleRule {
+                revision: stale,
+                index: 0,
+                disabled: true,
+            })
+            .unwrap();
+        let _ = wait_for_rules_match(&ev_rx, &after_append, Duration::from_secs(6)).await;
+    }
 
-    // Reorder beta (2 -> 0) and alpha (2 -> 1) -> [beta, alpha, MATCH].
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 0 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0,
+        })
         .expect("reorder beta to top");
-    cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
-        .expect("reorder alpha before match");
+    let revision = wait_edited_revision(&ev_rx, None, |rules| {
+        rules.first().is_some_and(|r| r.payload == "beta.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
@@ -5087,6 +5314,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let actor2 = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings: reloaded_settings,
@@ -5138,7 +5366,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     }
     dirs.ensure_layout().expect("layout");
 
-    let sub_a_yaml = "# original profile A comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,alpha.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+    let sub_a_yaml = "# original profile A comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - FINAL,节点选择\n  - DOMAIN-SUFFIX,alpha.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
     let sub_b_yaml = "# original profile B comment\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN-SUFFIX,gamma.test,DIRECT\n  - MATCH,节点选择\n";
     let sub_a_path = tmp.path().join("import-a.yaml");
     let sub_b_path = tmp.path().join("import-b.yaml");
@@ -5153,6 +5381,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -5249,14 +5478,29 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
 
     cmd_tx
         .send(UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: Some(id_a.clone()),
             rule: "DOMAIN-SUFFIX,only-a.test,DIRECT".into(),
         })
         .expect("append only-a");
+    let revision = wait_edited_revision(&ev_rx, Some(&id_a), |rules| {
+        rules.get(2).is_some_and(|r| r.payload == "only-a.test")
+    })
+    .await;
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 3, to: 0 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 0,
+        })
         .expect("move only-a to top");
+    let revision = wait_edited_revision(&ev_rx, Some(&id_a), |rules| {
+        rules.first().is_some_and(|r| r.payload == "only-a.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 2,
             disabled: true,
         })
@@ -5284,12 +5528,24 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let stored_a = std::fs::read_to_string(dirs.profile_path(&id_a)).expect("read profile A");
     assert_eq!(stored_a, sub_a_yaml);
 
-    // Switch to Sub B: Sub A's overlay must NOT leak into Sub B.
+    // The native menu needs the new policy even with no window running.
+    cmd_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: false,
+        })
+        .unwrap();
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_b.clone()))
         .expect("switch to B");
     let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
 
+    cmd_tx
+        .send(UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        })
+        .unwrap();
     // Switch back to Sub A: Sub A's overlay must be restored intact.
     cmd_tx
         .send(UiCommand::SwitchSubscription(id_a.clone()))
@@ -5297,7 +5553,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
 
     // Simulate upstream subscription update for Sub A (removes alpha.test, adds upstream-v2.test).
-    let sub_a_v2 = "# updated profile A v2\nproxies: []\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - MATCH,节点选择\n";
+    let sub_a_v2 = "# updated profile A v2\nproxies: []\nrule-providers:\n  incomplete: {type: http}\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - RULE-SET,incomplete,DIRECT\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
     std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
     cmd_tx
         .send(UiCommand::ReloadConfig)
@@ -5324,7 +5580,28 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     cmd_tx
         .send(UiCommand::DeleteSubscription(id_a.clone()))
         .expect("delete sub A");
-    let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+    let b = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
+    cmd_tx
+        .send(UiCommand::ToggleRule {
+            revision: b.edit_revision(Some(&id_b)),
+            index: 1,
+            disabled: true,
+        })
+        .unwrap();
+    let mut expected = sub_b_clean.clone();
+    expected[1].3 = true;
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
+    cmd_tx
+        .send(UiCommand::AppendRule {
+            request_id: 79,
+            subscription_id: Some(id_b.clone()),
+            rule: "FINAL,DIRECT".into(),
+        })
+        .unwrap();
+    expected.push(("Match".into(), String::new(), "DIRECT".into(), false));
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
+    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+    wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
     let final_settings: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read final settings"),
     )
@@ -6424,7 +6701,7 @@ async fn bootstrap_main_visible_state_cancels_mid_flight_without_leaking_or_mark
         let cancel = cancel.clone();
         let done = Arc::clone(&done);
         async move {
-            bootstrap_main_visible_state(&client, 17890, &emit, true, cancel, done).await;
+            bootstrap_main_visible_state(&client, &emit, true, cancel, done).await;
         }
     });
 
@@ -7137,6 +7414,122 @@ async fn drive_http_connect_traffic(
 }
 
 #[tokio::test]
+async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_fails() {
+    use meowoo_model::StatsRange;
+    use meowoo_platform::InMemoryCredentialStore;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    for (status, handoff) in [(200, true), (503, true), (503, false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let (emit, events) = test_emitter();
+        let mut rt = isolated_runtime(
+            &dirs,
+            &AppSettings::default(),
+            &Arc::new(InMemoryCredentialStore::default()),
+            &emit,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+        rt.client = Some(client.clone());
+        let initial = if handoff { 10 } else { 0 };
+        let server = tokio::spawn(async move {
+            for (code, total) in [(200, initial), (status, 100), (200, 100), (200, 130)] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut request = String::new();
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(stream.read_line(&mut request).await.unwrap() > 0);
+                }
+                assert!(request.starts_with("GET /connections "));
+                let body = serde_json::json!({
+                    "downloadTotal": total,
+                    "connections": [{
+                        "id": "open", "chains": ["proxy"], "download": total,
+                        "metadata": { "host": "private.example", "process": "Browser" }
+                    }]
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 {code} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let now = unix_now();
+        rt.accounting
+            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .await;
+        rt.handle_command(UiCommand::SetDomainHistory(true)).await;
+        let BackendEvent::TrafficAccounting(at_consent) = events.try_recv().unwrap() else {
+            panic!("expected domain consent confirmation");
+        };
+        assert!(at_consent.domain_history_enabled);
+        assert_eq!(
+            at_consent.today.proxy_down,
+            if status == 200 { 100 } else { initial }
+        );
+        assert!(
+            at_consent
+                .sampled_rankings
+                .values()
+                .all(|r| r.domains.items.is_empty())
+        );
+        let saved = handoff.then(|| {
+            let checkpoint = rt.accounting.checkpoint_for_update(now).unwrap();
+            serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap()
+        });
+        rt.accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
+        if let Some(saved) = saved {
+            rt.accounting
+                .resume_live_core(&client, rt.mode, &rt.settings, now, Some(saved))
+                .await;
+        } else {
+            rt.accounting
+                .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+                .await;
+        }
+        let summary = rt
+            .accounting
+            .next_summary_to_emit(true, true, now, &rt.settings)
+            .unwrap();
+        assert!(summary.domain_history_enabled);
+        let ranks = &summary.sampled_rankings[&StatsRange::Today];
+        assert!(ranks.domains.items.is_empty());
+        assert_eq!(ranks.apps.sampled_bytes, 100);
+        assert_eq!(summary.today.proxy_down, 100);
+        rt.accounting.flush_if_dirty(now);
+        assert!(
+            !std::fs::read_to_string(&dirs.traffic_ledger_json)
+                .unwrap()
+                .contains("private.example")
+        );
+
+        rt.accounting
+            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .await;
+        let summary = rt
+            .accounting
+            .next_summary_to_emit(true, true, now, &rt.settings)
+            .unwrap();
+        let ranks = &summary.sampled_rankings[&StatsRange::Today];
+        assert_eq!(ranks.domains.items[0].name, "private.example");
+        assert_eq!(ranks.domains.sampled_bytes, 30);
+        assert_eq!(ranks.apps.sampled_bytes, 130);
+        assert_eq!(summary.today.proxy_down, 130);
+        assert_eq!(
+            summary
+                .active_subscription_usage
+                .unwrap()
+                .cycle_weighted_proxy_bytes,
+            130
+        );
+        server.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_app_restart_and_prunes_90d()
  {
     use meowoo_model::{
@@ -7439,6 +7832,7 @@ rules:
                 enabled: true,
                 quota_bytes: Some(100_000_000),
                 reset_day: Some(15),
+                reset_offset: Default::default(),
             },
         })
         .expect("send ConfigureSubscriptionUsage");
@@ -8063,6 +8457,7 @@ rules:
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
             BackendLaunch {
+                tray_usage: None,
                 after_app_update: false,
                 dirs: actor_dirs,
                 settings,
@@ -8303,6 +8698,153 @@ rules:
         .expect("actor panic");
 }
 
+#[tokio::test]
+async fn usage_alerts_calibration_does_not_consume_a_crossing_from_the_previous_sample() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("local".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "local".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    settings.usage_estimate_mut(Some("local")).quota_bytes = Some(100 << 30);
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        for gb in [10u64, 12, 13] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 8192];
+            let n = socket.read(&mut request).await.unwrap();
+            assert!(request[..n].starts_with(b"GET /connections "));
+            let total = gb << 30;
+            let body = format!(
+                r#"{{"downloadTotal":{total},"connections":[{{"id":"a","chains":["proxy"],"download":{total}}}]}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    rt.sample_usage(UsageRefresh::Sample).await;
+    assert!(
+        rt.accounting
+            .calibrate_subscription("local", 79 << 30, unix_now())
+    );
+    let cmd = UiCommand::CalibrateSubscriptionUsage {
+        subscription_id: "local".into(),
+        used_bytes: 79 << 30,
+    };
+    rt.handle_command(cmd).await;
+    assert!(
+        rt.settings.usage_estimates["local"]
+            .fired_alerts_by_cycle
+            .is_empty()
+    );
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::Toast(_)))
+    );
+    rt.sample_usage(UsageRefresh::Sample).await;
+    let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
+    assert_eq!(
+        rt.settings.usage_estimates["local"].fired_alerts_by_cycle[&cycle],
+        [80]
+    );
+    assert!(
+        events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("80%")))
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn usage_alerts_calibration_commands_keep_the_resident_thresholds_across_window_saves() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    let (emit, events) = test_emitter();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("primary".into()),
+        subscriptions: ["primary", "backup"]
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                name: "Private plan".into(),
+                kind: SubscriptionKind::LocalFile,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    let mut window = settings.clone();
+    let cfg = window.usage_estimate_mut(Some("backup"));
+    cfg.quota_bytes = Some(200 << 30);
+    cfg.system_notifications_enabled = true;
+    let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
+    cfg.fired_alerts_by_cycle.insert(cycle.clone(), vec![100]);
+    let calibrate = |gb: u64| UiCommand::CalibrateSubscriptionUsage {
+        subscription_id: "backup".into(),
+        used_bytes: gb << 30,
+    };
+    let mut jobs = CoreUpdateJobs::default();
+    let credentials = Arc::default();
+    for (cmd, expected) in [
+        (UiCommand::SaveSettings(window.clone()), None),
+        (calibrate(184), Some((ToastLevel::Warning, "90%"))),
+        (UiCommand::SaveSettings(window), None),
+        (calibrate(188), None),
+        (calibrate(206), Some((ToastLevel::Error, "超出"))),
+    ] {
+        dispatch_isolated(cmd, &dirs, &mut settings, &credentials, &mut jobs, &emit).await;
+        let toasts: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::Toast(notice) => Some(notice),
+                _ => None,
+            })
+            .collect();
+        if let Some((level, title)) = expected {
+            assert_eq!(toasts.len(), 1);
+            assert_eq!(toasts[0].level, level);
+            assert!(toasts[0].title.contains(title));
+            assert!(!toasts[0].title.contains("Private plan"));
+        } else {
+            assert!(toasts.is_empty(), "{toasts:?}");
+        }
+    }
+    assert_eq!(settings.active_subscription_id.as_deref(), Some("primary"));
+    assert!(!settings.usage_estimates.contains_key("primary"));
+    let backup = &settings.usage_estimates["backup"];
+    assert!(backup.system_notifications_enabled);
+    assert_eq!(backup.fired_alerts_by_cycle[&cycle], [80, 90, 100]);
+}
+
+#[test]
+fn legacy_usage_alerts_require_explicit_opt_in_for_system_notifications() {
+    let settings: AppSettings = serde_json::from_str(
+        r#"{"usage_estimates":{"sub-1":{"alerts_enabled":true,"alert_thresholds_pct":[75,95],"fired_alerts_by_cycle":{"2026-12-01":[75]}}}}"#,
+    )
+    .unwrap();
+    let cfg = &settings.usage_estimates["sub-1"];
+    assert!(cfg.alerts_enabled);
+    assert!(!cfg.system_notifications_enabled);
+    assert_eq!(cfg.alert_thresholds_pct, [75, 95]);
+    assert_eq!(cfg.fired_alerts_by_cycle["2026-12-01"], [75]);
+}
+
 #[test]
 fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns_upstream() {
     use std::collections::BTreeMap;
@@ -8330,9 +8872,11 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
         StatsUsageConfig {
             quota_bytes: Some(200 * 1024 * 1024 * 1024),
             reset_day: 15,
+            reset_offset: meowoo_model::BillingOffset::from(480),
             auto_parse_multiplier: false,
             node_multiplier_overrides: node_overrides,
             alerts_enabled: true,
+            system_notifications_enabled: true,
             alert_thresholds_pct: vec![75, 95, 100],
             calibration: Some(UsageCalibration {
                 cycle_key: "2026-12".into(),
@@ -8421,6 +8965,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     let actor = tokio::spawn(async move {
         run_backend_with_launch(
             BackendLaunch {
+                tray_usage: None,
                 after_app_update: false,
                 dirs: actor_dirs,
                 settings: actor_settings,
@@ -11206,6 +11751,458 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
     srv.abort();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleReloadCase {
+    RefreshIgnoredDisable,
+    SwitchWrongOrder,
+    ReloadRejectedDisable,
+    DroppedReply,
+    HostsIgnoredDisable,
+    HostsRejectedDisable,
+    StartupIgnoredDisable,
+    RollbackIgnoredDisable,
+    NoOverlay,
+}
+
+async fn exercise_rule_reload(case: RuleReloadCase) {
+    use RuleReloadCase::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+        eprintln!("skipping rule reload: no meow validator installed");
+        return;
+    }
+    let profile =
+        "proxies: []\nrules: ['MATCH,REJECT', 'DOMAIN,old.test,DIRECT', 'MATCH,DIRECT']\n";
+    let updated = profile.replace("old.test", "new.test");
+    std::fs::write(dirs.profile_path("old"), profile).unwrap();
+    std::fs::write(dirs.profile_path("next"), &updated).unwrap();
+    let mut initial = AppSettings {
+        active_subscription_id: Some("old".into()),
+        subscriptions: ["old", "next"]
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                kind: SubscriptionKind::LocalFile,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    if case != NoOverlay {
+        initial
+            .active_rule_overlay_mut()
+            .set_disabled(meowoo_model::RuleRef::new("MATCH,REJECT", 0), true);
+    }
+    let command = match case {
+        RefreshIgnoredDisable | DroppedReply => {
+            let source = dirs.root.join("source.yaml");
+            std::fs::write(&source, &updated).unwrap();
+            write_local_profile_source(&dirs, "old", &source).unwrap();
+            UiCommand::RefreshSubscription("old".into())
+        }
+        SwitchWrongOrder => {
+            initial
+                .rule_overlays
+                .entry("next".into())
+                .or_default()
+                .record_move(
+                    meowoo_model::RuleRef::new("DOMAIN,new.test,DIRECT", 0),
+                    RulePlacement::Top,
+                    &extract_base_rules(Some(&updated)).unwrap(),
+                );
+            UiCommand::SwitchSubscription("next".into())
+        }
+        _ => UiCommand::ReloadConfig,
+    };
+    save_settings(&dirs, &initial).unwrap();
+    let original_yaml = meowoo_core_manager::build_runtime_config(
+        &initial,
+        OutboundMode::Rule,
+        false,
+        Some(profile),
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, original_yaml.as_bytes()).unwrap();
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let reloads = Arc::new(Mutex::new(Vec::new()));
+    let applied = Arc::clone(&reloads);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::clone(&reads);
+    let server = tokio::spawn(async move {
+        let mut rows = vec![
+            json!({"type":"Match","proxy":"REJECT"}),
+            json!({"type":"Domain","payload":"old.test","proxy":"DIRECT"}),
+            json!({"type":"Match","proxy":"DIRECT"}),
+        ];
+        // The live domain is disabled too, independently of the saved overlay.
+        if !matches!(case, NoOverlay | StartupIgnoredDisable) {
+            rows[0]["extra"]["disabled"] = true.into();
+            rows[1]["extra"]["disabled"] = true.into();
+        }
+        let mut loads = 0;
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if stream.read_line(&mut header).await.unwrap() == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((key, value)) = header.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let mut status = 200;
+            let mut body = json!({});
+            if request.starts_with("GET /rules ") {
+                gets.fetch_add(1, Ordering::SeqCst);
+                body = json!({"rules": rows});
+            } else if request.starts_with("PUT /configs") {
+                let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let yaml = String::from_utf8(
+                    STANDARD
+                        .decode(config["payload"].as_str().unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+                if rows.len() == 4 {
+                    rows.remove(0);
+                }
+                rows[1]["payload"] = if yaml.contains("new.test") {
+                    "new.test"
+                } else {
+                    "old.test"
+                }
+                .into();
+                for row in &mut rows {
+                    row["extra"]["disabled"] = false.into();
+                }
+                if yaml.contains("hosts.dev.test") {
+                    rows.insert(
+                        0,
+                        json!({"type":"Domain","payload":"hosts.dev.test","proxy":"DIRECT"}),
+                    );
+                }
+                applied.lock().unwrap().push(yaml);
+                loads += 1;
+                if loads == 1 && case == DroppedReply {
+                    continue;
+                }
+            } else if request.starts_with("PATCH /rules/disable") {
+                if loads == 1 && matches!(case, ReloadRejectedDisable | HostsRejectedDisable) {
+                    status = 503;
+                } else if loads == 2 && case != RollbackIgnoredDisable {
+                    let patch: std::collections::BTreeMap<usize, bool> =
+                        serde_json::from_slice(&bytes).unwrap();
+                    for (i, disabled) in patch {
+                        rows[i]["extra"]["disabled"] = disabled.into();
+                    }
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.to_string().len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let (emit, rx) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    rt.client = Some(client.clone());
+    rt.streams.visibility = UiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    };
+    if case == StartupIgnoredDisable {
+        assert!(
+            !replay_active_disabled_rules(&client, &dirs, &initial, &rt.system_hosts, &emit).await
+        );
+        assert!(rx.try_iter().any(
+            |e| matches!(e, BackendEvent::Toast(t) if t.title.contains("未能恢复停用的规则"))
+        ));
+        assert!(reads.load(Ordering::SeqCst) >= 4);
+        server.abort();
+        return;
+    }
+    let hosts = matches!(case, HostsIgnoredDisable | HostsRejectedDisable);
+    if hosts {
+        std::fs::write(&rt.system_hosts_path, "10.0.0.1 hosts.dev.test\n").unwrap();
+        rt.sync_system_hosts_if_changed().await;
+        assert!(rt.system_hosts.routing_domains.is_empty());
+        assert!(rt.system_hosts_fingerprint.is_none());
+    } else {
+        rt.handle_command(command).await;
+    }
+    let events = drain_events(&rx);
+    let configs = reloads.lock().unwrap().clone();
+    if case == NoOverlay {
+        assert_eq!(configs.len(), 1, "{events:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Toast(t) if t.level == ToastLevel::Success))
+        );
+    } else {
+        assert_eq!(configs.len(), 2, "{case:?}: {events:?}");
+        assert_eq!(configs[1], original_yaml);
+        if matches!(
+            case,
+            RefreshIgnoredDisable | SwitchWrongOrder | DroppedReply
+        ) {
+            assert!(configs[0].contains("new.test"));
+        } else if hosts {
+            assert!(configs[0].contains("hosts.dev.test"));
+            assert!(
+                reads.load(Ordering::SeqCst) >= if case == HostsIgnoredDisable { 5 } else { 4 }
+            );
+        }
+        assert_eq!(rt.settings, initial);
+        assert_eq!(crate::load_settings_with_env(&dirs, false, None), initial);
+        assert_eq!(
+            std::fs::read_to_string(&dirs.config_yaml).unwrap(),
+            original_yaml
+        );
+        assert_eq!(
+            std::fs::read_to_string(dirs.profile_path("old")).unwrap(),
+            profile
+        );
+        let failed = case == RollbackIgnoredDisable;
+        let title = if failed {
+            "恢复配置均失败"
+        } else {
+            "已撤销变更"
+        };
+        if !hosts {
+            let stage = if case == DroppedReply {
+                "应用配置"
+            } else {
+                "应用规则"
+            };
+            assert!(events.iter().any(|ev| matches!(ev, BackendEvent::Toast(t)
+                if t.level == ToastLevel::Error && t.title.contains(stage) && t.title.contains(title))), "{case:?}: {events:?}");
+        }
+        for event in events {
+            match event {
+                BackendEvent::Toast(t) => {
+                    assert_ne!(t.level, ToastLevel::Success);
+                    assert!(!failed || !t.title.contains("已撤销"));
+                }
+                BackendEvent::Settings(s) => assert_eq!(*s, initial),
+                BackendEvent::Subscriptions(_, id) => assert_eq!(id.as_deref(), Some("old")),
+                _ => {}
+            }
+        }
+        let live = client.rules().await.unwrap().rules;
+        assert_eq!(live[1].payload, "old.test");
+        assert_eq!(
+            live.iter().map(|r| r.extra.disabled).collect::<Vec<_>>(),
+            [!failed, !failed, false]
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn rule_overlay_failure_aborts_refresh_switch_and_reload_and_verifies_rollback() {
+    for case in [
+        RuleReloadCase::RefreshIgnoredDisable,
+        RuleReloadCase::SwitchWrongOrder,
+        RuleReloadCase::ReloadRejectedDisable,
+        RuleReloadCase::RollbackIgnoredDisable,
+    ] {
+        exercise_rule_reload(case).await;
+    }
+}
+
+#[tokio::test]
+async fn rule_reload_recovers_after_lost_reply_and_failed_hosts_sync() {
+    for case in [
+        RuleReloadCase::DroppedReply,
+        RuleReloadCase::HostsIgnoredDisable,
+        RuleReloadCase::HostsRejectedDisable,
+        RuleReloadCase::StartupIgnoredDisable,
+    ] {
+        exercise_rule_reload(case).await;
+    }
+}
+
+#[tokio::test]
+async fn rule_reload_without_overlay_only_reads_the_existing_rollback_snapshot() {
+    exercise_rule_reload(RuleReloadCase::NoOverlay).await;
+}
+
+#[tokio::test]
+async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping live rule rollback: no meow binary installed");
+        return;
+    };
+    let mut initial = AppSettings {
+        mixed_port: pick_free_port(),
+        ..Default::default()
+    };
+    let old = "DOMAIN,old.test,DIRECT";
+    let overlay = initial.active_rule_overlay_mut();
+    overlay.insert_user_rule(old, &extract_base_rules(None).unwrap());
+    overlay.set_disabled(meowoo_model::RuleRef::new(old, 0), true);
+    save_settings(&dirs, &initial).unwrap();
+    let settings_bytes = std::fs::read(&dirs.settings_json).unwrap();
+    let yaml = meowoo_core_manager::build_runtime_config(&initial, OutboundMode::Rule, false, None)
+        .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, initial.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    client.set_rule_disabled(0, true).await.unwrap();
+    let snapshot = client.rules().await.unwrap();
+    let revision = snapshot.edit_revision(None);
+    let before = rule_summary(&snapshot);
+    assert!(before[0].3);
+    let (emit, rx) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    rt.client = Some(client.clone());
+    for path in [&dirs.config_yaml, &dirs.settings_json] {
+        let backup = path.with_extension("bak");
+        std::fs::rename(path, &backup).unwrap();
+        std::os::unix::fs::symlink(&backup, path).unwrap();
+        let mut commands = vec![
+            UiCommand::AppendRule {
+                request_id: 78,
+                subscription_id: None,
+                rule: "DOMAIN,new.test,DIRECT".into(),
+            },
+            UiCommand::ReorderRule {
+                revision,
+                from: 0,
+                to: 1,
+            },
+        ];
+        if path == &dirs.settings_json {
+            commands.push(UiCommand::ToggleRule {
+                revision,
+                index: 0,
+                disabled: false,
+            });
+        }
+        for cmd in commands {
+            let adding = matches!(cmd, UiCommand::AppendRule { .. });
+            rt.handle_command(cmd).await;
+            let events = drain_events(&rx);
+            assert!(events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("已恢复原规则") && t.detail.as_deref().is_some_and(|d| d.contains("symlink")))), "{events:?}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Success))
+            );
+            if adding {
+                assert!(
+                    events
+                        .iter()
+                        .any(|e| matches!(e, BackendEvent::RuleSaved { index: None, .. }))
+                );
+            }
+            assert_eq!(rule_summary(&client.rules().await.unwrap()), before);
+            assert_eq!(rt.settings, initial);
+            assert_eq!(std::fs::read(&dirs.settings_json).unwrap(), settings_bytes);
+            assert_eq!(std::fs::read_to_string(&dirs.config_yaml).unwrap(), yaml);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::rename(backup, path).unwrap();
+    }
+    core.stop_gracefully().await;
+}
+
+#[tokio::test]
+async fn rule_append_rollback_never_claims_recovery_when_disable_patch_is_ignored() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, rx) = test_emitter();
+    let mut initial = AppSettings::default();
+    let base = extract_base_rules(None).unwrap();
+    initial
+        .active_rule_overlay_mut()
+        .set_disabled(meowoo_model::RuleRef::new(&base[0], 0), true);
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    std::fs::create_dir(&dirs.settings_json).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Tcp(listener.local_addr().unwrap()),
+        None,
+    ));
+    let server = tokio::spawn(async move {
+        let mut rows =
+            vec![serde_json::json!({"type":"Match","proxy":"节点选择","extra":{"disabled":true}})];
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 16384];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /rules ") {
+                serde_json::json!({"rules":rows}).to_string()
+            } else {
+                if req.starts_with("POST /rules/append") {
+                    rows.push(
+                        serde_json::json!({"type":"Domain","payload":"new.test","proxy":"DIRECT"}),
+                    );
+                } else if req.starts_with("PUT /configs") {
+                    rows.truncate(1);
+                    rows[0]["extra"]["disabled"] = false.into();
+                }
+                String::new()
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    rt.handle_command(UiCommand::AppendRule {
+        request_id: 78,
+        subscription_id: None,
+        rule: "DOMAIN,new.test,DIRECT".into(),
+    })
+    .await;
+    let events = drain_events(&rx);
+    assert!(events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error && t.title.contains("无法恢复原规则") && t.detail.as_deref().is_some_and(|d| d.contains("禁用状态")))), "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, BackendEvent::Toast(t) if t.title.contains("已恢复") || t.level == ToastLevel::Success)));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, BackendEvent::RuleSaved { index: None, .. }))
+    );
+    assert_eq!(rt.settings, initial);
+    assert!(!dirs.config_yaml.exists());
+    server.abort();
+}
+
 #[tokio::test]
 async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -11306,13 +12303,28 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
         emit: Arc::clone(&emit),
     };
 
+    let revision = rt
+        .client
+        .as_ref()
+        .unwrap()
+        .rules()
+        .await
+        .unwrap()
+        .edit_revision(None);
     for cmd in [
         UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         },
-        UiCommand::ReorderRule { from: 1, to: 0 },
+        UiCommand::ReorderRule {
+            revision,
+            from: 1,
+            to: 0,
+        },
         UiCommand::AppendRule {
+            request_id: 78,
+            subscription_id: None,
             rule: "DOMAIN,added.example,DIRECT".into(),
         },
         UiCommand::SetMixedPort(port),
@@ -11428,6 +12440,7 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     };
 
     rt.handle_command(UiCommand::TestGroupDelay {
+        subscription_id: None,
         group: "Proxy".into(),
     })
     .await;
@@ -12112,6 +13125,7 @@ async fn live_backend_update_adopts_real_core_and_quits_it_normally() {
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12182,6 +13196,7 @@ async fn live_backend_update_quit_while_waiting_leaves_foreign_system_proxy_unto
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12241,6 +13256,7 @@ async fn live_backend_update_waits_past_old_deadline_and_restores_only_on_saved_
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         rx,
         tx,
         Arc::new(Mutex::new(None)),
@@ -12505,6 +13521,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
         },
         dirs.root.join("system-hosts.isolated"),
         true,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -13198,6 +14215,7 @@ rules:
         },
         hosts_path.clone(),
         false,
+        None,
         cmd_rx,
         ev_tx,
         waker,
@@ -13305,16 +14323,30 @@ rules:
         vec!["127.0.0.1", "corp.local"]
     );
 
+    let revision = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap())
+        .rules()
+        .await
+        .unwrap()
+        .edit_revision(Some("sub-1"));
     // 4. Toggle & Reorder a user rule with /etc/hosts prefix present (index 0 is api.dev.test,
     //    index 1 is alpha.test, index 2 is beta.test, index 3 is MATCH).
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 1,
             disabled: true,
         })
         .expect("toggle alpha.test");
+    let revision = wait_edited_revision(&ev_rx, Some("sub-1"), |rules| {
+        rules.get(1).is_some_and(|r| r.extra.disabled)
+    })
+    .await;
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 1,
+        })
         .expect("move beta.test above alpha.test");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -13481,6 +14513,7 @@ rules:
         },
         hosts_path,
         false,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -13506,19 +14539,29 @@ rules:
     let secret = ensure_secret_file(&dirs).expect("secret");
     let client = make_core_client(&dirs, secret);
 
+    let revision = client.rules().await.unwrap().edit_revision(Some(sub_id));
     // 1. Attempting to disable or cross `/etc/hosts` prefix rules must be rejected without
     //    mutating live meow or corrupting RuleOverlay.
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 0,
             disabled: true,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 2, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 2,
+            to: 1,
+        })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 0, to: 1 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 0,
+            to: 1,
+        })
         .unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut info_toasts = 0usize;
@@ -13561,10 +14604,19 @@ rules:
     // 2. Valid managed-rule reorder (beta 3 -> 2) and disable (beta at 2) stay consistent across
     //    live meow, RuleOverlay, and config.yaml.
     cmd_tx
-        .send(UiCommand::ReorderRule { from: 3, to: 2 })
+        .send(UiCommand::ReorderRule {
+            revision,
+            from: 3,
+            to: 2,
+        })
         .unwrap();
+    let revision = wait_edited_revision(&ev_rx, Some(sub_id), |rules| {
+        rules.get(2).is_some_and(|r| r.payload == "beta.test")
+    })
+    .await;
     cmd_tx
         .send(UiCommand::ToggleRule {
+            revision,
             index: 2,
             disabled: true,
         })
@@ -13982,6 +15034,7 @@ rules:
         },
         hosts_path.clone(),
         false,
+        None,
         cmd_rx,
         ev_tx,
         Arc::new(Mutex::new(None)),
@@ -14656,6 +15709,7 @@ rules:
     let (events, rx) = mpsc::sync_channel(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
+            tray_usage: None,
             after_app_update: false,
             dirs: dirs.clone(),
             settings,
@@ -14725,6 +15779,7 @@ rules:
         profile
     );
     tx.send(UiCommand::TestChainDelay {
+        subscription_id: Some("demo".into()),
         exit: "Exit".into(),
     })
     .unwrap();
@@ -14786,4 +15841,64 @@ rules:
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn failed_privacy_write_keeps_resident_private_until_explicit_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    dirs.ensure_layout().unwrap();
+    std::fs::create_dir_all(&dirs.settings_json).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    rt.handle_command(UiCommand::SetPrivacyMode(true)).await;
+    assert!(drain_events(&events).iter().any(|ev| matches!(
+        ev,
+        BackendEvent::PrivacyMode {
+            enabled: true,
+            persisted: false
+        }
+    )));
+    rt.handle_command(UiCommand::SaveSettings(AppSettings::default()))
+        .await;
+    assert!(rt.settings.privacy_mode);
+    std::fs::remove_dir(&dirs.settings_json).unwrap();
+    rt.handle_command(UiCommand::SetPrivacyMode(false)).await;
+    assert!(!rt.settings.privacy_mode);
+}
+
+#[tokio::test]
+async fn reload_with_same_subscription_and_node_cancels_both_probes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let settings = AppSettings {
+        active_subscription_id: Some("same".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "same".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    let exit = CancellationToken::new();
+    let site = CancellationToken::new();
+    rt.streams.exit_probe = Some(exit.clone());
+    rt.streams.site_probe = Some(site.clone());
+    let profile = "proxies:
+  - {name: Unchanged, type: http, server: 127.0.0.1, port: 18080}
+rules:
+  - MATCH,Unchanged
+";
+    std::fs::write(dirs.profile_path("same"), profile).unwrap();
+    let updated = profile.replace("18080", "18081");
+    assert!(rt.commit_profile_refresh("same", &updated, settings).await);
+    assert!(exit.is_cancelled() && site.is_cancelled());
+    assert!(drain_events(&events).iter().any(|ev| matches!(
+        ev,
+        BackendEvent::RouteChanged {
+            selection_complete: false
+        }
+    )));
 }

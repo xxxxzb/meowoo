@@ -49,6 +49,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         })
         .collect();
     let filtered_count = filtered.len();
+    let loaded = filtered_count.min(s.conn_limit);
 
     let filter_seg = seg_container(
         "connections:filter-seg",
@@ -132,6 +133,67 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 ),
         );
 
+    let mut bulk = row().items_center().gap(6.0);
+    if let Some((ids, hidden)) = &s.confirm_connections {
+        let count = ids.len();
+        bulk = bulk
+            .child(
+                text(format!("将断开 {count} 条，含 {hidden} 条隐藏连接"))
+                    .font(sans(11.0, 500.0))
+                    .color(p.bad_ink),
+            )
+            .child(button_tonal("cx-cancel", None, "取消", p, |st| {
+                st.confirm_connections = None
+            }))
+            .child(button_ghost(
+                "cx-confirm",
+                None,
+                "确认断开",
+                false,
+                true,
+                p,
+                |st| {
+                    if let Some((ids, _)) = st.confirm_connections.take() {
+                        st.dispatch(UiCommand::CloseConnections(ids));
+                    }
+                },
+            ));
+    } else {
+        if is_filtered && filtered_count > 0 {
+            let ids: Vec<_> = filtered.iter().map(|c| c.id.clone()).collect();
+            bulk = bulk.child(button_tonal(
+                "cx-close-matched",
+                None,
+                &format!("断开匹配的 {filtered_count} 条"),
+                p,
+                move |st| {
+                    st.dispatch(UiCommand::CloseConnections(ids.clone()));
+                },
+            ));
+        }
+        if total_conns > 0 {
+            bulk = bulk.child(button_ghost(
+                "cx-close-all",
+                None,
+                &format!("全部断开 ({total_conns})"),
+                false,
+                true,
+                p,
+                move |st| {
+                    let ids: Vec<_> = st
+                        .app
+                        .connections
+                        .connections
+                        .iter()
+                        .map(|c| c.id.clone())
+                        .collect();
+                    let hidden = ids.len().saturating_sub(loaded);
+                    st.confirm_connections = Some((ids, hidden));
+                },
+            ));
+        }
+    }
+
     let tools = row()
         .w_full()
         .flex_wrap()
@@ -173,21 +235,9 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     },
                     p,
                     |st| st.app.conn_paused = !st.app.conn_paused,
-                ))
-                .child(button_ghost(
-                    "cx-close-all",
-                    None,
-                    "全部断开",
-                    false,
-                    true,
-                    p,
-                    |st| {
-                        if st.dispatch(UiCommand::CloseAllConnections) {
-                            st.app.selected_conn_id = None;
-                        }
-                    },
                 )),
-        );
+        )
+        .child(bulk);
 
     let header = row()
         .key("conn-table-header")
@@ -233,9 +283,9 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         )
         .child(el().w(26.0));
 
-    let visible: Vec<&ConnectionEntry> = filtered.into_iter().take(120).collect();
+    let visible: Vec<&ConnectionEntry> = filtered.into_iter().take(loaded).collect();
     let row_count = visible.len();
-    let rows: Vec<El> = if visible.is_empty() {
+    let mut rows: Vec<El> = if visible.is_empty() {
         let reason = if total_conns == 0 {
             TableEmptyReason::NoData("暂无活跃连接")
         } else {
@@ -266,6 +316,15 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             .collect()
     };
 
+    if loaded < filtered_count {
+        rows.push(button_tonal(
+            "cx-load-more",
+            None,
+            &format!("加载更多 · 已显示 {loaded} / {filtered_count} 条"),
+            p,
+            |st| st.conn_limit = st.conn_limit.saturating_add(120),
+        ));
+    }
     let rows_scroll = col()
         .key("conn-list-scroll")
         .w_full()
@@ -501,15 +560,120 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
         .cloned()
         .or_else(|| s.app.primary_group_name())
         .unwrap_or_else(|| "节点选择".into());
-    let rule_copy = if !conn.metadata.host.is_empty() {
-        format!("DOMAIN,{},{default_policy}", conn.metadata.host)
-    } else if let Ok(ip) = conn.metadata.destination_ip.parse::<std::net::IpAddr>() {
-        let prefix = if ip.is_ipv4() { 32 } else { 128 };
-        format!("IP-CIDR,{ip}/{prefix},{default_policy}")
-    } else {
-        format!("DOMAIN,{host},{default_policy}")
-    };
+    let hostname = meowoo_model::diagnosis::hostname(&conn.metadata.host)
+        .or_else(|| meowoo_model::diagnosis::hostname(&conn.metadata.sniff_host));
+    let rule_copy = hostname
+        .as_ref()
+        .map(|domain| format!("DOMAIN,{domain},{default_policy}"))
+        .or_else(|| {
+            [&conn.metadata.destination_ip, &conn.metadata.host]
+                .into_iter()
+                .filter_map(|raw| raw.trim().parse::<std::net::IpAddr>().ok())
+                .find(|ip| !is_fake_ip(&ip.to_canonical().to_string()))
+                .map(|ip| {
+                    let prefix = if ip.is_ipv4() { 32 } else { 128 };
+                    format!("IP-CIDR,{ip}/{prefix},{default_policy}")
+                })
+        });
     let close_id = conn.id.clone();
+
+    let for_log = host.to_string();
+    let normalize = |value: &str| value.replace('-', "").to_ascii_lowercase();
+    let query = s
+        .app
+        .rules
+        .rules
+        .iter()
+        .find(|r| {
+            !r.extra.disabled
+                && normalize(&r.rule_type) == normalize(&conn.rule)
+                && r.payload.eq_ignore_ascii_case(&conn.rule_payload)
+        })
+        .map(|r| format!("#{}", r.index + 1))
+        .unwrap_or_else(|| {
+            if conn.rule_payload.is_empty() {
+                conn.rule.clone()
+            } else {
+                conn.rule_payload.clone()
+            }
+        });
+    let draft = rule_copy.clone();
+    let actions = row()
+        .w_full()
+        .flex_wrap()
+        .gap(6.0)
+        .pt(12.0)
+        .child(button_tonal(
+            "drawer-locate-rule",
+            None,
+            "定位规则",
+            p,
+            move |st| {
+                st.go(meowoo_model::Page::Rules);
+                st.focus_rule(&query);
+            },
+        ))
+        .child(button_tonal(
+            "drawer-dns",
+            None,
+            "查询域名",
+            p,
+            move |st| {
+                let Some(domain) = &hostname else {
+                    st.show_toast(
+                        meowoo_model::ToastLevel::Info,
+                        "这条连接没有可查询的域名",
+                        None,
+                    );
+                    return;
+                };
+                st.go(meowoo_model::Page::Dns);
+                st.dns_query_edit.replace_text(domain);
+                st.app.dns_query_draft = domain.clone();
+                st.site_report = None;
+                st.site_request = None;
+                st.dispatch(UiCommand::QueryDns(domain.clone()));
+            },
+        ))
+        .child(button_tonal(
+            "drawer-logs",
+            None,
+            "相关日志",
+            p,
+            move |st| {
+                st.go(meowoo_model::Page::Logs);
+                st.app.log_level_filter = None;
+                st.app.log_search = for_log.clone();
+                st.log_search_edit.replace_text(&for_log);
+            },
+        ))
+        .child(button_tonal(
+            "drawer-add-rule",
+            None,
+            "创建规则",
+            p,
+            move |st| {
+                let Some(draft) = &draft else {
+                    st.show_toast(
+                        meowoo_model::ToastLevel::Info,
+                        "未找到可用域名或真实目标 IP，无法创建规则",
+                        None,
+                    );
+                    return;
+                };
+                st.go(meowoo_model::Page::Rules);
+                if st.add_rule_edit.text.is_empty() {
+                    st.add_rule_edit.replace_text(draft);
+                } else {
+                    st.show_toast(
+                        meowoo_model::ToastLevel::Info,
+                        "已保留尚未提交的规则草稿",
+                        None,
+                    );
+                }
+                st.app.add_rule_open = true;
+            },
+        ));
 
     let body = col()
         .w_full()
@@ -523,6 +687,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                 .pb(4.0),
         )
         .child(kv("规则", conn.display_rule(), true))
+        .child(actions)
         .child(
             text("链路")
                 .font(sans(11.0, 400.0))
@@ -676,6 +841,14 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                             .cursor(Cursor::Pointer)
                             .center()
                             .on_press_tx(move |st: &mut UiState, tx| {
+                                let Some(rule_copy) = &rule_copy else {
+                                    st.show_toast(
+                                        meowoo_model::ToastLevel::Info,
+                                        "未找到可用域名或真实目标 IP，无法复制规则",
+                                        None,
+                                    );
+                                    return;
+                                };
                                 tx.copy(rule_copy.clone());
                                 st.show_toast(
                                     meowoo_model::ToastLevel::Success,

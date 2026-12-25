@@ -4,6 +4,8 @@ DNS lets a user inspect resolver/Fake-IP/cache status, run ad-hoc domain lookups
 
 ## Sub-features
 
+- Enter a bare hostname, then use `dns-diagnose` in `dns-site-card`. This action sends HTTPS HEAD via the local proxy and queries DNS. A 405 response means the server answered. Check no redirects, no URLs with credentials or paths, timeout advice and retry. Rule predictions are distinct from observed new connections. Repeated checks must discard stale results.
+
 - `dns-query`: domain input `dns-query-input` + `解析` (`dns-query-btn`).
 - `dns-flush`: `清空 DNS 缓存` (`dns-flush-cache`) and `清空 Fake-IP` (`dns-flush-fakeip`).
 - `dns-search`: record search `dns-search` (`Cmd+F`).

@@ -507,11 +507,12 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
 
     let primary_group = app
         .primary_group_name()
-        .unwrap_or_else(|| "节点选择".into());
+        .unwrap_or_else(|| "暂无可切换策略".into());
     let quick_nodes = app.quick_switch_nodes();
     let quick_rows: Vec<El> = quick_nodes
         .into_iter()
         .map(|node| {
+            let subscription_id = app.settings.active_subscription_id.clone();
             let g = primary_group.clone();
             let n = node.name.clone();
             let (lat_color, lat_dot) = match node.delay_ms {
@@ -560,6 +561,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
                     st.dispatch(UiCommand::SelectProxy {
+                        subscription_id: subscription_id.clone(),
                         group: g.clone(),
                         node: n.clone(),
                     });
@@ -589,6 +591,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
         .collect();
 
     let quick_section = col()
+        .key(s.proxy_selection_key("mb-quick"))
         .w_full()
         .gap(4.0)
         .child(
@@ -621,7 +624,7 @@ pub(crate) fn flyout_card(s: &UiState, p: &Palette) -> El {
                         .gap(2.0)
                         .cursor(Cursor::Pointer)
                         .on_press(|st: &mut UiState| {
-                            st.go(Page::Proxies);
+                            st.go_to_proxy_group(st.app.primary_group_name());
                         })
                         .child(text("全部节点").font(sans(11.0, 400.0)).color(p.ink2))
                         .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.ink3)),

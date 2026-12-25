@@ -8,16 +8,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::ConnectionsSnapshot;
 use crate::app_state::{ToastLevel, ToastNotice};
-use crate::format::{country_badge, format_bytes, format_relative_unix_opt};
+use crate::format::{country_badge, format_bytes, format_bytes_parts, format_relative_unix_opt};
 use crate::settings::{AppSettings, SubscriptionKind, SubscriptionMeta};
-use crate::subscription_usage::{BillingCycle, BillingCycleRule};
+use crate::subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 use crate::traffic_ledger::{
     DailyTrafficBucket, DailyWeightedBytes, LedgerCalibrationSource, SubscriptionUsageConfig,
-    SubscriptionUsageSummary, TrafficAccountingSummary, billing_cycle_key_utc,
+    SubscriptionUsageSummary, TrafficAccountingSummary,
 };
 use crate::traffic_stats::{
     CivilDate, NodeMultiplier, TrafficCategory, classify_chains, parse_node_multiplier,
-    utc_date_from_unix_u64,
 };
 
 /// Local split-routing history retention horizon in days.
@@ -88,6 +87,31 @@ impl StatsRange {
             Self::Days90 => 90,
         }
     }
+
+    fn window(self, accounting: &TrafficAccountingSummary) -> std::ops::RangeInclusive<u64> {
+        let end = if accounting.as_of_unix > 0 {
+            accounting.local_day_epoch()
+        } else {
+            accounting.daily_history.last().map_or(0, |b| b.day_epoch)
+        };
+        end.saturating_sub(self.day_span() - 1)..=end
+    }
+
+    #[must_use]
+    pub fn days_per_bar(self, accounting: &TrafficAccountingSummary) -> u64 {
+        let window = self.window(accounting);
+        if self.day_span() <= 8
+            || accounting
+                .daily_history
+                .iter()
+                .filter(|day| window.contains(&day.day_epoch))
+                .nth(8)
+                .is_none()
+        {
+            return 1;
+        }
+        self.day_span() / 6
+    }
 }
 
 /// Ranking dimension inside the split-routing statistics tab.
@@ -152,6 +176,7 @@ pub struct SplitPeriodData {
     pub proxy_bytes: u64,
     pub direct_bytes: u64,
     pub unclassified_bytes: u64,
+    /// Live snapshot size. Never a historical count.
     pub new_connections: u64,
     pub blocked_connections: u64,
     pub buckets: Vec<SplitBucket>,
@@ -162,15 +187,13 @@ pub struct SplitPeriodData {
 }
 
 impl SplitPeriodData {
-    /// Returns true when no traffic, connection, or bucket data was recorded in this window.
+    /// Active connections do not establish that a historical window has data.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.total_bytes == 0
             && self.proxy_bytes == 0
             && self.direct_bytes == 0
             && self.unclassified_bytes == 0
-            && self.new_connections == 0
-            && self.blocked_connections == 0
             && self
                 .buckets
                 .iter()
@@ -217,7 +240,7 @@ impl SplitPeriodData {
         }
     }
 
-    /// Percentage of newly created connections that matched a reject/block rule.
+    /// Percentage of the current snapshot with a reject route.
     #[must_use]
     pub fn blocked_ratio_pct(&self) -> f64 {
         if self.new_connections == 0 {
@@ -269,7 +292,12 @@ pub fn build_split_period_from_accounting(
 
     let mut new_connections = 0u64;
     let mut blocked_connections = 0u64;
-    let mut unclassified_from_conns = 0u64;
+    let window = range.window(accounting);
+    let unclassified_bytes = accounting
+        .unclassified_by_day
+        .iter()
+        .filter(|(day, _)| window.contains(day))
+        .fold(0u64, |total, (_, bytes)| total.saturating_add(*bytes));
 
     for conn in &connections.connections {
         new_connections = new_connections.saturating_add(1);
@@ -282,10 +310,7 @@ pub fn build_split_period_from_accounting(
                 blocked_connections = blocked_connections.saturating_add(1);
                 (0, 0, 1)
             }
-            TrafficCategory::Unattributed => {
-                unclassified_from_conns = unclassified_from_conns.saturating_add(bytes);
-                (0, 0, 0)
-            }
+            TrafficCategory::Unattributed => (0, 0, 0),
         };
 
         let app_name = conn.metadata.display_process().to_string();
@@ -384,13 +409,13 @@ pub fn build_split_period_from_accounting(
         );
     }
 
-    let final_total = total_bytes.saturating_add(unclassified_from_conns);
+    let final_total = total_bytes.saturating_add(unclassified_bytes);
 
     SplitPeriodData {
         total_bytes: final_total,
         proxy_bytes,
         direct_bytes,
-        unclassified_bytes: unclassified_from_conns,
+        unclassified_bytes,
         new_connections,
         blocked_connections,
         buckets,
@@ -443,74 +468,48 @@ fn build_buckets_from_daily_history(
     fallback_proxy: u64,
     fallback_direct: u64,
 ) -> Vec<SplitBucket> {
-    if accounting.daily_history.is_empty() {
-        if fallback_proxy > 0 || fallback_direct > 0 {
-            return vec![SplitBucket {
-                label: range.label().into(),
-                proxy_bytes: fallback_proxy,
-                direct_bytes: fallback_direct,
-            }];
-        }
-        return Vec::new();
-    }
-
-    let latest_day = if accounting.as_of_unix > 0 {
-        accounting.as_of_unix / 86_400
-    } else {
-        accounting.daily_history.last().map_or(0, |b| b.day_epoch)
-    };
-    let span = range.day_span();
-    let min_day = latest_day.saturating_sub(span.saturating_sub(1));
-
-    let filtered: Vec<&DailyTrafficBucket> = accounting
+    let window = range.window(accounting);
+    let mut filtered = accounting
         .daily_history
         .iter()
-        .filter(|b| b.day_epoch >= min_day && b.day_epoch <= latest_day)
-        .collect();
-
-    if filtered.is_empty() {
-        if fallback_proxy > 0 || fallback_direct > 0 {
-            return vec![SplitBucket {
+        .filter(|day| window.contains(&day.day_epoch))
+        .peekable();
+    if filtered.peek().is_none() {
+        return (fallback_proxy > 0 || fallback_direct > 0)
+            .then(|| SplitBucket {
                 label: range.label().into(),
                 proxy_bytes: fallback_proxy,
                 direct_bytes: fallback_direct,
-            }];
-        }
-        return Vec::new();
+            })
+            .into_iter()
+            .collect();
     }
 
-    // Group into at most 8 readable bars when spanning 30d/90d.
-    const MAX_BARS: usize = 8;
-    if filtered.len() <= MAX_BARS {
+    let days = range.days_per_bar(accounting);
+    if days == 1 {
         return filtered
-            .into_iter()
-            .map(|b| SplitBucket {
-                label: short_mm_dd(&b.date),
-                proxy_bytes: b.split.proxy_total(),
-                direct_bytes: b.split.direct_total(),
+            .map(|day| SplitBucket {
+                label: short_mm_dd(&day.date),
+                proxy_bytes: day.split.proxy_total(),
+                direct_bytes: day.split.direct_total(),
             })
             .collect();
     }
 
-    let chunk_size = filtered.len().div_ceil(MAX_BARS);
-    filtered
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let label = chunk
-                .first()
-                .map(|b| short_mm_dd(&b.date))
-                .unwrap_or_default();
-            let proxy_bytes = chunk
-                .iter()
-                .fold(0u64, |acc, b| acc.saturating_add(b.split.proxy_total()));
-            let direct_bytes = chunk
-                .iter()
-                .fold(0u64, |acc, b| acc.saturating_add(b.split.direct_total()));
-            SplitBucket {
-                label,
-                proxy_bytes,
-                direct_bytes,
+    window
+        .clone()
+        .step_by(days as usize)
+        .map(|start| {
+            let mut bar = SplitBucket {
+                label: format_civil_mm_dd(CivilDate::from_unix_days(start as i64)),
+                ..Default::default()
+            };
+            while let Some(day) = filtered.next_if(|day| day.day_epoch.saturating_sub(start) < days)
+            {
+                bar.proxy_bytes = bar.proxy_bytes.saturating_add(day.split.proxy_total());
+                bar.direct_bytes = bar.direct_bytes.saturating_add(day.split.direct_total());
             }
+            bar
         })
         .collect()
 }
@@ -605,6 +604,8 @@ pub struct StatsUsageConfig {
     /// Billing reset day of month (`1..=31`).
     #[serde(default = "default_reset_day")]
     pub reset_day: u8,
+    #[serde(rename = "reset_offset_minutes")]
+    pub reset_offset: BillingOffset,
     /// Master switch enabling automatic node multiplier parsing from node names.
     #[serde(default = "default_true")]
     pub auto_parse_multiplier: bool,
@@ -614,6 +615,7 @@ pub struct StatsUsageConfig {
     /// Whether in-app Toast and card highlight alerts are enabled for quota thresholds.
     #[serde(default = "default_true")]
     pub alerts_enabled: bool,
+    pub system_notifications_enabled: bool,
     /// Sorted unique alert thresholds in percent (default `[80, 90, 100]`).
     #[serde(default = "default_alert_thresholds")]
     pub alert_thresholds_pct: Vec<u8>,
@@ -630,9 +632,11 @@ impl Default for StatsUsageConfig {
         Self {
             quota_bytes: None,
             reset_day: default_reset_day(),
+            reset_offset: BillingOffset::default(),
             auto_parse_multiplier: true,
             node_multiplier_overrides: BTreeMap::new(),
             alerts_enabled: true,
+            system_notifications_enabled: false,
             alert_thresholds_pct: default_alert_thresholds(),
             calibration: None,
             fired_alerts_by_cycle: BTreeMap::new(),
@@ -646,9 +650,11 @@ impl StatsUsageConfig {
     pub fn is_default_empty(&self) -> bool {
         self.quota_bytes.is_none()
             && self.reset_day == default_reset_day()
+            && self.reset_offset == BillingOffset::default()
             && self.auto_parse_multiplier
             && self.node_multiplier_overrides.is_empty()
             && self.alerts_enabled
+            && !self.system_notifications_enabled
             && self.alert_thresholds_pct == USAGE_ALERT_THRESHOLDS
             && self.calibration.is_none()
             && self.fired_alerts_by_cycle.is_empty()
@@ -675,6 +681,7 @@ impl StatsUsageConfig {
             enabled: self.quota_bytes.is_some(),
             quota_bytes: self.quota_bytes,
             reset_day: Some(self.reset_day.clamp(1, 31)),
+            reset_offset: self.reset_offset,
         }
         .normalized()
     }
@@ -792,6 +799,19 @@ impl UsageCurveSeries {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageOutlook {
+    OverQuota,
+    Exhausted,
+    LastDay,
+    ResetToday,
+    InsufficientHistory,
+    EnoughUntilReset,
+    LessThanOneDay,
+    JustShortOfReset,
+    RunsOutIn(u16),
+}
+
 /// Fully resolved view model for the Subscription Usage tab.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedUsageView {
@@ -804,11 +824,13 @@ pub struct ResolvedUsageView {
     pub elapsed_days: u16,
     pub days_remaining: u16,
     pub reset_day: u8,
+    pub reset_offset: BillingOffset,
     pub used_bytes: u64,
     pub quota_bytes: Option<u64>,
     pub remaining_bytes: Option<u64>,
     pub usage_pct: Option<f64>,
     pub cycle_daily_avg_bytes: u64,
+    pub has_usage_history: bool,
     pub projected_end_bytes: u64,
     pub projected_overage_bytes: u64,
     pub curve: UsageCurveSeries,
@@ -836,6 +858,97 @@ pub struct ResolvedUsageView {
 }
 
 impl ResolvedUsageView {
+    pub fn take_usage_alert(&self, cfg: &mut StatsUsageConfig) -> Option<(u8, ToastNotice)> {
+        self.take_usage_alert_at(cfg, 0)
+    }
+
+    pub fn take_usage_alert_at(
+        &self,
+        cfg: &mut StatsUsageConfig,
+        as_of_unix: u64,
+    ) -> Option<(u8, ToastNotice)> {
+        take_usage_alert(
+            "流量提醒",
+            &self.cycle_key,
+            self.used_bytes,
+            self.quota_bytes,
+            cfg,
+            as_of_unix,
+        )
+    }
+
+    #[must_use]
+    pub fn budget_outlook(&self) -> Option<UsageOutlook> {
+        let quota = self.quota_bytes.filter(|&q| q > 0)?;
+        if self.used_bytes > quota {
+            return Some(UsageOutlook::OverQuota);
+        }
+        if self.used_bytes == quota {
+            return Some(UsageOutlook::Exhausted);
+        }
+        if self.elapsed_days == 0 || self.cycle_key.is_empty() {
+            return None;
+        }
+        if self.days_remaining == 0 {
+            return Some(UsageOutlook::LastDay);
+        }
+        if self.elapsed_days == 1 {
+            return Some(UsageOutlook::ResetToday);
+        }
+        if !self.has_usage_history || self.used_bytes == 0 {
+            return Some(UsageOutlook::InsufficientHistory);
+        }
+        let available = u128::from(quota - self.used_bytes) * u128::from(self.elapsed_days);
+        let used = u128::from(self.used_bytes);
+        if available >= used * u128::from(self.days_remaining) {
+            return Some(UsageOutlook::EnoughUntilReset);
+        }
+        if available < used {
+            return Some(UsageOutlook::LessThanOneDay);
+        }
+        let days = (available + used / 2) / used;
+        if days == u128::from(self.days_remaining) {
+            Some(UsageOutlook::JustShortOfReset)
+        } else {
+            Some(UsageOutlook::RunsOutIn(days as u16))
+        }
+    }
+
+    #[must_use]
+    pub fn daily_budget_label(&self) -> Option<String> {
+        if self.elapsed_days == 0 || self.cycle_key.is_empty() {
+            return None;
+        }
+        let remaining = self.remaining_bytes.filter(|&r| r > 0)?;
+        let daily = remaining.checked_div(u64::from(self.days_remaining))?;
+        if daily == 0 {
+            return Some("不足 1 B".into());
+        }
+        let (value, unit) = format_bytes_parts(daily);
+        let value = if value.contains('.') {
+            value.trim_end_matches('0').trim_end_matches('.')
+        } else {
+            &value
+        };
+        Some(format!("{value} {unit}"))
+    }
+
+    #[must_use]
+    pub fn budget_label(&self) -> Option<String> {
+        let pace = match self.budget_outlook()? {
+            UsageOutlook::OverQuota => return Some("已超额".into()),
+            UsageOutlook::Exhausted => return Some("已用完".into()),
+            UsageOutlook::LastDay => return Some("明日重置".into()),
+            UsageOutlook::ResetToday => "今日重置".into(),
+            UsageOutlook::InsufficientHistory => "样本不足".into(),
+            UsageOutlook::EnoughUntilReset => "预计够用".into(),
+            UsageOutlook::LessThanOneDay => "不足 1 天".into(),
+            UsageOutlook::JustShortOfReset => "可能提前用完".into(),
+            UsageOutlook::RunsOutIn(days) => format!("约 {days} 天用完"),
+        };
+        Some(format!("{pace} · {}/天", self.daily_budget_label()?))
+    }
+
     /// Returns `true` when the active baseline in the current cycle came from manual calibration.
     #[must_use]
     pub fn is_manual_calibrated(&self) -> bool {
@@ -943,7 +1056,6 @@ pub fn resolve_usage_view_with_node_bytes(
         .unwrap_or_else(|| "默认配置".into());
     let expire_date = sub.and_then(|s| s.expire_date.clone());
 
-    let reset_day = cfg.reset_day.clamp(1, 31);
     let ledger_sub = accounting.and_then(|acc| {
         acc.subscription_usages.get(scope_key).or_else(|| {
             sub_id
@@ -952,9 +1064,24 @@ pub fn resolve_usage_view_with_node_bytes(
                 .flatten()
         })
     });
+    let (reset_day, reset_offset) = ledger_sub.filter(|_| cfg.is_default_empty()).map_or(
+        (cfg.reset_day.clamp(1, 31), cfg.reset_offset),
+        |ls| {
+            (
+                ls.config.reset_day.unwrap_or(1).clamp(1, 31),
+                ls.config.reset_offset,
+            )
+        },
+    );
+    let pending_clock = ledger_sub.is_some_and(|ls| {
+        ls.config.reset_offset != reset_offset
+            || ls.config.reset_day.is_some_and(|day| day != reset_day)
+    });
+    let accounting = accounting.filter(|_| !pending_clock);
+    let ledger_sub = ledger_sub.filter(|_| !pending_clock);
 
     let cycle_window = if let Some(acc) = accounting.filter(|a| a.as_of_unix > 0) {
-        let today = utc_date_from_unix_u64(acc.as_of_unix);
+        let today = reset_offset.date(acc.as_of_unix);
         let cycle = BillingCycleRule::Monthly { reset_day }.cycle_for_date(today);
         let cycle_days = cycle.total_days().clamp(1, 366) as u16;
         let elapsed_days =
@@ -1084,13 +1211,16 @@ pub fn resolve_usage_view_with_node_bytes(
         sub.and_then(|s| s.userinfo_synced_at_unix)
             .is_some_and(|ts| {
                 accounting.is_some_and(|acc| acc.as_of_unix > 0)
-                    && billing_cycle_key_utc(ts, reset_day) != cycle_key
+                    && reset_offset.cycle_key(ts, reset_day) != cycle_key
             });
 
-    let active_cfg_cal = cfg
-        .calibration
-        .as_ref()
-        .filter(|cal| cal.cycle_key == cycle_key);
+    let active_cfg_cal = cfg.calibration.as_ref().filter(|cal| {
+        if as_of_unix > 0 && cal.anchored_at_unix > 0 {
+            reset_offset.cycle_key(cal.anchored_at_unix.min(as_of_unix), reset_day) == cycle_key
+        } else {
+            cal.cycle_key == cycle_key
+        }
+    });
     let active_ledger_cal = ledger_sub.filter(|_| ledger_in_cycle);
 
     let use_cfg_cal = match (active_cfg_cal, active_ledger_cal) {
@@ -1307,7 +1437,22 @@ pub fn resolve_usage_view_with_node_bytes(
         },
         _ => CurveBuildMode::FullCycleHistory,
     };
-    let curve = build_usage_cumulative_curve(&cycle_window, ledger_sub, curve_mode, used_bytes);
+    let curve = build_usage_cumulative_curve(
+        &cycle_window,
+        ledger_sub,
+        curve_mode,
+        used_bytes,
+        reset_offset,
+    );
+    // Zero-filled days and a single provider snapshot are not independent samples.
+    let mut nonzero_days = cycle_window
+        .daily_curve
+        .iter()
+        .take(usize::from(elapsed_days))
+        .filter(|&&total| total > 0);
+    let has_usage_history = nonzero_days
+        .next()
+        .is_some_and(|first| nonzero_days.any(|total| total > first));
 
     let cycle_daily_avg_bytes = if used_bytes == 0 || elapsed_days == 0 {
         0
@@ -1340,11 +1485,13 @@ pub fn resolve_usage_view_with_node_bytes(
         elapsed_days,
         days_remaining,
         reset_day,
+        reset_offset,
         used_bytes,
         quota_bytes,
         remaining_bytes,
         usage_pct,
         cycle_daily_avg_bytes,
+        has_usage_history,
         projected_end_bytes,
         projected_overage_bytes,
         curve,
@@ -1478,6 +1625,7 @@ fn build_usage_cumulative_curve(
     ledger_sub: Option<&SubscriptionUsageSummary>,
     mode: CurveBuildMode,
     used_bytes: u64,
+    reset_offset: BillingOffset,
 ) -> UsageCurveSeries {
     let len = (cycle_window.elapsed_days as usize).max(1);
     let today_idx = len - 1;
@@ -1499,7 +1647,7 @@ fn build_usage_cumulative_curve(
     {
         let anchor_day_idx = match (cycle_window.cycle, anchored_at_unix) {
             (Some(cycle), Some(ts)) => {
-                let anchor_date = utc_date_from_unix_u64(ts);
+                let anchor_date = reset_offset.date(ts);
                 let offset = anchor_date
                     .to_unix_days()
                     .saturating_sub(cycle.start.to_unix_days());
@@ -1672,12 +1820,47 @@ pub fn evaluate_usage_alert(
     quota_bytes: Option<u64>,
     cfg: &mut StatsUsageConfig,
 ) -> Option<ToastNotice> {
+    evaluate_usage_alert_at(
+        subscription_name,
+        cycle_key,
+        used_bytes,
+        quota_bytes,
+        cfg,
+        0,
+    )
+}
+
+pub fn evaluate_usage_alert_at(
+    subscription_name: &str,
+    cycle_key: &str,
+    used_bytes: u64,
+    quota_bytes: Option<u64>,
+    cfg: &mut StatsUsageConfig,
+    as_of_unix: u64,
+) -> Option<ToastNotice> {
+    take_usage_alert(
+        subscription_name,
+        cycle_key,
+        used_bytes,
+        quota_bytes,
+        cfg,
+        as_of_unix,
+    )
+    .map(|(_, notice)| notice)
+}
+
+fn take_usage_alert(
+    subscription_name: &str,
+    cycle_key: &str,
+    used_bytes: u64,
+    quota_bytes: Option<u64>,
+    cfg: &mut StatsUsageConfig,
+    as_of_unix: u64,
+) -> Option<(u8, ToastNotice)> {
     if !cfg.alerts_enabled || cycle_key.is_empty() {
         return None;
     }
     let quota = quota_bytes.filter(|&q| q > 0)?;
-    let pct = (used_bytes as f64 / quota as f64) * 100.0;
-
     let mut thresholds: Vec<u8> = cfg
         .alert_thresholds_pct
         .iter()
@@ -1687,8 +1870,13 @@ pub fn evaluate_usage_alert(
     thresholds.sort_unstable();
     thresholds.dedup();
 
-    cfg.fired_alerts_by_cycle
-        .retain(|k, v| k == cycle_key && !v.is_empty());
+    // Near midnight another selectable offset may still map to the adjacent cycle.
+    let adjacent = (as_of_unix > 0).then(|| {
+        [-720, 840].map(|offset| BillingOffset::from(offset).cycle_key(as_of_unix, cfg.reset_day))
+    });
+    cfg.fired_alerts_by_cycle.retain(|k, v| {
+        !v.is_empty() && (k == cycle_key || adjacent.as_ref().is_some_and(|keys| keys.contains(k)))
+    });
 
     let existing_fired = cfg
         .fired_alerts_by_cycle
@@ -1727,12 +1915,9 @@ pub fn evaluate_usage_alert(
             format!("{subscription_name} 本周期用量已达 {highest}%"),
         )
     };
-    let summary = format!(
-        "当前累计 {} / {}（{pct:.1}%），每个计费周期内同一阈值仅提醒一次。",
-        format_bytes(used_bytes),
-        format_bytes(quota),
-    );
-    Some(ToastNotice::new(level, title, Some(summary), None))
+    let summary =
+        "请在「统计 → 订阅用量」查看套餐余量和日预算。每个计费周期内同一阈值仅提醒一次。".into();
+    Some((highest, ToastNotice::new(level, title, Some(summary), None)))
 }
 
 /// Holds UI selection state and optional fixture datasets inside [`crate::AppState`].
@@ -1742,6 +1927,7 @@ pub struct StatsState {
     pub tab: StatsTab,
     pub range: StatsRange,
     pub rank_dim: StatsRankDimension,
+    pub rank_live: bool,
     pub selected_subscription_id: Option<String>,
     pub split_by_range: BTreeMap<StatsRange, SplitPeriodData>,
     pub usage_telemetry_by_sub: BTreeMap<String, UsageCycleTelemetry>,
@@ -1772,6 +1958,7 @@ impl StatsState {
             tab: StatsTab::Split,
             range: StatsRange::Days7,
             rank_dim: StatsRankDimension::App,
+            rank_live: false,
             selected_subscription_id: Some("nebula".into()),
             split_by_range,
             usage_telemetry_by_sub,
@@ -2926,6 +3113,126 @@ mod tests {
                 MultiplierSource::ManualOverride
             )
         );
+    }
+
+    #[test]
+    fn usage_budget_gives_a_daily_allowance_and_compares_exact_pace_to_reset() {
+        let telemetry = demo_usage_telemetry_backup();
+        let view = |quota| {
+            resolve_usage_view(
+                None,
+                &StatsUsageConfig {
+                    quota_bytes: Some(quota),
+                    ..Default::default()
+                },
+                Some(&telemetry),
+                None,
+                None,
+            )
+        };
+        let typical = view(200 * GIB);
+        assert_eq!(typical.days_remaining, 12);
+        assert_eq!(
+            typical.budget_label().as_deref(),
+            Some("约 4 天用完 · 3 GB/天")
+        );
+        assert_eq!(
+            view(165 * GIB).budget_outlook(),
+            Some(UsageOutlook::LessThanOneDay)
+        );
+        assert_eq!(
+            view(164 * GIB + 1).daily_budget_label().as_deref(),
+            Some("不足 1 B")
+        );
+        assert_eq!(view(164 * GIB).budget_label().as_deref(), Some("已用完"));
+        assert_eq!(
+            view(164 * GIB - 1).budget_label().as_deref(),
+            Some("已超额")
+        );
+        assert_eq!(view(164 * GIB).daily_budget_label(), None);
+        assert_eq!(view(0).budget_label(), None);
+        let break_even = (164 * GIB * 30).div_ceil(18);
+        assert!(
+            view(break_even - 1)
+                .budget_label()
+                .unwrap()
+                .starts_with("可能提前用完")
+        );
+        assert_eq!(
+            view(break_even).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+        assert_eq!(
+            view(break_even - 1).budget_outlook(),
+            Some(UsageOutlook::JustShortOfReset)
+        );
+        assert_eq!(
+            view(u64::MAX).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+    }
+
+    #[test]
+    fn usage_budget_does_not_extrapolate_padded_days_or_confuse_last_day_with_reset() {
+        let cfg = StatsUsageConfig {
+            quota_bytes: Some(120 * GIB),
+            reset_day: 31,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_usage_view(None, &cfg, None, None, None).budget_label(),
+            None
+        );
+        let mut ledger = crate::TrafficLedger::default();
+        let day = |d| {
+            CivilDate::try_new(2026, 2, d)
+                .expect("February")
+                .to_unix_days() as u64
+                * SECS_PER_DAY
+        };
+        let resolve = |ledger: &crate::TrafficLedger, d| {
+            let accounting = ledger.summarize(day(d), &[], None);
+            resolve_usage_view(None, &cfg, None, Some(&accounting), None)
+        };
+        let empty = resolve(&ledger, 17);
+        assert_eq!(
+            empty.budget_outlook(),
+            Some(UsageOutlook::InsufficientHistory)
+        );
+        assert!(empty.daily_budget_label().is_some());
+        ledger.record_delta(
+            day(18),
+            TrafficSplitBytes {
+                proxy_down: 30 * GIB,
+                ..Default::default()
+            },
+            None,
+        );
+        let one = resolve(&ledger, 19);
+        assert_eq!(
+            one.budget_outlook(),
+            Some(UsageOutlook::InsufficientHistory)
+        );
+        assert_eq!(one.daily_budget_label().as_deref(), Some("11.25 GB"));
+        ledger.record_delta(
+            day(20),
+            TrafficSplitBytes {
+                proxy_down: GIB,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(
+            resolve(&ledger, 20).budget_outlook(),
+            Some(UsageOutlook::EnoughUntilReset)
+        );
+        let last = resolve(&ledger, 27);
+        assert_eq!(last.budget_label().as_deref(), Some("明日重置"));
+        assert_eq!(last.daily_budget_label(), None);
+        let first = resolve(&ledger, 28);
+        assert_eq!(first.budget_outlook(), Some(UsageOutlook::ResetToday));
+        assert_eq!(first.used_bytes, 0);
+        assert_eq!(first.daily_budget_label().as_deref(), Some("4 GB"));
     }
 
     #[test]
