@@ -163,8 +163,9 @@ fn load_settings_with_env(
     env_mixed_port: Option<&OsStr>,
 ) -> AppSettings {
     let mut settings = if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
-        && let Ok(parsed) = serde_json::from_str::<AppSettings>(&raw)
+        && let Ok(mut parsed) = serde_json::from_str::<AppSettings>(&raw)
     {
+        backend::migrate_rule_placements(dirs, &mut parsed);
         parsed
     } else {
         let mut defaults = AppSettings::default();
@@ -1009,6 +1010,91 @@ mod tests {
                 page: Some(Page::Proxies),
             }
         );
+    }
+
+    #[test]
+    fn rule_rollback_migrates_existing_settings_before_environment_overrides() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().to_owned());
+        dirs.ensure_layout().unwrap();
+        let user = "DOMAIN,office.test,DIRECT";
+        let raw = serde_json::json!({
+            "mixed_port": 17890, "active_subscription_id": "office",
+            "subscriptions": [{"id":"office","name":"Office"}],
+            "rule_overlays": {"office":{
+                "added_rules": [user],
+                "moves": [{"rule":{"rule":user},"placement":{"kind":"before_first_fallback"}}],
+                "disabled_rules":[{"rule":"MATCH,A"}]
+            }}
+        });
+        std::fs::write(&dirs.settings_json, raw.to_string()).unwrap();
+        std::fs::write(
+            dirs.profile_path("office"),
+            "rules:\n  - FINAL,skip\n  - MATCH,A\n  - MATCH,B\n",
+        )
+        .unwrap();
+        let current = load_settings_with_env(&dirs, false, Some(OsStr::new("18999")));
+        assert_eq!(current.mixed_port.get(), 18999);
+        let mut saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&dirs.settings_json).unwrap()).unwrap();
+        assert_eq!(saved["mixed_port"], 17890);
+        assert_eq!(saved["subscriptions"][0]["name"], "Office");
+        let mv = &mut saved["rule_overlays"]["office"]["moves"][0];
+        assert_eq!(
+            mv["placement"],
+            serde_json::json!({"kind":"before","anchor":{"rule":"MATCH,B"}})
+        );
+        mv.as_object_mut().unwrap().remove("follow_fallback");
+        let old: AppSettings = serde_json::from_value(saved).unwrap();
+        let previous = meowoo_model::rule_overlay::apply_legacy_meow_rule_overlay(
+            &["MATCH,A".into(), "MATCH,B".into()],
+            old.active_rule_overlay(),
+        );
+        assert_eq!(previous.raw_rules(), ["MATCH,A", user, "MATCH,B"]);
+        assert!(previous.entries[0].disabled);
+        let loaded = load_settings_with_env(&dirs, false, None);
+        let changed = meowoo_model::rule_overlay::apply_meow_rule_overlay(
+            &["MATCH,C".into(), "MATCH,B".into()],
+            loaded.active_rule_overlay(),
+        );
+        assert_eq!(changed.raw_rules(), [user, "MATCH,C", "MATCH,B"]);
+    }
+
+    #[test]
+    fn rule_rollback_saves_concrete_anchors_and_preserves_manual_moves() {
+        use meowoo_model::rule_overlay::{apply_legacy_meow_rule_overlay, apply_meow_rule_overlay};
+        use meowoo_model::{RuleOverlay, RulePlacement, RuleRef};
+
+        let user = "DOMAIN,example.test,DIRECT";
+        let mut overlay = RuleOverlay::default();
+        let mut base = vec!["DOMAIN,other.test,REJECT".to_owned()];
+        overlay.insert_user_rule(user, &base);
+        for step in 0..4 {
+            match step {
+                1 => base.push("MATCH,A".into()),
+                2 => base[1] = "MATCH,B".into(),
+                3 => overlay.record_move(RuleRef::new(user, 0), RulePlacement::Top, &base),
+                _ => {}
+            }
+            overlay.refresh_fallback_anchors(&base);
+            let mut wire = serde_json::to_value(&overlay).unwrap();
+            assert_eq!(
+                serde_json::from_value::<RuleOverlay>(wire.clone()).unwrap(),
+                overlay
+            );
+            for mv in wire["moves"].as_array_mut().unwrap() {
+                assert!(matches!(
+                    mv["placement"]["kind"].as_str(),
+                    Some("before" | "after" | "top")
+                ));
+                mv.as_object_mut().unwrap().remove("follow_fallback");
+            }
+            let legacy = serde_json::from_value::<RuleOverlay>(wire).unwrap();
+            assert_eq!(
+                apply_legacy_meow_rule_overlay(&base, Some(&legacy)),
+                apply_meow_rule_overlay(&base, Some(&overlay))
+            );
+        }
     }
 
     #[test]

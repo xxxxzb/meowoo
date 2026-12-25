@@ -74,6 +74,7 @@ mod usage_alerts;
 use app_update::*;
 use core_update::*;
 use helper::*;
+pub(crate) use settings::migrate_rule_placements;
 use settings::*;
 use streams::*;
 use subscriptions::*;

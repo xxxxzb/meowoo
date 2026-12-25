@@ -197,7 +197,10 @@ impl<
         let overlay = next.active_rule_overlay_mut();
         let mut added = None;
         match edit {
-            RuleEdit::Toggle { index, disabled } => overlay.set_disabled(managed(index)?, disabled),
+            RuleEdit::Toggle { index, disabled } => {
+                overlay.set_disabled(managed(index)?, disabled);
+                overlay.refresh_fallback_anchors(&base);
+            }
             RuleEdit::Move { from, to } => {
                 let moved = managed(from)?;
                 let anchor = managed(to)?;
@@ -752,6 +755,27 @@ pub(super) fn profile_or_notify(
             format_text_error("无法读取订阅配置，请重新同步或导入订阅。", &reason),
         );
     })
+}
+
+pub(crate) fn migrate_rule_placements(dirs: &AppDirs, settings: &mut AppSettings) {
+    let mut changed = false;
+    for (id, overlay) in &mut settings.rule_overlays {
+        if !overlay.needs_fallback_migration() {
+            continue;
+        }
+        let base = if id == meowoo_model::BOOTSTRAP_RULE_SCOPE {
+            extract_base_rules(None).ok()
+        } else {
+            read_profile(dirs, id)
+                .ok()
+                .and_then(|yaml| extract_base_rules(Some(&yaml)).ok())
+        };
+        overlay.refresh_fallback_anchors(&base.unwrap_or_default());
+        changed = true;
+    }
+    if changed && let Err(err) = save_settings(dirs, settings) {
+        warn!(error = %err, "failed to migrate rule placements");
+    }
 }
 
 pub(super) fn save_settings(dirs: &AppDirs, settings: &AppSettings) -> std::io::Result<()> {

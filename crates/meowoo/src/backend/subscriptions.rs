@@ -1308,8 +1308,14 @@ impl<
         &mut self,
         id: &str,
         body: &str,
-        next: AppSettings,
+        mut next: AppSettings,
     ) -> bool {
+        if let Some(overlay) = next.rule_overlays.get_mut(id)
+            && overlay.has_insertions()
+            && let Ok(base) = extract_base_rules(Some(body))
+        {
+            overlay.refresh_fallback_anchors(&base);
+        }
         let path = self.dirs.profile_path(id);
         let previous = match std::fs::read(&path) {
             Ok(bytes) => Some(bytes),

@@ -61,7 +61,10 @@ impl RuleRef {
 pub enum RulePlacement {
     Top,
     /// Original insertion record. Later moves can override its position but must retain its ID.
-    BeforeFirstFallback,
+    BeforeFirstFallback {
+        #[serde(default)]
+        anchor: Option<RuleRef>,
+    },
     Before {
         anchor: RuleRef,
     },
@@ -71,10 +74,14 @@ pub enum RulePlacement {
 }
 
 impl RulePlacement {
+    fn is_insertion(&self) -> bool {
+        matches!(self, Self::BeforeFirstFallback { .. })
+    }
+
     #[must_use]
     pub fn anchor(&self) -> Option<&RuleRef> {
         match self {
-            Self::Top | Self::BeforeFirstFallback => None,
+            Self::Top | Self::BeforeFirstFallback { .. } => None,
             Self::Before { anchor } | Self::After { anchor } => Some(anchor),
         }
     }
@@ -82,9 +89,54 @@ impl RulePlacement {
 
 /// A single user-initiated rule priority move.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredMove", into = "StoredMove")]
 pub struct RuleMove {
     pub rule: RuleRef,
     pub placement: RulePlacement,
+}
+
+// Older readers understand concrete anchors and ignore the additional placement policy.
+#[derive(Serialize, Deserialize)]
+struct StoredMove {
+    rule: RuleRef,
+    placement: RulePlacement,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    follow_fallback: bool,
+}
+
+impl From<RuleMove> for StoredMove {
+    fn from(mv: RuleMove) -> Self {
+        let follow_fallback = mv.placement.is_insertion();
+        let placement = match mv.placement {
+            RulePlacement::BeforeFirstFallback { anchor } => RulePlacement::Before {
+                // A move relative to itself is a no-op when there is no catch-all.
+                anchor: anchor.unwrap_or_else(|| mv.rule.clone()),
+            },
+            placement => placement,
+        };
+        Self {
+            rule: mv.rule,
+            placement,
+            follow_fallback,
+        }
+    }
+}
+
+impl From<StoredMove> for RuleMove {
+    fn from(mv: StoredMove) -> Self {
+        let placement = match mv.placement {
+            RulePlacement::Before { anchor } if mv.follow_fallback => {
+                RulePlacement::BeforeFirstFallback {
+                    anchor: Some(anchor),
+                }
+            }
+            placement => placement,
+        };
+        Self {
+            rule: mv.rule,
+            placement,
+        }
+    }
 }
 
 /// Structured user rule modifications layered over a subscription's (or bootstrap) base rules.
@@ -141,8 +193,43 @@ impl RuleOverlay {
         self.record_append(raw);
         self.moves.push(RuleMove {
             rule: RuleRef::new(raw, occurrence),
-            placement: RulePlacement::BeforeFirstFallback,
+            placement: RulePlacement::BeforeFirstFallback { anchor: None },
         });
+        self.refresh_fallback_anchors(base);
+    }
+
+    #[must_use]
+    pub fn has_insertions(&self) -> bool {
+        self.moves.iter().any(|mv| mv.placement.is_insertion())
+    }
+
+    #[must_use]
+    pub fn needs_fallback_migration(&self) -> bool {
+        self.moves.iter().any(|mv| {
+            matches!(
+                mv.placement,
+                RulePlacement::BeforeFirstFallback { anchor: None }
+            )
+        })
+    }
+
+    /// Keep the placement used by earlier versions in sync with the current profile.
+    pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
+        if !self.has_insertions() {
+            return;
+        }
+        let mut items = build_base_with_added(base, self);
+        for mv in &mut self.moves {
+            let target = apply_move(&mut items, mv, &self.disabled_rules, PlacementMode::Meow);
+            if let RulePlacement::BeforeFirstFallback { anchor } = &mut mv.placement {
+                *anchor = Some(
+                    target
+                        .and_then(|idx| items.get(idx))
+                        .unwrap_or(&mv.rule)
+                        .clone(),
+                );
+            }
+        }
     }
 
     /// Records a rule reorder and prunes superseded earlier moves of the same rule.
@@ -152,9 +239,7 @@ impl RuleOverlay {
         }
         let mut remove_indices = Vec::new();
         for (idx, mv) in self.moves.iter().enumerate().rev() {
-            if mv.placement == RulePlacement::BeforeFirstFallback
-                && (mv.rule == rule || rule.is_fallback())
-            {
+            if mv.placement.is_insertion() && (mv.rule == rule || rule.is_fallback()) {
                 break;
             }
             if mv.rule == rule {
@@ -168,15 +253,12 @@ impl RuleOverlay {
         }
         self.moves.push(RuleMove { rule, placement });
 
-        if self
-            .moves
-            .iter()
-            .any(|mv| mv.placement == RulePlacement::BeforeFirstFallback)
-        {
+        if self.has_insertions() {
+            self.refresh_fallback_anchors(base_rules);
             return;
         }
         let unmoved = build_base_with_added(base_rules, self);
-        let moved = apply_moves(unmoved.clone(), &self.moves, &self.disabled_rules, true);
+        let moved = apply_moves(unmoved.clone(), self, PlacementMode::Standard);
         if moved == unmoved {
             self.moves.clear();
         }
@@ -431,7 +513,7 @@ impl ResolvedRules {
 /// Applies `overlay` onto `base_rules` deterministically without mutating the source list.
 #[must_use]
 pub fn apply_rule_overlay(base_rules: &[String], overlay: Option<&RuleOverlay>) -> ResolvedRules {
-    resolve_overlay(base_rules, overlay, true)
+    resolve_overlay(base_rules, overlay, PlacementMode::Standard)
 }
 
 /// Meow 0.30 ignores FINAL lines. Keep them in the profile without using them as live anchors.
@@ -440,18 +522,34 @@ pub fn apply_meow_rule_overlay(
     base_rules: &[String],
     overlay: Option<&RuleOverlay>,
 ) -> ResolvedRules {
-    resolve_overlay(base_rules, overlay, false)
+    resolve_overlay(base_rules, overlay, PlacementMode::Meow)
+}
+
+/// Reconstruct the exact-anchor order used by an older resident during app handoff.
+#[must_use]
+pub fn apply_legacy_meow_rule_overlay(
+    base_rules: &[String],
+    overlay: Option<&RuleOverlay>,
+) -> ResolvedRules {
+    resolve_overlay(base_rules, overlay, PlacementMode::Legacy)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlacementMode {
+    Standard,
+    Meow,
+    Legacy,
 }
 
 fn resolve_overlay(
     base_rules: &[String],
     overlay: Option<&RuleOverlay>,
-    supports_final: bool,
+    mode: PlacementMode,
 ) -> ResolvedRules {
     let empty = RuleOverlay::default();
     let ov = overlay.unwrap_or(&empty);
     let tagged = build_base_with_added(base_rules, ov);
-    let ordered = apply_moves(tagged, &ov.moves, &ov.disabled_rules, supports_final);
+    let ordered = apply_moves(tagged, ov, mode);
     let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
     let entries = ordered
         .into_iter()
@@ -470,7 +568,7 @@ fn resolve_overlay(
 fn build_base_with_added(base_rules: &[String], overlay: &RuleOverlay) -> Vec<RuleRef> {
     let mut insertions = BTreeMap::<&str, Vec<usize>>::new();
     for mv in &overlay.moves {
-        if mv.placement == RulePlacement::BeforeFirstFallback {
+        if mv.placement.is_insertion() {
             insertions
                 .entry(&mv.rule.rule)
                 .or_default()
@@ -513,58 +611,50 @@ fn build_base_with_added(base_rules: &[String], overlay: &RuleOverlay) -> Vec<Ru
 
 fn apply_moves(
     mut items: Vec<RuleRef>,
-    moves: &[RuleMove],
-    disabled: &[RuleRef],
-    supports_final: bool,
+    overlay: &RuleOverlay,
+    mode: PlacementMode,
 ) -> Vec<RuleRef> {
-    let enabled_fallback =
-        |r: &RuleRef| r.is_fallback() && (supports_final || !r.is_final()) && !disabled.contains(r);
-    for mv in moves {
-        let Some(src_idx) = items.iter().position(|r| r == &mv.rule) else {
-            continue;
-        };
-        match &mv.placement {
-            RulePlacement::Top => {
-                let item = items.remove(src_idx);
-                items.insert(0, item);
-            }
-            RulePlacement::BeforeFirstFallback => {
-                let item = items.remove(src_idx);
-                let to = items.iter().position(&enabled_fallback).unwrap_or(src_idx);
-                items.insert(to, item);
-            }
-            RulePlacement::Before { anchor } => {
-                if anchor == &mv.rule {
-                    continue;
-                }
-                let item = items.remove(src_idx);
-                let target = items.iter().position(|r| r == anchor).or_else(|| {
-                    if anchor.is_fallback() {
-                        items.iter().position(&enabled_fallback)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(anchor_idx) = target {
-                    items.insert(anchor_idx, item);
-                } else {
-                    items.insert(src_idx.min(items.len()), item);
-                }
-            }
-            RulePlacement::After { anchor } => {
-                if anchor == &mv.rule || !items.iter().any(|r| r == anchor) {
-                    continue;
-                }
-                let item = items.remove(src_idx);
-                if let Some(anchor_idx) = items.iter().position(|r| r == anchor) {
-                    items.insert(anchor_idx + 1, item);
-                } else {
-                    items.insert(src_idx.min(items.len()), item);
-                }
-            }
-        }
+    for mv in &overlay.moves {
+        apply_move(&mut items, mv, &overlay.disabled_rules, mode);
     }
     items
+}
+
+// The returned index identifies the concrete fallback after inserting the rule.
+fn apply_move(
+    items: &mut Vec<RuleRef>,
+    mv: &RuleMove,
+    disabled: &[RuleRef],
+    mode: PlacementMode,
+) -> Option<usize> {
+    let src = items.iter().position(|r| r == &mv.rule)?;
+    let enabled_fallback = |r: &RuleRef| {
+        r.is_fallback()
+            && (mode == PlacementMode::Standard || !r.is_final())
+            && !disabled.contains(r)
+    };
+    let item = items.remove(src);
+    let target = match &mv.placement {
+        RulePlacement::Top => Some(0),
+        RulePlacement::BeforeFirstFallback { anchor } if mode == PlacementMode::Legacy => anchor
+            .as_ref()
+            .and_then(|anchor| items.iter().position(|r| r == anchor)),
+        RulePlacement::BeforeFirstFallback { .. } => items.iter().position(enabled_fallback),
+        RulePlacement::Before { anchor } => items.iter().position(|r| r == anchor).or_else(|| {
+            if mode != PlacementMode::Legacy && anchor != &mv.rule && anchor.is_fallback() {
+                items.iter().position(enabled_fallback)
+            } else {
+                None
+            }
+        }),
+        RulePlacement::After { anchor } => {
+            items.iter().position(|r| r == anchor).map(|idx| idx + 1)
+        }
+    };
+    items.insert(target.unwrap_or(src), item);
+    target
+        .filter(|_| mv.placement.is_insertion())
+        .map(|idx| idx + 1)
 }
 
 fn canonical_rule_type(s: &str) -> String {
