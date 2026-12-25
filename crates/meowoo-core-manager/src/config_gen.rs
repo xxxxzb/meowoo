@@ -272,11 +272,11 @@ pub(crate) fn format_reqwest_diagnostic(err: &reqwest::Error) -> String {
     }
 }
 
-/// Extracts the base `rules` list from a subscription YAML (or the default bootstrap rule when
-/// no subscription or no `rules` array is present).
-pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>, ConfigGenError> {
+fn parse_subscription_map(
+    subscription_yaml: Option<&str>,
+) -> Result<Option<Map<String, Value>>, ConfigGenError> {
     let Some(raw_yaml) = subscription_yaml else {
-        return Ok(vec![DEFAULT_BOOTSTRAP_RULE.into()]);
+        return Ok(None);
     };
     let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
     let parsed: Value =
@@ -284,17 +284,50 @@ pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>
     let Value::Object(map) = parsed else {
         return Err(ConfigGenError::NotAMapping);
     };
-    Ok(extract_base_rules_from_map(&map))
+    Ok(Some(map))
 }
 
-fn extract_base_rules_from_map(map: &Map<String, Value>) -> Vec<String> {
-    match map.get("rules") {
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        _ => vec![DEFAULT_BOOTSTRAP_RULE.into()],
+struct SubscriptionRules {
+    base: Vec<String>,
+    providers: Option<Map<String, Value>>,
+}
+
+impl SubscriptionRules {
+    fn from_map(map: Option<&Map<String, Value>>) -> Self {
+        let (providers, removed) = map
+            .and_then(|m| m.get("rule-providers"))
+            .map(|value| sanitize_subscription_providers(value, "rule-providers"))
+            .unwrap_or_default();
+        let mut base: Vec<String> = match map.and_then(|m| m.get("rules")) {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|rule| {
+                    removed.is_empty() || !rule_references_dropped_provider(rule, &removed)
+                })
+                .map(str::to_owned)
+                .collect(),
+            _ => vec![DEFAULT_BOOTSTRAP_RULE.into()],
+        };
+        if !removed.is_empty() && base.is_empty() {
+            base.push(DEFAULT_BOOTSTRAP_RULE.into());
+        }
+        Self { base, providers }
     }
+
+    fn resolve(
+        &self,
+        overlay: Option<&RuleOverlay>,
+        system_hosts: &SystemHostsSnapshot,
+    ) -> ResolvedRules {
+        apply_meow_rule_overlay(&self.base, overlay).with_prefix_rules(system_hosts.direct_rules())
+    }
+}
+
+/// Returns the base rules used for online edits, after dropping references to rejected providers.
+pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>, ConfigGenError> {
+    let map = parse_subscription_map(subscription_yaml)?;
+    Ok(SubscriptionRules::from_map(map.as_ref()).base)
 }
 
 /// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
@@ -315,8 +348,8 @@ pub fn resolve_runtime_rules_with_system_hosts(
     overlay: Option<&RuleOverlay>,
     system_hosts: &SystemHostsSnapshot,
 ) -> Result<ResolvedRules, ConfigGenError> {
-    let base = extract_base_rules(subscription_yaml)?;
-    Ok(apply_meow_rule_overlay(&base, overlay).with_prefix_rules(system_hosts.direct_rules()))
+    let map = parse_subscription_map(subscription_yaml)?;
+    Ok(SubscriptionRules::from_map(map.as_ref()).resolve(overlay, system_hosts))
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings (including the active scope's
@@ -934,18 +967,7 @@ fn render_config(
     system_hosts: &SystemHostsSnapshot,
     dialers: Option<&BTreeMap<String, String>>,
 ) -> Result<String, ConfigGenError> {
-    let sub_map = match subscription_yaml {
-        Some(raw_yaml) => {
-            let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
-            let parsed: Value =
-                parse_yaml_no_duplicate_keys(clean_yaml).map_err(ConfigGenError::YamlParse)?;
-            let Value::Object(map) = parsed else {
-                return Err(ConfigGenError::NotAMapping);
-            };
-            Some(map)
-        }
-        None => None,
-    };
+    let sub_map = parse_subscription_map(subscription_yaml)?;
 
     let mut out: Map<String, Value> = Map::new();
 
@@ -996,10 +1018,7 @@ fn render_config(
     }
 
     let mut has_groups = false;
-    let mut base_rules = vec![DEFAULT_BOOTSTRAP_RULE.to_string()];
     if let Some(map) = sub_map.as_ref() {
-        base_rules = extract_base_rules_from_map(map);
-
         let mut removed_proxy_providers = HashSet::new();
         if let Some(pp_val) = map.get("proxy-providers") {
             let (clean, removed) = sanitize_subscription_providers(pp_val, "proxy-providers");
@@ -1036,21 +1055,6 @@ fn render_config(
                 return Err(ConfigGenError::NoticesOnly);
             }
             out.insert("proxies".into(), Value::Array(kept_proxies));
-        }
-
-        let mut removed_rule_providers = HashSet::new();
-        if let Some(rp_val) = map.get("rule-providers") {
-            let (clean, removed) = sanitize_subscription_providers(rp_val, "rule-providers");
-            removed_rule_providers = removed;
-            if let Some(clean_map) = clean {
-                out.insert("rule-providers".into(), Value::Object(clean_map));
-            }
-        }
-        if !removed_rule_providers.is_empty() {
-            base_rules.retain(|r| !rule_references_dropped_provider(r, &removed_rule_providers));
-            if base_rules.is_empty() {
-                base_rules.push(DEFAULT_BOOTSTRAP_RULE.to_string());
-            }
         }
 
         if let Some(groups_val) = map.get("proxy-groups") {
@@ -1105,8 +1109,11 @@ fn render_config(
         );
     }
 
-    let resolved_rules = apply_meow_rule_overlay(&base_rules, overlay)
-        .with_prefix_rules(system_hosts.direct_rules());
+    let rules = SubscriptionRules::from_map(sub_map.as_ref());
+    let resolved_rules = rules.resolve(overlay, system_hosts);
+    if let Some(providers) = rules.providers {
+        out.insert("rule-providers".into(), Value::Object(providers));
+    }
     out.insert(
         "rules".into(),
         Value::Array(
@@ -2257,6 +2264,136 @@ rules:
         assert!(!err.user_summary_zh().contains("dns-secret-777"));
         assert!(!err.diagnostic_detail().contains("dns-secret-777"));
         assert!(!err.diagnostic_detail().contains("/api/v1/sub"));
+    }
+
+    #[test]
+    fn dropped_rule_provider_keeps_online_edits_and_reload_checks_in_sync() {
+        use meowoo_model::{RuleEntry, RuleRef};
+
+        let sub =
+            "rule-providers:\n  p: {type: http}\nrules: ['RULE-SET,p,DIRECT', 'MATCH,DIRECT']";
+        let base = extract_base_rules(Some(sub)).unwrap();
+        assert_eq!(base, ["MATCH,DIRECT"]);
+        let mut settings = AppSettings::default();
+        settings
+            .active_rule_overlay_mut()
+            .insert_user_rule("DOMAIN,x.test,DIRECT", &base);
+        let mut live = [
+            RuleEntry {
+                rule_type: "Domain".into(),
+                payload: "x.test".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+            RuleEntry {
+                rule_type: "Match".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+        ];
+        for disabled in [false, true] {
+            if disabled {
+                settings
+                    .active_rule_overlay_mut()
+                    .set_disabled(RuleRef::new("MATCH,DIRECT", 0), true);
+                live.swap(0, 1);
+            }
+            let overlay = settings.active_rule_overlay();
+            let resolved = resolve_runtime_rules(Some(sub), overlay).unwrap();
+            assert_eq!(resolved, apply_meow_rule_overlay(&base, overlay));
+            let yaml =
+                build_runtime_config(&settings, OutboundMode::Rule, false, Some(sub)).unwrap();
+            let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+            assert!(parsed.get("rule-providers").is_none());
+            assert_eq!(parsed["rules"], json!(resolved.raw_rules()));
+            assert_eq!(resolved.meow_rule_count(), live.len());
+            assert!(
+                resolved
+                    .align_slots_with_live(&live)
+                    .iter()
+                    .all(Option::is_some)
+            );
+            assert_eq!(
+                resolved.live_disabled_indices(&live),
+                if disabled { vec![0] } else { vec![] }
+            );
+        }
+    }
+
+    #[test]
+    fn filtered_rules_keep_valid_provider_occurrences_and_skip_final_as_a_live_anchor() {
+        use meowoo_model::parse_system_hosts;
+
+        let sub = r#"
+rule-providers:
+  p: {type: http}
+  kept: {type: http, url: 'https://example.com/kept.yaml', path: ./kept.yaml}
+rules:
+  - RULE-SET,kept,DIRECT
+  - RULE-SET,p,DIRECT
+  - RULE-SET,kept,DIRECT
+  - FINAL,DIRECT
+  - MATCH,DIRECT
+"#;
+        let before = sub.replace(
+            "p: {type: http}",
+            "p: {type: http, url: 'https://example.com/p.yaml'}",
+        );
+        let base = extract_base_rules(Some(&before)).unwrap();
+        let second = apply_meow_rule_overlay(&base, None)
+            .rule_ref_at(None, 2)
+            .unwrap();
+        let mut settings = AppSettings::default();
+        let overlay = settings.active_rule_overlay_mut();
+        overlay.set_disabled(second, true);
+        overlay.insert_user_rule("DOMAIN,x.test,DIRECT", &base);
+        let repeated = "RULE-SET,kept,DIRECT";
+        let hosts = parse_system_hosts("127.0.0.1 local.test\n");
+        let resolved =
+            resolve_runtime_rules_with_system_hosts(Some(sub), Some(overlay), &hosts).unwrap();
+        assert_eq!(
+            resolved.raw_rules(),
+            [
+                "DOMAIN,local.test,DIRECT",
+                repeated,
+                repeated,
+                "FINAL,DIRECT",
+                "DOMAIN,x.test,DIRECT",
+                "MATCH,DIRECT"
+            ]
+        );
+        assert_eq!(resolved.meow_rule_count(), 5);
+        assert_eq!(resolved.entries[0].id.occurrence, 0);
+        assert!(!resolved.entries[0].disabled);
+        assert_eq!(resolved.entries[1].id.occurrence, 1);
+        assert!(resolved.entries[1].disabled);
+        let yaml = build_runtime_config_with_system_hosts(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(sub),
+            &hosts,
+        )
+        .unwrap();
+        let parsed: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(
+            parsed["rule-providers"]["kept"]["path"],
+            "providers/kept.yaml"
+        );
+        assert_eq!(parsed["rules"], json!(resolved.raw_rules()));
+    }
+
+    #[test]
+    fn dropping_the_last_rule_uses_the_same_bootstrap_rule_for_edits_and_reload() {
+        let sub = "rule-providers:\n  p: {type: http}\nrules: ['RULE-SET,p,DIRECT']";
+        assert_eq!(
+            extract_base_rules(Some(sub)).unwrap(),
+            [DEFAULT_BOOTSTRAP_RULE]
+        );
+        assert_eq!(
+            resolve_runtime_rules(Some(sub), None).unwrap(),
+            resolve_runtime_rules(None, None).unwrap()
+        );
     }
 
     #[test]
