@@ -46,6 +46,49 @@ async fn checked_rules(
     Ok(live)
 }
 
+fn same_rule_order(rules: &[RuleEntry], before: &RulesSnapshot) -> bool {
+    rules.len() == before.rules.len()
+        && rules.iter().zip(&before.rules).all(|(a, b)| {
+            a.rule_type == b.rule_type && a.payload == b.payload && a.proxy == b.proxy
+        })
+}
+
+async fn restore_disabled_rules(core: &CoreClient, before: &RulesSnapshot) -> Result<(), String> {
+    checked_rules(core, |rules| {
+        same_rule_order(rules, before).then(|| disabled_indices(&before.rules))
+    })
+    .await?;
+    Ok(())
+}
+
+struct HotConfig {
+    yaml: String,
+    before: Option<RulesSnapshot>,
+    expected: Option<meowoo_model::ResolvedRules>,
+}
+
+impl HotConfig {
+    async fn verify_rules(&self, core: Option<&CoreClient>) -> Result<(), String> {
+        let (Some(expected), Some(_)) = (&self.expected, &self.before) else {
+            return Ok(());
+        };
+        let core = core.ok_or("无法连接内核核对规则")?;
+        checked_rules(core, |rules| {
+            if rules.len() != expected.prefix_rules.len() + expected.entries.len()
+                || expected
+                    .align_slots_with_live(rules)
+                    .iter()
+                    .any(Option::is_none)
+            {
+                return None;
+            }
+            Some(expected.live_disabled_indices(rules))
+        })
+        .await?;
+        Ok(())
+    }
+}
+
 pub(super) fn core_is_under_helper(machine: &CoreMachine) -> bool {
     machine.status.is_under_helper() || machine.is_pre_swap_under_helper()
 }
@@ -322,20 +365,37 @@ impl<
         before: &RulesSnapshot,
         yaml: &str,
     ) -> Result<(), String> {
-        let same_order = |rules: &[RuleEntry]| {
-            rules.len() == before.rules.len()
-                && rules.iter().zip(&before.rules).all(|(a, b)| {
-                    a.rule_type == b.rule_type && a.payload == b.payload && a.proxy == b.proxy
-                })
-        };
-        if !core.rules().await.is_ok_and(|s| same_order(&s.rules)) {
+        if !core
+            .rules()
+            .await
+            .is_ok_and(|s| same_rule_order(&s.rules, before))
+        {
             self.apply_live_yaml(yaml).await?;
         }
-        checked_rules(core, |rules| {
-            same_order(rules).then(|| disabled_indices(&before.rules))
-        })
-        .await?;
-        Ok(())
+        restore_disabled_rules(core, before).await
+    }
+
+    async fn restore_hot_config(
+        &mut self,
+        previous: Option<&str>,
+        before: Option<&RulesSnapshot>,
+        wrote_yaml: bool,
+    ) -> Result<(), String> {
+        let disk = if !wrote_yaml {
+            Ok(())
+        } else if let Some(yaml) = previous {
+            atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes())
+        } else {
+            std::fs::remove_file(&self.dirs.config_yaml)
+        };
+        if self.client.is_some() || core_is_under_helper(&self.machine) {
+            self.apply_live_yaml(previous.ok_or("无可恢复的运行配置")?)
+                .await?;
+            if let (Some(core), Some(before)) = (&self.client, before) {
+                restore_disabled_rules(core, before).await?;
+            }
+        }
+        disk.map_err(|err| err.to_string())
     }
 
     pub(super) async fn apply_settings_change(
@@ -366,7 +426,7 @@ impl<
             }
         };
         let eff = effective_settings(candidate, self.active_port);
-        let (yaml, disabled) = match self
+        let applied = match self
             .hot_apply_config(&eff, record_subscription_transition)
             .await
         {
@@ -380,51 +440,44 @@ impl<
                 return None;
             }
         };
-        let commit = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes())
-            .and_then(|()| save_settings(&self.dirs, candidate));
-        if let Err(err) = commit {
-            let under_helper = core_is_under_helper(&self.machine);
-            let restored = if let Some(yaml) = previous {
-                let disk = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
-                let live = async {
-                    self.apply_live_yaml(&yaml).await?;
-                    if let Some(core) = &self.client {
-                        core.set_rules_disabled(&disabled)
-                            .await
-                            .map_err(|err| err.to_string())?;
-                    }
-                    Ok::<(), String>(())
-                }
-                .await;
-                live.and(disk.map_err(|err| err.to_string()))
-            } else if self.client.is_none() && !under_helper {
-                let _ = std::fs::remove_file(&self.dirs.config_yaml);
-                Ok(())
-            } else {
-                Err("无可恢复的运行配置".to_owned())
-            };
-            match restored {
-                Ok(()) => self.emit.toast_formatted_error(
-                    "保存设置失败，已撤销变更",
-                    format_io_error("保存设置", &err),
-                ),
+        let mut wrote_yaml = false;
+        let commit = match applied.verify_rules(self.client.as_ref()).await {
+            Ok(()) => atomic_write_private(&self.dirs.config_yaml, applied.yaml.as_bytes())
+                .and_then(|()| {
+                    wrote_yaml = true;
+                    save_settings(&self.dirs, candidate)
+                })
+                .map_err(|err| ("保存设置", format_io_error("保存设置", &err))),
+            Err(err) => Err((
+                "应用规则",
+                FormattedError::with_detail("内核规则顺序或禁用状态未能生效。", err),
+            )),
+        };
+        if let Err((stage, err)) = commit {
+            match self
+                .restore_hot_config(previous.as_deref(), applied.before.as_ref(), wrote_yaml)
+                .await
+            {
+                Ok(()) => self
+                    .emit
+                    .toast_formatted_error(format!("{stage}失败，已撤销变更"), err),
                 Err(reason) => self.emit.toast_formatted_error(
-                    "保存设置和恢复配置均失败",
+                    format!("{stage}和恢复配置均失败"),
                     FormattedError::with_detail(
-                        "保存设置失败，且无法自动恢复原配置，请展开详情排查原因。",
-                        format!("{err}；{reason}"),
+                        format!("{stage}失败，且无法自动恢复原配置，请展开详情排查原因。"),
+                        format!("{}；{reason}", err.detail.unwrap_or(err.summary)),
                     ),
                 ),
             }
             return None;
         }
+        let yaml = applied.yaml;
         self.emit
             .send(BackendEvent::Settings(Box::new(candidate.clone())));
         self.emit.send(BackendEvent::ProxyDialers(
             meowoo_core_manager::config_gen::runtime_dialers(&yaml),
         ));
         let proxies = if let Some(c) = self.client.as_ref() {
-            replay_active_disabled_rules(c, &self.dirs, candidate, &self.system_hosts).await;
             if !visibility.main_visible
                 && (record_subscription_transition
                     || (self.streams.is_hibernating() && visibility.popover_visible))
@@ -448,7 +501,7 @@ impl<
         &mut self,
         eff: &AppSettings,
         record_subscription_transition: bool,
-    ) -> Result<(String, Vec<(usize, bool)>), String> {
+    ) -> Result<HotConfig, String> {
         let active_sub_yaml = load_active_profile_yaml(&self.dirs, eff)?;
         let under_helper = core_is_under_helper(&self.machine);
         let tun_req = under_helper && self.helper.tun_desired;
@@ -482,17 +535,28 @@ impl<
             let _ = std::fs::remove_file(&candidate_path);
             validation.map_err(|err| err.to_string())?;
         }
-        let disabled = if let Some(core) = &self.client {
-            core.rules()
-                .await
-                .map_err(|err| format!("读取现有规则状态失败：{err}"))?
-                .rules
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, rule)| rule.extra.disabled.then_some((index, true)))
-                .collect()
+        let expected = eff
+            .active_rule_overlay()
+            .filter(|overlay| !overlay.is_empty())
+            .map(|overlay| {
+                resolve_runtime_rules_with_system_hosts(
+                    active_sub_yaml.as_deref(),
+                    Some(overlay),
+                    &self.system_hosts,
+                )
+            })
+            .transpose()
+            .map_err(|err| err.to_string())?;
+        let before = if let Some(core) = &self.client {
+            Some(
+                core.rules()
+                    .await
+                    .map_err(|err| format!("读取现有规则状态失败：{err}"))?,
+            )
+        } else if expected.is_some() && (under_helper || self.machine.has_live_core()) {
+            return Err("无法连接内核核对规则".into());
         } else {
-            Vec::new()
+            None
         };
         if record_subscription_transition && let Some(core) = &self.client {
             self.accounting
@@ -502,7 +566,11 @@ impl<
         self.streams.cancel_bootstrap();
         self.apply_live_yaml(&yaml).await?;
         self.invalidate_route(false);
-        Ok((yaml, disabled))
+        Ok(HotConfig {
+            yaml,
+            before,
+            expected,
+        })
     }
 
     async fn apply_live_yaml(&mut self, yaml: &str) -> Result<(), String> {
@@ -524,7 +592,7 @@ impl<
 
     pub(super) async fn hot_apply_system_hosts_update(&mut self) -> Result<(), String> {
         let eff = effective_settings(&self.settings, self.active_port);
-        let (yaml, _disabled) = self.hot_apply_config(&eff, false).await?;
+        let HotConfig { yaml, .. } = self.hot_apply_config(&eff, false).await?;
         let _ = atomic_write_private(&self.dirs.config_yaml, yaml.as_bytes());
         if let Some(c) = self.client.as_ref() {
             replay_active_disabled_rules(c, &self.dirs, &self.settings, &self.system_hosts).await;

@@ -11483,6 +11483,242 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
     srv.abort();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleReloadCase {
+    RefreshIgnoredDisable,
+    SwitchWrongOrder,
+    ReloadRejectedDisable,
+    RollbackIgnoredDisable,
+    NoOverlay,
+}
+
+async fn exercise_rule_reload(case: RuleReloadCase) {
+    use RuleReloadCase::*;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    if CoreStore::new(dirs.clone(), None).resolve_binary().is_err() {
+        eprintln!("skipping rule reload: no meow validator installed");
+        return;
+    }
+    let profile =
+        "proxies: []\nrules: ['MATCH,REJECT', 'DOMAIN,old.test,DIRECT', 'MATCH,DIRECT']\n";
+    let updated = profile.replace("old.test", "new.test");
+    std::fs::write(dirs.profile_path("old"), profile).unwrap();
+    std::fs::write(dirs.profile_path("next"), &updated).unwrap();
+    let mut initial = AppSettings {
+        active_subscription_id: Some("old".into()),
+        subscriptions: ["old", "next"]
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                kind: SubscriptionKind::LocalFile,
+                ..Default::default()
+            })
+            .into(),
+        ..Default::default()
+    };
+    if case != NoOverlay {
+        initial
+            .active_rule_overlay_mut()
+            .set_disabled(meowoo_model::RuleRef::new("MATCH,REJECT", 0), true);
+    }
+    let command = match case {
+        RefreshIgnoredDisable => {
+            let source = dirs.root.join("source.yaml");
+            std::fs::write(&source, &updated).unwrap();
+            write_local_profile_source(&dirs, "old", &source).unwrap();
+            UiCommand::RefreshSubscription("old".into())
+        }
+        SwitchWrongOrder => {
+            initial
+                .rule_overlays
+                .entry("next".into())
+                .or_default()
+                .record_move(
+                    meowoo_model::RuleRef::new("DOMAIN,new.test,DIRECT", 0),
+                    RulePlacement::Top,
+                    &extract_base_rules(Some(&updated)).unwrap(),
+                );
+            UiCommand::SwitchSubscription("next".into())
+        }
+        _ => UiCommand::ReloadConfig,
+    };
+    save_settings(&dirs, &initial).unwrap();
+    let original_yaml = meowoo_core_manager::build_runtime_config(
+        &initial,
+        OutboundMode::Rule,
+        false,
+        Some(profile),
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, original_yaml.as_bytes()).unwrap();
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let client = CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
+    let reloads = Arc::new(Mutex::new(Vec::new()));
+    let applied = Arc::clone(&reloads);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let gets = Arc::clone(&reads);
+    let server = tokio::spawn(async move {
+        let mut rows = [
+            json!({"type":"Match","proxy":"REJECT"}),
+            json!({"type":"Domain","payload":"old.test","proxy":"DIRECT"}),
+            json!({"type":"Match","proxy":"DIRECT"}),
+        ];
+        // The live domain is disabled too, independently of the saved overlay.
+        if case != NoOverlay {
+            rows[0]["extra"]["disabled"] = true.into();
+            rows[1]["extra"]["disabled"] = true.into();
+        }
+        let mut loads = 0;
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut request = String::new();
+            stream.read_line(&mut request).await.unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                if stream.read_line(&mut header).await.unwrap() == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((key, value)) = header.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut bytes = vec![0; length];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let mut status = 200;
+            let mut body = json!({});
+            if request.starts_with("GET /rules ") {
+                gets.fetch_add(1, Ordering::SeqCst);
+                body = json!({"rules": rows});
+            } else if request.starts_with("PUT /configs") {
+                let config: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let yaml = String::from_utf8(
+                    STANDARD
+                        .decode(config["payload"].as_str().unwrap())
+                        .unwrap(),
+                )
+                .unwrap();
+                rows[1]["payload"] = if yaml.contains("new.test") {
+                    "new.test"
+                } else {
+                    "old.test"
+                }
+                .into();
+                for row in &mut rows {
+                    row["extra"]["disabled"] = false.into();
+                }
+                applied.lock().unwrap().push(yaml);
+                loads += 1;
+            } else if request.starts_with("PATCH /rules/disable") {
+                if loads == 1 && case == ReloadRejectedDisable {
+                    status = 503;
+                } else if loads == 2 && case != RollbackIgnoredDisable {
+                    let patch: std::collections::BTreeMap<usize, bool> =
+                        serde_json::from_slice(&bytes).unwrap();
+                    for (i, disabled) in patch {
+                        rows[i]["extra"]["disabled"] = disabled.into();
+                    }
+                }
+            }
+            let reply = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.to_string().len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+
+    let (emit, rx) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &initial, &Arc::default(), &emit);
+    rt.client = Some(client.clone());
+    rt.streams.visibility = UiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    };
+    rt.handle_command(command).await;
+    let events = drain_events(&rx);
+    let configs = reloads.lock().unwrap().clone();
+    if case == NoOverlay {
+        assert_eq!(configs.len(), 1, "{events:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, BackendEvent::Toast(t) if t.level == ToastLevel::Success))
+        );
+    } else {
+        assert_eq!(configs.len(), 2, "{case:?}: {events:?}");
+        assert_eq!(configs[1], original_yaml);
+        if matches!(case, RefreshIgnoredDisable | SwitchWrongOrder) {
+            assert!(configs[0].contains("new.test"));
+        }
+        assert_eq!(rt.settings, initial);
+        assert_eq!(crate::load_settings_with_env(&dirs, false, None), initial);
+        assert_eq!(
+            std::fs::read_to_string(&dirs.config_yaml).unwrap(),
+            original_yaml
+        );
+        assert_eq!(
+            std::fs::read_to_string(dirs.profile_path("old")).unwrap(),
+            profile
+        );
+        let failed = case == RollbackIgnoredDisable;
+        let title = if failed {
+            "恢复配置均失败"
+        } else {
+            "已撤销变更"
+        };
+        assert!(events.iter().any(|ev| matches!(ev, BackendEvent::Toast(t)
+            if t.level == ToastLevel::Error && t.title.contains("应用规则") && t.title.contains(title))), "{case:?}: {events:?}");
+        for event in events {
+            match event {
+                BackendEvent::Toast(t) => {
+                    assert_ne!(t.level, ToastLevel::Success);
+                    assert!(!failed || !t.title.contains("已撤销"));
+                }
+                BackendEvent::Settings(s) => assert_eq!(*s, initial),
+                BackendEvent::Subscriptions(_, id) => assert_eq!(id.as_deref(), Some("old")),
+                _ => {}
+            }
+        }
+        let live = client.rules().await.unwrap().rules;
+        assert_eq!(live[1].payload, "old.test");
+        assert_eq!(
+            live.iter().map(|r| r.extra.disabled).collect::<Vec<_>>(),
+            [!failed, !failed, false]
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn rule_overlay_failure_aborts_refresh_switch_and_reload_and_verifies_rollback() {
+    for case in [
+        RuleReloadCase::RefreshIgnoredDisable,
+        RuleReloadCase::SwitchWrongOrder,
+        RuleReloadCase::ReloadRejectedDisable,
+        RuleReloadCase::RollbackIgnoredDisable,
+    ] {
+        exercise_rule_reload(case).await;
+    }
+}
+
+#[tokio::test]
+async fn rule_reload_without_overlay_only_reads_the_existing_rollback_snapshot() {
+    exercise_rule_reload(RuleReloadCase::NoOverlay).await;
+}
+
 #[tokio::test]
 async fn live_rule_write_failures_restore_order_disabled_bits_and_both_files() {
     let temp = tempfile::tempdir().unwrap();
