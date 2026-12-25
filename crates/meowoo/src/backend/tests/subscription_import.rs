@@ -497,20 +497,25 @@ async fn a_credential_repeated_in_a_node_alias_or_pasted_as_a_name_stays_out_of_
     let node = "trojan://demo-password@node.invalid:443#Tokyo-demo-password";
     let info = preview(&mut rt, &events, 7, node).await.unwrap();
     assert!(!info.suggested_name.contains("demo-password"));
-    rt.handle_command(UiCommand::ConfirmSubscription {
-        request_id: 7,
-        name: "proxies: [{password: demo-password}]".into(),
-        activate: false,
-    })
-    .await;
-    assert!(drain_events(&events).iter().any(|ev| matches!(
-        ev,
-        BackendEvent::SubscriptionImportResult {
+    for name in [
+        "proxies: [{password: demo-password}]",
+        "obfs-password: demo",
+    ] {
+        rt.handle_command(UiCommand::ConfirmSubscription {
             request_id: 7,
-            result: Err(_)
-        }
-    )));
-    assert!(rt.settings.subscriptions.is_empty());
+            name: name.into(),
+            activate: false,
+        })
+        .await;
+        assert!(drain_events(&events).iter().any(|ev| matches!(
+            ev,
+            BackendEvent::SubscriptionImportResult {
+                request_id: 7,
+                result: Err(_)
+            }
+        )));
+        assert!(rt.settings.subscriptions.is_empty());
+    }
     let id = confirm(&mut rt, &events, 7, false).await.unwrap();
     rt.handle_command(UiCommand::EditSubscription {
         id,
@@ -562,6 +567,7 @@ async fn source_only_edit_preserves_a_legacy_label_without_allowing_a_new_one() 
         "rules: 家庭",
         "rules: [MATCH,DIRECT]",
         "password: demo-password",
+        "obfs-password: demo",
         NODE,
     ] {
         rt.handle_command(edit(name)).await;

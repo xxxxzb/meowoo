@@ -84,6 +84,7 @@ fn contains_subscription_credential(name: &str) -> bool {
     const FIELDS: &[&str] = &[
         "username",
         "password",
+        "obfs-password",
         "token",
         "access-token",
         "auth",
@@ -1256,6 +1257,7 @@ mod tests {
             "{proxies: []}",
             "rules: 办公",
             "Password: example",
+            "obfs-password: example",
             "token=example",
             "user:example@node.invalid",
             "https://user@example.invalid",
@@ -1282,6 +1284,7 @@ mod tests {
         }
         for name in [
             "password: example",
+            "OBFS-password=example",
             "auth: example",
             "rules: token=example",
             "rules: https://example.invalid",
