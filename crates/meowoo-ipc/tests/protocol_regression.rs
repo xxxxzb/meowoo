@@ -35,123 +35,24 @@ use meowoo_model::{
     TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
 };
 
-/// Exhaustive compile-time witness ensuring every `UiCommand` variant has a regression sample.
-fn ui_command_tag(cmd: &UiCommand) -> &'static str {
-    match cmd {
-        UiCommand::SetMode(_) => "SetMode",
-        UiCommand::ToggleSystemProxy => "ToggleSystemProxy",
-        UiCommand::ForceTakeoverSystemProxy => "ForceTakeoverSystemProxy",
-        UiCommand::ToggleTun => "ToggleTun",
-        UiCommand::InstallHelper => "InstallHelper",
-        UiCommand::UninstallHelper => "UninstallHelper",
-        UiCommand::SelectProxy { .. } => "SelectProxy",
-        UiCommand::SetDialerProxy { .. } => "SetDialerProxy",
-        UiCommand::TestChainDelay { .. } => "TestChainDelay",
-        UiCommand::TestGroupDelay { .. } => "TestGroupDelay",
-        UiCommand::CloseConnection(_) => "CloseConnection",
-        UiCommand::SetPrivacyMode(_) => "SetPrivacyMode",
-        UiCommand::RefreshExit => "RefreshExit",
-        UiCommand::SetDomainHistory(_) => "SetDomainHistory",
-        UiCommand::CloseConnections(_) => "CloseConnections",
-        UiCommand::DiagnoseSite { .. } => "DiagnoseSite",
-        UiCommand::CloseAllConnections => "CloseAllConnections",
-        UiCommand::ToggleRule { .. } => "ToggleRule",
-        UiCommand::ReorderRule { .. } => "ReorderRule",
-        UiCommand::AppendRule { .. } => "AppendRule",
-        UiCommand::RefreshRuleProvider(_) => "RefreshRuleProvider",
-        UiCommand::RefreshAllRuleProviders => "RefreshAllRuleProviders",
-        UiCommand::QueryDns(_) => "QueryDns",
-        UiCommand::FlushDnsCache => "FlushDnsCache",
-        UiCommand::FlushFakeIp => "FlushFakeIp",
-        UiCommand::SetMixedPort(_) => "SetMixedPort",
-        UiCommand::SetAllowLan(_) => "SetAllowLan",
-        UiCommand::SetSystemProxyBypass(_) => "SetSystemProxyBypass",
-        UiCommand::SetDnsStrategy(_) => "SetDnsStrategy",
-        UiCommand::SetIpv6(_) => "SetIpv6",
-        UiCommand::SetDnsMode(_) => "SetDnsMode",
-        UiCommand::SetDnsUpstream(_) => "SetDnsUpstream",
-        UiCommand::SetLogLevel(_) => "SetLogLevel",
-        UiCommand::SetLaunchAtLogin(_) => "SetLaunchAtLogin",
-        UiCommand::SetAutoCheckAppUpdate(_) => "SetAutoCheckAppUpdate",
-        UiCommand::SetUpdateChannel(_) => "SetUpdateChannel",
-        UiCommand::CheckAppUpdate => "CheckAppUpdate",
-        UiCommand::RestartToApplyAppUpdate => "RestartToApplyAppUpdate",
-        UiCommand::OpenAppReleasePage(_) => "OpenAppReleasePage",
-        UiCommand::CheckCoreUpdate => "CheckCoreUpdate",
-        UiCommand::StartCoreUpgrade { .. } => "StartCoreUpgrade",
-        UiCommand::ReloadConfig => "ReloadConfig",
-        UiCommand::PreviewSubscription { .. } => "PreviewSubscription",
-        UiCommand::ConfirmSubscription { .. } => "ConfirmSubscription",
-        UiCommand::DiscardSubscriptionPreview(_) => "DiscardSubscriptionPreview",
-        UiCommand::AddRemoteSubscription { .. } => "AddRemoteSubscription",
-        UiCommand::AddLocalProfile { .. } => "AddLocalProfile",
-        UiCommand::AddProxyLinks { .. } => "AddProxyLinks",
-        UiCommand::SwitchSubscription(_) => "SwitchSubscription",
-        UiCommand::RefreshSubscription(_) => "RefreshSubscription",
-        UiCommand::LoadSubscriptionSource(_) => "LoadSubscriptionSource",
-        UiCommand::EditSubscription { .. } => "EditSubscription",
-        UiCommand::DeleteSubscription(_) => "DeleteSubscription",
-        UiCommand::ConfigureSubscriptionUsage { .. } => "ConfigureSubscriptionUsage",
-        UiCommand::CalibrateSubscriptionUsage { .. } => "CalibrateSubscriptionUsage",
-        UiCommand::SyncSubscriptionUsage(_) => "SyncSubscriptionUsage",
-        UiCommand::RetryCore => "RetryCore",
-        UiCommand::OpenLogFolder => "OpenLogFolder",
-        UiCommand::RevealConfigFile => "RevealConfigFile",
-        UiCommand::SaveSettings(_) => "SaveSettings",
-        UiCommand::WindowPage(_) => "WindowPage",
-        UiCommand::SetUiVisibility { .. } => "SetUiVisibility",
-        UiCommand::Quit => "Quit",
-    }
-}
-
-/// Exhaustive compile-time witness ensuring every `BackendEvent` variant has a regression sample.
-fn backend_event_tag(ev: &BackendEvent) -> &'static str {
-    match ev {
-        BackendEvent::CoreStatus(_) => "CoreStatus",
-        BackendEvent::UpdateRestore(_) => "UpdateRestore",
-        BackendEvent::Capabilities { .. } => "Capabilities",
-        BackendEvent::Traffic(_) => "Traffic",
-        BackendEvent::TrafficAccounting(_) => "TrafficAccounting",
-        BackendEvent::ProcessMemory(_) => "ProcessMemory",
-        BackendEvent::Statistics(_) => "Statistics",
-        BackendEvent::ProxyDialers(_) => "ProxyDialers",
-        BackendEvent::Proxies(_) => "Proxies",
-        BackendEvent::GroupDelayTesting { .. } => "GroupDelayTesting",
-        BackendEvent::Connections(_) => "Connections",
-        BackendEvent::Rules(_) => "Rules",
-        BackendEvent::RuleProviders(_) => "RuleProviders",
-        BackendEvent::DnsResults(_) => "DnsResults",
-        BackendEvent::DnsQueryAnswer(_) => "DnsQueryAnswer",
-        BackendEvent::LogsBatch(_) => "LogsBatch",
-        BackendEvent::Config(_) => "Config",
-        BackendEvent::Settings(_) => "Settings",
-        BackendEvent::ActivePort(_) => "ActivePort",
-        BackendEvent::SystemProxy(_) => "SystemProxy",
-        BackendEvent::SystemProxyTakeoverRequired(_) => "SystemProxyTakeoverRequired",
-        BackendEvent::Tun(_) => "Tun",
-        BackendEvent::HelperService(_) => "HelperService",
-        BackendEvent::SiteDiagnosis(_) => "SiteDiagnosis",
-        BackendEvent::RuleSaved { .. } => "RuleSaved",
-        BackendEvent::PrivacyMode { .. } => "PrivacyMode",
-        BackendEvent::RouteChanged { .. } => "RouteChanged",
-        BackendEvent::ExitChecking(_) => "ExitChecking",
-        BackendEvent::ExitIp { .. } => "ExitIp",
-        BackendEvent::CoreUpdateChecked(_) => "CoreUpdateChecked",
-        BackendEvent::CoreUpdateChecking(_) => "CoreUpdateChecking",
-        BackendEvent::CoreUpgradeProgress { .. } => "CoreUpgradeProgress",
-        BackendEvent::CoreUpgradeStage(_) => "CoreUpgradeStage",
-        BackendEvent::AppUpdateStatus(_) => "AppUpdateStatus",
-        BackendEvent::RequestAppQuitForUpdate => "RequestAppQuitForUpdate",
-        BackendEvent::Subscriptions(_, _) => "Subscriptions",
-        BackendEvent::SubscriptionPreview { .. } => "SubscriptionPreview",
-        BackendEvent::SubscriptionImportResult { .. } => "SubscriptionImportResult",
-        BackendEvent::SubscriptionImportFinished { .. } => "SubscriptionImportFinished",
-        BackendEvent::SubscriptionSourceLoaded { .. } => "SubscriptionSourceLoaded",
-        BackendEvent::SubscriptionEditFinished { .. } => "SubscriptionEditFinished",
-        BackendEvent::ConfigPath(_) => "ConfigPath",
-        BackendEvent::SystemHostsRuleCount(_) => "SystemHostsRuleCount",
-        BackendEvent::Toast(_) => "Toast",
-    }
+// Derive the exhaustive match from the very constructors sent through the codec.
+macro_rules! roundtrip_variants {
+    (
+        $wrap:ident,
+        $( $ty:ident::$variant:ident $( ( $($args:tt)* ) )? $( { $($fields:tt)* } )? ),+ $(,)?
+    ) => {{
+        let samples = [
+            $( $ty::$variant $( ( $($args)* ) )? $( { $($fields)* } )? ),+
+        ];
+        for sample in samples {
+            #[deny(unreachable_patterns)]
+            let tag = match &sample {
+                $( $ty::$variant { .. } => stringify!($ty::$variant), )+
+            };
+            let msg = IpcMessage::$wrap(sample);
+            assert_eq!(roundtrip_message(&msg), msg, "roundtrip failed for {tag}");
+        }
+    }};
 }
 
 fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
@@ -225,7 +126,8 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
     };
 
-    let samples = vec![
+    roundtrip_variants!(
+        command,
         UiCommand::SetMode(OutboundMode::Global),
         UiCommand::ToggleSystemProxy,
         UiCommand::ForceTakeoverSystemProxy,
@@ -350,20 +252,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             popover_visible: false,
         },
         UiCommand::Quit,
-    ];
-
-    let mut seen_tags = std::collections::BTreeSet::new();
-    for cmd in samples {
-        let tag = ui_command_tag(&cmd);
-        assert!(
-            seen_tags.insert(tag),
-            "duplicate UiCommand sample for {tag}"
-        );
-        let msg = IpcMessage::command(cmd);
-        let decoded = roundtrip_message(&msg);
-        assert_eq!(decoded, msg, "roundtrip failed for UiCommand::{tag}");
-    }
-    assert_eq!(seen_tags.len(), 63, "expected all 63 UiCommand variants");
+    );
 }
 
 #[test]
@@ -514,7 +403,8 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         )]),
     };
 
-    let primary_samples = vec![
+    roundtrip_variants!(
+        event,
         BackendEvent::UpdateRestore(UpdateRestore::Restoring),
         BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
@@ -747,20 +637,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             Some("检测到其他代理软件正在接管系统代理".into()),
             Some("endpoint=127.0.0.1:6152".into()),
         )),
-    ];
-
-    let mut seen_tags = std::collections::BTreeSet::new();
-    for ev in primary_samples {
-        let tag = backend_event_tag(&ev);
-        assert!(
-            seen_tags.insert(tag),
-            "duplicate BackendEvent sample for {tag}"
-        );
-        let msg = IpcMessage::event(ev);
-        let decoded = roundtrip_message(&msg);
-        assert_eq!(decoded, msg, "roundtrip failed for BackendEvent::{tag}");
-    }
-    assert_eq!(seen_tags.len(), 44, "expected all 44 BackendEvent variants");
+    );
 
     // Additional nested enum coverage for CoreStatus, AppUpdateStatus, TunStatus, SystemProxyState, HelperServiceState.
     let extra_events = vec![
