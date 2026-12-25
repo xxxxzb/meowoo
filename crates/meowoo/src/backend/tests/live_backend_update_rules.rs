@@ -6,9 +6,11 @@ const SUB: &str = "work";
 const BASE: &str = "DOMAIN,example.test,DIRECT";
 const USER: &str = "DOMAIN,one.test,DIRECT";
 const NEW: &str = "DOMAIN,unrelated.test,REJECT";
+const PLAIN: &str = "IP-CIDR,10.0.0.0/8,DIRECT";
+const LIMITED: &str = "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve";
 
-fn old_settings() -> AppSettings {
-    let mut settings = AppSettings {
+fn subscription_settings() -> AppSettings {
+    AppSettings {
         mixed_port: pick_free_port(),
         subscriptions: vec![SubscriptionMeta {
             id: SUB.into(),
@@ -16,7 +18,11 @@ fn old_settings() -> AppSettings {
         }],
         active_subscription_id: Some(SUB.into()),
         ..Default::default()
-    };
+    }
+}
+
+fn old_settings() -> AppSettings {
+    let mut settings = subscription_settings();
     let overlay = settings.active_rule_overlay_mut();
     overlay.record_append(USER);
     overlay.record_move(
@@ -291,31 +297,207 @@ async fn rule_server(
     (client, server)
 }
 
+fn cidr_snapshot() -> RulesSnapshot {
+    serde_json::from_value(json!({"rules":[
+        {"index":0,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"},
+        {"index":1,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"}
+    ]}))
+    .unwrap()
+}
+
+fn rule_edits(revision: u64) -> [UiCommand; 3] {
+    [
+        UiCommand::ToggleRule {
+            revision,
+            index: 0,
+            disabled: true,
+        },
+        UiCommand::ReorderRule {
+            revision,
+            from: 0,
+            to: 1,
+        },
+        UiCommand::AppendRule {
+            request_id: 2,
+            subscription_id: Some(SUB.into()),
+            rule: NEW.into(),
+        },
+    ]
+}
+
+#[tokio::test]
+async fn handoff_without_overlay_blocks_edits_when_raw_rules_differ() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let settings = subscription_settings();
+    save_settings(&dirs, &settings).unwrap();
+    let original = std::fs::read(&dirs.settings_json).unwrap();
+    let profile = format!("rules: ['{LIMITED}', '{PLAIN}']\n");
+    let swapped = format!("rules: ['{PLAIN}', '{LIMITED}']\n");
+    let duplicate = format!("{swapped}{profile}");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let writes = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&writes);
+    let live = cidr_snapshot();
+    let revision = live.edit_revision(Some(SUB));
+    let (client, server) = rule_server(move |request| {
+        if !request.starts_with("GET /rules ") {
+            observed.fetch_add(1, Ordering::SeqCst);
+        }
+        Some(live.clone())
+    })
+    .await;
+    rt.client = Some(client.clone());
+    for yaml in [Some(swapped), Some(duplicate), None] {
+        if let Some(raw) = &yaml {
+            atomic_write_private(&dirs.config_yaml, raw.as_bytes()).unwrap();
+        } else {
+            std::fs::remove_file(&dirs.config_yaml).unwrap();
+        }
+        rt.sync_adopted_rules(&client, &settings).await.unwrap();
+        for command in rule_edits(revision) {
+            rt.handle_command(command).await;
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            assert!(drain_events(&events).iter().any(|e| matches!(e,
+                BackendEvent::Toast(t) if t.title.contains("重新加载配置"))));
+            assert_eq!(rt.settings, settings);
+            assert_eq!(std::fs::read(&dirs.settings_json).unwrap(), original);
+            assert_eq!(std::fs::read_to_string(&dirs.config_yaml).ok(), yaml);
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(dirs.profile_path(SUB)).unwrap(),
+        profile
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn edits_resume_after_reloading_cidr_rules_and_restarting_the_core() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping rule handoff edits: no meow binary installed");
+        return;
+    };
+    let settings = subscription_settings();
+    let profile = format!("rules: ['{LIMITED}', '{PLAIN}']\n");
+    let swapped = format!("rules: ['{PLAIN}', '{LIMITED}']\n");
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let yaml = meowoo_core_manager::build_runtime_config(
+        &settings,
+        OutboundMode::Rule,
+        false,
+        Some(&swapped),
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let (emit, _events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    rt.client = Some(client.clone());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, settings.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    let initial = client.rules().await.unwrap();
+    assert_eq!(rule_summary(&initial), rule_summary(&cidr_snapshot()));
+    let toggle = |snapshot: &RulesSnapshot, index, disabled| UiCommand::ToggleRule {
+        revision: snapshot.edit_revision(Some(SUB)),
+        index,
+        disabled,
+    };
+    rt.handle_command(toggle(&initial, 0, true)).await;
+    assert_eq!(
+        rule_summary(&client.rules().await.unwrap()),
+        rule_summary(&initial)
+    );
+    assert!(!dirs.settings_json.exists());
+
+    rt.handle_command(UiCommand::ReloadConfig).await;
+    rt.handle_command(toggle(&initial, 0, true)).await;
+    assert_eq!(
+        rt.settings.active_rule_overlay().unwrap().disabled_rules,
+        [RuleRef::new(LIMITED, 0)]
+    );
+    rt.handle_command(UiCommand::AppendRule {
+        request_id: 1,
+        subscription_id: Some(SUB.into()),
+        rule: NEW.into(),
+    })
+    .await;
+    let added = client.rules().await.unwrap();
+    assert_eq!(added.rules[2].payload, "unrelated.test");
+    assert!(added.rules[0].extra.disabled && !added.rules[1].extra.disabled);
+    rt.handle_command(UiCommand::ReorderRule {
+        revision: added.edit_revision(Some(SUB)),
+        from: 2,
+        to: 0,
+    })
+    .await;
+    let moved = client.rules().await.unwrap();
+    assert_eq!(moved.rules[0].payload, "unrelated.test");
+    assert!(moved.rules[1].extra.disabled && !moved.rules[2].extra.disabled);
+    core.stop_gracefully().await;
+
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    let mut restarted = isolated_runtime(&dirs, &saved, &Arc::default(), &emit);
+    restarted.client = Some(client.clone());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, saved.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    restarted.sync_adopted_rules(&client, &saved).await.unwrap();
+    let restored = client.rules().await.unwrap();
+    assert_eq!(rule_summary(&restored), rule_summary(&moved));
+    restarted.handle_command(toggle(&restored, 1, false)).await;
+    assert!(
+        client
+            .rules()
+            .await
+            .unwrap()
+            .rules
+            .iter()
+            .all(|r| !r.extra.disabled)
+    );
+    core.stop_gracefully().await;
+    let yaml = std::fs::read_to_string(&dirs.config_yaml).unwrap();
+    assert_eq!(
+        extract_base_rules(Some(&yaml)).unwrap(),
+        [NEW, LIMITED, PLAIN]
+    );
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    assert!(
+        saved
+            .active_rule_overlay()
+            .unwrap()
+            .disabled_rules
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn handoff_checks_raw_rules_before_restoring_missing_disables() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(tmp.path().join("app"));
     dirs.ensure_layout().unwrap();
-    let mut settings = old_settings();
-    settings.rule_overlays.clear();
-    let plain = "IP-CIDR,10.0.0.0/8,DIRECT";
-    let limited = format!("{plain},no-resolve");
+    let mut settings = subscription_settings();
     settings
         .active_rule_overlay_mut()
-        .set_disabled(RuleRef::new(&limited, 0), true);
-    let profile = format!("rules: ['{limited}', '{plain}']\n");
-    let swapped = format!("rules: ['{plain}', '{limited}']\n");
+        .set_disabled(RuleRef::new(LIMITED, 0), true);
+    let profile = format!("rules: ['{LIMITED}', '{PLAIN}']\n");
+    let swapped = format!("rules: ['{PLAIN}', '{LIMITED}']\n");
     atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
     let (emit, _events) = test_emitter();
     let rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
-    let initial: RulesSnapshot = serde_json::from_value(json!({"rules":[
-        {"index":0,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"},
-        {"index":1,"type":"IPCIDR","payload":"10.0.0.0/8","proxy":"DIRECT"}
-    ]}))
-    .unwrap();
     for (yaml, changed) in [(&swapped, false), (&profile, true), (&profile, false)] {
         atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
-        let mut live = initial.clone();
+        let mut live = cidr_snapshot();
         let writes = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&writes);
         let (client, server) = rule_server(move |request| {
@@ -460,23 +642,7 @@ async fn handoff_and_edits_never_write_unknown_lists() {
         *responses.lock().unwrap() = vec![snapshot.clone()];
         rt.sync_adopted_rules(&client, &settings).await.unwrap();
         let revision = snapshot.edit_revision(Some(SUB));
-        for command in [
-            UiCommand::ToggleRule {
-                revision,
-                index: 0,
-                disabled: true,
-            },
-            UiCommand::ReorderRule {
-                revision,
-                from: 0,
-                to: 1,
-            },
-            UiCommand::AppendRule {
-                request_id: 2,
-                subscription_id: Some(SUB.into()),
-                rule: NEW.into(),
-            },
-        ] {
+        for command in rule_edits(revision) {
             rt.handle_command(command).await;
             assert!(
                 drain_events(&events).iter().any(|e| matches!(e,

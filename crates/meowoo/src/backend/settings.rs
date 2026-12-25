@@ -69,11 +69,16 @@ fn handoff_moves(
 
 fn read_adopted_config(dirs: &AppDirs, expected: &ResolvedRules) -> Result<String, String> {
     let yaml = std::fs::read_to_string(&dirs.config_yaml).map_err(|e| e.to_string())?;
-    let saved = meowoo_helper_proto::parse_yaml_no_duplicate_keys(&yaml)?;
-    if saved["rules"] != serde_json::json!(expected.raw_rules()) {
-        return Err("运行配置与接管的规则不符".into());
-    }
+    verify_runtime_rules(&yaml, expected)?;
     Ok(yaml)
+}
+
+fn verify_runtime_rules(yaml: &str, expected: &ResolvedRules) -> Result<(), String> {
+    let saved = meowoo_helper_proto::parse_yaml_no_duplicate_keys(yaml)?;
+    if saved["rules"] != serde_json::json!(expected.raw_rules()) {
+        return Err("运行配置与预期的规则不符".into());
+    }
+    Ok(())
 }
 
 async fn confirm_rule_state(core: &CoreClient, expected: &ResolvedRules) -> Result<(), String> {
@@ -456,8 +461,13 @@ impl<
             }
         };
         let original = match &previous {
-            Some(yaml) => yaml.clone(),
-            None => render(&self.settings)?,
+            Some(yaml) if verify_runtime_rules(yaml, &current).is_ok() => yaml.clone(),
+            None if profile.is_none() && current.raw_rules() == base => render(&self.settings)?,
+            _ => {
+                self.emit
+                    .toast(ToastLevel::Warning, "规则列表已变化，请重新加载配置", None);
+                return Err(());
+            }
         };
         let mut wrote_yaml = false;
         let result = async {
