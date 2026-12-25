@@ -3,6 +3,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ./scripts/test-cargo-worktrees.sh
+# Read-only mock uploads must be removable without prompting on a terminal.
+exec </dev/null
 test_dir=$(mktemp -d)
 trap 'rm -r "$test_dir"' EXIT
 mkdir "$test_dir/scripts" "$test_dir/bin" "$test_dir/remote"
