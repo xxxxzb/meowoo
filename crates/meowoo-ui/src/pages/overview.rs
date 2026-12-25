@@ -97,34 +97,42 @@ fn route_bar(s: &UiState, p: &Palette) -> El {
                 },
             ));
         }
-        bar = bar.child(
-            el().key("ov-copy-proxy")
-                .role("button")
-                .label("复制本地代理地址")
-                .cursor(Cursor::Pointer)
-                .h(28.0)
-                .px(10.0)
-                .center()
-                .radius(7.0)
-                .hover(p.nav_hover)
-                .child(
-                    text(format!(
-                        "复制代理地址 · {}",
-                        s.app.active_mixed_port().get()
-                    ))
-                    .font(sans(12.0, 500.0))
-                    .color(p.ink2),
-                )
-                .on_press_tx(|st: &mut UiState, tx| {
-                    let port = st.app.active_mixed_port().get();
-                    tx.copy(format!("http://127.0.0.1:{port}"));
-                    st.show_toast(
-                        meowoo_model::ToastLevel::Success,
-                        "已复制本地代理地址",
-                        None,
-                    );
-                }),
-        );
+        if let Some(port) = s.app.active_port {
+            bar = bar.child(
+                el().key("ov-copy-proxy")
+                    .role("button")
+                    .label("复制本地代理地址")
+                    .cursor(Cursor::Pointer)
+                    .h(28.0)
+                    .px(10.0)
+                    .center()
+                    .radius(7.0)
+                    .hover(p.nav_hover)
+                    .child(
+                        text(format!("复制代理地址 · {}", port.get()))
+                            .font(sans(12.0, 500.0))
+                            .color(p.ink2),
+                    )
+                    .on_press_tx(|st: &mut UiState, tx| {
+                        let Some(port) = st.app.active_port.filter(|_| st.app.core_is_serving())
+                        else {
+                            return;
+                        };
+                        tx.copy(format!("http://127.0.0.1:{port}"));
+                        st.show_toast(
+                            meowoo_model::ToastLevel::Success,
+                            "已复制本地代理地址",
+                            None,
+                        );
+                    }),
+            );
+        } else {
+            bar = bar.child(
+                text("正在确认本地端口…")
+                    .font(sans(12.0, 400.0))
+                    .color(p.ink3),
+            );
+        }
     }
     bar.child(el().grow(1.0))
         .child(button_tonal("ov-diagnose", None, "网站诊断", p, |st| {

@@ -831,7 +831,7 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
     .focusable(true);
     let dialog = card(p).key("sub-delete-dialog").w(446.0).padding(22.0).gap(12.0)
         .child(text(format!("删除「{name}」？")).key("sub-delete-name").font(sans(16.0, 600.0)).color(p.ink).w_full().max_lines(3))
-        .child(text(format!("将移除本地副本（{} 个节点）、规则调整、用量校准与设置、策略组排序和链式代理覆盖。{source}", sub.node_count))
+        .child(text(format!("将移除本地副本（{} 个节点）、规则调整、用量校准与设置、收藏、最近使用、策略组排序和链式代理覆盖。{source}", sub.node_count))
             .key("sub-delete-impact").font(sans(13.0, 400.0).lh(21.0)).color(p.ink2).w_full().wrap())
         .child(text(change).key("sub-delete-target").font(sans(13.0, 500.0)).color(p.ink).w_full().max_lines(3))
         .child(row().w_full().justify_end().gap(8.0).pt(6.0).child(cancel).child(confirm))

@@ -645,9 +645,6 @@ impl AppState {
             }
             BackendEvent::Proxies(snap) => {
                 let had_global = self.global_proxy_group().is_some();
-                if snap.leaf_node_count() > 0 {
-                    self.empty_sub_error = None;
-                }
                 if snap.proxies.iter().any(|(key, node)| {
                     node.now.as_ref()
                         != self

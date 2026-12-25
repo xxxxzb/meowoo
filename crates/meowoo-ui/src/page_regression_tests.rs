@@ -11911,6 +11911,7 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
         rx.try_recv().unwrap(),
         UiCommand::AppendRule { rule: raw.into() }
     );
+    click_key(&mut rt, "rule-add-open", 0.61);
     tx.send(BackendEvent::RuleSaved {
         rule: raw.into(),
         index: None,
@@ -12039,4 +12040,87 @@ fn site_diagnosis_uses_bare_hostname_and_discards_late_results() {
     rt.frame(0.5);
     let shown = texts_under_key(&rt, "dns-site-card").join("");
     assert!(shown.contains("HTTP 405") && shown.contains("已收到网站响应"));
+}
+
+#[test]
+fn connection_paging_counts_unloaded_rows_before_bulk_close() {
+    let (mut rt, _rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.app.connections.connections = (0..123)
+            .map(|i| ConnectionEntry {
+                id: i.to_string(),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    assert!(rt.find("cx-load-more").is_some());
+    click_key(&mut rt, "cx-close-all", 0.2);
+    let (ids, hidden) = rt.state.confirm_connections.as_ref().unwrap();
+    assert_eq!((ids.len(), *hidden), (123, 3));
+    click_key(&mut rt, "cx-cancel", 0.3);
+    rt.update(|s, _| s.conn_limit += 120);
+    rt.frame(0.5);
+    assert!(rt.find("cx-load-more").is_none());
+    click_key(&mut rt, "cx-close-all", 0.6);
+    assert_eq!(rt.state.confirm_connections.as_ref().unwrap().1, 0);
+}
+
+#[test]
+fn drawer_uses_sniffed_host_and_avoids_fake_ip_and_missing_targets() {
+    for (sniff, dest, expected) in [
+        ("sniffed.test", "198.18.0.1", "DOMAIN,sniffed.test,"),
+        ("", "198.19.1.1", ""),
+        ("", "", ""),
+        ("", "192.0.2.1", "IP-CIDR,192.0.2.1/32,"),
+    ] {
+        let (mut rt, _rx) = make_runtime(Page::Connections);
+        rt.update(|s, _| {
+            let conn = s
+                .app
+                .connections
+                .connections
+                .iter_mut()
+                .find(|c| c.id == "c2")
+                .unwrap();
+            conn.metadata.host.clear();
+            conn.metadata.sniff_host = sniff.into();
+            conn.metadata.destination_ip = dest.into();
+            s.app.selected_conn_id = Some(conn.id.clone());
+        });
+        rt.frame(0.1);
+        rt.frame(0.7);
+        click_key(&mut rt, "drawer-add-rule", 0.8);
+        if expected.is_empty() {
+            assert_eq!(rt.state.app.page, Page::Connections);
+            assert!(rt.state.add_rule_edit.text.is_empty());
+        } else {
+            assert!(rt.state.add_rule_edit.text.starts_with(expected));
+        }
+    }
+}
+
+#[test]
+fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error() {
+    let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
+    rt.update(|s, _| {
+        s.app.active_port = None;
+        s.app.empty_sub_error = Some("请修正订阅地址".into());
+    });
+    rt.frame(0.1);
+    assert!(rt.find("ov-copy-proxy").is_none());
+    tx.send(BackendEvent::Proxies(rt.state.app.proxies.clone()))
+        .unwrap();
+    tx.send(BackendEvent::ActivePort(Port::try_new(15432).unwrap()))
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    rt.frame(0.3);
+    assert!(
+        texts_under_key(&rt, "ov-copy-proxy")
+            .join("")
+            .contains("15432")
+    );
+    assert!(rt.state.app.empty_sub_error.is_some());
 }

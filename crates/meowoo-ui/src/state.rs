@@ -104,6 +104,7 @@ pub struct UiState {
     pub dns_query_edit: TextEdit,
     pub dns_search_edit: TextEdit,
     pub log_search_edit: TextEdit,
+    pub conn_limit: usize,
     pub confirm_connections: Option<(Vec<String>, usize)>,
     pub log_limit: usize,
     pub log_expanded: Option<u64>,
@@ -449,6 +450,7 @@ impl UiState {
             dns_query_edit,
             dns_search_edit: TextEdit::new(""),
             log_search_edit: TextEdit::new(""),
+            conn_limit: 120,
             confirm_connections: None,
             log_limit: 150,
             log_expanded: None,
@@ -985,7 +987,7 @@ impl UiState {
                     if let Some((draft, sub)) = self.pending_rule.take()
                         && sub == self.app.settings.active_subscription_id
                         && self.add_rule_edit.text.is_empty()
-                        && !self.app.add_rule_open
+                        && (index.is_none() || !self.app.add_rule_open)
                     {
                         if let Some(index) = index
                             && self.app.page == Page::Rules
