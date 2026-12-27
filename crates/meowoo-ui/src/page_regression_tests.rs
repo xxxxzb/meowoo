@@ -629,7 +629,7 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
     assert!(matches!(
         cmd_rx.try_recv().expect("SaveSettings dispatched"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
+        UiCommand::SetTheme(ThemePreference::Light)
     ));
 
     rt.wheel(640.0, 400.0, -500.0);
@@ -3268,8 +3268,10 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     click_key(&mut rt, "tb-theme", 0.05);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
     assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings dispatched for light toggle"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Light
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings dispatched for light toggle"),
+        UiCommand::SetTheme(ThemePreference::Light)
     ));
 
     click_key(&mut rt, "nav-Settings", 0.10);
@@ -3292,8 +3294,10 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     click_key(&mut rt, "theme-深色", 0.15);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Dark);
     assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings dispatched for dark mode"),
-        UiCommand::SaveSettings(ref s) if s.theme == ThemePreference::Dark
+        cmd_rx
+            .try_recv()
+            .expect("SaveSettings dispatched for dark mode"),
+        UiCommand::SetTheme(ThemePreference::Dark)
     ));
 }
 
@@ -4624,12 +4628,12 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
     rt.frame(0.55);
     rt.pointer_up(x, y + 54.0);
     rt.frame(0.60);
-    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+    let UiCommand::SetProxyGroupOrder { order: saved, .. } = commands.try_recv().unwrap() else {
         panic!("expected group order")
     };
     let mut expected = before;
     expected.swap(0, 1);
-    assert_eq!(saved.proxy_group_order(), expected);
+    assert_eq!(saved, expected);
     assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
     click_key(&mut rt, "node-GLOBAL-东京 01", 0.65);
     assert_eq!(
@@ -4723,10 +4727,18 @@ fn proxies_favorites_recent_and_low_multiplier_filters_target_real_members_only(
     let subscription = rt.state.app.active_subscription().unwrap().name.clone();
     assert!(texts_under_key(&rt, "px-subscription").contains(&subscription));
     click_key(&mut rt, "px-favorite-香港 01", 0.05);
-    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
+    let UiCommand::ToggleFavoriteNode {
+        node,
+        subscription_id,
+    } = commands.try_recv().unwrap()
+    else {
         panic!("expected favorite save")
     };
-    assert_eq!(saved.favorite_nodes(), ["香港 01"]);
+    assert_eq!(node, "香港 01");
+    assert_eq!(
+        subscription_id,
+        rt.state.app.settings.active_subscription_id
+    );
     assert!(
         commands.try_recv().is_err(),
         "favoriting must not switch nodes"
@@ -5011,11 +5023,11 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
     let saved = cmd_rx
         .try_iter()
         .find_map(|c| match c {
-            UiCommand::SaveSettings(cfg) => Some(cfg),
+            UiCommand::SetProxyGroupOrder { order, .. } => Some(order),
             _ => None,
         })
         .expect("reorder saves settings");
-    assert_eq!(saved.proxy_group_order(), expected.as_slice());
+    assert_eq!(saved, expected.as_slice());
 
     let ys: Vec<f32> = expected
         .iter()
@@ -5079,7 +5091,7 @@ fn proxies_group_drag_cancel_or_unmount_leaves_no_stale_state() {
     assert!(
         !cmd_rx
             .try_iter()
-            .any(|c| matches!(c, UiCommand::SaveSettings(_)))
+            .any(|c| matches!(c, UiCommand::SetProxyGroupOrder { .. }))
     );
 
     // Leaving the page mid-drag (tray / IPC navigation) drops the drag, so the rows come back
@@ -7460,7 +7472,7 @@ fn stats_dense_ranges_group_equal_local_day_spans_and_label_each_start() {
 #[test]
 fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
     use meowoo_model::{CivilDate, TrafficLedger};
-    let (mut rt, commands) = make_runtime(Page::Stats);
+    let (mut rt, commands, events) = make_event_runtime(Page::Stats);
     click_key(&mut rt, "stats-tab-usage", 0.1);
     click_key(&mut rt, "stats-sub-backup-local", 0.2);
     click_key(&mut rt, "stats-usage-settings-btn", 0.3);
@@ -7482,9 +7494,8 @@ fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
     });
     rt.frame(0.6);
     click_key(&mut rt, "stats-modal-save", 0.7);
-    let UiCommand::SaveSettings(saved) = commands.try_recv().unwrap() else {
-        panic!("settings");
-    };
+    rt.update(|s, _| confirm_usage_save(s, &commands, &events, "backup-local", false));
+    let saved = rt.state.app.settings.clone();
     let cfg = saved.usage_estimate_for(Some("backup-local"));
     assert_eq!(cfg.reset_offset.to_string(), "UTC+05:45");
     assert_eq!(
@@ -7494,15 +7505,6 @@ fn stats_reset_zone_is_validated_pinned_persisted_and_visible_at_month_end() {
             .to_string(),
         "UTC+00:00"
     );
-    let UiCommand::ConfigureSubscriptionUsage {
-        subscription_id,
-        config,
-    } = commands.try_recv().unwrap()
-    else {
-        panic!("ledger config");
-    };
-    assert_eq!(subscription_id, "backup-local");
-    assert_eq!(config.reset_offset, cfg.reset_offset);
     let now = CivilDate::try_new(2026, 2, 28).unwrap().start_local_secs() as u64 - 345 * 60 + 60;
     rt.update(|s, _| {
         s.app.stats.usage_telemetry_by_sub.clear();
@@ -7757,6 +7759,88 @@ fn stats_demo_calibration_previews_each_crossing_only_once_without_a_backend() {
     );
 }
 
+fn confirm_usage_save(
+    ui: &mut UiState,
+    commands: &mpsc::Receiver<UiCommand>,
+    events: &mpsc::SyncSender<BackendEvent>,
+    target: &str,
+    clear: bool,
+) {
+    let UiCommand::SaveUsagePreferences {
+        request_id,
+        subscription_id,
+        preferences,
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("usage preferences")
+    };
+    assert!(commands.try_recv().is_err());
+    assert_eq!(subscription_id, target);
+    assert_eq!(preferences.is_none(), clear);
+    let mut settings = ui.app.settings.clone();
+    let cfg = settings.usage_estimate_mut(Some(target));
+    if let Some(prefs) = preferences {
+        prefs
+            .apply_to(cfg, ui.app.traffic_accounting.as_of_unix)
+            .unwrap();
+    } else {
+        cfg.quota_bytes = None;
+        cfg.calibration = None;
+        settings.prune_default_usage_estimate(Some(target));
+    }
+    events
+        .send(BackendEvent::Settings(Box::new(settings)))
+        .unwrap();
+    events
+        .send(BackendEvent::UsagePreferencesSaved {
+            request_id,
+            subscription_id,
+            result: Ok(()),
+        })
+        .unwrap();
+    assert!(ui.drain_backend_events());
+}
+
+#[test]
+fn usage_save_failure_preserves_draft_and_ignores_late_receipts() {
+    let (mut rt, commands, events) = make_event_runtime(Page::Stats);
+    let ui = &mut rt.state;
+    ui.open_stats_usage_modal();
+    let before = ui.app.settings.clone();
+    ui.stats_modal_quota_edit.replace_text("777");
+    ui.save_stats_usage_modal();
+    let UiCommand::SaveUsagePreferences {
+        request_id,
+        subscription_id,
+        ..
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("missing usage save")
+    };
+    assert_eq!(ui.app.settings, before);
+    events
+        .send(BackendEvent::UsagePreferencesSaved {
+            request_id,
+            subscription_id: subscription_id.clone(),
+            result: Err("磁盘满".into()),
+        })
+        .unwrap();
+    ui.drain_backend_events();
+    assert_eq!(ui.stats_modal_error.as_deref(), Some("磁盘满"));
+    assert_eq!(ui.stats_modal_quota_edit.text, "777");
+    ui.save_stats_usage_modal();
+    events
+        .send(BackendEvent::UsagePreferencesSaved {
+            request_id,
+            subscription_id,
+            result: Ok(()),
+        })
+        .unwrap();
+    ui.drain_backend_events();
+    assert!(ui.stats_config_modal_open && ui.saving_usage());
+    assert_eq!(ui.app.settings, before);
+}
+
 fn confirm_usage_calibration(rt: &mut Runtime<UiState>, id: &str, gb: u64, time: f64) {
     rt.update(|s, _| {
         let now = s.app.traffic_accounting.as_of_unix.max(1_796_390_400);
@@ -7771,7 +7855,7 @@ fn confirm_usage_calibration(rt: &mut Runtime<UiState>, id: &str, gb: u64, time:
 
 #[test]
 fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
-    let (mut rt, cmd_rx) = make_runtime(Page::Stats);
+    let (mut rt, cmd_rx, events) = make_event_runtime(Page::Stats);
 
     click_key(&mut rt, "stats-tab-usage", 0.05);
     assert_eq!(rt.state.app.stats.tab, StatsTab::Usage);
@@ -7793,11 +7877,14 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
         cmd_rx
             .try_recv()
             .expect("SyncSubscriptionUsage after provider calibration"),
-        UiCommand::SyncSubscriptionUsage("nebula".into())
+        UiCommand::SyncSubscriptionUsage {
+            request_id: rt.state.usage_sync.as_ref().unwrap().0,
+            subscription_id: "nebula".into()
+        }
     );
     assert!(
         cmd_rx.try_recv().is_err(),
-        "provider calibration must not optimistically dispatch SaveSettings or CalibrateSubscriptionUsage"
+        "provider calibration must not optimistically dispatch SaveUsagePreferences or CalibrateSubscriptionUsage"
     );
     assert!(
         rt.state.app.toast.is_none(),
@@ -7918,24 +8005,11 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
     click_key(&mut rt, "stats-quota-preset-500", 0.80);
     click_key(&mut rt, "stats-modal-auto-mult", 0.85);
     click_key(&mut rt, "stats-modal-save", 0.90);
+    assert!(rt.state.stats_config_modal_open);
+    rt.update(|s, _| confirm_usage_save(s, &cmd_rx, &events, "backup-local", false));
+    rt.frame(0.92);
     assert!(!rt.state.stats_config_modal_open);
-    let saved_cmd = cmd_rx.try_recv().expect("SaveSettings after modal save");
-    let UiCommand::SaveSettings(saved_cfg) = saved_cmd else {
-        panic!("expected SaveSettings");
-    };
-    let ledger_cmd = cmd_rx
-        .try_recv()
-        .expect("ConfigureSubscriptionUsage after modal save");
-    assert!(matches!(
-        ledger_cmd,
-        UiCommand::ConfigureSubscriptionUsage {
-            ref subscription_id,
-            ref config,
-        } if subscription_id == "backup-local"
-            && config.enabled
-            && config.quota_bytes == Some(500 * 1_073_741_824)
-            && config.reset_day == Some(15)
-    ));
+    let saved_cfg = rt.state.app.settings.clone();
     let saved_est = saved_cfg.usage_estimate_for(Some("backup-local"));
     assert_eq!(saved_est.reset_day, 15);
     assert_eq!(saved_est.quota_bytes, Some(500 * 1_073_741_824));
@@ -7967,16 +8041,8 @@ fn stats_page_usage_three_states_calibration_modal_and_once_per_cycle_alerts() {
 
     click_key(&mut rt, "stats-usage-settings-btn", 1.05);
     click_key(&mut rt, "stats-modal-clear", 1.10);
-    let _ = cmd_rx.try_recv().expect("SaveSettings after clear");
-    assert!(matches!(
-        cmd_rx
-            .try_recv()
-            .expect("ConfigureSubscriptionUsage after clear"),
-        UiCommand::ConfigureSubscriptionUsage {
-            ref subscription_id,
-            ref config,
-        } if subscription_id == "backup-local" && !config.enabled && config.quota_bytes.is_none()
-    ));
+    rt.update(|s, _| confirm_usage_save(s, &cmd_rx, &events, "backup-local", true));
+    rt.frame(1.12);
     assert_eq!(
         rt.state.app.resolved_stats_usage().source_state,
         UsageSourceState::Unconfigured
@@ -8720,7 +8786,7 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
         UsageSourceState::ProviderData
     );
     let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<UiCommand>(32);
-    let (_ev_tx, ev_rx) = std::sync::mpsc::sync_channel::<BackendEvent>(32);
+    let (ev_tx, ev_rx) = std::sync::mpsc::sync_channel::<BackendEvent>(32);
     let bridge = UiBridge {
         command_tx: cmd_tx,
         event_rx: ev_rx,
@@ -8741,20 +8807,35 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     click_key(&mut rt, "stats-calibrate-btn", 0.05);
     assert_eq!(
         cmd_rx.try_recv().expect("SyncSubscriptionUsage dispatched"),
-        UiCommand::SyncSubscriptionUsage("nebula".into())
+        UiCommand::SyncSubscriptionUsage {
+            request_id: rt.state.usage_sync.as_ref().unwrap().0,
+            subscription_id: "nebula".into()
+        }
     );
     assert!(rt.state.app.toast.is_none());
 
     // 2. Backend reports sync failure (HTTP 404) -> switches to degraded LocalEstimate, exposes manual input & retry button.
     let mut degraded_subs = rt.state.app.settings.subscriptions.clone();
     degraded_subs[0].usage_sync_error = Some("订阅链接返回 HTTP 404".into());
-    rt.update(|s, _| {
-        s.app.apply_event(BackendEvent::Subscriptions(
+    ev_tx
+        .send(BackendEvent::Subscriptions(
             degraded_subs.clone(),
             Some("nebula".into()),
-        ));
-        s.stats_syncing_sub_id = None;
-    });
+        ))
+        .unwrap();
+    let finish = |rt: &mut Runtime<UiState>| {
+        let (request_id, subscription_id) = rt.state.usage_sync.clone().unwrap();
+        ev_tx
+            .send(BackendEvent::SubscriptionUsageSyncFinished {
+                request_id,
+                subscription_id,
+            })
+            .unwrap();
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+    };
+    finish(&mut rt);
     rt.frame(0.10);
 
     assert_eq!(
@@ -8782,7 +8863,10 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
     click_key(&mut rt, "stats-resync-btn", 0.15);
     assert_eq!(
         cmd_rx.try_recv().expect("retry SyncSubscriptionUsage"),
-        UiCommand::SyncSubscriptionUsage("nebula".into())
+        UiCommand::SyncSubscriptionUsage {
+            request_id: rt.state.usage_sync.as_ref().unwrap().0,
+            subscription_id: "nebula".into()
+        }
     );
 
     // 3. Verify all 4 surfaces (Overview, Menubar, Settings, Stats) agree on degraded badge & 90.5 GB / 200.0 GB.
@@ -8845,9 +8929,10 @@ fn stats_usage_sync_failure_degrades_reveals_manual_input_retry_and_matches_all_
             if subscription_id == "nebula" && used_bytes == 105 * GIB
     ));
     assert!(cmd_rx.try_recv().is_err());
+    finish(&mut rt);
     confirm_usage_calibration(&mut rt, "nebula", 105, 0.26);
     assert_eq!(rt.state.app.resolved_stats_usage().used_bytes, 105 * GIB);
-    assert!(rt.state.stats_syncing_sub_id.is_none());
+    assert!(rt.state.usage_sync.is_none());
     assert!(rt.find("stats-sync-shimmer").is_none());
 
     for is_dark in [true, false] {
@@ -9406,7 +9491,7 @@ fn window_material_selector_toggles_native_material_and_persists_settings() {
     assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Glass);
     assert!(matches!(
         cmd_rx.try_recv().expect("SaveSettings Glass dispatched"),
-        UiCommand::SaveSettings(ref cfg) if cfg.window_material == WindowMaterial::Glass
+        UiCommand::SetWindowMaterial(WindowMaterial::Glass)
     ));
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -9418,7 +9503,7 @@ fn window_material_selector_toggles_native_material_and_persists_settings() {
     assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Solid);
     assert!(matches!(
         cmd_rx.try_recv().expect("SaveSettings Solid dispatched"),
-        UiCommand::SaveSettings(ref cfg) if cfg.window_material == WindowMaterial::Solid
+        UiCommand::SetWindowMaterial(WindowMaterial::Solid)
     ));
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
@@ -10090,6 +10175,10 @@ fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_a
     ui.app.stats.selected_subscription_id = Some("nebula".into());
 
     ui.save_stats_usage_modal();
+    ui.save_stats_usage_modal();
+    assert!(ui.stats_config_modal_open);
+    assert!(ui.saving_usage());
+    confirm_usage_save(&mut ui, &cmd_rx, &ev_tx, "backup-local", false);
 
     let backup_cfg = ui.app.settings.usage_estimate_for(Some("backup-local"));
     assert_eq!(backup_cfg.quota_bytes, Some(350 * 1_073_741_824));
@@ -10117,27 +10206,18 @@ fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_a
         toast_summary.contains(backup_name),
         "save toast must reference pinned target '{backup_name}', got '{toast_summary}'"
     );
-    let mut saw_backup_configure = false;
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if let UiCommand::ConfigureSubscriptionUsage {
-            subscription_id, ..
-        } = cmd
-        {
-            assert_eq!(subscription_id, "backup-local");
-            saw_backup_configure = true;
-        }
-    }
-    assert!(saw_backup_configure);
-
     let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
     click_key(&mut rt, "stats-calibrate-btn", 0.05);
     assert_eq!(
         cmd_rx.try_recv().expect("first SyncSubscriptionUsage"),
-        UiCommand::SyncSubscriptionUsage("nebula".into())
+        UiCommand::SyncSubscriptionUsage {
+            request_id: rt.state.usage_sync.as_ref().unwrap().0,
+            subscription_id: "nebula".into()
+        }
     );
-    assert_eq!(rt.state.stats_syncing_sub_id.as_deref(), Some("nebula"));
+    assert_eq!(rt.state.syncing_subscription(), Some("nebula"));
 
     click_key(&mut rt, "stats-calibrate-btn", 0.10);
     rt.update(|s, _| {
@@ -10161,7 +10241,7 @@ fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_a
         assert!(s.drain_backend_events());
     });
     assert_eq!(
-        rt.state.stats_syncing_sub_id.as_deref(),
+        rt.state.syncing_subscription(),
         Some("nebula"),
         "unrelated toast must not prematurely clear usage sync spinner"
     );
@@ -10177,21 +10257,35 @@ fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_a
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
     });
-    assert!(rt.state.stats_syncing_sub_id.is_none());
-
-    rt.state.stats_syncing_sub_id = Some("nebula".into());
+    let (request_id, subscription_id) = rt.state.usage_sync.clone().unwrap();
     ev_tx
-        .send(BackendEvent::Toast(ToastNotice::new(
-            ToastLevel::Error,
-            "订阅请求异常中断",
-            None,
-            None,
-        )))
-        .expect("send aborted usage task toast");
+        .send(BackendEvent::Subscriptions(
+            rt.state.app.settings.subscriptions.clone(),
+            Some("nebula".into()),
+        ))
+        .unwrap();
+    for (req, id) in [(request_id + 1, "nebula"), (request_id, "another")] {
+        ev_tx
+            .send(BackendEvent::SubscriptionUsageSyncFinished {
+                request_id: req,
+                subscription_id: id.into(),
+            })
+            .unwrap();
+    }
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    assert_eq!(rt.state.syncing_subscription(), Some("nebula"));
+    ev_tx
+        .send(BackendEvent::SubscriptionUsageSyncFinished {
+            request_id,
+            subscription_id,
+        })
+        .unwrap();
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
     });
-    assert!(rt.state.stats_syncing_sub_id.is_none());
+    assert!(rt.state.usage_sync.is_none());
 }
 
 #[test]

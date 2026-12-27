@@ -967,9 +967,10 @@ fn node_card(
                 .cursor(Cursor::Pointer)
                 .hover(p.nav_hover)
                 .on_press(move |st: &mut UiState| {
-                    let mut settings = st.app.settings.clone();
-                    settings.toggle_favorite_node(&name);
-                    st.dispatch(UiCommand::SaveSettings(settings));
+                    st.dispatch(UiCommand::ToggleFavoriteNode {
+                        subscription_id: st.app.settings.active_subscription_id.clone(),
+                        node: name.clone(),
+                    });
                 })
                 .child(
                     text(if member.favorite { "★" } else { "☆" })

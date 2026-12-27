@@ -200,6 +200,22 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) fn edit_active_preferences(
+        &mut self,
+        subscription_id: Option<String>,
+        edit: impl FnOnce(&mut AppSettings),
+    ) {
+        if subscription_id != self.settings.active_subscription_id {
+            self.emit
+                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
+            return;
+        }
+        edit_settings(&self.dirs, &mut self.settings, &self.emit, |settings| {
+            edit(settings);
+            settings.prune_orphaned_subscription_state();
+        });
+    }
+
     pub(super) async fn sync_adopted_rules(
         &self,
         core: &CoreClient,

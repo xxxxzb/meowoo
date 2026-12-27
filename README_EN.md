@@ -249,7 +249,7 @@ Meowoo.app/Contents/MacOS/
 │   │   └── helper.sock (versioned IPC)          ──▶ meowoo-helper (privileged TUN daemon)
 │   └── ui.sock (0600 + getpeereid same-UID check + flock single-instance meowoo.lock)
 │         ▲
-│         │ length-prefixed JSON frames (PROTOCOL_VERSION=3)
+│         │ length-prefixed JSON frames (PROTOCOL_VERSION=4)
 │         ▼
 └── meowoo-window   (on-demand GPU window binary · exits when the window closes)
     └── meowoo-ui   (only crate allowed to depend on rune · 8 pages + unified dark/light theme)

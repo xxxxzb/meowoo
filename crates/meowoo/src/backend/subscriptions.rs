@@ -157,6 +157,7 @@ pub(super) struct TimedDownload {
 }
 
 pub(super) struct CompletedDownload {
+    receipt: Option<usage::SyncReceipt>,
     pub(super) download: Download,
     downloaded_at_unix: u64,
     preview_id: Option<u64>,
@@ -166,6 +167,7 @@ pub(super) struct CompletedDownload {
 }
 
 struct ActiveDownload {
+    receipt: Option<usage::SyncReceipt>,
     operation: SubscriptionRequest,
     handle: AbortHandle,
     update_usage: bool,
@@ -265,6 +267,24 @@ impl SubscriptionJobs {
         operation: SubscriptionRequest,
         request: impl std::future::Future<Output = Download> + Send + 'static,
     ) {
+        self.start_tracked(operation, None, request);
+    }
+
+    pub(super) fn start_usage(
+        &mut self,
+        id: String,
+        receipt: usage::SyncReceipt,
+        request: impl std::future::Future<Output = Download> + Send + 'static,
+    ) {
+        self.start_tracked(SubscriptionRequest::Usage(id), Some(receipt), request);
+    }
+
+    fn start_tracked(
+        &mut self,
+        operation: SubscriptionRequest,
+        receipt: Option<usage::SyncReceipt>,
+        request: impl std::future::Future<Output = Download> + Send + 'static,
+    ) {
         let limit = Arc::clone(&self.limit);
         let task = self.tasks.spawn(async move {
             let _permit = limit.acquire().await;
@@ -289,6 +309,7 @@ impl SubscriptionJobs {
         self.active.insert(
             task.id(),
             ActiveDownload {
+                receipt,
                 operation,
                 handle: task,
                 update_usage,
@@ -312,6 +333,7 @@ impl SubscriptionJobs {
         }
         match result {
             Ok((_, response)) => Some(CompletedDownload {
+                receipt: task.receipt,
                 download: response.download,
                 downloaded_at_unix: response.downloaded_at_unix,
                 preview_id: match task.operation {
@@ -599,6 +621,7 @@ impl<
 
     pub(super) async fn finish_subscription(&mut self, completed: CompletedDownload) {
         let CompletedDownload {
+            receipt: _receipt,
             download,
             downloaded_at_unix,
             preview_id,

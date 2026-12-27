@@ -623,6 +623,48 @@ pub struct StatsUsageConfig {
     pub fired_alerts_by_cycle: BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsagePreferences {
+    pub quota_bytes: u64,
+    pub reset_day: u8,
+    pub reset_offset: BillingOffset,
+    pub auto_parse_multiplier: bool,
+    pub alerts_enabled: bool,
+    pub system_notifications_enabled: bool,
+    pub alert_thresholds_pct: Vec<u8>,
+}
+
+impl UsagePreferences {
+    pub fn apply_to(&self, config: &mut StatsUsageConfig, as_of: u64) -> Result<(), &'static str> {
+        if !(1..=100_000_u64 << 30).contains(&self.quota_bytes)
+            || !(1..=31).contains(&self.reset_day)
+        {
+            return Err("套餐总额或重置日超出范围");
+        }
+        config.quota_bytes = Some(self.quota_bytes);
+        config.reset_day = self.reset_day;
+        config.reset_offset = self.reset_offset;
+        config.auto_parse_multiplier = self.auto_parse_multiplier;
+        config.alerts_enabled = self.alerts_enabled;
+        config.system_notifications_enabled = self.system_notifications_enabled;
+        config
+            .alert_thresholds_pct
+            .clone_from(&self.alert_thresholds_pct);
+        config.normalize_thresholds();
+        if as_of > 0
+            && let Some(cal) = config
+                .calibration
+                .as_mut()
+                .filter(|c| c.anchored_at_unix > 0)
+        {
+            cal.cycle_key = self
+                .reset_offset
+                .cycle_key(cal.anchored_at_unix.min(as_of), self.reset_day);
+        }
+        Ok(())
+    }
+}
+
 impl Default for StatsUsageConfig {
     fn default() -> Self {
         Self {
@@ -670,7 +712,7 @@ impl StatsUsageConfig {
     }
 
     /// Converts quota and billing reset fields into the persistent [`SubscriptionUsageConfig`]
-    /// accepted by `UiCommand::ConfigureSubscriptionUsage`.
+    /// used by the resident ledger.
     #[must_use]
     pub fn to_ledger_config(&self) -> SubscriptionUsageConfig {
         SubscriptionUsageConfig {

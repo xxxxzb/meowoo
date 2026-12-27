@@ -1004,7 +1004,7 @@ fn usage_hero_card(s: &UiState, resolved: &ResolvedUsageView, p: &Palette) -> El
         track
     };
 
-    let is_syncing = s.stats_syncing_sub_id.as_deref() == Some(resolved.subscription_id.as_str())
+    let is_syncing = s.syncing_subscription() == Some(resolved.subscription_id.as_str())
         && !resolved.subscription_id.is_empty();
     let cal_status = match (&resolved.calibration_label, resolved.source_state) {
         (Some(lbl), _) if resolved.is_manual_calibrated() => format!("{lbl} · 本地估算"),
@@ -2388,7 +2388,11 @@ pub fn usage_config_modal(s: &UiState, p: &Palette) -> El {
             .child(button_primary(
                 "stats-modal-save",
                 None,
-                "保存设置",
+                if s.saving_usage() {
+                    "保存中…"
+                } else {
+                    "保存设置"
+                },
                 p,
                 |st| {
                     st.save_stats_usage_modal();

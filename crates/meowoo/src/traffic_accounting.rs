@@ -64,13 +64,61 @@ pub(crate) struct TrafficAccountingRuntime {
     last_emitted: Option<TrafficAccountingSummary>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingUsage {
+    scope: String,
+    config: meowoo_model::StatsUsageConfig,
+    at: u64,
+}
+
+#[derive(serde::Serialize)]
+struct PreparedLedger<'a> {
+    #[serde(flatten)]
+    ledger: &'a TrafficLedger,
+    pending_usage: PendingUsage,
+}
+
+#[derive(serde::Deserialize)]
+struct Recovery {
+    pending_usage: PendingUsage,
+}
+
 impl TrafficAccountingRuntime {
     /// Loads `traffic_ledger.json` if present, prunes buckets older than 90 days,
     /// and immediately persists the pruned ledger if expired buckets were removed.
+    #[cfg(test)]
     pub(crate) fn load(ledger_path: PathBuf, now_unix: u64) -> Self {
+        Self::load_for_settings(ledger_path, now_unix, &AppSettings::default())
+    }
+
+    pub(crate) fn load_for_settings(
+        ledger_path: PathBuf,
+        now_unix: u64,
+        settings: &AppSettings,
+    ) -> Self {
+        let mut recovered = false;
         let mut ledger = match std::fs::read_to_string(&ledger_path) {
             Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
-                Ok(parsed) => parsed,
+                Ok(mut parsed) => {
+                    if raw.contains("\"pending_usage\"")
+                        && let Ok(Recovery {
+                            pending_usage: pending,
+                        }) = serde_json::from_str(&raw)
+                    {
+                        if settings.usage_estimate_for(Some(&pending.scope)) == pending.config
+                            && (pending.scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
+                                || settings.subscriptions.iter().any(|s| s.id == pending.scope))
+                        {
+                            parsed.configure_subscription(
+                                &pending.scope,
+                                pending.config.to_ledger_config(),
+                                pending.at,
+                            );
+                        }
+                        recovered = true;
+                    }
+                    parsed
+                }
                 Err(err) => {
                     warn!(
                         error = %err,
@@ -107,6 +155,7 @@ impl TrafficAccountingRuntime {
         if dirty {
             ledger.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         }
+        dirty |= recovered;
         let mut rt = Self {
             tray_usage: None,
             pending_usage_alerts: Vec::new(),
@@ -374,6 +423,44 @@ impl TrafficAccountingRuntime {
         false
     }
 
+    pub(crate) fn commit_usage_preferences(
+        &mut self,
+        scope: &str,
+        current: &AppSettings,
+        next: &AppSettings,
+        now: u64,
+        save: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let config = next.usage_estimate_for(Some(scope));
+        let target = config.to_ledger_config();
+        if config == current.usage_estimate_for(Some(scope)) {
+            let mut ledger = self.ledger.clone();
+            ledger.configure_subscription(scope, target, now);
+            atomic_write_private(&self.ledger_path, &serde_json::to_vec(&ledger)?)?;
+            self.ledger = ledger;
+            self.dirty = false;
+            return Ok(());
+        }
+
+        // The settings rename commits the prepared change. Recovery replays it only on a match.
+        let prepared = PreparedLedger {
+            ledger: &self.ledger,
+            pending_usage: PendingUsage {
+                scope: scope.to_owned(),
+                config,
+                at: now,
+            },
+        };
+        atomic_write_private(&self.ledger_path, &serde_json::to_vec(&prepared)?)?;
+        let result = save();
+        if result.is_ok() {
+            self.ledger.configure_subscription(scope, target, now);
+        }
+        self.dirty = true;
+        self.flush_if_dirty(now);
+        result
+    }
+
     pub(crate) fn configure_subscription(
         &mut self,
         subscription_id: &str,
@@ -618,6 +705,53 @@ mod tests {
                 ..Default::default()
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pending_usage_recovers_only_after_settings_commit_and_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let mut old = provider_settings(now, 10);
+        old.usage_estimate_mut(Some("sub")).quota_bytes = Some(500);
+        let mut ledger = TrafficLedger::default();
+        ledger.configure_subscription(
+            "sub",
+            old.usage_estimate_for(Some("sub")).to_ledger_config(),
+            now,
+        );
+        ledger.calibrate_subscription("sub", 120, now);
+        let mut new = old.clone();
+        new.usage_estimate_mut(Some("sub")).quota_bytes = None;
+        new.prune_default_usage_estimate(Some("sub"));
+        for (saved, committed) in [(&old, false), (&new, true)] {
+            let prepared = PreparedLedger {
+                ledger: &ledger,
+                pending_usage: PendingUsage {
+                    scope: "sub".into(),
+                    config: new.usage_estimate_for(Some("sub")),
+                    at: now + 1,
+                },
+            };
+            std::fs::write(&path, serde_json::to_vec(&prepared).unwrap()).unwrap();
+            for _ in 0..2 {
+                let rt = TrafficAccountingRuntime::load_for_settings(path.clone(), now + 2, saved);
+                let record = &rt.ledger.subscription_usage["sub"];
+                assert_eq!(
+                    record.config.quota_bytes,
+                    if committed { None } else { Some(500) }
+                );
+                assert_eq!(
+                    record.calibration.baseline_used_bytes,
+                    if committed { 0 } else { 120 }
+                );
+                assert!(
+                    !std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("pending_usage")
+                );
+            }
         }
     }
 

@@ -56,9 +56,9 @@ pub use stats::{
     MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,
     SplitRankItem, StatsRange, StatsRankDimension, StatsState, StatsTab, StatsUsageConfig,
     USAGE_ALERT_THRESHOLDS, UsageAlertLevel, UsageAnchorSource, UsageCalibration, UsageCurveSeries,
-    UsageCycleTelemetry, UsageNodeBreakdownRow, UsageNodeBreakdownScope, UsageSourceState,
-    build_split_period_from_accounting, evaluate_usage_alert, resolve_node_multiplier,
-    resolve_usage_view,
+    UsageCycleTelemetry, UsageNodeBreakdownRow, UsageNodeBreakdownScope, UsagePreferences,
+    UsageSourceState, build_split_period_from_accounting, evaluate_usage_alert,
+    resolve_node_multiplier, resolve_usage_view,
 };
 pub use subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 pub use system_hosts::{

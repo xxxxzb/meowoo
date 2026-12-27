@@ -437,12 +437,19 @@ async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
     window
         .usage_estimate_mut(Some("remote"))
         .alert_thresholds_pct = vec![91];
-    rt.handle_command(UiCommand::SaveSettings(window.clone()))
-        .await;
+    rt.handle_command(usage_save(
+        "remote",
+        &window.usage_estimate_for(Some("remote")),
+    ))
+    .await;
     let toasts = titles();
     assert_eq!(toasts.len(), 1);
     assert!(toasts[0].contains("91%"));
-    rt.handle_command(UiCommand::SaveSettings(window)).await;
+    rt.handle_command(usage_save(
+        "remote",
+        &window.usage_estimate_for(Some("remote")),
+    ))
+    .await;
     assert!(titles().is_empty());
 }
 

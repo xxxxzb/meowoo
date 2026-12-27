@@ -10,7 +10,7 @@ use meowoo_model::{
     AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
     SubscriptionKind, SubscriptionMeta, SubscriptionPreview, SystemProxyState, ThemePreference,
     ToastLevel, ToastNotice, TrafficSample, TrafficWindow, USAGE_ALERT_THRESHOLDS, UiCommand,
-    UsageCalibration, UsageSourceState, format_system_proxy_bypass_for_editor,
+    UsageCalibration, UsagePreferences, UsageSourceState, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
 
@@ -69,6 +69,12 @@ pub(crate) fn next_request_id() -> u64 {
     static NEXT_REQUEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
     (u64::from(std::process::id()) << 32)
         | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+}
+
+struct PendingUsageSave {
+    request_id: u64,
+    subscription_id: String,
+    preferences: Option<UsagePreferences>,
 }
 
 pub(crate) struct PendingRule {
@@ -172,7 +178,8 @@ pub struct UiState {
     pub stats_calibrate_edit: TextEdit,
     pub stats_calibrate_error: Option<String>,
     /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
-    pub stats_syncing_sub_id: Option<String>,
+    pub(crate) usage_sync: Option<(u64, String)>,
+    pending_usage_save: Option<PendingUsageSave>,
     pub stats_usage_details_expanded: bool,
 
     /// Proxies-page strategy group held by a press or being dragged into a new place.
@@ -281,28 +288,24 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
             app.settings.rename_subscription(id, name.clone());
         }
         UiCommand::SetPrivacyMode(enabled) => app.settings.privacy_mode = *enabled,
-        UiCommand::SaveSettings(cfg) => {
-            let privacy = app.settings.privacy_mode;
-            app.settings = cfg.clone();
-            app.settings.privacy_mode = privacy;
+        UiCommand::SetTheme(theme) => app.settings.theme = *theme,
+        UiCommand::SetWindowMaterial(material) => app.settings.window_material = *material,
+        UiCommand::SetManualExitCheck(manual) => app.settings.manual_exit_check = *manual,
+        UiCommand::SetProxyGroupOrder {
+            subscription_id,
+            order,
+        } if *subscription_id == app.settings.active_subscription_id => {
+            app.settings.set_proxy_group_order(order.clone())
+        }
+        UiCommand::ToggleFavoriteNode {
+            subscription_id,
+            node,
+        } if *subscription_id == app.settings.active_subscription_id => {
+            app.settings.toggle_favorite_node(node)
         }
         UiCommand::DeleteSubscription(id) => app.settings.delete_subscription(id),
         _ => {}
     }
-}
-
-fn is_usage_sync_toast(notice: &ToastNotice) -> bool {
-    notice.level == ToastLevel::Error
-        && matches!(
-            notice.title.as_str(),
-            "订阅用量同步失败，已转为本地估算"
-                | "订阅未返回用量信息，已转为本地估算"
-                | "订阅请求异常中断"
-                | "本地配置不支持远端流量同步"
-                | "未找到对应订阅"
-                | "无效的订阅标识"
-                | "保存设置失败，变更未写入磁盘"
-        )
 }
 
 fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
@@ -344,6 +347,8 @@ fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
         | BackendEvent::UpdateRestore(_)
         | BackendEvent::RequestAppQuitForUpdate
         | BackendEvent::SubscriptionPreview { .. }
+        | BackendEvent::UsagePreferencesSaved { .. }
+        | BackendEvent::SubscriptionUsageSyncFinished { .. }
         | BackendEvent::SubscriptionImportResult { .. }
         | BackendEvent::SubscriptionImportFinished { .. }
         | BackendEvent::SubscriptionSourceLoaded { .. }
@@ -512,7 +517,8 @@ impl UiState {
             stats_modal_error: None,
             stats_calibrate_edit: TextEdit::new(""),
             stats_calibrate_error: None,
-            stats_syncing_sub_id: None,
+            usage_sync: None,
+            pending_usage_save: None,
             stats_usage_details_expanded: false,
             group_drag: None,
             group_drop_swallows_press: false,
@@ -658,10 +664,6 @@ impl UiState {
             if self.app.settings.active_subscription_id.as_ref() != Some(id))
             || matches!(&cmd, UiCommand::DeleteSubscription(id)
                 if self.app.settings.active_subscription_id.as_ref() == Some(id));
-        let cancels_sync = matches!(&cmd, UiCommand::DeleteSubscription(id)
-            | UiCommand::CalibrateSubscriptionUsage { subscription_id: id, .. }
-            if self.stats_syncing_sub_id.as_deref() == Some(id.as_str()));
-
         let has_bridge = self.bridge.is_some();
         let optimistic = if let Some(bridge) = &self.bridge {
             let optimistic = cmd.clone();
@@ -689,7 +691,7 @@ impl UiState {
                     | UiCommand::SetMode(_)
                     | UiCommand::SetDialerProxy { .. }
             )
-            || matches!(&optimistic,UiCommand::SaveSettings(cfg) if cfg.manual_exit_check != self.app.settings.manual_exit_check)
+            || matches!(&optimistic,UiCommand::SetManualExitCheck(manual) if *manual != self.app.settings.manual_exit_check)
         {
             self.app.invalidate_exit();
             self.site_request = None;
@@ -697,9 +699,6 @@ impl UiState {
         }
         if changing_subscription {
             self.exit_stability.reset(unix_now(), has_bridge);
-        }
-        if cancels_sync {
-            self.stats_syncing_sub_id = None;
         }
         if has_bridge && self.imported_sub_id.is_some() {
             match &optimistic {
@@ -731,9 +730,10 @@ impl UiState {
         }
         let moved = names.remove(from);
         names.insert(to, moved);
-        let mut cfg = self.app.settings.clone();
-        cfg.set_proxy_group_order(names);
-        self.dispatch(UiCommand::SaveSettings(cfg));
+        self.dispatch(UiCommand::SetProxyGroupOrder {
+            subscription_id: self.app.settings.active_subscription_id.clone(),
+            order: names,
+        });
     }
 
     /// Notifies the resident daemon that `meowoo-window` is visible so it upgrades telemetry
@@ -1002,12 +1002,39 @@ impl UiState {
                 &ev,
                 BackendEvent::Settings(_) | BackendEvent::Subscriptions(..)
             );
-            let clears_usage_sync = match &ev {
-                BackendEvent::Subscriptions(..) => true,
-                BackendEvent::Toast(notice) => is_usage_sync_toast(notice),
-                _ => false,
-            };
             match ev {
+                BackendEvent::SubscriptionUsageSyncFinished {
+                    request_id,
+                    subscription_id,
+                } => {
+                    if self
+                        .usage_sync
+                        .as_ref()
+                        .is_some_and(|(req, id)| *req == request_id && *id == subscription_id)
+                    {
+                        self.usage_sync = None;
+                        changed = true;
+                    }
+                    continue;
+                }
+                BackendEvent::UsagePreferencesSaved {
+                    request_id,
+                    subscription_id,
+                    result,
+                } => {
+                    if self.pending_usage_save.as_ref().is_some_and(|p| {
+                        p.request_id == request_id && p.subscription_id == subscription_id
+                    }) && let Some(pending) = self.pending_usage_save.take()
+                        && self.stats_config_modal_open
+                    {
+                        match result {
+                            Ok(()) => self.finish_usage_save(pending.preferences.as_ref()),
+                            Err(error) => self.stats_modal_error = Some(error),
+                        }
+                        changed = true;
+                    }
+                    continue;
+                }
                 BackendEvent::SubscriptionPreview { request_id, result } => {
                     if self.sub_request == Some(request_id) && self.sub_preview.is_none() {
                         self.app.sub_importing = false;
@@ -1045,9 +1072,6 @@ impl UiState {
                     self.sub_proxy_pending = false;
                 }
                 _ => {}
-            }
-            if clears_usage_sync {
-                self.stats_syncing_sub_id = None;
             }
             if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
                 self.pending_quit_for_update = true;
@@ -1291,6 +1315,7 @@ impl UiState {
             self.close_subscription_edit();
         }
         if page != Page::Stats {
+            self.pending_usage_save = None;
             self.stats_config_modal_open = false;
             self.stats_modal_target_sub_id = None;
             self.stats_modal_error = None;
@@ -1445,6 +1470,7 @@ impl UiState {
     }
 
     pub fn open_stats_usage_modal(&mut self) {
+        self.pending_usage_save = None;
         let sub = self.app.stats_target_subscription();
         let sub_id_owned = sub.map(|s| s.id.clone());
         let sub_id = sub_id_owned.as_deref();
@@ -1481,6 +1507,7 @@ impl UiState {
     }
 
     pub fn close_stats_usage_modal(&mut self) {
+        self.pending_usage_save = None;
         self.stats_config_modal_open = false;
         self.stats_modal_target_sub_id = None;
         self.stats_modal_error = None;
@@ -1522,7 +1549,7 @@ impl UiState {
             );
             return Err(());
         }
-        Ok(self.app.stats_target_subscription().map(|s| s.id.clone()))
+        Ok(None)
     }
 
     pub fn save_stats_usage_modal(&mut self) {
@@ -1560,64 +1587,95 @@ impl UiState {
         };
 
         let quota_bytes = (quota_gb * 1_073_741_824.0).round() as u64;
-        let sub_id = target_id.as_deref();
+        self.submit_usage_save(
+            target_id.as_deref(),
+            Some(UsagePreferences {
+                quota_bytes,
+                reset_day,
+                reset_offset: zone,
+                auto_parse_multiplier: self.stats_modal_auto_mult,
+                alerts_enabled: self.stats_modal_alerts_enabled,
+                system_notifications_enabled: self.stats_modal_system_notifications,
+                alert_thresholds_pct: self.stats_modal_thresholds.clone(),
+            }),
+        );
+    }
 
-        // Capture pre-toggle effective used total & auto_parse flag so toggling `auto_parse_multiplier`
-        // after calibration cleanly re-anchors `baseline_weighted_bytes` without jumping or swallowing traffic.
-        let resolved_before = self.resolve_usage_for_target(sub_id);
-        let prev_auto_mult = self
-            .app
-            .settings
-            .usage_estimate_for(sub_id)
-            .auto_parse_multiplier;
-
-        let prev_settings = self.app.settings.clone();
-        {
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            cfg.quota_bytes = Some(quota_bytes);
-            cfg.reset_day = reset_day;
-            cfg.reset_offset = zone;
-            let as_of = self.app.traffic_accounting.as_of_unix;
-            if as_of > 0
-                && let Some(cal) = cfg.calibration.as_mut().filter(|c| c.anchored_at_unix > 0)
-            {
-                cal.cycle_key = zone.cycle_key(cal.anchored_at_unix.min(as_of), reset_day);
-            }
-            cfg.auto_parse_multiplier = self.stats_modal_auto_mult;
-            cfg.alerts_enabled = self.stats_modal_alerts_enabled;
-            cfg.system_notifications_enabled = self.stats_modal_system_notifications;
-            cfg.alert_thresholds_pct = self.stats_modal_thresholds.clone();
-            cfg.normalize_thresholds();
-            cfg.clamp_reset_day();
+    pub fn clear_stats_usage_config(&mut self) {
+        if let Ok(target) = self.resolve_pinned_modal_target() {
+            self.submit_usage_save(target.as_deref(), None);
         }
+    }
 
-        if prev_auto_mult != self.stats_modal_auto_mult {
-            let weighted_after = self.resolve_usage_for_target(sub_id).weighted_proxy_bytes;
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            if let Some(cal) = cfg
-                .calibration
-                .as_mut()
-                .filter(|c| c.cycle_key == resolved_before.cycle_key)
-            {
-                cal.calibrated_used_bytes = resolved_before.used_bytes;
-                cal.baseline_weighted_bytes = weighted_after;
-            }
-        }
+    pub(crate) fn saving_usage(&self) -> bool {
+        self.pending_usage_save.is_some()
+    }
 
-        let resolved = self.resolve_usage_for_target(sub_id);
-        let settings = self.app.settings.clone();
-        if !self.dispatch(UiCommand::SaveSettings(settings)) {
-            self.app.settings = prev_settings;
+    fn submit_usage_save(&mut self, sub_id: Option<&str>, preferences: Option<UsagePreferences>) {
+        if self.saving_usage() {
             return;
         }
-        if !self.configure_usage_ledger(sub_id) {
-            return;
-        }
-        self.stats_config_modal_open = false;
-        self.stats_modal_target_sub_id = None;
         self.stats_modal_error = None;
-        self.stats_calibrate_error = None;
+        if self.bridge.is_some() {
+            let request_id = next_request_id();
+            let subscription_id = AppSettings::rule_scope_key(sub_id).to_owned();
+            if self.dispatch(UiCommand::SaveUsagePreferences {
+                request_id,
+                subscription_id: subscription_id.clone(),
+                preferences: preferences.clone(),
+            }) {
+                self.pending_usage_save = Some(PendingUsageSave {
+                    request_id,
+                    subscription_id,
+                    preferences,
+                });
+            } else {
+                self.stats_modal_error = Some("用量设置未能提交，请重试".into());
+            }
+            return;
+        }
 
+        let before = self.resolve_usage_for_target(sub_id);
+        let cfg = self.app.settings.usage_estimate_mut(sub_id);
+        if let Some(prefs) = &preferences {
+            let changed = cfg.auto_parse_multiplier != prefs.auto_parse_multiplier;
+            if let Err(error) = prefs.apply_to(cfg, self.app.traffic_accounting.as_of_unix) {
+                self.stats_modal_error = Some(error.into());
+                return;
+            }
+            if changed {
+                let after = self.resolve_usage_for_target(sub_id);
+                let cfg = self.app.settings.usage_estimate_mut(sub_id);
+                if let Some(cal) = cfg
+                    .calibration
+                    .as_mut()
+                    .filter(|c| c.cycle_key == before.cycle_key)
+                {
+                    cal.calibrated_used_bytes = before.used_bytes;
+                    cal.baseline_weighted_bytes = after.weighted_proxy_bytes;
+                }
+            }
+        } else {
+            cfg.quota_bytes = None;
+            cfg.calibration = None;
+            self.app.settings.prune_default_usage_estimate(sub_id);
+        }
+        self.finish_usage_save(preferences.as_ref());
+    }
+
+    fn finish_usage_save(&mut self, preferences: Option<&UsagePreferences>) {
+        let resolved = self.resolve_usage_for_target(self.stats_modal_target_sub_id.as_deref());
+        self.close_stats_usage_modal();
+        self.stats_calibrate_error = None;
+        let Some(prefs) = preferences else {
+            self.stats_calibrate_edit.clear();
+            self.show_toast(
+                ToastLevel::Info,
+                "已清除本地用量预估配置",
+                Some("无机场流量头时将回到未设置状态".into()),
+            );
+            return;
+        };
         if let Some(toast) = self.preview_usage_alert(&resolved) {
             self.show_toast(toast.level, toast.title, toast.summary);
         } else {
@@ -1625,58 +1683,30 @@ impl UiState {
                 ToastLevel::Success,
                 "已保存用量预估设置",
                 Some(format!(
-                    "{} · 套餐 {} · 每月 {} 日重置（{zone}）",
+                    "{} · 套餐 {} · 每月 {} 日重置（{}）",
                     resolved.subscription_name,
-                    format_bytes(quota_bytes),
-                    reset_day
+                    format_bytes(prefs.quota_bytes),
+                    prefs.reset_day,
+                    prefs.reset_offset
                 )),
             );
         }
     }
 
-    fn configure_usage_ledger(&mut self, target_id: Option<&str>) -> bool {
-        let config = self
-            .app
-            .settings
-            .usage_estimate_for(target_id)
-            .to_ledger_config();
-        let sent = self.dispatch(UiCommand::ConfigureSubscriptionUsage {
-            subscription_id: AppSettings::rule_scope_key(target_id).into(),
-            config,
-        });
-        if !sent {
-            self.stats_modal_error = Some("账本设置未能提交，请重试".into());
-        }
-        sent
+    pub(crate) fn syncing_subscription(&self) -> Option<&str> {
+        self.usage_sync.as_ref().map(|(_, id)| id.as_str())
     }
 
-    pub fn clear_stats_usage_config(&mut self) {
-        let Ok(target_id) = self.resolve_pinned_modal_target() else {
-            return;
-        };
-        let sub_id = target_id.as_deref();
-        let mut next_settings = self.app.settings.clone();
-        {
-            let cfg = next_settings.usage_estimate_mut(sub_id);
-            cfg.quota_bytes = None;
-            cfg.calibration = None;
+    fn request_usage_sync(&mut self, subscription_id: String) {
+        let request_id = next_request_id();
+        if self.dispatch(UiCommand::SyncSubscriptionUsage {
+            request_id,
+            subscription_id: subscription_id.clone(),
+        }) {
+            self.usage_sync = Some((request_id, subscription_id));
+        } else {
+            self.stats_calibrate_error = Some("同步未能提交，请重试".into());
         }
-        next_settings.prune_default_usage_estimate(sub_id);
-        if !self.dispatch(UiCommand::SaveSettings(next_settings))
-            || !self.configure_usage_ledger(sub_id)
-        {
-            return;
-        }
-        self.stats_config_modal_open = false;
-        self.stats_modal_target_sub_id = None;
-        self.stats_modal_error = None;
-        self.stats_calibrate_error = None;
-        self.stats_calibrate_edit.clear();
-        self.show_toast(
-            ToastLevel::Info,
-            "已清除本地用量预估配置",
-            Some("无机场流量头时将回到未设置状态".into()),
-        );
     }
 
     /// Commits a one-click calibration:
@@ -1689,14 +1719,12 @@ impl UiState {
         let resolved_before = self.resolve_usage_for_target(sub_id);
 
         if resolved_before.source_state == UsageSourceState::ProviderData {
-            if self.stats_syncing_sub_id.is_some() {
+            if self.usage_sync.is_some() {
                 return;
             }
             self.stats_calibrate_error = None;
-            if let Some(id) = target_id
-                && self.dispatch(UiCommand::SyncSubscriptionUsage(id.clone()))
-            {
-                self.stats_syncing_sub_id = Some(id);
+            if let Some(id) = target_id {
+                self.request_usage_sync(id);
             }
             return;
         }
@@ -1770,25 +1798,22 @@ impl UiState {
 
     /// Triggers a real remote `SyncSubscriptionUsage` retry for a degraded remote subscription.
     pub fn retry_stats_provider_sync(&mut self) {
-        if self.stats_syncing_sub_id.is_some() {
+        if self.usage_sync.is_some() {
             return;
         }
         self.stats_calibrate_error = None;
-        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone())
-            && self.dispatch(UiCommand::SyncSubscriptionUsage(id.clone()))
-        {
-            self.stats_syncing_sub_id = Some(id);
+        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone()) {
+            self.request_usage_sync(id);
         }
     }
 
     pub fn toggle_theme(&mut self, currently_dark: bool) {
-        let mut settings = self.app.settings.clone();
-        settings.theme = if currently_dark {
+        let theme = if currently_dark {
             ThemePreference::Light
         } else {
             ThemePreference::Dark
         };
-        self.dispatch(UiCommand::SaveSettings(settings));
+        self.dispatch(UiCommand::SetTheme(theme));
     }
 
     pub fn set_mode(&mut self, mode: OutboundMode) {
@@ -2103,7 +2128,7 @@ mod tests {
         full_ui.save_stats_usage_modal();
         assert!(
             full_ui.stats_config_modal_open,
-            "failed SaveSettings dispatch must keep usage modal open and roll back settings"
+            "failed SaveUsagePreferences dispatch must keep usage modal open and roll back settings"
         );
         assert_eq!(
             full_ui

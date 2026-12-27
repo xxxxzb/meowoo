@@ -325,7 +325,6 @@ async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_s
         mixed_port: Port::try_new(proxy_sink.local_addr().unwrap().port()).unwrap(),
         ..Default::default()
     };
-    let mut stale = settings.clone();
     for node in ["A", "B", "Auto", "DIRECT"] {
         dispatch_isolated_with_client(
             UiCommand::SelectProxy {
@@ -355,12 +354,24 @@ async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_s
             |event| matches!(event, BackendEvent::Settings(cfg) if cfg.recent_nodes() == ["A"])
         )
     );
-    stale.toggle_favorite_node("B");
-    stale
-        .node_favorites
-        .insert("deleted".into(), vec!["A".into()]);
     dispatch_isolated(
-        UiCommand::SaveSettings(stale),
+        UiCommand::ToggleFavoriteNode {
+            subscription_id: Some("deleted".into()),
+            node: "A".into(),
+        },
+        &dirs,
+        &mut settings,
+        &Default::default(),
+        &mut CoreUpdateJobs::default(),
+        &emit,
+    )
+    .await;
+    assert!(settings.favorite_nodes().is_empty());
+    dispatch_isolated(
+        UiCommand::ToggleFavoriteNode {
+            subscription_id: Some("a".into()),
+            node: "B".into(),
+        },
         &dirs,
         &mut settings,
         &Default::default(),
@@ -592,7 +603,10 @@ async fn live_backend_failed_refresh_preserves_profile_metadata_and_usage() {
     for command in [
         UiCommand::RefreshSubscription("local".into()),
         UiCommand::RefreshSubscription("remote".into()),
-        UiCommand::SyncSubscriptionUsage("remote".into()),
+        UiCommand::SyncSubscriptionUsage {
+            request_id: 1,
+            subscription_id: "remote".into(),
+        },
         UiCommand::AddRemoteSubscription {
             name: "new".into(),
             url,
@@ -7500,8 +7514,8 @@ async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_
 async fn live_backend_hibernation_traffic_accounting_persists_across_core_and_app_restart_and_prunes_90d()
  {
     use meowoo_model::{
-        SECS_PER_HOUR, SubscriptionUsageConfig, TRAFFIC_RETENTION_HOURS, TrafficAccountingSummary,
-        TrafficLedger, TrafficSplitBytes,
+        SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficAccountingSummary, TrafficLedger,
+        TrafficSplitBytes,
     };
     use meowoo_platform::InMemoryCredentialStore;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -7786,16 +7800,15 @@ rules:
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::ConfigureSubscriptionUsage {
-            subscription_id: sub_id.clone(),
-            config: SubscriptionUsageConfig {
-                enabled: true,
+        .send(usage_save(
+            &sub_id,
+            &meowoo_model::StatsUsageConfig {
                 quota_bytes: Some(100_000_000),
-                reset_day: Some(15),
-                reset_offset: Default::default(),
+                reset_day: 15,
+                ..Default::default()
             },
-        })
-        .expect("send ConfigureSubscriptionUsage");
+        ))
+        .expect("send SaveUsagePreferences");
     cmd_tx
         .send(UiCommand::CalibrateSubscriptionUsage {
             subscription_id: sub_id.clone(),
@@ -8752,9 +8765,15 @@ async fn usage_alerts_calibration_commands_keep_the_resident_thresholds_across_w
     let mut jobs = CoreUpdateJobs::default();
     let credentials = Arc::default();
     for (cmd, expected) in [
-        (UiCommand::SaveSettings(window.clone()), None),
+        (
+            usage_save("backup", &window.usage_estimate_for(Some("backup"))),
+            None,
+        ),
         (calibrate(184), Some((ToastLevel::Warning, "90%"))),
-        (UiCommand::SaveSettings(window), None),
+        (
+            usage_save("backup", &window.usage_estimate_for(Some("backup"))),
+            None,
+        ),
         (calibrate(188), None),
         (calibrate(206), Some((ToastLevel::Error, "超出"))),
     ] {
@@ -8900,6 +8919,10 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
         auto_check_app_update: true,
         update_channel: UpdateChannel::Stable,
         log_level: LogLevel::Info,
+        subscriptions: vec![SubscriptionMeta {
+            id: sub_id.clone(),
+            ..Default::default()
+        }],
         active_subscription_id: Some(sub_id.clone()),
         ..AppSettings::default()
     };
@@ -8941,7 +8964,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     ui_app.settings = initial_settings.clone();
 
     // Phase 1 (immediate burst): failing SetDnsStrategy queued right ahead of
-    // SaveSettings(Light + AuroraMist + usage_estimates), SetAutoCheckAppUpdate(false),
+    // theme, material, usage preferences, SetAutoCheckAppUpdate(false),
     // SetUpdateChannel(Alpha), and SetLogLevel(Debug).
     let mut next_saved = ui_app.settings.clone();
     next_saved.theme = ThemePreference::Light;
@@ -8966,9 +8989,16 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     cmd_tx
         .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
         .expect("send failing SetDnsStrategy");
+    cmd_tx.send(UiCommand::SetTheme(next_saved.theme)).unwrap();
     cmd_tx
-        .send(UiCommand::SaveSettings(next_saved.clone()))
-        .expect("send SaveSettings");
+        .send(UiCommand::SetWindowMaterial(next_saved.window_material))
+        .unwrap();
+    cmd_tx
+        .send(usage_save(
+            &sub_id,
+            &next_saved.usage_estimate_for(Some(&sub_id)),
+        ))
+        .unwrap();
     cmd_tx
         .send(UiCommand::SetAutoCheckAppUpdate(false))
         .expect("send SetAutoCheckAppUpdate");
@@ -9026,7 +9056,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     assert_eq!(ui_app.settings.log_level, LogLevel::Debug);
 
     // Phase 2 (staggered): send failing SetDnsStrategy, observe its rollback event first
-    // while a new SaveSettings + SetAutoCheckAppUpdate + SetUpdateChannel follow right behind.
+    // while theme + material + SetAutoCheckAppUpdate + SetUpdateChannel follow right behind.
     let mut next_saved_2 = ui_app.settings.clone();
     next_saved_2.theme = ThemePreference::System;
     next_saved_2.window_material = meowoo_model::WindowMaterial::Solid;
@@ -9058,8 +9088,11 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     ui_app.settings.auto_check_app_update = true;
     ui_app.settings.update_channel = UpdateChannel::Stable;
     cmd_tx
-        .send(UiCommand::SaveSettings(next_saved_2.clone()))
-        .expect("send staggered SaveSettings");
+        .send(UiCommand::SetTheme(next_saved_2.theme))
+        .unwrap();
+    cmd_tx
+        .send(UiCommand::SetWindowMaterial(next_saved_2.window_material))
+        .unwrap();
     cmd_tx
         .send(UiCommand::SetAutoCheckAppUpdate(true))
         .expect("send staggered SetAutoCheckAppUpdate");
@@ -9082,14 +9115,14 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
             }
             ui_app.apply_event(ev);
         }
-        if phase2_rollback_toast && phase2_settings_syncs >= 4 {
+        if phase2_rollback_toast && phase2_settings_syncs >= 5 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
-        phase2_rollback_toast && phase2_settings_syncs >= 4,
-        "expected phase 2 rollback toast and 4 BackendEvent::Settings syncs, got toast={phase2_rollback_toast}, syncs={phase2_settings_syncs}"
+        phase2_rollback_toast && phase2_settings_syncs >= 5,
+        "expected phase 2 rollback toast and 5 BackendEvent::Settings syncs, got toast={phase2_rollback_toast}, syncs={phase2_settings_syncs}"
     );
 
     let disk_phase2: AppSettings = serde_json::from_str(
@@ -9739,7 +9772,10 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         let hits_before = sub_hits.load(Ordering::SeqCst);
         app.toast = None;
         cmd_tx
-            .send(UiCommand::SyncSubscriptionUsage(sub_id.clone()))
+            .send(UiCommand::SyncSubscriptionUsage {
+                request_id: 1,
+                subscription_id: sub_id.clone(),
+            })
             .expect("send SyncSubscriptionUsage");
 
         let mut saw_error_toast = false;
@@ -9882,7 +9918,10 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
 
     sub_mode.store(2, Ordering::SeqCst);
     cmd_tx2
-        .send(UiCommand::SyncSubscriptionUsage(sub_id.clone()))
+        .send(UiCommand::SyncSubscriptionUsage {
+            request_id: 1,
+            subscription_id: sub_id.clone(),
+        })
         .expect("retry SyncSubscriptionUsage after recovery");
     let mut saw_success_toast = false;
     let rec_dl = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -15790,7 +15829,7 @@ async fn failed_privacy_write_keeps_resident_private_until_explicit_exit() {
             persisted: false
         }
     )));
-    rt.handle_command(UiCommand::SaveSettings(AppSettings::default()))
+    rt.handle_command(UiCommand::SetTheme(meowoo_model::ThemePreference::Light))
         .await;
     assert!(rt.settings.privacy_mode);
     std::fs::remove_dir(&dirs.settings_json).unwrap();
@@ -15832,4 +15871,108 @@ rules:
             selection_complete: false
         }
     )));
+}
+
+fn usage_save(id: &str, cfg: &meowoo_model::StatsUsageConfig) -> UiCommand {
+    UiCommand::SaveUsagePreferences {
+        request_id: 42,
+        subscription_id: id.into(),
+        preferences: Some(meowoo_model::UsagePreferences {
+            quota_bytes: cfg.quota_bytes.unwrap_or(1000),
+            reset_day: cfg.reset_day,
+            reset_offset: cfg.reset_offset,
+            auto_parse_multiplier: cfg.auto_parse_multiplier,
+            alerts_enabled: cfg.alerts_enabled,
+            system_notifications_enabled: cfg.system_notifications_enabled,
+            alert_thresholds_pct: cfg.alert_thresholds_pct.clone(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn usage_save_acknowledges_both_files_and_keeps_old_config_on_failure() {
+    for failure in ["ledger", "settings", "none", "deleted"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        dirs.ensure_layout().unwrap();
+        let (emit, events) = test_emitter();
+        let mut settings = AppSettings {
+            subscriptions: vec![SubscriptionMeta {
+                id: "a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        settings.usage_estimate_mut(Some("a")).quota_bytes = Some(77);
+        if failure == "settings" {
+            std::fs::create_dir_all(&dirs.settings_json).unwrap();
+        } else {
+            save_settings(&dirs, &settings).unwrap();
+        }
+        if failure == "ledger" {
+            std::fs::create_dir_all(&dirs.traffic_ledger_json).unwrap();
+        }
+        let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+        let scope = if failure == "deleted" { "missing" } else { "a" };
+        rt.handle_command(usage_save(
+            scope,
+            &meowoo_model::StatsUsageConfig {
+                quota_bytes: Some(456),
+                ..Default::default()
+            },
+        ))
+        .await;
+        let events = drain_events(&events);
+        let success = failure == "none";
+        assert!(
+            matches!(events.last(),Some(BackendEvent::UsagePreferencesSaved { request_id: 42,subscription_id,result }) if subscription_id == scope && result.is_ok()==success),
+            "{failure}: {events:?}"
+        );
+        if success {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, BackendEvent::Settings(_)))
+            );
+            let ledger: meowoo_model::TrafficLedger =
+                serde_json::from_slice(&std::fs::read(&dirs.traffic_ledger_json).unwrap()).unwrap();
+            assert_eq!(ledger.subscription_usage["a"].config.quota_bytes, Some(456));
+            assert_eq!(
+                rt.settings.usage_estimate_for(Some("a")).quota_bytes,
+                Some(456)
+            );
+        } else {
+            assert_eq!(rt.settings, settings);
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, BackendEvent::Settings(_)))
+            );
+            if failure == "settings" {
+                let ledger: meowoo_model::TrafficLedger =
+                    serde_json::from_slice(&std::fs::read(&dirs.traffic_ledger_json).unwrap())
+                        .unwrap();
+                assert!(ledger.subscription_usage.is_empty());
+            }
+        }
+        if failure != "settings" {
+            let saved: AppSettings =
+                serde_json::from_slice(&std::fs::read(&dirs.settings_json).unwrap()).unwrap();
+            assert_eq!(rt.settings, saved);
+        }
+    }
+}
+
+#[tokio::test]
+async fn usage_sync_errors_always_finish_the_request_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    rt.handle_command(UiCommand::SyncSubscriptionUsage {
+        request_id: 71,
+        subscription_id: "missing".into(),
+    })
+    .await;
+    assert_eq!(events.try_iter().filter(|e| matches!(e,BackendEvent::SubscriptionUsageSyncFinished {request_id:71, subscription_id} if subscription_id == "missing")).count(),1);
 }

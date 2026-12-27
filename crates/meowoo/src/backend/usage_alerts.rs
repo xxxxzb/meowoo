@@ -1,27 +1,9 @@
-use std::collections::BTreeMap;
-
-use meowoo_model::{StatsUsageConfig, TrafficAccountingSummary, resolve_usage_view};
+use meowoo_model::{TrafficAccountingSummary, resolve_usage_view};
 
 use super::*;
 use crate::traffic_accounting::UsageAlert;
 
 const PENDING_ALERT_TTL_SECS: u64 = 30;
-
-pub(super) fn apply_preferences(
-    settings: &mut AppSettings,
-    mut incoming: BTreeMap<String, StatsUsageConfig>,
-) {
-    // A window may still hold the snapshot from before the last background crossing.
-    for config in incoming.values_mut() {
-        config.fired_alerts_by_cycle.clear();
-    }
-    for (id, config) in std::mem::take(&mut settings.usage_estimates) {
-        if !config.fired_alerts_by_cycle.is_empty() {
-            incoming.entry(id).or_default().fired_alerts_by_cycle = config.fired_alerts_by_cycle;
-        }
-    }
-    settings.usage_estimates = incoming;
-}
 
 // The final sample on the outgoing plan can fire after a switch was prepared.
 pub(super) fn carry_over_alerts(current: &AppSettings, next: &mut AppSettings) -> bool {
@@ -265,7 +247,7 @@ mod tests {
         settings
             .usage_estimate_mut(Some("active"))
             .system_notifications_enabled = true;
-        let stale = settings.clone();
+        let stale = settings.usage_estimate_for(Some("active"));
         let now = unix_now();
         let cycle = billing_cycle_key_utc(now, 1);
         let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
@@ -320,7 +302,8 @@ mod tests {
             "background alerts must stay off the window channel"
         );
 
-        apply_preferences(&mut settings, stale.usage_estimates);
+        let cfg = settings.usage_estimate_mut(Some("active"));
+        cfg.alert_thresholds_pct = stale.alert_thresholds_pct;
         assert_eq!(settings, read());
         let mut restarted = read();
         let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
@@ -417,14 +400,11 @@ mod tests {
                 .fired_alerts_by_cycle
                 .is_empty()
         );
-        let mut stale = settings.usage_estimates.clone();
-        stale.remove("other");
-        apply_preferences(&mut settings, stale);
+        settings.usage_estimate_mut(Some("active")).alerts_enabled = true;
         assert_eq!(
             settings.usage_estimates["other"].fired_alerts_by_cycle["2026-12-01"],
             [80]
         );
-        settings.usage_estimate_mut(Some("active")).alerts_enabled = true;
         let active = record(&dirs, &mut settings, &snapshot).unwrap();
         assert_eq!(active.len(), 1);
         assert!(active[0].notify_system);

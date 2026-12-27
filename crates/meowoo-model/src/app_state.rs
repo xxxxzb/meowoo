@@ -23,7 +23,7 @@ use crate::stats::{
     aggregate_connection_node_bytes, build_split_period_from_accounting,
     resolve_usage_view_with_node_bytes,
 };
-use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary, TrafficRoute};
+use crate::traffic_ledger::{TrafficAccountingSummary, TrafficRoute};
 use crate::traffic_stats::{TrafficCategory, classify_chains};
 use crate::types::{
     CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
@@ -263,19 +263,33 @@ pub enum UiCommand {
         source: Option<String>,
     },
     DeleteSubscription(String),
-    ConfigureSubscriptionUsage {
+    SaveUsagePreferences {
+        request_id: u64,
         subscription_id: String,
-        config: SubscriptionUsageConfig,
+        preferences: Option<crate::stats::UsagePreferences>,
     },
     CalibrateSubscriptionUsage {
         subscription_id: String,
         used_bytes: u64,
     },
-    SyncSubscriptionUsage(String),
+    SyncSubscriptionUsage {
+        request_id: u64,
+        subscription_id: String,
+    },
     RetryCore,
     OpenLogFolder,
     RevealConfigFile,
-    SaveSettings(AppSettings),
+    SetTheme(ThemePreference),
+    SetWindowMaterial(crate::WindowMaterial),
+    SetManualExitCheck(bool),
+    SetProxyGroupOrder {
+        subscription_id: Option<String>,
+        order: Vec<String>,
+    },
+    ToggleFavoriteNode {
+        subscription_id: Option<String>,
+        node: String,
+    },
     WindowPage(Page),
     SetUiVisibility {
         main_visible: bool,
@@ -368,6 +382,15 @@ pub enum BackendEvent {
     UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
+    UsagePreferencesSaved {
+        request_id: u64,
+        subscription_id: String,
+        result: Result<(), String>,
+    },
+    SubscriptionUsageSyncFinished {
+        request_id: u64,
+        subscription_id: String,
+    },
     SubscriptionPreview {
         request_id: u64,
         result: Result<crate::settings::SubscriptionPreview, String>,
@@ -907,6 +930,8 @@ impl AppState {
                 }
             }
             BackendEvent::SubscriptionPreview { .. }
+            | BackendEvent::UsagePreferencesSaved { .. }
+            | BackendEvent::SubscriptionUsageSyncFinished { .. }
             | BackendEvent::SubscriptionImportResult { .. }
             | BackendEvent::SubscriptionSourceLoaded { .. }
             | BackendEvent::SubscriptionEditFinished { .. } => {}

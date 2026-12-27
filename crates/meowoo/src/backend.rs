@@ -69,6 +69,7 @@ mod streams;
 mod subscriptions;
 mod supervisor;
 mod sysproxy;
+mod usage;
 mod usage_alerts;
 
 use app_update::*;
@@ -319,8 +320,11 @@ async fn run_backend_with_deps_and_hosts<
 
     let bundled = detect_bundled_core();
     let store = CoreStore::new(dirs.clone(), bundled);
-    let mut accounting =
-        TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now());
+    let mut accounting = TrafficAccountingRuntime::load_for_settings(
+        dirs.traffic_ledger_json.clone(),
+        unix_now(),
+        &settings,
+    );
     accounting.tray_usage = tray_usage;
     accounting.seed_subscription_anchors_from_settings(&settings, unix_now());
 
@@ -2468,178 +2472,19 @@ impl<
                 }
                 self.refresh_usage(UsageRefresh::Snapshot);
             }
-            UiCommand::ConfigureSubscriptionUsage {
+            UiCommand::SaveUsagePreferences {
+                request_id,
                 subscription_id,
-                config,
-            } => {
-                let sub_id = subscription_id.trim();
-                if sub_id.is_empty() {
-                    self.emit.toast(ToastLevel::Error, "无效的订阅标识", None);
-                    return;
-                }
-                self.accounting
-                    .configure_subscription(sub_id, config, unix_now());
-                self.refresh_usage(UsageRefresh::Snapshot);
-            }
+                preferences,
+            } => self.save_usage_preferences(request_id, subscription_id, preferences),
             UiCommand::CalibrateSubscriptionUsage {
                 subscription_id,
                 used_bytes,
-            } => {
-                let sub_id = subscription_id.trim();
-                if sub_id.is_empty() {
-                    self.emit.toast(ToastLevel::Error, "无效的订阅标识", None);
-                    return;
-                }
-                if sub_id != meowoo_model::BOOTSTRAP_RULE_SCOPE
-                    && !self.settings.subscriptions.iter().any(|s| s.id == sub_id)
-                {
-                    self.emit.toast(ToastLevel::Error, "未找到对应订阅", None);
-                    return;
-                }
-                if sub_id == self.settings.active_rule_scope_key()
-                    && self.machine.has_live_core()
-                    && let Some(core) = &self.client
-                    && self
-                        .accounting
-                        .sample_interval(
-                            core,
-                            self.mode,
-                            &self.settings,
-                            unix_now(),
-                            ACCOUNTING_RPC_TIMEOUT,
-                        )
-                        .await
-                        .is_none()
-                {
-                    self.emit
-                        .toast(ToastLevel::Error, "暂时无法核对流量，请重新校准", None);
-                    return;
-                }
-                let now = unix_now();
-                if !self
-                    .accounting
-                    .calibrate_subscription(sub_id, used_bytes, now)
-                {
-                    self.emit
-                        .toast(ToastLevel::Error, "校准未保存，请检查本地存储后重试", None);
-                    return;
-                }
-                self.subscriptions.cancel_usage(sub_id);
-                if self
-                    .settings
-                    .usage_estimates
-                    .get(sub_id)
-                    .is_some_and(|cfg| cfg.calibration.is_some())
-                {
-                    edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                        if let Some(cfg) = next.usage_estimates.get_mut(sub_id) {
-                            cfg.calibration = None;
-                        }
-                    });
-                }
-                self.refresh_usage(UsageRefresh::Snapshot);
-            }
-            UiCommand::SyncSubscriptionUsage(id) => {
-                let sub_id = id.trim().to_string();
-                if sub_id.is_empty() {
-                    self.emit.toast(ToastLevel::Error, "无效的订阅标识", None);
-                    return;
-                }
-                let Some(sub_kind) = self
-                    .settings
-                    .subscriptions
-                    .iter()
-                    .find(|s| s.id == sub_id)
-                    .map(|sub| sub.kind)
-                else {
-                    self.emit.toast(ToastLevel::Error, "未找到对应订阅", None);
-                    return;
-                };
-                if sub_kind != SubscriptionKind::Remote {
-                    self.emit.toast(
-                        ToastLevel::Error,
-                        "本地配置不支持远端流量同步",
-                        Some("请在输入框填写当前已用 GB 后手动校准。".into()),
-                    );
-                    return;
-                }
-
-                self.subscriptions.cancel_usage(&sub_id);
-                // Drain pending /connections delta first so pre-sync traffic is attributed cleanly.
-                self.sample_usage(UsageRefresh::Sample).await;
-                let now = unix_now();
-
-                let url = match meowoo_platform::keychain::load_async(
-                    Arc::clone(&self.keychain),
-                    format!("subscription:{sub_id}"),
-                )
-                .await
-                {
-                    Ok(Some(url)) => url,
-                    Ok(None) => {
-                        if !self.degrade_subscription_usage_to_local(
-                            &sub_id,
-                            "未找到订阅链接",
-                            now,
-                            None,
-                        ) {
-                            return;
-                        }
-                        self.emit.toast(
-                            ToastLevel::Error,
-                            "订阅用量同步失败，已转为本地估算",
-                            Some("系统钥匙串中未找到该订阅链接，已保留上次已知基准并继续累加本地代理流量。".into()),
-                        );
-                        return;
-                    }
-                    Err(e) => {
-                        let formatted = format_keychain_error(&e);
-                        if !self.degrade_subscription_usage_to_local(
-                            &sub_id,
-                            "无法读取订阅链接",
-                            now,
-                            None,
-                        ) {
-                            return;
-                        }
-                        self.emit.toast_formatted_error(
-                            "订阅用量同步失败，已转为本地估算",
-                            FormattedError::with_detail(
-                                format!(
-                                    "{} 已保留上次基准并按本地代理流量继续估算。",
-                                    formatted.summary
-                                ),
-                                formatted.detail.unwrap_or_default(),
-                            ),
-                        );
-                        return;
-                    }
-                };
-
-                let fetcher = match SubscriptionFetcher::new() {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let formatted = format_config_gen_error(&e);
-                        if !self.degrade_subscription_usage_to_local(
-                            &sub_id,
-                            "初始化同步请求失败",
-                            now,
-                            None,
-                        ) {
-                            return;
-                        }
-                        self.emit
-                            .toast_formatted_error("订阅用量同步失败，已转为本地估算", formatted);
-                        return;
-                    }
-                };
-
-                self.subscriptions
-                    .start(SubscriptionRequest::Usage(sub_id.clone()), async move {
-                        let result = fetcher.fetch_userinfo(&url).await;
-                        Download::Usage { id: sub_id, result }
-                    });
-            }
+            } => self.calibrate_usage(subscription_id, used_bytes).await,
+            UiCommand::SyncSubscriptionUsage {
+                request_id,
+                subscription_id,
+            } => self.sync_usage(request_id, subscription_id).await,
             UiCommand::RetryCore => {
                 let fx = self.machine.step(CoreEvent::RetryRequested);
                 self.emit
@@ -2654,26 +2499,36 @@ impl<
                 self.emit
                     .send(BackendEvent::PrivacyMode { enabled, persisted });
             }
-            UiCommand::SaveSettings(next) => {
-                if next.manual_exit_check
-                    && !self.settings.manual_exit_check
+            UiCommand::SetTheme(theme) => {
+                edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
+                    s.theme = theme
+                });
+            }
+            UiCommand::SetWindowMaterial(material) => {
+                edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
+                    s.window_material = material
+                });
+            }
+            UiCommand::SetManualExitCheck(manual) => {
+                if edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
+                    s.manual_exit_check = manual
+                }) && manual
                     && let Some(token) = self.streams.exit_probe.take()
                 {
                     token.cancel();
                 }
-                let usage_changed = self.settings.usage_estimates != next.usage_estimates;
-                if edit_settings(&self.dirs, &mut self.settings, &self.emit, |new| {
-                    new.theme = next.theme;
-                    new.manual_exit_check = next.manual_exit_check;
-                    new.window_material = next.window_material;
-                    usage_alerts::apply_preferences(new, next.usage_estimates);
-                    new.proxy_group_orders = next.proxy_group_orders;
-                    new.node_favorites = next.node_favorites;
-                    new.prune_orphaned_subscription_state();
-                }) && usage_changed
-                {
-                    self.refresh_usage(UsageRefresh::Snapshot);
-                }
+            }
+            UiCommand::SetProxyGroupOrder {
+                subscription_id,
+                order,
+            } => {
+                self.edit_active_preferences(subscription_id, |s| s.set_proxy_group_order(order));
+            }
+            UiCommand::ToggleFavoriteNode {
+                subscription_id,
+                node,
+            } => {
+                self.edit_active_preferences(subscription_id, |s| s.toggle_favorite_node(&node));
             }
             UiCommand::SetUiVisibility {
                 main_visible,

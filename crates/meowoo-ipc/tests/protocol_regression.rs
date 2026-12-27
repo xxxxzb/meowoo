@@ -77,53 +77,14 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 
 #[test]
 fn all_ui_command_variants_roundtrip_through_ipc_framing() {
-    let mut custom_settings = AppSettings {
-        theme: ThemePreference::Light,
-        mixed_port: Port::try_new(17890).unwrap(),
-        allow_lan: true,
-        dns_strategy: DnsConfigStrategy::Override,
-        ipv6: true,
-        dns_mode: DnsMode::RedirHost,
-        dns_upstream: "https://dns.alidns.com/dns-query".into(),
-        log_level: LogLevel::Debug,
-        launch_at_login: true,
-        auto_check_app_update: false,
-        update_channel: UpdateChannel::Alpha,
-        active_subscription_id: Some("sub-1".into()),
-        usage_estimates: BTreeMap::from([(
-            "sub-1".into(),
-            meowoo_model::StatsUsageConfig {
-                system_notifications_enabled: true,
-                fired_alerts_by_cycle: BTreeMap::from([("2026-12-01".into(), vec![80])]),
-                ..Default::default()
-            },
-        )]),
-        subscriptions: vec![SubscriptionMeta {
-            id: "sub-1".into(),
-            name: "示例订阅".into(),
-            kind: SubscriptionKind::Remote,
-            source_label: "example.invalid".into(),
-            has_local_source: false,
-            node_count: 12,
-            used_bytes: Some(5_120),
-            total_bytes: Some(100_000),
-            expire_date: Some("2027-01-01".into()),
-            updated_label: Some("刚刚".into()),
-            updated_at_unix: None,
-            userinfo_synced_at_unix: Some(1_765_000_000),
-            usage_sync_error: None,
-            display_number: Some(2),
-        }],
-        ..AppSettings::default()
-    };
-
-    custom_settings.toggle_favorite_node("香港 01");
-    custom_settings.record_recent_node("日本 02");
-    let usage_cfg = SubscriptionUsageConfig {
-        enabled: true,
-        quota_bytes: Some(200 * 1_073_741_824),
-        reset_day: Some(15),
+    let preferences = meowoo_model::UsagePreferences {
+        quota_bytes: 200 << 30,
+        reset_day: 15,
         reset_offset: meowoo_model::BillingOffset::from_minutes(345).expect("Nepal offset"),
+        auto_parse_multiplier: true,
+        alerts_enabled: true,
+        system_notifications_enabled: true,
+        alert_thresholds_pct: vec![80, 90],
     };
 
     roundtrip_variants!(
@@ -233,19 +194,33 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
             source: Some("https://example.invalid/updated.yaml".into()),
         },
         UiCommand::DeleteSubscription("sub-1".into()),
-        UiCommand::ConfigureSubscriptionUsage {
+        UiCommand::SaveUsagePreferences {
+            request_id: 42,
             subscription_id: "sub-1".into(),
-            config: usage_cfg,
+            preferences: Some(preferences),
         },
         UiCommand::CalibrateSubscriptionUsage {
             subscription_id: "sub-1".into(),
             used_bytes: 55_555_555,
         },
-        UiCommand::SyncSubscriptionUsage("sub-1".into()),
+        UiCommand::SyncSubscriptionUsage {
+            request_id: 3,
+            subscription_id: "sub-1".into()
+        },
         UiCommand::RetryCore,
         UiCommand::OpenLogFolder,
         UiCommand::RevealConfigFile,
-        UiCommand::SaveSettings(custom_settings),
+        UiCommand::SetTheme(ThemePreference::Light),
+        UiCommand::SetWindowMaterial(meowoo_model::WindowMaterial::Glass),
+        UiCommand::SetManualExitCheck(true),
+        UiCommand::SetProxyGroupOrder {
+            subscription_id: Some("a".into()),
+            order: vec!["组".into()]
+        },
+        UiCommand::ToggleFavoriteNode {
+            subscription_id: None,
+            node: "test".into()
+        },
         UiCommand::WindowPage(Page::Settings),
         UiCommand::SetUiVisibility {
             main_visible: true,
@@ -603,6 +578,15 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             }],
             Some("sub-1".into()),
         ),
+        BackendEvent::UsagePreferencesSaved {
+            request_id: 42,
+            subscription_id: "a".into(),
+            result: Err("保存失败".into())
+        },
+        BackendEvent::SubscriptionUsageSyncFinished {
+            request_id: 3,
+            subscription_id: "a".into()
+        },
         BackendEvent::SubscriptionPreview {
             request_id: 42,
             result: Ok(meowoo_model::SubscriptionPreview {

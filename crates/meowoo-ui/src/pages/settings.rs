@@ -188,9 +188,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
             .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
-                let mut cfg = st.app.settings.clone();
-                cfg.theme = pref;
-                st.dispatch(UiCommand::SaveSettings(cfg));
+                st.dispatch(UiCommand::SetTheme(pref));
             })
             .child(preview)
             .child(
@@ -217,9 +215,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
                 mat == WindowMaterial::Solid,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.window_material = WindowMaterial::Solid;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Solid));
                 },
             ),
             seg_item(
@@ -228,9 +224,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
                 mat == WindowMaterial::Glass,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.window_material = WindowMaterial::Glass;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Glass));
                 },
             ),
         ],
@@ -2258,9 +2252,9 @@ fn general_section(s: &UiState, p: &Palette) -> El {
                 false,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.manual_exit_check = !cfg.manual_exit_check;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetManualExitCheck(
+                        !st.app.settings.manual_exit_check,
+                    ));
                 },
             ),
             false,
