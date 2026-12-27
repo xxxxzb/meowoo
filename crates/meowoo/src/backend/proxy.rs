@@ -121,16 +121,9 @@ impl<
                     .toast(ToastLevel::Warning, "请选择不同的前置代理和出口节点", None);
                 return;
             }
-            candidate
-                .dialer_overrides
-                .entry(subscription_id)
-                .or_default()
-                .insert(exit, front);
-        } else if let Some(map) = candidate.dialer_overrides.get_mut(&subscription_id) {
-            map.remove(&exit);
-            if map.is_empty() {
-                candidate.dialer_overrides.remove(&subscription_id);
-            }
+            candidate.set_dialer_override(subscription_id, exit, front);
+        } else {
+            candidate.remove_dialer_override(&subscription_id, &exit);
         }
         if self
             .apply_settings_change(&candidate, self.streams.visibility())

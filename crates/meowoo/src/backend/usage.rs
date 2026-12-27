@@ -116,12 +116,11 @@ impl<
         self.subscriptions.cancel_usage(sub_id);
         if self
             .settings
-            .usage_estimates
-            .get(sub_id)
+            .usage_estimate(sub_id)
             .is_some_and(|cfg| cfg.calibration.is_some())
         {
             edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                if let Some(cfg) = next.usage_estimates.get_mut(sub_id) {
+                if let Some(cfg) = next.existing_usage_estimate_mut(sub_id) {
                     cfg.calibration = None;
                 }
             });

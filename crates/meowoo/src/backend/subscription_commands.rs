@@ -301,7 +301,7 @@ impl<
                 sub.userinfo_synced_at_unix = None;
                 sub.usage_sync_error = None;
                 sub.mark_updated("刚刚更新", unix_now());
-                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                     cfg.calibration = None;
                 }
                 if !self.commit_profile_refresh(&id, &normalized, next).await {
@@ -373,7 +373,7 @@ impl<
                 sub.userinfo_synced_at_unix = None;
                 sub.usage_sync_error = None;
                 sub.mark_updated("刚刚同步", unix_now());
-                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                     cfg.calibration = None;
                 }
                 if !self.commit_profile_refresh(&id, &normalized, next).await {
