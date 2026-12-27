@@ -53,24 +53,8 @@ impl EventQueue {
         if self.events.len() >= self.log_limit {
             match delivery(&event) {
                 Delivery::Log => return Ok(false),
-                Delivery::Snapshot => {
-                    if let BackendEvent::Connections(next) = &mut *event
-                        && !next.rates_sampled
-                        && let Some(previous) =
-                            self.events.iter().rev().find_map(|old| match &**old {
-                                BackendEvent::Connections(snapshot) => Some(snapshot),
-                                _ => None,
-                            })
-                    {
-                        next.measure_rates(&previous.byte_totals());
-                    }
-                    // Append the newest sample after any intervening results.
-                    self.events.retain(|old| {
-                        discriminant(&**old) != discriminant(&*event)
-                            || delivery(old) != Delivery::Snapshot
-                    });
-                }
-                Delivery::Reliable if self.events.len() >= self.capacity => {
+                Delivery::Snapshot if self.merge_snapshot(&mut event) => {}
+                _ if self.events.len() >= self.capacity => {
                     let Some(index) = self
                         .events
                         .iter()
@@ -80,11 +64,38 @@ impl EventQueue {
                     };
                     self.events.remove(index);
                 }
-                Delivery::Reliable => {}
+                _ => {}
             }
         }
         self.events.push_back(event);
         Ok(true)
+    }
+
+    // A new interval after a possible baseline reset needs its own queue slot.
+    fn merge_snapshot(&mut self, event: &mut BackendEvent) -> bool {
+        if let BackendEvent::Connections(next) = event {
+            for (index, old) in self.events.iter().enumerate().rev() {
+                match &**old {
+                    BackendEvent::Connections(previous) => {
+                        if !next.rates_sampled {
+                            next.measure_rates(&previous.byte_totals());
+                        }
+                        self.events.remove(index);
+                        return true;
+                    }
+                    BackendEvent::Settings(_)
+                    | BackendEvent::Subscriptions(..)
+                    | BackendEvent::CoreStatus(_)
+                    | BackendEvent::CoreUpgradeStage(_) => return false,
+                    _ => {}
+                }
+            }
+        } else {
+            self.events.retain(|old| {
+                discriminant(&**old) != discriminant(event) || delivery(old) != Delivery::Snapshot
+            });
+        }
+        true
     }
 
     pub fn pop(&mut self) -> Option<Box<BackendEvent>> {
@@ -102,18 +113,64 @@ mod tests {
     use crate::{IpcMessage, decode_frame, encode_frame};
     use meowoo_model::{AppState, ConnectionEntry, ConnectionsSnapshot};
 
+    fn reading(download: u64) -> BackendEvent {
+        BackendEvent::Connections(ConnectionsSnapshot {
+            connections: vec![ConnectionEntry {
+                id: "one".into(),
+                download,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn connection_sampling_respects_subscription_and_core_transitions() {
+        for (transition, expected) in [
+            (
+                BackendEvent::Subscriptions(vec![], Some("second".into())),
+                0,
+            ),
+            (BackendEvent::Settings(Box::default()), 0),
+            (
+                BackendEvent::CoreStatus(meowoo_model::CoreStatus::Stopped),
+                0,
+            ),
+            (
+                BackendEvent::Subscriptions(vec![], Some("first".into())),
+                200,
+            ),
+        ] {
+            let mut state = AppState::default();
+            state.settings.active_subscription_id = Some("first".into());
+            state.apply_event(reading(100));
+            let mut queue = EventQueue::new(1, 4);
+            for event in [reading(150), reading(200), transition, reading(400)] {
+                assert_eq!(queue.push(Box::new(event)), Ok(true));
+            }
+            while let Some(event) = queue.pop() {
+                state.apply_event(*event);
+            }
+            assert_eq!(state.connections.connections[0].down_speed, expected);
+        }
+    }
+
+    #[test]
+    fn repeated_connection_baseline_changes_cannot_grow_the_queue() {
+        let mut queue = EventQueue::new(1, 2);
+        assert_eq!(queue.push(Box::new(reading(100))), Ok(true));
+        assert_eq!(
+            queue.push(Box::new(BackendEvent::Settings(Box::default()))),
+            Ok(true)
+        );
+        assert_eq!(
+            queue.push(Box::new(reading(200))),
+            Err(Box::new(reading(200)))
+        );
+    }
+
     #[test]
     fn merged_connections_report_the_last_interval_even_when_idle() {
-        let reading = |download| {
-            BackendEvent::Connections(ConnectionsSnapshot {
-                connections: vec![ConnectionEntry {
-                    id: "one".into(),
-                    download,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-        };
         for (last, expected) in [(400, 100), (300, 0), (10, 0)] {
             let mut state = AppState::default();
             state.apply_event(reading(100));

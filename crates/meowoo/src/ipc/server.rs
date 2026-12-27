@@ -1166,6 +1166,7 @@ async fn handle_ui_window(
     let max_frame_bytes = shared.max_frame_bytes;
     let frame_read_timeout = shared.frame_read_timeout;
     let mut writer_shutdown = shutdown_rx.clone();
+    let writer_close = close_after_frame.clone();
 
     let mut writer_guard = AbortOnDrop::new(tokio::spawn(async move {
         let mut sent_shutdown = false;
@@ -1212,7 +1213,7 @@ async fn handle_ui_window(
                     }
                 }
                 // Finish an in-flight frame before closing, even when the control queue is full.
-                _ = close_after_frame.cancelled() => break,
+                _ = writer_close.cancelled() => break,
                 maybe_ctrl = ctrl_rx.recv() => {
                     let Some(msg) = maybe_ctrl else {
                         break;
@@ -1272,7 +1273,11 @@ async fn handle_ui_window(
                 writer_finished = true;
                 break;
             }
-            frame = read_async_frame(&mut read_half, max_frame_bytes, frame_read_timeout) => {
+            frame = read_async_frame(&mut read_half, max_frame_bytes, frame_read_timeout),
+                if !close_after_frame.is_cancelled() => {
+                if close_after_frame.is_cancelled() {
+                    continue;
+                }
                 match frame {
                     Ok(Some(IpcMessage::Command { command })) => {
                         tokio::select! {
@@ -1581,11 +1586,14 @@ mod event_delivery_tests {
     async fn shutdown_skips_stalled_window_and_closes_at_frame_boundary() {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::sync_channel(1);
+        let (spawn, mut spawned) = tokio_mpsc::unbounded_channel();
         let server = spawn_ipc_server(
             IpcServerConfig::for_data_dir(tmp.path()),
             AppState::default(),
             tx,
-            None,
+            Some(Arc::new(move |page| {
+                let _ = spawn.send(page);
+            })),
         )
         .unwrap();
         let wait = Duration::from_secs(3);
@@ -1635,6 +1643,20 @@ mod event_delivery_tests {
                     .await
                     .unwrap()
                     .is_none()
+            );
+            write_async_frame(
+                &mut peer,
+                &IpcMessage::OpenMainWindow {
+                    page: Some(Page::Dns),
+                },
+                DEFAULT_MAX_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), spawned.recv())
+                    .await
+                    .is_err()
             );
             let mut remaining = Vec::new();
             peer.read_to_end(&mut remaining).await.unwrap();
