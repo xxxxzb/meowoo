@@ -1,6 +1,6 @@
 # Logs
 
-Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信息`, `警告`, `错误`), search lines, freeze and resume the visible log, and open the log directory in Finder.
+Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信息`, `警告`, `错误`), search timestamps, modules, and messages, freeze and resume the visible log, and open the log directory in Finder.
 
 ## Sub-features
 
@@ -21,6 +21,7 @@ Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信�
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
 - **Baseline & light contrast:** drive `--scene logs` and `--scene logs-light` with `--chrome`. Assert `page-Logs`, `log-table-card`, `lv-all`, `lv-err`, `log-search`, `log-pause`, and `log-1` are present; inspect `logs-light.png` for badge contrast.
+- **Timestamp search** — In `--scene logs`, focus `log-search` and type `12:27:47`. Check that only `log-6` and `log-7` remain and `log-count-summary` shows `匹配 2 / 10 条`. Tap `lv-err` and verify that only `log-7` remains.
 - **Filter & pause:** on `--scene logs`, tap `lv-err` (`t=0.1`) and `log-pause` (`t=0.25`) with `mark:end` at `t=0.5`; confirm non-error rows disappear and pause state reflects paused.
 - **No-match reset:** drive `--scene logs-nomatch --chrome` (assert `log-empty-state`, `log-clear-filter`, `log-count-summary` present and `log-1` absent), then tap `log-clear-filter` (`t=0.1`, `mark:end` at `t=0.65`) and assert `log-1` returns while `log-empty-state` and `log-clear-filter` disappear.
 

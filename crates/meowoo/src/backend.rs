@@ -2577,8 +2577,12 @@ impl<
                 {
                     Ok(Some(url)) => url,
                     Ok(None) => {
-                        if !self.degrade_subscription_usage_to_local(&sub_id, "未找到订阅链接", now)
-                        {
+                        if !self.degrade_subscription_usage_to_local(
+                            &sub_id,
+                            "未找到订阅链接",
+                            now,
+                            None,
+                        ) {
                             return;
                         }
                         self.emit.toast(
@@ -2594,6 +2598,7 @@ impl<
                             &sub_id,
                             "无法读取订阅链接",
                             now,
+                            None,
                         ) {
                             return;
                         }
@@ -2619,6 +2624,7 @@ impl<
                             &sub_id,
                             "初始化同步请求失败",
                             now,
+                            None,
                         ) {
                             return;
                         }

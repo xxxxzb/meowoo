@@ -400,6 +400,7 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: &Palett
         .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
+            st.confirm_connections = None;
             st.app.selected_conn_id = Some(select_id.clone());
         })
         .child(
@@ -629,10 +630,9 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                 };
                 st.go(meowoo_model::Page::Dns);
                 st.dns_query_edit.replace_text(domain);
-                st.app.dns_query_draft = domain.clone();
                 st.site_report = None;
                 st.site_request = None;
-                st.dispatch(UiCommand::QueryDns(domain.clone()));
+                super::dns::submit_dns_query(st);
             },
         ))
         .child(button_tonal(

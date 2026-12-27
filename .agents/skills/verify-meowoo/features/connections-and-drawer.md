@@ -10,7 +10,7 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 
 - `conn-list-filters`: filter pills `cx-all`, `cx-proxy`, `cx-direct` and search `cx-search`, updating `cx-active-count` and `cx-filtered-count` inside `conn-table-card` / `conn-table-header`.
 - `conn-empty-and-nomatch-reset`: distinguishes truly empty (`connections-empty`: `暂无活跃连接`, `cx-clear-filter` absent) from filtered no-match (`connections-nomatch`: filter summary + `cx-clear-filter` one-click reset).
-- `conn-drawer-open` / `conn-drawer-escape`: clicking a row (`conn-c2`) opens the inspector drawer; pressing `Escape` dismisses it.
+- `conn-drawer-open` / `conn-drawer-escape`: clicking a row (`conn-c2`) cancels any pending close-all confirmation and opens the inspector drawer. One press of `Escape` dismisses it.
 - `conn-card-clip`: keeps `conn-table-header` and first/last rows cleanly clipped inside `conn-table-card`'s 1px rounded border across dark and light themes at `960x640` and `1280x820`.
 
 ## How to get to it (user POV)
@@ -31,6 +31,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Open & dismiss drawer:**
   - Tap `conn-c2` (`t=0.1`, `mark:end` at `t=0.35`) on `--scene connections`; inspect PNG to confirm drawer overlays the list with `chatgpt.com` details.
   - Press `Escape` (`t=0.1`, `mark:end` at `t=0.35`) on `--scene drawer`; compare PNG against baseline to confirm drawer dismissed.
+  - On `--scene connections`, tap `cx-close-all` and verify `cx-confirm` appears. Tap `conn-c2` and verify `conn-drawer` appears and `cx-confirm` disappears. Press `Escape` once and verify the drawer closes, `cx-close-all` returns, and `cx-active-count` is unchanged.
 
 ## Gotchas
 

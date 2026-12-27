@@ -252,22 +252,6 @@ rules:
         // Local loopback sink that keeps the proxied TCP connection alive until test teardown.
         let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_port = sink_listener.local_addr().unwrap().port();
-        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let sink_task = tokio::spawn(async move {
-            let mut held = Vec::new();
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => break,
-                    res = sink_listener.accept() => {
-                        if let Ok((mut stream, _)) = res {
-                            let mut buf = [0u8; 64];
-                            let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
-                            held.push(stream);
-                        }
-                    }
-                }
-            }
-        });
 
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
@@ -345,6 +329,15 @@ rules:
             "expected HTTP 200 CONNECT tunnel, got: {resp_str}"
         );
         proxy_conn.write_all(b"ping").await.unwrap();
+        let sink = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut stream, _) = sink_listener.accept().await.unwrap();
+            let mut payload = [0; 4];
+            stream.read_exact(&mut payload).await.unwrap();
+            assert_eq!(&payload, b"ping");
+            stream
+        })
+        .await
+        .expect("CONNECT tunnel did not deliver the probe to the loopback sink");
 
         // 1. REST `/connections` must parse the live entry (including meow-rs `"destinationIP": null`).
         let rest_snap = client
@@ -411,7 +404,6 @@ rules:
         assert_eq!(ws_entry.rule_payload, target_host);
 
         drop(proxy_conn);
-        let _ = stop_tx.send(());
-        let _ = sink_task.await;
+        drop(sink);
     }
 }

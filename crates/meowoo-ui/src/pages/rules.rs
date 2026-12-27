@@ -169,6 +169,10 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     }
 
     let trimmed_search = s.app.rule_search.trim();
+    let compact_type_query = trimmed_search
+        .contains('-')
+        .then(|| trimmed_search.replace('-', ""))
+        .filter(|query| !query.is_empty());
     let mut filter_parts = Vec::new();
     if let Some(pol) = &s.app.rule_policy_filter {
         filter_parts.push(pol.clone());
@@ -208,6 +212,9 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             } else {
                 trimmed_search.is_empty()
                     || contains_ascii_case_insensitive(&r.rule_type, trimmed_search)
+                    || compact_type_query
+                        .as_deref()
+                        .is_some_and(|query| contains_ascii_case_insensitive(&r.rule_type, query))
                     || contains_ascii_case_insensitive(&r.payload, trimmed_search)
                     || contains_ascii_case_insensitive(&r.proxy, trimmed_search)
             };

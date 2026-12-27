@@ -173,6 +173,75 @@ async fn usage_alerts_confirm_preview_uses_header_cycle_and_claims_current_usage
 }
 
 #[tokio::test]
+async fn usage_sync_clears_expiry_only_when_the_provider_explicitly_returns_zero() {
+    use meowoo_core_manager::config_gen::parse_subscription_userinfo;
+
+    for sync_only in [true, false] {
+        let (_temp, mut rt, events) = fixture();
+        rt.settings.subscriptions.push(SubscriptionMeta {
+            id: "remote".into(),
+            kind: SubscriptionKind::Remote,
+            ..Default::default()
+        });
+        for (header, expected) in [
+            (
+                "download=1; total=100; expire=1800000000",
+                Some("2027-01-15"),
+            ),
+            ("download=2; total=100", Some("2027-01-15")),
+            ("download=2; total=100; expire=invalid", Some("2027-01-15")),
+            (
+                "download=3; total=100; expire=253402300800",
+                Some("2027-01-15"),
+            ),
+            ("download=4; total=100; expire=0", None),
+            ("total=100; expire=1800000000", Some("2027-01-15")),
+            ("total=100; expire=invalid", Some("2027-01-15")),
+            ("total=100; expire=0", None),
+        ] {
+            let mut info = parse_subscription_userinfo(header);
+            info.received_at_unix = unix_now();
+            let id = "remote".to_owned();
+            let (request, response) = if sync_only {
+                (
+                    SubscriptionRequest::Usage(id.clone()),
+                    Download::Usage {
+                        id,
+                        result: Ok(info),
+                    },
+                )
+            } else {
+                let mut profile = remote_profile(info.received_at_unix);
+                profile.userinfo = info;
+                (
+                    SubscriptionRequest::Refresh(id.clone()),
+                    Download::Refresh {
+                        id,
+                        result: Ok(profile),
+                    },
+                )
+            };
+            rt.subscriptions.start(request, async move { response });
+            finish_download_at(&mut rt, unix_now()).await;
+
+            let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+            assert_eq!(
+                saved.subscriptions[0].expire_date.as_deref(),
+                expected,
+                "{header}"
+            );
+            assert!(
+                drain_events(&events).iter().any(|event| matches!(
+                    event,
+                    BackendEvent::Subscriptions(subs, _) if subs[0].expire_date.as_deref() == expected
+                )),
+                "{header}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn sync_refresh_and_edit_keep_the_header_cycle_across_month_rollover() {
     let now = unix_now();
     let reset = utc_month_start(now);

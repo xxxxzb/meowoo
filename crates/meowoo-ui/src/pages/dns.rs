@@ -5,11 +5,14 @@ use meowoo_model::format::{format_count, is_fake_ip};
 use rune::{Cursor, El, Transition, col, el, icon, row, text};
 
 use crate::icons;
-use crate::state::UiState;
+use crate::state::{UiState, next_request_id};
 use crate::theme::{Palette, mono, motion, sans};
 use crate::widgets::{
-    button_tonal, card, pill, progress_bar, progress_bar_fluid, search_box, themed_text_input,
+    TableEmptyReason, button_tonal, card, contains_ascii_case_insensitive, pill, progress_bar,
+    progress_bar_fluid, quoted_search_filter, search_box, table_empty_state, themed_text_input,
 };
+
+pub(crate) const RECORD_PAGE_SIZE: usize = 120;
 
 pub fn view(s: &UiState, p: &Palette) -> El {
     let query_card = build_query_card(s, p);
@@ -22,13 +25,25 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         .child(query_card)
         .child(cache_card);
 
-    let q = s.app.dns_search.trim().to_ascii_lowercase();
+    let q = s.app.dns_search.trim();
+    let total = s.app.dns_results.len();
     let filtered: Vec<_> = s
         .app
         .dns_results
         .iter()
-        .filter(|e| q.is_empty() || e.name.to_ascii_lowercase().contains(&q))
+        .filter(|e| {
+            contains_ascii_case_insensitive(&e.name, q)
+                || e.ips
+                    .iter()
+                    .any(|ip| contains_ascii_case_insensitive(ip, q))
+        })
         .collect();
+    let matches = filtered.len();
+    let count = if q.is_empty() || total == 0 {
+        format!("· 最近 {total} 条")
+    } else {
+        format!("· 匹配 {matches} / {total} 条")
+    };
 
     let records_bar = row()
         .w_full()
@@ -39,20 +54,19 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 .items_center()
                 .gap(8.0)
                 .child(text("解析记录").font(sans(12.0, 500.0)).color(p.ink2))
-                .child(
-                    text(format!("· 最近 {} 条", filtered.len()))
-                        .font(sans(12.0, 400.0))
-                        .color(p.ink3),
-                ),
+                .child(text(count).font(sans(12.0, 400.0)).color(p.ink3)),
         )
         .child(search_box(
             "dns-search",
             &s.dns_search_edit,
-            "筛选域名",
+            "筛选域名或 IP",
             220.0,
             p,
             |st| &mut st.dns_search_edit,
-            |st, _| st.app.dns_search = st.dns_search_edit.text.clone(),
+            |st, _| {
+                st.app.dns_search.clone_from(&st.dns_search_edit.text);
+                st.dns_limit = RECORD_PAGE_SIZE;
+            },
         ));
 
     let header = row()
@@ -92,19 +106,27 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 .w(140.0),
         );
 
-    let visible: Vec<_> = filtered.into_iter().take(120).collect();
-    let row_count = visible.len();
-    let rows: Vec<El> = if visible.is_empty() {
-        vec![
-            el().w_full().py(32.0).center().child(
-                text("暂无 DNS 解析记录")
-                    .font(sans(13.0, 400.0))
-                    .color(p.ink3),
-            ),
-        ]
+    let row_count = matches.min(s.dns_limit);
+    let mut rows: Vec<El> = if matches == 0 {
+        let reason = if total == 0 {
+            TableEmptyReason::NoData("暂无 DNS 解析记录")
+        } else {
+            TableEmptyReason::NoMatch {
+                total,
+                item_noun: "解析记录",
+                filter_parts: &[quoted_search_filter(q)],
+                clear_btn_key: "dns-clear-filter",
+            }
+        };
+        vec![table_empty_state("dns-empty-state", reason, p, |st| {
+            st.dns_search_edit.clear();
+            st.app.dns_search.clear();
+            st.dns_limit = RECORD_PAGE_SIZE;
+        })]
     } else {
-        visible
+        filtered
             .into_iter()
+            .take(row_count)
             .enumerate()
             .map(|(idx, entry)| {
                 let first_fake = entry.ips.first().is_some_and(|ip| is_fake_ip(ip));
@@ -167,6 +189,16 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             })
             .collect()
     };
+
+    if row_count < matches {
+        rows.push(button_tonal(
+            "dns-load-more",
+            None,
+            &format!("加载更多 · 已显示 {row_count} / {matches} 条"),
+            p,
+            |st| st.dns_limit = st.dns_limit.saturating_add(RECORD_PAGE_SIZE),
+        ));
+    }
 
     col()
         .w_full()
@@ -305,9 +337,13 @@ fn build_query_card(s: &UiState, p: &Palette) -> El {
             .pt(18.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
             .child(
-                text("输入域名后按回车或点击「解析」查看内核解析结果。")
-                    .font(sans(12.0, 400.0))
-                    .color(p.ink3),
+                text(if s.app.dns_query_draft.is_empty() {
+                    "输入域名后按回车或点击「解析」查看内核解析结果。"
+                } else {
+                    "内核返回的解析结果将显示在这里。"
+                })
+                .font(sans(12.0, 400.0))
+                .color(p.ink3),
             )
     };
 
@@ -481,8 +517,6 @@ fn build_cache_card(s: &UiState, p: &Palette) -> El {
 }
 
 fn start_site_check(st: &mut UiState) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     let Some(domain) = meowoo_model::diagnosis::hostname(&st.dns_query_edit.text) else {
         st.show_toast(
             meowoo_model::ToastLevel::Warning,
@@ -495,11 +529,19 @@ fn start_site_check(st: &mut UiState) {
         st.show_toast(meowoo_model::ToastLevel::Warning, "请先启动内核", None);
         return;
     }
-    let request = NEXT.fetch_add(1, Ordering::Relaxed);
-    st.app.dns_query_draft = domain.clone();
-    if st.dispatch(UiCommand::DiagnoseSite { request, domain }) {
-        st.site_request = Some(request);
+    let request = next_request_id();
+    if st.dispatch(UiCommand::DiagnoseSite {
+        request,
+        domain: domain.clone(),
+    }) {
+        st.site_request = Some((request, domain));
         st.site_report = None;
+    } else {
+        st.show_toast(
+            meowoo_model::ToastLevel::Warning,
+            "未能提交网站诊断，请重试",
+            None,
+        );
     }
 }
 
@@ -515,9 +557,9 @@ fn site_card(s: &UiState, p: &Palette) -> El {
                 .child(text("网站诊断").font(sans(14.0,600.0)).color(p.ink))
                 .child(text("使用上方域名，经本机代理查询 DNS 并发送 HTTPS HEAD 请求，不跟随跳转。").font(sans(11.5,400.0)).color(p.ink3).wrap()))
             .child(button_tonal("dns-diagnose",None,if busy{"重新检测"}else if s.site_report.is_some(){"重测"}else{"开始诊断"},p,start_site_check)));
-    if busy {
+    if let Some((_, domain)) = &s.site_request {
         panel = panel.child(
-            text(format!("正在检测 {} …", s.app.dns_query_draft))
+            text(format!("正在检测 {domain} …"))
                 .font(sans(12.0, 500.0))
                 .color(p.ink2)
                 .wrap(),
@@ -653,10 +695,23 @@ fn site_card(s: &UiState, p: &Palette) -> El {
     panel.into_el()
 }
 
-fn submit_dns_query(st: &mut UiState) {
-    let name = st.dns_query_edit.text.trim().to_string();
-    if !name.is_empty() {
-        st.app.dns_query_draft = name.clone();
-        st.dispatch(UiCommand::QueryDns(name));
+pub(super) fn submit_dns_query(st: &mut UiState) {
+    let name = st.dns_query_edit.text.trim();
+    st.app.dns_query_draft = name.to_owned();
+    st.app.dns_answer = None;
+    if name.is_empty() {
+        st.show_toast(
+            meowoo_model::ToastLevel::Warning,
+            "请输入要解析的域名",
+            None,
+        );
+    } else if !st.app.core_is_serving() {
+        st.show_toast(meowoo_model::ToastLevel::Warning, "请先启动内核", None);
+    } else if !st.dispatch(UiCommand::QueryDns(name.to_owned())) {
+        st.show_toast(
+            meowoo_model::ToastLevel::Warning,
+            "未能提交 DNS 查询，请重试",
+            None,
+        );
     }
 }

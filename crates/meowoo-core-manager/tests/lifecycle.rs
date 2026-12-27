@@ -4,6 +4,7 @@
 
 #[cfg(unix)]
 mod lifecycle_tests {
+    use std::net::{TcpListener, UdpSocket};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -16,8 +17,21 @@ mod lifecycle_tests {
     use meowoo_model::{AppSettings, OutboundMode, Port};
 
     fn free_port() -> Port {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
         Port::try_new(l.local_addr().unwrap().port()).unwrap()
+    }
+
+    fn reserve_dns_port() -> (Port, (TcpListener, UdpSocket)) {
+        for _ in 0..32 {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = tcp.local_addr().unwrap();
+            match UdpSocket::bind(addr) {
+                Ok(udp) => return (Port::try_new(addr.port()).unwrap(), (tcp, udp)),
+                Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+                Err(err) => panic!("cannot reserve UDP DNS listener: {err}"),
+            }
+        }
+        panic!("no loopback port available for both TCP and UDP DNS");
     }
 
     async fn meow_test_output(
@@ -133,7 +147,7 @@ mod lifecycle_tests {
             return;
         };
 
-        let dns_port = free_port();
+        let (dns_port, dns_reservation) = reserve_dns_port();
         let sub_yaml = format!(
             r#"
 hosts:
@@ -204,6 +218,7 @@ rules:
         );
 
         let secret = ensure_secret_file(&dirs).unwrap();
+        drop(dns_reservation);
         let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
         let client = CoreClient::new(
             ControlEndpoint::Unix(dirs.control_sock.clone()),
@@ -349,7 +364,7 @@ rules:
         // 1. Unprivileged wildcard/localhost listens rewrite to loopback and actually answer
         //    loopback DNS queries on the rewritten port while `proxy-server-nameserver` works.
         for raw_listen_prefix in ["0.0.0.0", "localhost"] {
-            let dns_port = free_port();
+            let (dns_port, dns_reservation) = reserve_dns_port();
             let mixed_port = free_port();
             let sub = format!(
                 r#"
@@ -381,6 +396,7 @@ rules:
             let check_log = meow_test_output(&binary, &dirs.home_dir, &dirs.config_yaml).await;
             assert!(!check_log.contains("unknown keys in dns"));
 
+            drop(dns_reservation);
             let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
             let client = CoreClient::new(
                 ControlEndpoint::Unix(dirs.control_sock.clone()),

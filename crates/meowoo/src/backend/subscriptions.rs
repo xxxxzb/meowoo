@@ -32,6 +32,14 @@ fn set_usage_snapshot(sub: &mut SubscriptionMeta, info: &SubscriptionUserInfo) {
     sub.usage_sync_error = None;
 }
 
+fn update_expiry(sub: &mut SubscriptionMeta, expire_unix: Option<u64>) {
+    if expire_unix == Some(0) {
+        sub.expire_date = None;
+    } else if let Some(date) = expire_unix.and_then(format_unix_date_utc) {
+        sub.expire_date = Some(date);
+    }
+}
+
 impl PreparedImport {
     fn local(kind: InputKind, path: Option<PathBuf>, body: String, node_count: usize) -> Self {
         let (source, source_label, suggested_name) = if let Some(path) = path {
@@ -679,10 +687,7 @@ impl<
                         sub.node_count = res.node_count;
                         sub.mark_updated("刚刚更新", downloaded_at_unix);
                         if update_usage {
-                            if res.userinfo.expire_unix.is_some() {
-                                sub.expire_date =
-                                    res.userinfo.expire_unix.and_then(format_unix_date_utc);
-                            }
+                            update_expiry(sub, res.userinfo.expire_unix);
                             if res.userinfo.used_bytes.is_some() {
                                 set_usage_snapshot(sub, &res.userinfo);
                                 sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
@@ -909,11 +914,7 @@ impl<
                                 {
                                     set_usage_snapshot(sub, &userinfo);
                                     sub.total_bytes = Some(total_bytes);
-                                    if let Some(exp) =
-                                        userinfo.expire_unix.and_then(format_unix_date_utc)
-                                    {
-                                        sub.expire_date = Some(exp);
-                                    }
+                                    update_expiry(sub, userinfo.expire_unix);
                                     sub.mark_updated("刚刚校准", downloaded_at_unix);
                                 }
                                 if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
@@ -942,6 +943,7 @@ impl<
                                 &sub_id,
                                 "订阅响应未返回流量信息",
                                 downloaded_at_unix,
+                                userinfo.expire_unix,
                             ) {
                                 return;
                             }
@@ -971,6 +973,7 @@ impl<
                             &sub_id,
                             &short_reason,
                             downloaded_at_unix,
+                            None,
                         ) {
                             return;
                         }
@@ -995,8 +998,17 @@ impl<
         subscription_id: &str,
         reason: &str,
         now_unix: u64,
+        expire_unix: Option<u64>,
     ) -> bool {
         if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+            if expire_unix.is_some()
+                && let Some(sub) = next
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == subscription_id)
+            {
+                update_expiry(sub, expire_unix);
+            }
             prepare_local_usage(subscription_id, reason, next);
         }) {
             return false;
