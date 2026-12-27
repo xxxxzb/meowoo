@@ -1206,19 +1206,17 @@ impl AppState {
         true
     }
 
-    /// Releases transient large buffers (connections, logs, DNS records) while keeping cumulative
-    /// totals, settings, and page drafts intact across main-window close/reopen.
+    /// Drops foreground tables while preserving totals, routing state and page drafts.
     pub fn release_transient_buffers(&mut self) {
-        self.connections.connections.clear();
-        self.connections.connections.shrink_to_fit();
+        self.connections.connections = Vec::new();
         self.prev_conn_bytes.clear();
         self.selected_conn_id = None;
         self.conn_paused = false;
-        self.logs.clear();
-        self.logs.shrink_to_fit();
+        self.logs = VecDeque::new();
         self.log_paused = false;
-        self.dns_results.clear();
-        self.dns_results.shrink_to_fit();
+        self.dns_results = Vec::new();
+        self.rule_providers.providers.clear();
+        self.statistics.proxies.clear();
     }
 
     /// Keep at most one rule so a snapshot without a fallback stays distinct from missing rules.
@@ -2967,6 +2965,8 @@ mod tests {
         state.dns_query_draft = "openai.com".into();
         state.add_rule_draft = "DOMAIN-SUFFIX,rust-lang.org,节点选择".into();
         state.page = Page::Dns;
+        state.statistics.download_total = 1024;
+        state.statistics.proxies.entry("node".into()).or_default();
 
         let snapshot = state.connections.clone();
         state.apply_event(BackendEvent::Connections(snapshot));
@@ -2975,6 +2975,7 @@ mod tests {
         assert!(!state.logs.is_empty());
         assert!(!state.dns_results.is_empty());
         assert!(!state.prev_conn_bytes.is_empty());
+        assert!(!state.rule_providers.providers.is_empty());
 
         let expected_down = state.session_down_bytes;
         let expected_up = state.session_up_bytes;
@@ -2991,6 +2992,9 @@ mod tests {
         assert!(state.dns_results.is_empty());
         assert_eq!(state.dns_results.capacity(), 0);
         assert!(state.prev_conn_bytes.is_empty());
+        assert!(state.rule_providers.providers.is_empty());
+        assert!(state.statistics.proxies.is_empty());
+        assert_eq!(state.statistics.download_total, 1024);
 
         assert_eq!(state.session_down_bytes, expected_down);
         assert_eq!(state.session_up_bytes, expected_up);

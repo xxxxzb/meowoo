@@ -223,11 +223,24 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl SharedServer {
-    fn publish_event(&self, event: BackendEvent) {
+    fn publish_event(&self, mut event: BackendEvent) {
         let Ok(mut hub) = self.hub.lock() else {
             return;
         };
+        // Before the first window, generation zero still needs a complete Welcome snapshot.
+        let window_closed = hub.ui_clients.is_empty() && hub.visibility_gen != 0;
+        if window_closed {
+            match &mut event {
+                BackendEvent::Connections(_)
+                | BackendEvent::LogsBatch(_)
+                | BackendEvent::DnsResults(_)
+                | BackendEvent::RuleProviders(_) => return,
+                BackendEvent::Statistics(stats) => stats.proxies.clear(),
+                _ => {}
+            }
+        }
         let was_taking_over = hub.state.is_taking_over_traffic();
+        let background_tick = window_closed && matches!(event, BackendEvent::Traffic(_));
         let is_toast = matches!(event, BackendEvent::Toast(_));
         hub.state.apply_event(event.clone());
         if matches!(event, BackendEvent::UpdateRestore(state) if state != UpdateRestore::Restoring)
@@ -235,9 +248,10 @@ impl SharedServer {
             self.restore_changed.notify_waiters();
         }
         let now_taking_over = hub.state.is_taking_over_traffic();
-        // When background takeover turns off with no visible UI or popover, clear transient rates
-        // so stale speeds never flash if takeover is later re-enabled before the first /traffic tick.
-        if was_taking_over && !now_taking_over && hub.ui_clients.is_empty() && !hub.popover_visible
+        if (was_taking_over || background_tick)
+            && !now_taking_over
+            && hub.ui_clients.is_empty()
+            && !hub.popover_visible
         {
             hub.state.current_down_bps = 0;
             hub.state.current_up_bps = 0;
@@ -376,6 +390,7 @@ impl SharedServer {
             if !hub.ui_clients.is_empty() {
                 return None;
             }
+            hub.state.release_transient_buffers();
             hub.main_visible = false;
             hub.visibility_gen = hub.visibility_gen.wrapping_add(1);
             let vis_gen = hub.visibility_gen;
