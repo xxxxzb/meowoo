@@ -169,7 +169,7 @@ fn inline_login_start(text: &str) -> Option<usize> {
         if word == part || value.contains('@') {
             return Some(start);
         }
-        if value.is_empty() || is_diagnostic_address_or_time(word, user, value) {
+        if value.is_empty() || is_diagnostic_address_or_time(word, user, value, &prefix[end..]) {
             continue;
         }
         return Some(start);
@@ -177,7 +177,7 @@ fn inline_login_start(text: &str) -> Option<usize> {
     None
 }
 
-fn is_diagnostic_address_or_time(word: &str, user: &str, value: &str) -> bool {
+fn is_diagnostic_address_or_time(word: &str, user: &str, value: &str, following: &str) -> bool {
     let word = word.trim_end_matches([',', ';']);
     if word.parse::<std::net::SocketAddr>().is_ok() {
         return true;
@@ -189,10 +189,28 @@ fn is_diagnostic_address_or_time(word: &str, user: &str, value: &str) -> bool {
     {
         return true;
     }
-    (user.eq_ignore_ascii_case("host")
-        || user.eq_ignore_ascii_case("localhost")
-        || (user.contains('.') && !user.contains('@')))
-        && value.trim_end_matches([',', ';']).parse::<u16>().is_ok()
+    if user.contains('@') || value.trim_end_matches([',', ';']).parse::<u16>().is_err() {
+        return false;
+    }
+    if following.trim().is_empty()
+        || (following.trim().eq_ignore_ascii_case("via")
+            && following.ends_with(char::is_whitespace))
+    {
+        return true;
+    }
+    if !user.eq_ignore_ascii_case("host")
+        && !user.eq_ignore_ascii_case("localhost")
+        && !user.contains('.')
+    {
+        return false;
+    }
+    following.contains(':')
+        || following.ends_with(char::is_whitespace)
+        || following.split_whitespace().any(|word| {
+            matches!(word, "联系人" | "邮箱")
+                || word.eq_ignore_ascii_case("contact")
+                || word.eq_ignore_ascii_case("email")
+        })
 }
 
 pub fn validate_subscription_name(name: &str) -> Result<(), &'static str> {
