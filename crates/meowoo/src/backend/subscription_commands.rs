@@ -461,7 +461,12 @@ mod tests {
             (None, None, None)
         );
         assert!(sub.expire_date.is_none() && sub.usage_sync_error.is_none());
-        assert!(settings.usage_estimate_for(Some("keep")).calibration.is_none());
+        assert!(
+            settings
+                .usage_estimate_for(Some("keep"))
+                .calibration
+                .is_none()
+        );
 
         replacement.file = None;
         replacement.update_settings(&mut settings, "keep", "pasted".into(), 43)?;

@@ -66,6 +66,7 @@ mod core_update;
 mod helper;
 mod network;
 mod proxy;
+mod queries;
 mod settings;
 mod streams;
 mod subscription_commands;
@@ -79,6 +80,7 @@ use app_update::*;
 use core_update::*;
 use helper::*;
 use network::NetworkEdit;
+use queries::QueryJobs;
 pub(crate) use settings::migrate_rule_placements;
 use settings::*;
 use streams::*;
@@ -101,7 +103,6 @@ const ACCOUNTING_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
-const RULE_PROVIDER_REFRESH_CONCURRENCY: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 struct BackendIntervals {
@@ -581,6 +582,7 @@ async fn run_backend_with_deps_and_hosts<
         emit,
     };
 
+    let mut queries = QueryJobs::default();
     let mut last_emitted_memory: Option<ProcessMemorySnapshot> = None;
     let mut handed_off = false;
     let mut restoring = after_app_update;
@@ -620,6 +622,7 @@ async fn run_backend_with_deps_and_hosts<
         if rt.shutdown.is_cancelled() {
             break;
         }
+        rt.reconcile_queries(&mut queries);
         rt.sysproxy_coord
             .reconcile_core(&rt.machine.status, rt.active_port.get(), &rt.emit)
             .await;
@@ -694,7 +697,11 @@ async fn run_backend_with_deps_and_hosts<
                     if !is_visibility_cmd && !matches!(cmd, UiCommand::RefreshExit | UiCommand::DiagnoseSite { .. }) {
                         rt.streams.cancel_bootstrap();
                     }
-                    rt.handle_command(cmd).await;
+                    if matches!(cmd, UiCommand::FlushDnsCache | UiCommand::FlushFakeIp) {
+                        queries.cancel_dns();
+                    }
+                    rt.dispatch_command(cmd, &mut queries).await;
+                    rt.reconcile_queries(&mut queries);
                     rt.sync_streams_taking_over();
                     if is_visibility_cmd {
                         if !was_main_visible && rt.streams.is_main_visible() {
@@ -723,6 +730,7 @@ async fn run_backend_with_deps_and_hosts<
                     );
                 }
             }
+            reply = queries.next() => rt.complete_query(&mut queries, reply),
             Some(result) = rt.subscriptions.tasks.join_next_with_id() => {
                 if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
                     rt.streams.cancel_bootstrap();
@@ -872,7 +880,7 @@ async fn run_backend_with_deps_and_hosts<
                 }
             }
             _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() || rt.streams.is_main_visible() => {
-                rt.sample_usage(UsageRefresh::Sample).await;
+                rt.poll_usage(&mut queries);
             }
             _ = accounting_flush_ticker.tick() => {
                 let _ = rt.accounting.flush_if_dirty(unix_now());
@@ -928,6 +936,7 @@ async fn run_backend_with_deps_and_hosts<
     }
 
     rt.shutdown.cancel();
+    queries.shutdown().await;
     rt.streams.cancel_bootstrap();
     if let Some(cancel) = rt.rule_provider_refresh.take() {
         cancel.cancel();
@@ -1155,7 +1164,12 @@ impl<
             .send(BackendEvent::RouteChanged { selection_complete });
     }
 
+    #[cfg(test)]
     async fn handle_command(&mut self, cmd: UiCommand) {
+        self.dispatch_command(cmd, &mut QueryJobs::default()).await;
+    }
+
+    async fn dispatch_command(&mut self, cmd: UiCommand, queries: &mut QueryJobs) {
         match cmd {
             UiCommand::SetMode(next_mode) => self.set_mode(next_mode).await,
             UiCommand::ToggleSystemProxy => self.toggle_system_proxy(),
@@ -1267,33 +1281,8 @@ impl<
                 self.emit
                     .send(BackendEvent::RuleSaved { request_id, index });
             }
-            UiCommand::RefreshRuleProvider(name) => {
-                if let Some(c) = self.client.as_ref() {
-                    if let Err(e) = c.refresh_rule_provider(&name).await {
-                        self.emit
-                            .toast_formatted_error("更新规则集失败", format_client_error(&e));
-                    } else {
-                        if let Ok(rp) = c.rule_providers().await {
-                            self.emit.send(BackendEvent::RuleProviders(rp));
-                        }
-                        self.emit
-                            .toast(ToastLevel::Success, format!("规则集 {name} 已更新"), None);
-                    }
-                }
-            }
-            UiCommand::RefreshAllRuleProviders => {
-                if let Some(c) = self.client.clone() {
-                    if let Some(prev) = self.rule_provider_refresh.take() {
-                        prev.cancel();
-                    }
-                    let cancel = self.shutdown.child_token();
-                    self.rule_provider_refresh = Some(cancel.clone());
-                    let emit_c = Arc::clone(&self.emit);
-                    tokio::spawn(async move {
-                        refresh_all_rule_providers_concurrent(c, cancel, emit_c).await;
-                    });
-                }
-            }
+            UiCommand::RefreshRuleProvider(name) => self.refresh_providers(queries, Some(name)),
+            UiCommand::RefreshAllRuleProviders => self.refresh_providers(queries, None),
             UiCommand::SetDomainHistory(enabled) => {
                 if !self
                     .accounting
@@ -1354,19 +1343,11 @@ impl<
                 });
             }
             UiCommand::QueryDns(domain) => {
-                if let Some(c) = self.client.as_ref() {
-                    match c.dns_query(&domain).await {
-                        Ok(ans) => {
-                            self.emit.send(BackendEvent::DnsQueryAnswer(ans));
-                            if let Ok(list) = c.dns_results(None, 256).await {
-                                self.emit.send(BackendEvent::DnsResults(list));
-                            }
-                        }
-                        Err(e) => {
-                            self.emit
-                                .toast_formatted_error("DNS 解析失败", format_client_error(&e));
-                        }
-                    }
+                if self.streams.is_main_visible()
+                    && self.machine.has_live_core()
+                    && let Some(client) = self.client.clone()
+                {
+                    queries.dns(client, domain);
                 }
             }
             UiCommand::FlushDnsCache => {
@@ -1645,97 +1626,6 @@ impl<
             }
             UiCommand::WindowPage(_) | UiCommand::Quit => {}
         }
-    }
-}
-
-async fn refresh_all_rule_providers_concurrent(
-    client: CoreClient,
-    cancel: CancellationToken,
-    emit: Arc<Emitter>,
-) {
-    let rp = match tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return,
-        res = client.rule_providers() => res,
-    } {
-        Ok(rp) => rp,
-        Err(e) => {
-            emit.toast_formatted_error("读取规则集失败", format_client_error(&e));
-            return;
-        }
-    };
-
-    let total = rp.providers.len();
-    let sem = Arc::new(tokio::sync::Semaphore::new(
-        RULE_PROVIDER_REFRESH_CONCURRENCY,
-    ));
-    let mut set: tokio::task::JoinSet<Option<String>> = tokio::task::JoinSet::new();
-    for name in rp.providers.into_keys() {
-        let c = client.clone();
-        let sem = Arc::clone(&sem);
-        let cancel_c = cancel.clone();
-        set.spawn(async move {
-            let permit = tokio::select! {
-                biased;
-                _ = cancel_c.cancelled() => return None,
-                permit = sem.acquire_owned() => permit.ok()?,
-            };
-            let res = tokio::select! {
-                biased;
-                _ = cancel_c.cancelled() => {
-                    drop(permit);
-                    return None;
-                }
-                res = c.refresh_rule_provider(&name) => res,
-            };
-            drop(permit);
-            res.err().map(|e| format!("{name}: {e}"))
-        });
-    }
-
-    let mut failed = Vec::new();
-    loop {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                set.abort_all();
-                return;
-            }
-            maybe_res = set.join_next() => {
-                match maybe_res {
-                    Some(Ok(Some(err))) => failed.push(err),
-                    Some(Ok(None)) => {}
-                    Some(Err(join_err)) => failed.push(join_err.to_string()),
-                    None => break,
-                }
-            }
-        }
-    }
-
-    if cancel.is_cancelled() {
-        return;
-    }
-    if let Ok(updated) = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return,
-        res = client.rule_providers() => res,
-    } {
-        emit.send(BackendEvent::RuleProviders(updated));
-    }
-    if failed.is_empty() {
-        emit.toast(
-            ToastLevel::Success,
-            format!("已更新全部 {total} 个规则集"),
-            None,
-        );
-    } else {
-        emit.toast_formatted_error(
-            format!("{} 个规则集更新失败", failed.len()),
-            FormattedError::with_detail(
-                "部分规则集拉取失败，请检查网络连接或展开详情查看失败项。",
-                failed.join("\n"),
-            ),
-        );
     }
 }
 

@@ -69,6 +69,7 @@ impl<
                 warn!(error = %err, "failed to persist usage preferences");
                 "用量设置未保存，请检查本地存储后重试".to_owned()
             })?;
+        self.accounting.invalidate_samples();
         self.settings = next;
         Ok(())
     }

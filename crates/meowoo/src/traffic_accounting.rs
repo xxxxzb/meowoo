@@ -9,9 +9,9 @@ use jiff::{Timestamp, tz::TimeZone};
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
 use meowoo_model::{
-    AppSettings, BillingOffset, OutboundMode, SubscriptionUsageConfig,
-    TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary, TrafficLedger, TrafficSampler,
-    WeightedConnectionSampleOutcome,
+    AppSettings, BillingOffset, OutboundMode, SampledTrafficDelta, StatsUsageConfig,
+    SubscriptionUsageConfig, TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary,
+    TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
 };
 use tracing::warn;
 
@@ -50,12 +50,29 @@ pub(crate) struct UsageAlert {
     pub(crate) notify_system: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct SamplePlan {
+    subscription: Option<String>,
+    usage: StatsUsageConfig,
+    mode: OutboundMode,
+    include_domains: bool,
+}
+
+pub(crate) struct TrafficSample {
+    plan: SamplePlan,
+    version: u64,
+    sampler: TrafficSampler,
+    delta: SampledTrafficDelta,
+    now_unix: u64,
+}
+
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
 pub(crate) struct TrafficAccountingRuntime {
     pub(crate) tray_usage: Option<TrayUsage>,
     pub(crate) pending_usage_alerts: Vec<UsageAlert>,
     ledger_path: PathBuf,
     ledger: TrafficLedger,
+    sample_version: u64,
     sampler: TrafficSampler,
     unassigned_interval: bool,
     needs_baseline: bool,
@@ -161,6 +178,7 @@ impl TrafficAccountingRuntime {
             pending_usage_alerts: Vec::new(),
             ledger_path,
             ledger,
+            sample_version: 0,
             sampler: TrafficSampler::new(),
             unassigned_interval: false,
             needs_baseline: false,
@@ -203,6 +221,7 @@ impl TrafficAccountingRuntime {
     }
 
     pub(crate) fn reset_core_cursor(&mut self) {
+        self.invalidate_samples();
         self.sampler.reset_for_core_restart();
         self.unassigned_interval = false;
         self.needs_baseline = false;
@@ -294,43 +313,95 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         timeout: Duration,
     ) -> Option<bool> {
+        let sample = self
+            .start_sample(client, mode, settings, now_unix, timeout)
+            .await?;
+        self.commit_sample(sample, mode, settings)
+    }
+
+    pub(crate) fn invalidate_samples(&mut self) {
+        self.sample_version = self.sample_version.wrapping_add(1);
+    }
+
+    pub(crate) fn sample_version(&self) -> u64 {
+        self.sample_version
+    }
+
+    fn sample_plan(&self, mode: OutboundMode, settings: &AppSettings) -> SamplePlan {
+        let scope = (!self.unassigned_interval).then(|| settings.active_rule_scope_key());
+        let mut usage = settings.usage_estimate_for(scope);
+        if let Some(id) = scope {
+            usage.reset_day = self.ledger.effective_reset_day(id, settings);
+            usage.reset_offset = self.effective_reset_offset(id, settings);
+        }
+        SamplePlan {
+            subscription: scope.map(str::to_owned),
+            usage,
+            mode,
+            include_domains: self.ledger.domain_history_enabled() && self.domain_baseline_ready,
+        }
+    }
+
+    pub(crate) fn start_sample(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now_unix: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Option<TrafficSample>> + use<> {
+        self.invalidate_samples();
+        let version = self.sample_version;
         let client = client.clone().with_timeout(timeout);
-        let snap = client.connections().await.ok()?;
-        let active_subscription_id = if std::mem::take(&mut self.unassigned_interval) {
-            None
-        } else {
-            Some(settings.active_rule_scope_key())
-        };
-        let usage_cfg = settings.usage_estimate_for(active_subscription_id);
-        let include_domains = self.ledger.domain_history_enabled() && self.domain_baseline_ready;
-        self.domain_baseline_ready = true;
-        let sampled =
-            match self
-                .sampler
-                .sample_with_history(&snap, mode, Some(&usage_cfg), include_domains)
-            {
+        let mut sampler = self.sampler.clone();
+        let plan = self.sample_plan(mode, settings);
+        async move {
+            let snap = client.connections().await.ok()?;
+            let delta = match sampler.sample_with_history(
+                &snap,
+                plan.mode,
+                Some(&plan.usage),
+                plan.include_domains,
+            ) {
                 WeightedConnectionSampleOutcome::Complete(d) => d,
                 WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
                     let stats = client.statistics().await.ok();
-                    self.sampler
-                        .resolve_with_statistics_weighted(pending, stats.as_ref())
+                    sampler.resolve_with_statistics_weighted(pending, stats.as_ref())
                 }
             };
+            Some(TrafficSample {
+                plan,
+                version,
+                sampler,
+                delta,
+                now_unix,
+            })
+        }
+    }
+
+    pub(crate) fn commit_sample(
+        &mut self,
+        sample: TrafficSample,
+        mode: OutboundMode,
+        settings: &AppSettings,
+    ) -> Option<bool> {
+        if sample.version != self.sample_version || sample.plan != self.sample_plan(mode, settings)
+        {
+            return None;
+        }
+        self.sampler = sample.sampler;
+        self.domain_baseline_ready = true;
+        self.unassigned_interval = false;
         if std::mem::take(&mut self.needs_baseline) {
             return Some(false);
         }
-        let reset_day = active_subscription_id
-            .map(|id| self.ledger.effective_reset_day(id, settings))
-            .unwrap_or(1);
         let zone = TimeZone::system();
         let changed = self.ledger.record_sample_with_local_time(
-            now_unix,
-            sampled,
-            active_subscription_id,
-            reset_day,
-            active_subscription_id
-                .map(|id| self.effective_reset_offset(id, settings))
-                .unwrap_or_default(),
+            sample.now_unix,
+            sample.delta,
+            sample.plan.subscription.as_deref(),
+            sample.plan.usage.reset_day,
+            sample.plan.usage.reset_offset,
             |ts| offset_at(&zone, ts),
         );
         if changed {
@@ -413,6 +484,7 @@ impl TrafficAccountingRuntime {
         if self.ledger.domain_history_enabled() == enabled && !self.dirty {
             return true;
         }
+        self.invalidate_samples();
         self.ledger.set_domain_history(enabled);
         self.last_emitted = None;
         self.dirty = true;
