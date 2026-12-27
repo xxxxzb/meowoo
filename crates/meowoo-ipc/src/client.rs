@@ -11,7 +11,7 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -86,14 +86,20 @@ pub enum IpcClientError {
 struct ClientControl {
     stream: UnixStream,
     connected: AtomicBool,
+    wake_cmd_tx: Weak<mpsc::SyncSender<UiCommand>>,
     quit_flushed: Mutex<bool>,
     quit_cvar: Condvar,
 }
 
 impl ClientControl {
     fn disconnect_now(&self) {
-        self.connected.store(false, Ordering::SeqCst);
-        let _ = self.stream.shutdown(Shutdown::Both);
+        if self.connected.swap(false, Ordering::SeqCst) {
+            let _ = self.stream.shutdown(Shutdown::Both);
+            if let Some(tx) = self.wake_cmd_tx.upgrade() {
+                // The writer checks connected again before forwarding the command.
+                let _ = tx.try_send(UiCommand::Quit);
+            }
+        }
     }
 
     fn disconnect_after_quit_flush(&self) {
@@ -119,9 +125,8 @@ impl ClientControl {
 #[derive(Clone)]
 pub struct IpcClientHandle {
     control: Arc<ClientControl>,
-    /// Held outside [`ClientControl`] (never by `writer_thread`) so disconnecting wakes a blocked
-    /// `cmd_rx.recv()` even if external `command_tx` clones still exist, without creating a cycle.
-    wake_cmd_tx: Arc<Mutex<Option<mpsc::SyncSender<UiCommand>>>>,
+    // Only session handles keep the wake sender alive, so dropping them can close cmd_rx.
+    _wake_cmd_tx: Arc<mpsc::SyncSender<UiCommand>>,
 }
 
 impl std::fmt::Debug for IpcClientHandle {
@@ -143,13 +148,6 @@ impl IpcClientHandle {
     /// signaling EOF to the resident IPC server.
     pub fn disconnect(&self) {
         self.control.disconnect_now();
-        if let Ok(mut guard) = self.wake_cmd_tx.lock()
-            && let Some(tx) = guard.take()
-        {
-            // Wake `writer_thread` out of `cmd_rx.recv()`; `connected == false` guarantees it
-            // exits immediately without writing this sentinel command to the socket.
-            let _ = tx.try_send(UiCommand::Quit);
-        }
     }
 }
 
@@ -254,15 +252,17 @@ pub fn connect_ui_session_with_timeout(
 
     let read_stream = stream.try_clone()?;
     let mut write_stream = stream.try_clone()?;
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_CHANNEL_CAPACITY);
+    let wake_cmd_tx = Arc::new(cmd_tx.clone());
     let control = Arc::new(ClientControl {
+        wake_cmd_tx: Arc::downgrade(&wake_cmd_tx),
         stream,
         connected: AtomicBool::new(true),
         quit_flushed: Mutex::new(false),
         quit_cvar: Condvar::new(),
     });
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_CHANNEL_CAPACITY);
-    let wake_cmd_tx = Arc::new(Mutex::new(Some(cmd_tx.clone())));
+    let (writer_done, writer_closed) = mpsc::channel();
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(WINDOW_EVENT_CAPACITY);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<WindowControlMessage>();
 
@@ -279,6 +279,8 @@ pub fn connect_ui_session_with_timeout(
                 debug!(error = %err, "ipc reader terminated");
             }
             reader_control.disconnect_now();
+            // Disconnected promises even cloned command senders can no longer enqueue.
+            let _ = writer_closed.recv();
             let _ = ctrl_tx.send(WindowControlMessage::Disconnected);
             wake_ui(&reader_waker);
         })?;
@@ -287,9 +289,13 @@ pub fn connect_ui_session_with_timeout(
     let writer_thread = match std::thread::Builder::new()
         .name("meowoo-ipc-writer".into())
         .spawn(move || {
-            while writer_control.connected.load(Ordering::SeqCst)
-                && let Ok(cmd) = cmd_rx.recv()
-            {
+            while writer_control.connected.load(Ordering::SeqCst) {
+                // A raw command sender can outlive every handle and its wake sender.
+                let cmd = match cmd_rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
                 if !writer_control.connected.load(Ordering::SeqCst) {
                     break;
                 }
@@ -305,6 +311,8 @@ pub fn connect_ui_session_with_timeout(
                     writer_control.mark_quit_flushed();
                 }
             }
+            drop(cmd_rx);
+            let _ = writer_done.send(());
             // Always wake any `on_quit` waiter when the writer exits (even after an earlier I/O
             // error) so teardown never stalls for `QUIT_FLUSH_WAIT_TIMEOUT`.
             writer_control.mark_quit_flushed();
@@ -343,7 +351,7 @@ pub fn connect_ui_session_with_timeout(
         })),
         handle: IpcClientHandle {
             control,
-            wake_cmd_tx,
+            _wake_cmd_tx: wake_cmd_tx,
         },
         reader_thread: Some(reader_thread),
         writer_thread: Some(writer_thread),

@@ -10,7 +10,7 @@ use meowoo_ipc::{
     IpcMessage, IpcUiSession, WindowControlMessage, connect_ui_session, encode_frame, read_frame,
     write_frame,
 };
-use meowoo_model::{AppState, AppUpdateStatus, BackendEvent, Page, TrafficSample};
+use meowoo_model::{AppState, AppUpdateStatus, BackendEvent, Page, TrafficSample, UiCommand};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -144,8 +144,34 @@ fn reliable_overload_disconnects_instead_of_continuing_with_a_gap() {
         client.control_rx.recv_timeout(TIMEOUT).unwrap(),
         WindowControlMessage::Disconnected
     );
+    let save = UiCommand::SaveUsagePreferences {
+        request_id: 777,
+        subscription_id: "first".into(),
+        preferences: None,
+    };
+    assert!(matches!(
+        client.command_tx.try_send(save),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
     assert!(!client.handle.is_connected());
     client.disconnect_and_join();
+}
+
+#[test]
+fn disconnect_reaches_channels_that_outlive_the_session_handle() {
+    let (stream, client) = session();
+    let command_tx = client.command_tx.clone();
+    let controls = client.control_rx;
+    drop(client.handle);
+    drop(stream);
+    assert_eq!(
+        controls.recv_timeout(TIMEOUT).unwrap(),
+        WindowControlMessage::Disconnected
+    );
+    assert!(matches!(
+        command_tx.try_send(UiCommand::Quit),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
 }
 
 #[test]
