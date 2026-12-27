@@ -153,23 +153,49 @@ pub fn credential_start(text: &str) -> Option<usize> {
             .unwrap_or_default();
         credential_field(key).map(|_| prefix.len() - key.len())
     });
-    let login = text.rsplit_once('@').and_then(|(prefix, _)| {
-        prefix.match_indices(':').find_map(|(i, _)| {
-            let value = &prefix[i + 1..];
-            if let Some((first, _)) = value.split_once(char::is_whitespace)
-                && (prefix.ends_with(char::is_whitespace)
-                    || first.bytes().all(|b| b.is_ascii_digit() || b == b':'))
-            {
-                return None;
+    field.into_iter().chain(inline_login_start(text)).min()
+}
+
+fn inline_login_start(text: &str) -> Option<usize> {
+    if !text.contains('@') {
+        return None;
+    }
+    let mut login = None;
+    let mut possible_port = None;
+    let mut end = 0;
+    for part in text.split_inclusive(char::is_whitespace) {
+        let start = end;
+        end += part.len();
+        let word = part.trim_end();
+        if let Some((user, value)) = word.split_once(':') {
+            if value.contains('@') {
+                return login.or(Some(start));
             }
-            let user = &prefix[..i];
-            Some(
-                user.rsplit_once(char::is_whitespace)
-                    .map_or(0, |(_, name)| i - name.len()),
-            )
-        })
-    });
-    field.into_iter().chain(login).min()
+            let numeric = value.trim_end_matches([']', ',', ';']);
+            if numeric.contains(':')
+                && numeric
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.'))
+            {
+                continue;
+            }
+            if !user.contains('@') && numeric.parse::<u16>().is_ok() {
+                possible_port = Some(start);
+            } else if !value.is_empty() {
+                login.get_or_insert(start);
+            }
+        } else if word.contains('@') {
+            if login.is_some() || (possible_port.is_some() && !word.starts_with('@')) {
+                return login.or(possible_port);
+            }
+        } else if matches!(word, "联系人" | "邮箱")
+            || word.eq_ignore_ascii_case("contact")
+            || word.eq_ignore_ascii_case("email")
+        {
+            possible_port = None;
+        }
+    }
+    None
 }
 
 pub fn validate_subscription_name(name: &str) -> Result<(), &'static str> {
@@ -1332,6 +1358,7 @@ mod tests {
             "user:example@node.invalid",
             "ops@example.test:demo-value@node.invalid",
             "user:demo value@node.invalid",
+            "user:123 value@node.invalid",
             "`uuid` = demo-value",
             "https://user@example.invalid",
             "Office\nHome",
