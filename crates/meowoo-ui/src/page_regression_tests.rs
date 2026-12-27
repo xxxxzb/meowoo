@@ -58,12 +58,9 @@ fn make_sized_event_runtime(
     };
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = page;
-    let mut rt = Runtime::new(
-        UiState::new(app, Some(bridge)),
-        shell::view,
-        size,
-        Env::new(true, 2.0),
-    );
+    let mut ui = UiState::new(app, Some(bridge));
+    ui.proxy = crate::state::ProxyState::demo(&ui.app);
+    let mut rt = Runtime::new(ui, shell::view, size, Env::new(true, 2.0));
     rt.frame(0.0);
     (rt, cmd_rx, ev_tx)
 }
@@ -85,21 +82,21 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
     assert!(rt.find("conn-drawer").is_none());
 
     click_key(&mut rt, "cx-proxy", 0.05);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::Proxy);
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::Proxy);
     click_key(&mut rt, "cx-direct", 0.10);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::Direct);
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::Direct);
     click_key(&mut rt, "cx-all", 0.15);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::All);
 
     click_key(&mut rt, "conn-c2", 0.20);
-    assert_eq!(rt.state.app.selected_conn_id.as_deref(), Some("c2"));
+    assert_eq!(rt.state.connections.selected_id.as_deref(), Some("c2"));
     assert!(
         rt.find("conn-drawer").is_some(),
         "clicking conn-c2 should render conn-drawer"
     );
 
     rt.update(|s, _| {
-        s.app.selected_conn_id = None;
+        s.connections.selected_id = None;
     });
     rt.frame(0.25);
     assert!(rt.find("conn-drawer").is_none());
@@ -144,14 +141,15 @@ fn changing_connection_filters_cancels_pending_close_all() {
     click_key(&mut rt, "cx-close-all", 0.4);
     assert_eq!(
         rt.state
-            .confirm_connections
+            .connections
+            .confirm
             .as_ref()
             .map(|(ids, hidden)| (ids.len(), *hidden)),
         Some((total, total - 1))
     );
     click_key(&mut rt, "cx-search-clear", 0.45);
-    assert!(rt.state.confirm_connections.is_none());
-    assert!(rt.state.app.conn_search.is_empty());
+    assert!(rt.state.connections.search.text.is_empty());
+    assert!(rt.state.connections.confirm.is_none());
     rt.paste("chatgpt");
     rt.frame(0.46);
     click_key(&mut rt, "cx-close-all", 0.48);
@@ -242,17 +240,17 @@ fn cancel_rule_draft_allows_fresh_connection_prefill() {
         rt.frame(0.7);
         click_key(&mut rt, "add-rule-input", 0.8);
         replace_focused_input_via_keyboard(&mut rt, draft, 0.9);
-        assert_eq!(rt.state.add_rule_edit.text, draft);
+        assert_eq!(rt.state.rules.draft.text, draft);
         click_key(&mut rt, close, 1.0);
-        assert!(!rt.state.app.add_rule_open);
+        assert!(!rt.state.rules.add_open);
         click_key(&mut rt, "nav-Connections", 1.1);
         rt.frame(1.7);
         click_key(&mut rt, "conn-c2", 1.8);
         rt.frame(2.4);
         click_key(&mut rt, "drawer-add-rule", 2.5);
         assert_eq!(rt.state.app.page, Page::Rules);
-        assert!(rt.state.app.add_rule_open);
-        assert_eq!(rt.state.add_rule_edit.text, expected, "{close}");
+        assert!(rt.state.rules.add_open);
+        assert_eq!(rt.state.rules.draft.text, expected, "{close}");
     }
 }
 
@@ -264,14 +262,15 @@ fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     assert!(rt.find("rule-add-form").is_none());
 
     click_key(&mut rt, "rule-chip-OpenAI", 0.05);
-    assert_eq!(rt.state.app.rule_policy_filter.as_deref(), Some("OpenAI"));
+    assert_eq!(rt.state.rules.policy.as_deref(), Some("OpenAI"));
     click_key(&mut rt, "rule-chip-all", 0.10);
-    assert!(rt.state.app.rule_policy_filter.is_none());
+    assert!(rt.state.rules.policy.is_none());
 
     click_key(&mut rt, "rule-add-open", 0.15);
     assert!(rt.find("rule-add-form").is_some());
     rt.update(|s, _| {
-        s.add_rule_edit
+        s.rules
+            .draft
             .replace_text("DOMAIN-SUFFIX,rust-lang.org,节点选择");
     });
     rt.frame(0.20);
@@ -326,7 +325,7 @@ fn dns_page_queries_and_flushes_caches() {
 
     assert!(rt.find("page-Dns").is_some());
     rt.update(|s, _| {
-        s.dns_query_edit.replace_text("example.com");
+        s.dns.query.replace_text("example.com");
     });
     rt.frame(0.05);
     click_key(&mut rt, "dns-query-btn", 0.10);
@@ -364,7 +363,7 @@ fn dns_record_search_distinguishes_no_matches_and_resets_without_losing_records(
             .contains("absent.test")
     );
     click_key(&mut rt, "dns-clear-filter", 0.3);
-    assert!(rt.state.app.dns_search.is_empty() && rt.state.dns_search_edit.text.is_empty());
+    assert!(rt.state.dns.search.text.is_empty());
     assert!(
         texts_under_key(&rt, "dns-table-card")
             .iter()
@@ -428,7 +427,7 @@ fn dns_lookup_explains_empty_or_offline_submissions() {
     );
     rt.update(|s, _| {
         s.app.core_status = CoreStatus::Stopped;
-        s.dns_query_edit.replace_text("localhost");
+        s.dns.query.replace_text("localhost");
     });
     rt.frame(0.2);
     click_key(&mut rt, "dns-query-btn", 0.25);
@@ -452,7 +451,7 @@ fn dns_drawer_rejects_late_answers_when_the_command_queue_is_full() {
     full.try_send(UiCommand::RefreshExit).unwrap();
     rt.update(|s, _| s.bridge.as_mut().unwrap().command_tx = full);
     click_key(&mut rt, "drawer-dns", 1.5);
-    assert_ne!(rt.state.dns_query_edit.text, previous.name);
+    assert_ne!(rt.state.dns.query.text, previous.name);
     assert_eq!(
         rt.state.app.toast.as_ref().unwrap().title,
         "未能提交 DNS 查询，请重试"
@@ -518,11 +517,11 @@ fn search_clear_preserves_other_filters_and_returns_focus_for_typing() {
     assert!(rt.find("log-7").is_some());
     click_key(&mut rt, "log-search-clear", 0.5);
     assert!(rt.find("log-search-clear").is_none());
-    assert!(rt.state.log_search_edit.text.is_empty() && rt.state.app.log_search.is_empty());
-    assert_eq!(rt.state.app.log_level_filter, Some(LogLevel::Warning));
-    assert!(rt.state.app.log_paused && rt.find("log-6").is_none());
+    assert!(rt.state.logs.search.text.is_empty());
+    assert_eq!(rt.state.logs.level, Some(LogLevel::Warning));
+    assert!(rt.state.logs.frozen.is_some() && rt.find("log-6").is_none());
     replace_focused_input_via_keyboard(&mut rt, "测试", 0.7);
-    assert_eq!(rt.state.app.log_search, "测试");
+    assert_eq!(rt.state.logs.search.text, "测试");
     assert!(rt.find("log-empty-state").is_some());
 }
 
@@ -607,16 +606,16 @@ fn logs_page_filters_by_level_and_pauses_stream() {
 
     assert!(rt.find("page-Logs").is_some());
     assert!(rt.find("log-1").is_some());
-    assert!(!rt.state.app.log_paused);
+    assert!(rt.state.logs.frozen.is_none());
 
     click_key(&mut rt, "lv-err", 0.05);
-    assert_eq!(rt.state.app.log_level_filter, Some(LogLevel::Error));
+    assert_eq!(rt.state.logs.level, Some(LogLevel::Error));
 
     click_key(&mut rt, "lv-all", 0.10);
-    assert_eq!(rt.state.app.log_level_filter, None);
+    assert_eq!(rt.state.logs.level, None);
 
     click_key(&mut rt, "log-pause", 0.15);
-    assert!(rt.state.app.log_paused);
+    assert!(rt.state.logs.frozen.is_some());
 }
 
 #[test]
@@ -628,7 +627,7 @@ fn settings_page_switches_theme_dns_mode_channel_and_log_level() {
     click_key(&mut rt, "theme-浅色", 0.05);
     assert_eq!(rt.state.app.settings.theme, ThemePreference::Light);
     assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings dispatched"),
+        cmd_rx.try_recv().expect("SetTheme dispatched"),
         UiCommand::SetTheme(ThemePreference::Light)
     ));
 
@@ -750,7 +749,7 @@ fn menubar_preview_dispatches_toggles_mode_node_navigation_and_quit() {
     );
 
     rt.update(|s, _| {
-        s.app.set_proxy_mode(OutboundMode::Rule);
+        s.app.mode = OutboundMode::Rule;
         s.app.system_proxy = SystemProxyState::Off;
     });
     rt.frame(0.75);
@@ -1189,15 +1188,11 @@ fn overview_exit_stability_tracks_current_node_traffic_and_dial_failures_only() 
         on_ready: None,
         on_quit: None,
     };
-    let mut app = AppState::demo_fixture(ThemePreference::Light, false);
-    app.log_paused = true;
-    let mut proxies = app.proxies.clone();
-    let mut rt = Runtime::new(
-        UiState::new(app, Some(bridge)),
-        shell::view,
-        (960.0, 640.0),
-        Env::new(false, 2.0),
-    );
+    let app = AppState::demo_fixture(ThemePreference::Light, false);
+    let mut ui = UiState::new(app, Some(bridge));
+    ui.logs.frozen = Some(ui.app.logs.clone());
+    let mut proxies = ui.app.proxies.clone();
+    let mut rt = Runtime::new(ui, shell::view, (960.0, 640.0), Env::new(false, 2.0));
     rt.frame(0.0);
     let mut stats = StatisticsSnapshot::default();
     let mut send = |event, time, expected: [&str; 2]| {
@@ -1428,7 +1423,6 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Settings;
     app.active_port = Some(Port::try_new(17890).expect("valid port"));
-    app.port_draft = "17890".into();
     app.system_proxy = SystemProxyState::OtherApp {
         endpoint: "127.0.0.1:7890".into(),
     };
@@ -2356,12 +2350,14 @@ fn table_cards_separate_outer_shadow_and_1px_border_from_inner_clipped_content()
             for &(page, card_key, first_child_key) in pages {
                 let mut app = AppState::demo_fixture(theme, false);
                 app.page = page;
+                let mut ui = UiState::new(app, None);
                 if page == Page::Connections {
                     // Also select the last connection row to verify selected fill stays inset.
-                    app.selected_conn_id = app.connections.connections.last().map(|c| c.id.clone());
+                    ui.connections.selected_id =
+                        ui.app.connections.connections.last().map(|c| c.id.clone());
                 }
                 let mut rt = Runtime::new(
-                    UiState::new(app, None),
+                    ui,
                     shell::view,
                     size,
                     Env::new(theme == ThemePreference::Dark, 2.0),
@@ -2872,16 +2868,11 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
                     extra.id = idx;
                     app.logs.push_back(extra);
                 }
-            } else if page == Page::Rules {
-                app.add_rule_open = size == (960.0, 640.0);
             }
+            let mut ui = UiState::new(app, None);
+            ui.rules.add_open = page == Page::Rules && size == (960.0, 640.0);
 
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                size,
-                Env::new(true, 2.0),
-            );
+            let mut rt = Runtime::new(ui, shell::view, size, Env::new(true, 2.0));
             rt.frame(0.0);
 
             // Page root fits strictly within the viewport with zero outer scroll overflow
@@ -2926,9 +2917,9 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
             );
 
             rt.update(|s, _| match page {
-                Page::Connections => s.app.conn_search = "__no_match_xyz__".into(),
-                Page::Logs => s.app.log_search = "__no_match_xyz__".into(),
-                Page::Rules => s.app.rule_search = "__no_match_xyz__".into(),
+                Page::Connections => s.connections.search.replace_text("__no_match_xyz__"),
+                Page::Logs => s.logs.search.replace_text("__no_match_xyz__"),
+                Page::Rules => s.rules.search.replace_text("__no_match_xyz__"),
                 _ => {}
             });
             rt.frame(1.0 / 60.0);
@@ -2943,13 +2934,9 @@ fn scrollable_lists_mount_bounded_clip_fade_viewports_and_stay_interactive() {
 
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Connections;
-    app.selected_conn_id = Some("c2".into());
-    let mut drawer_rt = Runtime::new(
-        UiState::new(app, None),
-        shell::view,
-        (960.0, 640.0),
-        Env::new(true, 2.0),
-    );
+    let mut ui = UiState::new(app, None);
+    ui.connections.selected_id = Some("c2".into());
+    let mut drawer_rt = Runtime::new(ui, shell::view, (960.0, 640.0), Env::new(true, 2.0));
     drawer_rt.frame(0.0);
     assert!(
         drawer_rt.find("drawer-body-scroll").is_some(),
@@ -2996,7 +2983,6 @@ fn sysproxy_optimistic_toggle_syncs_ui_surfaces_within_one_frame_and_handles_rap
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Settings;
     app.active_port = Some(Port::try_new(17890).expect("valid port"));
-    app.port_draft = "17890".into();
     app.system_proxy = SystemProxyState::Off;
 
     let mut main_rt = Runtime::new(
@@ -3104,7 +3090,6 @@ fn sysproxy_optimistic_toggle_rolls_back_cleanly_on_conflict_and_failure() {
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Settings;
     app.active_port = Some(Port::try_new(17890).expect("valid port"));
-    app.port_draft = "17890".into();
     app.system_proxy = SystemProxyState::OtherApp {
         endpoint: "127.0.0.1:7890".into(),
     };
@@ -3270,7 +3255,7 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     assert!(matches!(
         cmd_rx
             .try_recv()
-            .expect("SaveSettings dispatched for light toggle"),
+            .expect("SetTheme dispatched for light toggle"),
         UiCommand::SetTheme(ThemePreference::Light)
     ));
 
@@ -3296,7 +3281,7 @@ fn toolbar_and_settings_theme_toggle_syncs_without_removed_preset_popover() {
     assert!(matches!(
         cmd_rx
             .try_recv()
-            .expect("SaveSettings dispatched for dark mode"),
+            .expect("SetTheme dispatched for dark mode"),
         UiCommand::SetTheme(ThemePreference::Dark)
     ));
 }
@@ -3920,8 +3905,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     // Truly empty even with an active filter/search still reports empty data without `0 / 0` noise.
     click_key(&mut empty_rt, "cx-direct", 0.05);
     empty_rt.update(|s, _| {
-        s.conn_search_edit.replace_text("chatgpt");
-        s.app.conn_search = "chatgpt".into();
+        s.connections.search.replace_text("chatgpt");
     });
     empty_rt.frame(0.10);
     assert_eq!(texts_under_key(&empty_rt, "cx-active-count"), vec!["0"]);
@@ -3943,8 +3927,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
 
     // Whitespace-only search does not count as an active filter.
     rt.update(|s, _| {
-        s.conn_search_edit.replace_text("   ");
-        s.app.conn_search = "   ".into();
+        s.connections.search.replace_text("   ");
     });
     rt.frame(0.02);
     assert!(rt.find("cx-filtered-count").is_none());
@@ -3952,8 +3935,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(rt.find("conn-c2").is_some());
 
     rt.update(|s, _| {
-        s.conn_search_edit.replace_text("no-such-domain");
-        s.app.conn_search = "no-such-domain".into();
+        s.connections.search.replace_text("no-such-domain");
     });
     rt.frame(0.05);
     assert_eq!(
@@ -3982,9 +3964,8 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     click_key(&mut rt, "cx-clear-filter", 0.10);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
-    assert!(rt.state.app.conn_search.is_empty());
-    assert!(rt.state.conn_search_edit.text.is_empty());
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::All);
+    assert!(rt.state.connections.search.text.is_empty());
     assert!(rt.find("conn-empty-state").is_none());
     assert!(rt.find("cx-filtered-count").is_none());
     assert!(rt.find("conn-c2").is_some());
@@ -3997,7 +3978,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     assert!(proxy_total > 0);
 
     click_key(&mut rt, "cx-direct", 0.20);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::Direct);
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::Direct);
     assert_eq!(
         texts_under_key(&rt, "cx-active-count"),
         vec![proxy_total.to_string()]
@@ -4020,8 +4001,7 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
 
     // Combined segment + search filter shows joined condition and resets both in one click.
     rt.update(|s, _| {
-        s.conn_search_edit.replace_text("chatgpt");
-        s.app.conn_search = "chatgpt".into();
+        s.connections.search.replace_text("chatgpt");
     });
     rt.frame(0.25);
     let combined_texts = texts_under_key(&rt, "conn-empty-state");
@@ -4033,9 +4013,8 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     click_key(&mut rt, "cx-clear-filter", 0.30);
-    assert_eq!(rt.state.app.conn_filter, ConnectionFilter::All);
-    assert!(rt.state.app.conn_search.is_empty());
-    assert!(rt.state.conn_search_edit.text.is_empty());
+    assert_eq!(rt.state.connections.filter, ConnectionFilter::All);
+    assert!(rt.state.connections.search.text.is_empty());
     assert!(rt.find("conn-empty-state").is_none());
     assert!(rt.find("cx-filtered-count").is_none());
     assert!(rt.find("conn-c2").is_some());
@@ -4045,10 +4024,9 @@ fn connections_empty_vs_filtered_no_match_and_clear_filter() {
     let long_query = "测".repeat(50);
     let mut narrow_app = AppState::demo_fixture(ThemePreference::Dark, false);
     narrow_app.page = Page::Connections;
-    narrow_app.conn_filter = ConnectionFilter::Direct;
-    narrow_app.conn_search = long_query.clone();
     let mut narrow_state = UiState::new(narrow_app, None);
-    narrow_state.conn_search_edit.replace_text(long_query);
+    narrow_state.connections.filter = ConnectionFilter::Direct;
+    narrow_state.connections.search.replace_text(long_query);
     let mut narrow_rt = Runtime::new(
         narrow_state,
         shell::view,
@@ -4122,8 +4100,7 @@ fn rules_empty_vs_filtered_no_match_and_clear_filter() {
         vec![format!("{openai_count} / {total}")]
     );
     rt.update(|s, _| {
-        s.rule_search_edit.replace_text("bilibili");
-        s.app.rule_search = "bilibili".into();
+        s.rules.search.replace_text("bilibili");
     });
     rt.frame(0.10);
     assert_eq!(
@@ -4145,9 +4122,8 @@ fn rules_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     click_key(&mut rt, "rule-clear-filter", 0.15);
-    assert!(rt.state.app.rule_policy_filter.is_none());
-    assert!(rt.state.app.rule_search.is_empty());
-    assert!(rt.state.rule_search_edit.text.is_empty());
+    assert!(rt.state.rules.policy.is_none());
+    assert!(rt.state.rules.search.text.is_empty());
     assert!(rt.find("rule-empty-state").is_none());
     assert!(rt.find("rule-count-summary").is_none());
     assert!(rt.find("rule-0").is_some());
@@ -4197,8 +4173,7 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     rt.update(|s, _| {
-        s.log_search_edit.replace_text("no-such-log");
-        s.app.log_search = "no-such-log".into();
+        s.logs.search.replace_text("no-such-log");
     });
     rt.frame(0.05);
     assert_eq!(
@@ -4215,9 +4190,8 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     click_key(&mut rt, "log-clear-filter", 0.10);
-    assert!(rt.state.app.log_level_filter.is_none());
-    assert!(rt.state.app.log_search.is_empty());
-    assert!(rt.state.log_search_edit.text.is_empty());
+    assert!(rt.state.logs.level.is_none());
+    assert!(rt.state.logs.search.text.is_empty());
     assert!(rt.find("log-empty-state").is_none());
     assert!(rt.find("log-1").is_some());
     assert_eq!(
@@ -4251,7 +4225,7 @@ fn logs_empty_vs_filtered_no_match_and_clear_filter() {
     );
 
     click_key(&mut rt, "log-clear-filter", 0.25);
-    assert!(rt.state.app.log_level_filter.is_none());
+    assert!(rt.state.logs.level.is_none());
     assert!(rt.find("log-empty-state").is_none());
     assert_eq!(
         texts_under_key(&rt, "log-count-summary"),
@@ -4553,7 +4527,7 @@ fn held_proxy_press_cannot_follow_a_same_named_node_across_a_redraw() {
     main.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
     main.frame(0.1);
     let mut preview = main.state.app.popover_snapshot();
-    preview.set_proxy_mode(OutboundMode::Global);
+    preview.mode = OutboundMode::Global;
     let (menu, menu_commands) = make_menubar_preview_runtime(preview, (340.0, 800.0), true);
     for (mut rt, commands, key) in [
         (main, main_commands, "node-节点选择-香港 01"),
@@ -4591,17 +4565,16 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
             },
         );
         s.app.mode = OutboundMode::Global;
-        s.app.proxy_search = "旧搜索".into();
-        s.proxy_search_edit.replace_text("旧搜索");
-        s.app.proxy_region = meowoo_model::RegionFilter::Region(meowoo_model::RegionCode::Us);
+        s.proxy.search.replace_text("旧搜索");
+        s.proxy.region = meowoo_model::RegionFilter::Region(meowoo_model::RegionCode::Us);
         s.go_to_proxy_group(None);
     });
     for i in 1..=30 {
         rt.frame(f64::from(i) / 60.0);
     }
     assert_eq!(rt.state.app.page, Page::Proxies);
-    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
-    assert!(rt.state.proxy_search_edit.text.is_empty());
+    assert_eq!(rt.state.proxy.selected_group.as_deref(), Some("GLOBAL"));
+    assert!(rt.state.proxy.search.text.is_empty());
     assert_eq!(
         texts_under_key(&rt, "px-member-count"),
         ["3 个选项 · 1 个节点"]
@@ -4634,7 +4607,7 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
     let mut expected = before;
     expected.swap(0, 1);
     assert_eq!(saved, expected);
-    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    assert_eq!(rt.state.proxy.selected_group.as_deref(), Some("GLOBAL"));
     click_key(&mut rt, "node-GLOBAL-东京 01", 0.65);
     assert_eq!(
         commands.try_recv().unwrap(),
@@ -4646,11 +4619,11 @@ fn proxies_jump_selects_the_requested_policy_and_global_stays_out_of_drag_order(
     );
     assert!(rt.state.app.settings.recent_nodes().is_empty());
     click_key(&mut rt, "grp-OpenAI", 0.75);
-    assert_eq!(rt.state.app.selected_group.as_deref(), Some("OpenAI"));
+    assert_eq!(rt.state.proxy.selected_group.as_deref(), Some("OpenAI"));
     click_key(&mut rt, "grp-GLOBAL", 0.8);
-    assert_eq!(rt.state.app.selected_group.as_deref(), Some("GLOBAL"));
+    assert_eq!(rt.state.proxy.selected_group.as_deref(), Some("GLOBAL"));
     rt.update(|s, _| {
-        s.app.set_proxy_mode(OutboundMode::Rule);
+        s.app.mode = OutboundMode::Rule;
         s.go_to_proxy_group(Some("OpenAI".into()));
     });
     rt.frame(0.9);
@@ -4867,13 +4840,9 @@ fn proxies_long_names_expand_within_cards_and_leave_controls_reachable() {
             ..Default::default()
         },
     );
-    app.selected_group = Some(group.clone());
-    let mut rt = Runtime::new(
-        UiState::new(app, None),
-        shell::view,
-        (960.0, 640.0),
-        Env::new(false, 2.0),
-    );
+    let mut ui = UiState::new(app, None);
+    ui.proxy.selected_group = Some(group.clone());
+    let mut rt = Runtime::new(ui, shell::view, (960.0, 640.0), Env::new(false, 2.0));
     for i in 0..=60 {
         rt.frame(f64::from(i) / 60.0);
     }
@@ -4882,7 +4851,7 @@ fn proxies_long_names_expand_within_cards_and_leave_controls_reachable() {
     let title_h = height(&rt, "px-group-title");
     let node_h = height(&rt, &node_key);
     for expanded in [false, true] {
-        assert_eq!(rt.state.proxy_names_expanded, expanded);
+        assert_eq!(rt.state.proxy.names_expanded, expanded);
         assert_card_bounds_invariant(&rt, "px-groups-card", "long names");
         for key in ["px-group-header", &node_key, "px-subscription"] {
             let ([x, _, w, _], _) = rt.presented(key).unwrap();
@@ -4975,7 +4944,7 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
         .map(|g| g.name.clone())
         .collect();
     assert!(before.len() >= 3, "demo fixture needs several groups");
-    let selected_before = rt.state.app.selected_group.clone();
+    let selected_before = rt.state.proxy.selected_group.clone();
     assert!(rt.find("px-groups-reorder-hint").is_some());
 
     let first_key = format!("grp-{}", before[0]);
@@ -4991,7 +4960,7 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
         rt.pointer_move(x, y + pitch * 2.0 * step as f32 / 10.0);
         rt.frame(0.02 + f64::from(step) * 0.016);
     }
-    let drag = rt.state.group_drag.expect("drag in progress");
+    let drag = rt.state.proxy.drag.expect("drag in progress");
     assert!(drag.dragging && drag.to == 2, "drag target: {drag:?}");
     let ([_, lifted_y, _, _], _) = rt.presented(&first_key).expect("lifted row");
     assert!(
@@ -5016,10 +4985,10 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
         .collect();
     assert_eq!(after, expected);
     assert_eq!(
-        rt.state.app.selected_group, selected_before,
+        rt.state.proxy.selected_group, selected_before,
         "a drag must not select the dragged group"
     );
-    assert!(rt.state.group_drag.is_none());
+    assert!(rt.state.proxy.drag.is_none());
     let saved = cmd_rx
         .try_iter()
         .find_map(|c| match c {
@@ -5040,10 +5009,10 @@ fn proxies_group_rows_drag_to_reorder_and_persist_per_subscription() {
 
     click_key(&mut rt, &format!("grp-{}", expected[1]), 1.2);
     assert_eq!(
-        rt.state.app.selected_group.as_deref(),
+        rt.state.proxy.selected_group.as_deref(),
         Some(expected[1].as_str())
     );
-    assert!(rt.state.group_drag.is_none());
+    assert!(rt.state.proxy.drag.is_none());
 
     let mut cancel = crate::state::GroupDrag::press(1);
     cancel.follow(expected.len(), 200.0, 40.0, 2.0);
@@ -5072,7 +5041,7 @@ fn proxies_group_drag_cancel_or_unmount_leaves_no_stale_state() {
             rt.pointer_move(x, y + 12.0 * step as f32);
             rt.frame(t0 + f64::from(step) * 0.016);
         }
-        assert!(rt.state.group_drag.is_some_and(|d| d.dragging));
+        assert!(rt.state.proxy.drag.is_some_and(|d| d.dragging));
         (x, y + 96.0)
     };
 
@@ -5085,8 +5054,8 @@ fn proxies_group_drag_cancel_or_unmount_leaves_no_stale_state() {
     rt.frame(0.3);
     rt.pointer_up(x, y);
     rt.frame(0.35);
-    assert!(rt.state.group_drag.is_none());
-    assert!(!rt.state.group_drop_swallows_press);
+    assert!(rt.state.proxy.drag.is_none());
+    assert!(!rt.state.proxy.drop_swallows_press);
     assert_eq!(names(&rt), before);
     assert!(
         !cmd_rx
@@ -5101,7 +5070,7 @@ fn proxies_group_drag_cancel_or_unmount_leaves_no_stale_state() {
     rt.frame(0.8);
     rt.pointer_up(x, y);
     rt.frame(0.85);
-    assert!(rt.state.group_drag.is_none());
+    assert!(rt.state.proxy.drag.is_none());
     rt.update(|s, _| s.go(Page::Proxies));
     for i in 1..=40 {
         rt.frame(0.9 + f64::from(i) / 60.0);
@@ -5202,14 +5171,10 @@ fn proxies_groups_card_wraps_all_group_rows_across_sizes_themes_and_counts() {
             g.name = format!("策略组-{i:02}");
             app.proxies.proxies.insert(g.name.clone(), g);
         }
-        app.selected_group = Some("策略组-00".into());
+        let mut ui = UiState::new(app, None);
+        ui.proxy.selected_group = Some("策略组-00".into());
 
-        let mut rt = Runtime::new(
-            UiState::new(app, None),
-            shell::view,
-            (960.0, 640.0),
-            Env::new(true, 2.0),
-        );
+        let mut rt = Runtime::new(ui, shell::view, (960.0, 640.0), Env::new(true, 2.0));
         rt.frame(0.0);
 
         let ([_ox, oy, _ow, oh], _) = assert_card_bounds_invariant(&rt, "px-groups-card", &label);
@@ -5454,19 +5419,15 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     let label = format!("rules-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Rules;
-                    app.add_rule_open = true;
                     let prov_keys: Vec<String> = app
                         .rule_providers
                         .providers
                         .keys()
                         .map(|name| format!("rp-card-{name}"))
                         .collect();
-                    let mut rt = Runtime::new(
-                        UiState::new(app, None),
-                        shell::view,
-                        size,
-                        Env::new(dark, 2.0),
-                    );
+                    let mut ui = UiState::new(app, None);
+                    ui.rules.add_open = true;
+                    let mut rt = Runtime::new(ui, shell::view, size, Env::new(dark, 2.0));
                     rt.frame(0.0);
 
                     let mut first_prov_h: Option<f32> = None;
@@ -5544,16 +5505,12 @@ fn all_pages_cards_hold_bounds_and_stretch_invariants_at_960x640() {
                     let label = format!("settings-{theme:?}-960x640");
                     let mut app = AppState::demo_fixture(theme, false);
                     app.page = Page::Settings;
-                    app.add_sub_open = true;
                     app.core_status = CoreStatus::GaveUp {
                         reason: "mock crash limit reached".into(),
                     };
-                    let mut rt = Runtime::new(
-                        UiState::new(app, None),
-                        shell::view,
-                        size,
-                        Env::new(dark, 2.0),
-                    );
+                    let mut ui = UiState::new(app, None);
+                    ui.subscriptions.add_open = true;
+                    let mut rt = Runtime::new(ui, shell::view, size, Env::new(dark, 2.0));
                     rt.frame(0.0);
                     assert!(
                         rt.find("set-core-card").is_none(),
@@ -5634,7 +5591,8 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     rt.frame(0.0);
 
     rt.update(|s, _| {
-        s.sub_source_edit
+        s.subscriptions
+            .source_edit
             .replace_text("http://127.0.0.1:19999/api/v1/subscribe?token=top-secret-42");
     });
     rt.frame(0.02);
@@ -5642,7 +5600,7 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
         panic!("expected URL preview");
     };
-    assert_eq!(source, rt.state.sub_source_edit.text);
+    assert_eq!(source, rt.state.subscriptions.source_edit.text);
 
     let summary =
         "无法连接到订阅服务器（http://127.0.0.1:19999），目标地址拒绝连接，请检查链接或服务状态。";
@@ -5673,10 +5631,13 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(rt.find("toast-detail-text").is_none());
     assert!(rt.find("toast-copy").is_none());
     assert!(rt.find("toast-collapse").is_none());
-    assert_eq!(rt.state.app.empty_sub_error.as_deref(), Some(summary));
+    assert_eq!(
+        rt.state.subscriptions.import_error.as_deref(),
+        Some(summary)
+    );
 
     click_key(&mut rt, "toast-more", 0.12);
-    assert!(rt.state.app.toast_details_open);
+    assert!(rt.state.toast_details_open);
     assert!(rt.find("toast-more").is_none());
     assert!(rt.find("toast-detail-box").is_some());
     assert!(rt.find("toast-detail-text").is_some());
@@ -5689,14 +5650,14 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
     assert!(!copied.contains("top-secret-42"));
 
     click_key(&mut rt, "toast-collapse", 0.20);
-    assert!(!rt.state.app.toast_details_open);
+    assert!(!rt.state.toast_details_open);
     assert!(rt.find("toast-detail-box").is_none());
     assert!(rt.find("toast-more").is_some());
 
     // Retry clicking "添加订阅" while toast is still visible works without dismissing toast first,
     // and a new failure resets expanded details back to collapsed.
     click_key(&mut rt, "toast-more", 0.24);
-    assert!(rt.state.app.toast_details_open);
+    assert!(rt.state.toast_details_open);
     click_key(&mut rt, "pe-add-btn", 0.28);
     let UiCommand::PreviewSubscription {
         request_id: retry,
@@ -5726,7 +5687,7 @@ fn toast_card_hides_raw_diagnostic_until_expanded_copies_and_allows_retry() {
         assert!(s.drain_backend_events());
     });
     rt.frame(0.32);
-    assert!(!rt.state.app.toast_details_open);
+    assert!(!rt.state.toast_details_open);
     assert!(rt.find("toast-detail-box").is_none());
     assert!(rt.find("toast-more").is_some());
 
@@ -6303,10 +6264,11 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
     ] {
         let mut app = AppState::demo_fixture(pref, false);
         app.page = Page::Settings;
-        app.add_sub_open = true;
         let mut ui = UiState::new(app, None);
-        ui.sub_name_edit.replace_text("星云机场");
-        ui.sub_source_edit
+        ui.subscriptions.add_open = true;
+        ui.subscriptions.name_edit.replace_text("星云机场");
+        ui.subscriptions
+            .source_edit
             .replace_text("https://sub.example.com/profile");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(dark, scale));
         rt.frame(0.0);
@@ -6327,7 +6289,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
         app.page = Page::Proxies;
         let mut ui = UiState::new(app, None);
-        ui.proxy_search_edit.replace_text("日本");
+        ui.proxy.search.replace_text("日本");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
         assert_input_caret_and_selection_painted(&mut rt, "px-search", false, 0.05);
@@ -6337,7 +6299,8 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         app.page = Page::Proxies;
         app.proxies = ProxiesSnapshot::default();
         let mut ui = UiState::new(app, None);
-        ui.sub_source_edit
+        ui.subscriptions
+            .source_edit
             .replace_text("https://sub.example.com/demo");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
@@ -6347,7 +6310,7 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
         app.page = Page::Dns;
         let mut ui = UiState::new(app, None);
-        ui.dns_query_edit.replace_text("chatgpt.com");
+        ui.dns.query.replace_text("chatgpt.com");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
         assert_input_caret_and_selection_painted(&mut rt, "dns-query-input", false, 0.05);
@@ -6355,9 +6318,10 @@ fn light_mode_inputs_render_themed_caret_and_selection_highlight_instances() {
     {
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
         app.page = Page::Rules;
-        app.add_rule_open = true;
         let mut ui = UiState::new(app, None);
-        ui.add_rule_edit
+        ui.rules.add_open = true;
+        ui.rules
+            .draft
             .replace_text("DOMAIN-SUFFIX,example.com,节点选择");
         let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(false, scale));
         rt.frame(0.0);
@@ -6986,20 +6950,16 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
             ("60s", meowoo_model::TrafficWindow::Seconds60),
             ("5m(300pts)", meowoo_model::TrafficWindow::Minutes5),
         ] {
-            let mut app = AppState::demo_fixture(pref, false);
-            app.traffic_window = window;
+            let app = AppState::demo_fixture(pref, false);
             assert_eq!(
                 app.down_history.len(),
                 meowoo_model::TrafficWindow::Minutes5.sample_count(),
                 "demo_fixture must carry 300 samples for Minutes5 coverage"
             );
 
-            let mut rt = Runtime::new(
-                UiState::new(app, None),
-                shell::view,
-                (1280.0, 820.0),
-                Env::new(is_dark, 2.0),
-            );
+            let mut ui = UiState::new(app, None);
+            ui.traffic_window = window;
+            let mut rt = Runtime::new(ui, shell::view, (1280.0, 820.0), Env::new(is_dark, 2.0));
             rt.frame(0.0);
 
             let tris = rt
@@ -7078,15 +7038,11 @@ fn overview_minutes5_chart_primitives_stay_bounded_across_catppuccin_and_multi_p
 #[test]
 fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
     for (size_label, size) in [("1280x820", (1280.0, 820.0)), ("960x640", (960.0, 640.0))] {
-        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
-        app.traffic_window = meowoo_model::TrafficWindow::Minutes5;
+        let app = AppState::demo_fixture(ThemePreference::Dark, false);
 
-        let mut rt = Runtime::new(
-            UiState::new(app, None),
-            shell::view,
-            size,
-            Env::new(true, 2.0),
-        );
+        let mut ui = UiState::new(app, None);
+        ui.traffic_window = meowoo_model::TrafficWindow::Minutes5;
+        let mut rt = Runtime::new(ui, shell::view, size, Env::new(true, 2.0));
         crate::chart::reset_traffic_chart_build_count();
         rt.frame(0.0);
         assert_eq!(
@@ -7132,7 +7088,7 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             }
         }
         assert_eq!(
-            rt.state.app.traffic_window,
+            rt.state.traffic_window,
             meowoo_model::TrafficWindow::Seconds60
         );
         assert!(
@@ -7150,7 +7106,7 @@ fn overview_rate_jumps_stay_tight_stable_and_decoupled_from_chart_rebuilds() {
             }
         }
         assert_eq!(
-            rt.state.app.traffic_window,
+            rt.state.traffic_window,
             meowoo_model::TrafficWindow::Minutes5
         );
         assert_eq!(
@@ -9274,10 +9230,7 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
     let (mut rt, _cmd_rx) = make_runtime(Page::Overview);
     rt.frame(0.0);
 
-    assert_eq!(
-        rt.state.app.traffic_window,
-        meowoo_model::TrafficWindow::Wave
-    );
+    assert_eq!(rt.state.traffic_window, meowoo_model::TrafficWindow::Wave);
     assert!(rt.find("win-wave").is_some());
     assert!(rt.find("win-60s").is_some());
     assert!(rt.find("win-5m").is_some());
@@ -9317,7 +9270,7 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(
-        rt.state.app.traffic_window,
+        rt.state.traffic_window,
         meowoo_model::TrafficWindow::Seconds60
     );
     assert_eq!(crate::chart::traffic_chart_build_count(), 1);
@@ -9326,10 +9279,7 @@ fn traffic_stage_switches_between_live_wave_60s_and_5m_cleanly() {
     for _ in 0..60 {
         rt.frame(1.0 / 60.0);
     }
-    assert_eq!(
-        rt.state.app.traffic_window,
-        meowoo_model::TrafficWindow::Wave
-    );
+    assert_eq!(rt.state.traffic_window, meowoo_model::TrafficWindow::Wave);
     assert!(!rt.animating, "switching back to Wave must settle at rest");
 }
 
@@ -9382,7 +9332,7 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     assert!(rt.presented("px-group-indicator").is_some());
     rt.update(|s, _| {
         s.app.testing_group = s
-            .app
+            .proxy
             .selected_group
             .clone()
             .or_else(|| Some("自动选择".into()));
@@ -9489,7 +9439,7 @@ fn window_material_selector_toggles_native_material_and_persists_settings() {
     click_key(&mut rt, "mat-glass", 0.016);
     assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Glass);
     assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings Glass dispatched"),
+        cmd_rx.try_recv().expect("SetWindowMaterial Glass dispatched"),
         UiCommand::SetWindowMaterial(WindowMaterial::Glass)
     ));
     for _ in 0..60 {
@@ -9501,7 +9451,7 @@ fn window_material_selector_toggles_native_material_and_persists_settings() {
     click_key(&mut rt, "mat-solid", 0.016);
     assert_eq!(rt.state.app.settings.window_material, WindowMaterial::Solid);
     assert!(matches!(
-        cmd_rx.try_recv().expect("SaveSettings Solid dispatched"),
+        cmd_rx.try_recv().expect("SetWindowMaterial Solid dispatched"),
         UiCommand::SetWindowMaterial(WindowMaterial::Solid)
     ));
     for _ in 0..60 {
@@ -9581,7 +9531,6 @@ fn overview_wave_ticks_skip_non_wave_rebuilds_and_compute_today_split_once_per_d
     };
     let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
     app.page = Page::Overview;
-    app.traffic_window = meowoo_model::TrafficWindow::Wave;
 
     let mut rt = Runtime::new(
         UiState::new(app, Some(bridge)),
@@ -9818,21 +9767,21 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     });
     rt.frame(0.15);
     assert_eq!(
-        rt.state.sub_source_edit.text,
+        rt.state.subscriptions.source_edit.text,
         "https://secret.example/sub?token=topsecret"
     );
 
     rt.key(cmd_z.clone());
     rt.frame(0.17);
-    assert!(rt.state.sub_source_edit.is_secure());
+    assert!(rt.state.subscriptions.source_edit.is_secure());
     assert_eq!(
-        rt.state.sub_source_edit.text, "https://secret.example/sub?token=topsecret",
+        rt.state.subscriptions.source_edit.text, "https://secret.example/sub?token=topsecret",
         "secure editors have no undo history"
     );
     rt.key(cmd_shift_z.clone());
     rt.frame(0.18);
     assert_eq!(
-        rt.state.sub_source_edit.text,
+        rt.state.subscriptions.source_edit.text,
         "https://secret.example/sub?token=topsecret"
     );
 
@@ -9840,7 +9789,7 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     let UiCommand::PreviewSubscription { request_id, source } = cmd_rx.try_recv().unwrap() else {
         panic!("expected URL preview");
     };
-    assert_eq!(source, rt.state.sub_source_edit.text);
+    assert_eq!(source, rt.state.subscriptions.source_edit.text);
     events
         .send(BackendEvent::SubscriptionPreview {
             request_id,
@@ -9875,8 +9824,8 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
         s.drain_backend_events();
     });
     rt.frame(0.23);
-    assert!(rt.state.sub_name_edit.text.is_empty());
-    assert!(rt.state.sub_source_edit.text.is_empty());
+    assert!(rt.state.subscriptions.name_edit.text.is_empty());
+    assert!(rt.state.subscriptions.source_edit.text.is_empty());
 
     click_key(&mut rt, "sub-add-btn", 0.25);
     click_key(&mut rt, "sub-name-in", 0.28);
@@ -9884,18 +9833,18 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     rt.key(cmd_shift_z.clone());
     rt.frame(0.29);
     assert!(
-        rt.state.sub_name_edit.text.is_empty(),
+        rt.state.subscriptions.name_edit.text.is_empty(),
         "Cmd+Z must not resurrect submitted subscription name: got {:?}",
-        rt.state.sub_name_edit.text
+        rt.state.subscriptions.name_edit.text
     );
     click_key(&mut rt, "sub-url-in", 0.30);
     rt.key(cmd_z.clone());
     rt.key(cmd_shift_z.clone());
     rt.frame(0.35);
     assert!(
-        rt.state.sub_source_edit.text.is_empty(),
+        rt.state.subscriptions.source_edit.text.is_empty(),
         "Cmd+Z must not resurrect submitted secret subscription URL: got {:?}",
-        rt.state.sub_source_edit.text
+        rt.state.subscriptions.source_edit.text
     );
 
     click_key(&mut rt, "sub-edit-nebula", 0.38);
@@ -9914,12 +9863,12 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     });
     rt.frame(0.42);
     assert_eq!(
-        rt.state.sub_edit_source_edit.text,
+        rt.state.subscriptions.edit_source.text,
         "https://edit-secret.example/sub?token=abd"
     );
     click_key(&mut rt, "sub-edit-cancel", 0.45);
-    assert!(rt.state.sub_edit_name_edit.text.is_empty());
-    assert!(rt.state.sub_edit_source_edit.text.is_empty());
+    assert!(rt.state.subscriptions.edit_name.text.is_empty());
+    assert!(rt.state.subscriptions.edit_source.text.is_empty());
 
     click_key(&mut rt, "sub-edit-nebula", 0.48);
     click_key(&mut rt, "sub-edit-url-in", 0.50);
@@ -9927,9 +9876,9 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     rt.key(cmd_shift_z.clone());
     rt.frame(0.52);
     assert!(
-        rt.state.sub_edit_source_edit.text.is_empty(),
+        rt.state.subscriptions.edit_source.text.is_empty(),
         "Cmd+Z must not resurrect cancelled edit subscription URL: got {:?}",
-        rt.state.sub_edit_source_edit.text
+        rt.state.subscriptions.edit_source.text
     );
 
     let (mut rule_rt, rule_cmd_rx) = make_runtime(Page::Rules);
@@ -9949,7 +9898,7 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     });
     rule_rt.frame(0.15);
     assert_eq!(
-        rule_rt.state.add_rule_edit.text,
+        rule_rt.state.rules.draft.text,
         "DOMAIN,private.example,DIRECT"
     );
 
@@ -9958,7 +9907,7 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
         rule_cmd_rx.try_recv().expect("AppendRule"),
         UiCommand::AppendRule { .. }
     ));
-    assert!(rule_rt.state.add_rule_edit.text.is_empty());
+    assert!(rule_rt.state.rules.draft.text.is_empty());
 
     click_key(&mut rule_rt, "rule-add-open", 0.25);
     click_key(&mut rule_rt, "add-rule-input", 0.30);
@@ -9966,9 +9915,9 @@ fn settings_and_rules_inputs_use_text_edit_clear_preventing_cmd_z_resurrection()
     rule_rt.key(cmd_shift_z);
     rule_rt.frame(0.35);
     assert!(
-        rule_rt.state.add_rule_edit.text.is_empty(),
+        rule_rt.state.rules.draft.text.is_empty(),
         "Cmd+Z must not resurrect submitted rule draft: got {:?}",
-        rule_rt.state.add_rule_edit.text
+        rule_rt.state.rules.draft.text
     );
 }
 
@@ -10372,14 +10321,12 @@ fn rules_multi_providers_wrap_cleanly_at_960x640_and_search_is_case_insensitive(
 
     let (mut rt, _cmd_rx) = make_runtime(Page::Rules);
     rt.update(|s, _| {
-        s.app.rule_search = "domain-suffix".into();
-        s.rule_search_edit.replace_text("domain-suffix");
+        s.rules.search.replace_text("domain-suffix");
     });
     rt.frame(0.05);
     assert!(rt.find("rule-empty-state").is_none());
     rt.update(|s, _| {
-        s.app.rule_search = "节点选择".into();
-        s.rule_search_edit.replace_text("节点选择");
+        s.rules.search.replace_text("节点选择");
     });
     rt.frame(0.10);
     assert!(rt.find("rule-empty-state").is_none());
@@ -10430,13 +10377,9 @@ fn icon_only_buttons_expose_button_role_and_descriptive_labels() {
     let mut conn_app = AppState::demo_fixture(ThemePreference::Dark, false);
     conn_app.page = Page::Connections;
     let first_conn_id = conn_app.connections.connections[0].id.clone();
-    conn_app.selected_conn_id = Some(first_conn_id.clone());
-    let mut conn_rt = Runtime::new(
-        UiState::new(conn_app, None),
-        shell::view,
-        (1280.0, 820.0),
-        Env::new(true, 2.0),
-    );
+    let mut conn_ui = UiState::new(conn_app, None);
+    conn_ui.connections.selected_id = Some(first_conn_id.clone());
+    let mut conn_rt = Runtime::new(conn_ui, shell::view, (1280.0, 820.0), Env::new(true, 2.0));
     conn_rt.frame(0.0);
     assert_icon_btn(&conn_rt, &format!("conn-x-{first_conn_id}"));
     assert_icon_btn(&conn_rt, "drawer-close");
@@ -10512,7 +10455,7 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
     click_key(&mut rt, "sub-edit-nebula", 0.08);
     assert!(rt.find("sub-add-form").is_none());
     assert!(rt.find("sub-edit-form").is_some());
-    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    assert_eq!(rt.state.subscriptions.edit_name.text, "Nebula Cloud");
     assert_eq!(
         cmd_rx
             .try_recv()
@@ -10528,7 +10471,7 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
     );
 
     rt.update(|s, _| {
-        s.sub_edit_name_edit.clear();
+        s.subscriptions.edit_name.clear();
     });
     rt.frame(0.10);
     click_key(&mut rt, "sub-edit-save", 0.12);
@@ -10584,12 +10527,12 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
     });
     rt.frame(0.26);
     assert_eq!(
-        rt.state.sub_edit_source_edit.text,
+        rt.state.subscriptions.edit_source.text,
         "https://old.example/sub?token=abc"
     );
 
     rt.update(|s, _| {
-        s.sub_edit_name_edit.replace_text("主力节点二");
+        s.subscriptions.edit_name.replace_text("主力节点二");
     });
     rt.frame(0.27);
     click_key(&mut rt, "sub-edit-save", 0.275);
@@ -10618,9 +10561,10 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         .expect("send loaded source again");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
-        s.sub_edit_source_edit
+        s.subscriptions
+            .edit_source
             .replace_text("https://new.example/sub?token=xyz");
-        s.sub_edit_source_dirty = true;
+        s.subscriptions.edit_source_dirty = true;
     });
     rt.frame(0.29);
     click_key(&mut rt, "sub-edit-save", 0.30);
@@ -10634,7 +10578,7 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
             source: Some("https://new.example/sub?token=xyz".into()),
         }
     );
-    assert!(rt.state.sub_edit_saving);
+    assert!(rt.state.subscriptions.edit_saving);
     assert!(rt.find("sub-edit-form").is_some());
 
     ev_tx
@@ -10648,11 +10592,11 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         assert!(s.drain_backend_events());
     });
     rt.frame(0.32);
-    assert!(!rt.state.sub_edit_saving);
+    assert!(!rt.state.subscriptions.edit_saving);
     assert!(rt.find("sub-edit-form").is_some());
     assert!(rt.find("sub-edit-error").is_some());
     assert_eq!(
-        rt.state.sub_edit_source_edit.text,
+        rt.state.subscriptions.edit_source.text,
         "https://new.example/sub?token=xyz"
     );
 
@@ -10682,9 +10626,9 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         .expect("send loaded source for clear-to-keep");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
-        s.sub_edit_name_edit.replace_text("清空链接改名");
-        s.sub_edit_source_edit.clear();
-        s.sub_edit_source_dirty = true;
+        s.subscriptions.edit_name.replace_text("清空链接改名");
+        s.subscriptions.edit_source.clear();
+        s.subscriptions.edit_source_dirty = true;
     });
     rt.frame(0.39);
     click_key(&mut rt, "sub-edit-save", 0.41);
@@ -10706,13 +10650,14 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         UiCommand::LoadSubscriptionSource("nebula".into())
     );
     rt.update(|s, _| {
-        s.sub_edit_source_edit
+        s.subscriptions
+            .edit_source
             .replace_text("https://slow.example/sub");
-        s.sub_edit_source_dirty = true;
+        s.subscriptions.edit_source_dirty = true;
     });
     rt.frame(0.45);
     click_key(&mut rt, "sub-edit-save", 0.47);
-    assert!(rt.state.sub_edit_saving);
+    assert!(rt.state.subscriptions.edit_saving);
     assert_eq!(
         cmd_rx.try_recv().expect("slow URL edit dispatched"),
         UiCommand::EditSubscription {
@@ -10729,7 +10674,7 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         UiCommand::LoadSubscriptionSource("nebula".into())
     );
     rt.update(|s, _| {
-        s.sub_edit_name_edit.replace_text("InProgressEdit");
+        s.subscriptions.edit_name.replace_text("InProgressEdit");
     });
     rt.frame(0.53);
     ev_tx
@@ -10747,7 +10692,7 @@ fn settings_edit_subscription_rename_url_validation_and_960x640_layout() {
         rt.find("sub-edit-form").is_some(),
         "stale SubscriptionEditFinished from cancelled save must not close reopened form"
     );
-    assert_eq!(rt.state.sub_edit_name_edit.text, "InProgressEdit");
+    assert_eq!(rt.state.subscriptions.edit_name.text, "InProgressEdit");
 }
 
 #[test]
@@ -11163,7 +11108,7 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         check_frame(&rt, "initial", 0);
 
         click_key(&mut rt, "toast-more", dt);
-        assert!(rt.state.app.toast_details_open);
+        assert!(rt.state.toast_details_open);
         check_frame(&rt, "expand", 0);
         for f in 1..40 {
             rt.frame(dt);
@@ -11174,7 +11119,7 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         assert!(rt.find("toast-collapse").is_some());
 
         click_key(&mut rt, "toast-collapse", dt);
-        assert!(!rt.state.app.toast_details_open);
+        assert!(!rt.state.toast_details_open);
         check_frame(&rt, "collapse", 0);
         for f in 1..40 {
             rt.frame(dt);
@@ -11192,7 +11137,7 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         );
 
         click_key(&mut rt, "toast-more", dt);
-        assert!(rt.state.app.toast_details_open);
+        assert!(rt.state.toast_details_open);
         check_frame(&rt, "re-expand", 0);
         for f in 1..40 {
             rt.frame(dt);
@@ -11208,7 +11153,7 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
                 Some("stage: health-check\nreason: timeout after 5s".into()),
             );
         });
-        assert!(!rt.state.app.toast_details_open);
+        assert!(!rt.state.toast_details_open);
         for f in 0..40 {
             rt.frame(dt);
             check_frame(&rt, "replace-expanded", f);
@@ -11230,7 +11175,7 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
         }
         rt.update(|s, _| {
             s.app.toast = None;
-            s.app.toast_details_open = false;
+            s.toast_details_open = false;
         });
         for f in 0..40 {
             rt.frame(dt);
@@ -12395,8 +12340,7 @@ fn filtered_bulk_close_targets_only_matches_and_never_empty_sets() {
                 ..Default::default()
             })
             .collect();
-        s.app.conn_search = "target4".into();
-        s.conn_search_edit.replace_text("target4");
+        s.connections.search.replace_text("target4");
     });
     rt.frame(0.1);
     assert_eq!(
@@ -12426,7 +12370,7 @@ fn drawer_prefills_investigations_and_preserves_connection_search() {
     ] {
         let (mut rt, rx) = make_runtime(Page::Connections);
         click_key(&mut rt, "conn-c2", 0.1);
-        rt.update(|s, _| s.app.conn_search = "prev".into());
+        rt.update(|s, _| s.connections.search.replace_text("prev"));
         rt.frame(0.7);
         let conn = rt
             .state
@@ -12441,13 +12385,13 @@ fn drawer_prefills_investigations_and_preserves_connection_search() {
         click_key(&mut rt, action, 0.8);
         assert_eq!(rt.state.app.page, target, "{action}");
         match action {
-            "drawer-add-rule" => assert!(rt.state.add_rule_edit.text.contains(host)),
-            "drawer-locate-rule" => assert!(!rt.state.app.rule_search.is_empty()),
+            "drawer-add-rule" => assert!(rt.state.rules.draft.text.contains(host)),
+            "drawer-locate-rule" => assert!(!rt.state.rules.search.text.is_empty()),
             "drawer-dns" => assert_eq!(rx.try_recv().unwrap(), UiCommand::QueryDns(host.into())),
-            _ => assert_eq!(rt.state.app.log_search, host),
+            _ => assert_eq!(rt.state.logs.search.text, host),
         }
         rt.update(|s, _| s.go(Page::Connections));
-        assert_eq!(rt.state.app.conn_search, "prev");
+        assert_eq!(rt.state.connections.search.text, "prev");
     }
 }
 
@@ -12494,7 +12438,7 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
             .contains("第 2 条")
     );
     let raw = "DOMAIN,example.test,DIRECT";
-    rt.update(|s, _| s.add_rule_edit.replace_text(raw));
+    rt.update(|s, _| s.rules.draft.replace_text(raw));
     rt.frame(0.4);
     click_key(&mut rt, "add-rule-submit", 0.5);
     let UiCommand::AppendRule {
@@ -12519,8 +12463,8 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
     });
-    assert!(rt.state.app.add_rule_open);
-    assert_eq!(rt.state.add_rule_edit.text, raw);
+    assert!(rt.state.rules.add_open);
+    assert_eq!(rt.state.rules.draft.text, raw);
     rt.frame(0.7);
     click_key(&mut rt, "add-rule-submit", 0.8);
     let UiCommand::AppendRule {
@@ -12537,8 +12481,8 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     .unwrap();
     rt.update(|s, _| {
         s.drain_backend_events();
-        assert!(!s.app.add_rule_open);
-        assert_eq!(s.pending_rule.as_ref().unwrap().request_id, retry);
+        assert!(!s.rules.add_open);
+        assert_eq!(s.rules.pending.as_ref().unwrap().request_id, retry);
     });
     tx.send(BackendEvent::RuleSaved {
         request_id: retry,
@@ -12548,7 +12492,7 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
     });
-    assert_eq!(rt.state.app.rule_search, "#2");
+    assert_eq!(rt.state.rules.search.text, "#2");
 }
 
 #[test]
@@ -12593,7 +12537,7 @@ fn privacy_view_never_mounts_underlying_page_drawer_or_notice() {
         let (mut rt, rx) = make_runtime(page);
         rt.update(|s, _| {
             s.app.settings.privacy_mode = true;
-            s.app.selected_conn_id = Some("c2".into());
+            s.connections.selected_id = Some("c2".into());
             s.app.exit_ip = Some("192.0.2.80".into());
             s.show_toast(
                 ToastLevel::Info,
@@ -12628,15 +12572,14 @@ fn site_diagnosis_uses_bare_hostname_and_discards_late_results() {
     let (tx, events) = mpsc::sync_channel(4);
     rt.update(|s, _| {
         s.bridge.as_mut().unwrap().event_rx = events;
-        s.dns_query_edit
-            .replace_text("https://example.test/private");
+        s.dns.query.replace_text("https://example.test/private");
     });
     rt.frame(0.1);
     click_key(&mut rt, "dns-diagnose", 0.2);
     assert!(rx.try_recv().is_err());
     rt.update(|s, _| {
         s.app.toast = None;
-        s.dns_query_edit.replace_text("example.test");
+        s.dns.query.replace_text("example.test");
     });
     rt.frame(0.3);
     click_key(&mut rt, "dns-diagnose", 0.4);
@@ -12675,15 +12618,15 @@ fn connection_paging_counts_unloaded_rows_before_bulk_close() {
     rt.frame(0.1);
     assert!(rt.find("cx-load-more").is_some());
     click_key(&mut rt, "cx-close-all", 0.2);
-    let (ids, hidden) = rt.state.confirm_connections.as_ref().unwrap();
+    let (ids, hidden) = rt.state.connections.confirm.as_ref().unwrap();
     assert_eq!((ids.len(), *hidden), (123, 3));
     rt.update(|_, tx| tx.scroll_center_in_instant("conn-list-scroll", "cx-load-more"));
     rt.frame(0.4);
     click_key(&mut rt, "cx-load-more", 0.5);
-    assert!(rt.state.confirm_connections.is_none());
+    assert!(rt.state.connections.confirm.is_none());
     assert!(rt.find("cx-load-more").is_none());
     click_key(&mut rt, "cx-close-all", 0.6);
-    assert_eq!(rt.state.confirm_connections.as_ref().unwrap().1, 0);
+    assert_eq!(rt.state.connections.confirm.as_ref().unwrap().1, 0);
 }
 
 #[test]
@@ -12706,16 +12649,16 @@ fn drawer_uses_sniffed_host_and_avoids_fake_ip_and_missing_targets() {
             conn.metadata.host.clear();
             conn.metadata.sniff_host = sniff.into();
             conn.metadata.destination_ip = dest.into();
-            s.app.selected_conn_id = Some(conn.id.clone());
+            s.connections.selected_id = Some(conn.id.clone());
         });
         rt.frame(0.1);
         rt.frame(0.7);
         click_key(&mut rt, "drawer-add-rule", 0.8);
         if expected.is_empty() {
             assert_eq!(rt.state.app.page, Page::Connections);
-            assert!(rt.state.add_rule_edit.text.is_empty());
+            assert!(rt.state.rules.draft.text.is_empty());
         } else {
-            assert!(rt.state.add_rule_edit.text.starts_with(expected));
+            assert!(rt.state.rules.draft.text.starts_with(expected));
         }
     }
 }
@@ -12725,7 +12668,7 @@ fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error(
     let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
     rt.update(|s, _| {
         s.app.active_port = None;
-        s.app.empty_sub_error = Some("请修正订阅地址".into());
+        s.subscriptions.import_error = Some("请修正订阅地址".into());
     });
     rt.frame(0.1);
     assert!(rt.find("ov-copy-proxy").is_none());
@@ -12742,7 +12685,7 @@ fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error(
             .join("")
             .contains("15432")
     );
-    assert!(rt.state.app.empty_sub_error.is_some());
+    assert!(rt.state.subscriptions.import_error.is_some());
 }
 
 #[test]

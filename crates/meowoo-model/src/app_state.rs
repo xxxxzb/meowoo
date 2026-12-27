@@ -2518,7 +2518,7 @@ mod tests {
     }
 
     #[test]
-    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode_and_snapshots() {
+    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
         let mut snapshot = state.proxies.clone();
         let global = ProxyNode {
@@ -2529,29 +2529,23 @@ mod tests {
             ..Default::default()
         };
         snapshot.proxies.insert("GLOBAL".into(), global);
-        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        state.apply_event(BackendEvent::Proxies(snapshot));
         assert!(state.global_proxy_group().is_none());
         state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
             mode: "global".into(),
             ..Default::default()
         }));
-        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        assert_eq!(state.default_proxy_group().unwrap().name, "GLOBAL");
         assert!(state.ordered_groups().iter().all(|g| g.name != "GLOBAL"));
         assert_eq!(
-            state.selected_group_region_counts(),
+            state.group_region_counts(state.default_proxy_group().unwrap()),
             [
                 (RegionFilter::All, 3),
                 (RegionFilter::Region(crate::RegionCode::Hk), 1),
             ]
         );
-        state.selected_group = Some("OpenAI".into());
-        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
-        assert_eq!(state.selected_group.as_deref(), Some("OpenAI"));
-        snapshot.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
-        state.apply_event(BackendEvent::Proxies(snapshot));
-        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
-        state.set_proxy_mode(OutboundMode::Rule);
-        assert_eq!(state.selected_group.as_deref(), Some("兜底"));
+        state.mode = OutboundMode::Rule;
+        assert_eq!(state.default_proxy_group().unwrap().name, "兜底");
         assert!(state.proxy_page_group("GLOBAL").is_none());
         assert!(state.proxy_page_group("香港 02").is_none());
     }
@@ -2588,7 +2582,6 @@ mod tests {
         let fallback = Port::try_new(17890).expect("valid port");
         state.apply_event(BackendEvent::ActivePort(fallback));
         assert_eq!(state.active_mixed_port(), fallback);
-        assert_eq!(state.port_draft, "17890");
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
@@ -2604,7 +2597,6 @@ mod tests {
             ..CoreConfigSnapshot::default()
         }));
         assert_eq!(state.active_mixed_port(), fallback);
-        assert_eq!(state.port_draft, "17890");
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
@@ -2828,10 +2820,8 @@ mod tests {
     }
 
     #[test]
-    fn release_transient_buffers_clears_and_shrinks_while_preserving_totals_and_drafts() {
+    fn release_transient_buffers_clears_and_shrinks_while_preserving_totals_and_page() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
-        state.dns_query_draft = "openai.com".into();
-        state.add_rule_draft = "DOMAIN-SUFFIX,rust-lang.org,节点选择".into();
         state.page = Page::Dns;
         state.statistics.download_total = 1024;
         state.statistics.proxies.entry("node".into()).or_default();
@@ -2869,8 +2859,6 @@ mod tests {
         assert_eq!(state.proxies.proxies.len(), expected_proxies);
         assert_eq!(state.rules.rules.len(), expected_rules);
         assert_eq!(state.down_history.len(), expected_hist);
-        assert_eq!(state.dns_query_draft, "openai.com");
-        assert_eq!(state.add_rule_draft, "DOMAIN-SUFFIX,rust-lang.org,节点选择");
         assert_eq!(state.page, Page::Dns);
     }
 
@@ -2987,21 +2975,13 @@ mod tests {
     }
 
     #[test]
-    fn release_transient_buffers_resets_paused_flags_and_selection_for_reopen() {
+    fn released_tables_accept_new_snapshots_on_reopen() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
         let fresh_conns = state.connections.clone();
         let fresh_logs: Vec<LogEntry> = state.logs.iter().cloned().collect();
-        let first_id = fresh_conns.connections[0].id.clone();
-
-        state.conn_paused = true;
-        state.log_paused = true;
-        state.selected_conn_id = Some(first_id);
 
         state.release_transient_buffers();
 
-        assert!(!state.conn_paused);
-        assert!(!state.log_paused);
-        assert!(state.selected_conn_id.is_none());
         assert!(state.connections.connections.is_empty());
         assert_eq!(state.connections.connections.capacity(), 0);
         assert!(state.logs.is_empty());
@@ -3261,7 +3241,6 @@ mod tests {
         state.apply_event(BackendEvent::CoreStatus(machine.status.clone()));
         state.system_proxy = SystemProxyState::Ours { port: 7890 };
         state.current_down_bps = 2000;
-        state.selected_conn_id = Some("old".into());
         state.sync_uptime_at(1_764_640_100);
         machine.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
@@ -3278,7 +3257,6 @@ mod tests {
         assert_eq!(state.core_status_label(), "原内核已退出");
         assert_eq!(state.uptime_secs, 0);
         assert_eq!(state.current_down_bps, 0);
-        assert!(state.selected_conn_id.is_none());
     }
 
     #[test]
@@ -3290,7 +3268,6 @@ mod tests {
         state.current_down_bps = 456;
         state.session_down_bytes = 789;
         state.core_memory_bytes = Some(1024);
-        state.selected_conn_id = Some("live".into());
         state.sync_uptime_at(1_764_640_100);
         let offer = CoreUpdateInfo {
             latest_version: "0.31.0".into(),
@@ -3322,7 +3299,6 @@ mod tests {
         assert_eq!(state.core_memory_bytes, Some(2048));
         state.apply_event(BackendEvent::CoreStatus(running.clone()));
         assert_eq!(state.core_update, Some(offer));
-        assert_eq!(state.selected_conn_id.as_deref(), Some("live"));
         assert_eq!(state.session_down_bytes, 789);
         assert_eq!(state.uptime_secs, 120);
 
@@ -3334,7 +3310,6 @@ mod tests {
         assert!(state.core_update.is_none());
         state.apply_event(BackendEvent::CoreStatus(running));
         assert_eq!(state.session_down_bytes, 0);
-        assert!(state.selected_conn_id.is_none());
     }
 
     #[test]
@@ -3484,7 +3459,7 @@ mod tests {
     }
 
     #[test]
-    fn core_stop_and_restart_clear_stale_connections_selection_and_session_totals() {
+    fn core_stop_and_restart_clear_stale_connections_and_session_totals() {
         let mut state = AppState::default();
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
@@ -3504,14 +3479,12 @@ mod tests {
                 ..Default::default()
             }],
         }));
-        state.selected_conn_id = Some("c1".into());
         assert_eq!(state.connections.connections.len(), 1);
         assert_eq!(state.session_down_bytes, 5_000);
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
         assert!(state.connections.connections.is_empty());
         assert!(state.prev_conn_bytes.is_empty());
-        assert!(state.selected_conn_id.is_none());
         assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
@@ -3532,7 +3505,6 @@ mod tests {
                 ..Default::default()
             }],
         }));
-        state.selected_conn_id = Some("c2".into());
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
             pid: Some(21),
@@ -3541,42 +3513,6 @@ mod tests {
         }));
         assert!(state.connections.connections.is_empty());
         assert!(state.prev_conn_bytes.is_empty());
-        assert!(state.selected_conn_id.is_none());
         assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
-    }
-
-    #[test]
-    fn connection_pause_resume_rebaselines_without_multi_second_speed_spike() {
-        let mut state = AppState::default();
-        let snap = |up, down| ConnectionsSnapshot {
-            upload_total: up,
-            download_total: down,
-            memory: 0,
-            connections: vec![ConnectionEntry {
-                id: "c1".into(),
-                upload: up,
-                download: down,
-                chains: vec!["HK-01".into()],
-                ..Default::default()
-            }],
-        };
-
-        state.apply_event(BackendEvent::Connections(snap(100, 1_000)));
-        state.apply_event(BackendEvent::Connections(snap(150, 1_500)));
-        assert_eq!(state.connections.connections[0].up_speed, 50);
-        assert_eq!(state.connections.connections[0].down_speed, 500);
-
-        state.conn_paused = true;
-        state.apply_event(BackendEvent::Connections(snap(10_000, 100_000)));
-        assert_eq!(state.connections.connections[0].download, 1_500);
-
-        state.conn_paused = false;
-        state.apply_event(BackendEvent::Connections(snap(10_500, 105_000)));
-        assert_eq!(state.connections.connections[0].up_speed, 0);
-        assert_eq!(state.connections.connections[0].down_speed, 0);
-
-        state.apply_event(BackendEvent::Connections(snap(10_600, 105_800)));
-        assert_eq!(state.connections.connections[0].up_speed, 100);
-        assert_eq!(state.connections.connections[0].down_speed, 800);
     }
 }

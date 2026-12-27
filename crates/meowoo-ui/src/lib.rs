@@ -1528,7 +1528,6 @@ mod tests {
         let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
         app.page = Page::Proxies;
         app.proxies = builtin_only_proxies();
-        app.selected_group = None;
 
         let mut rt = Runtime::new(
             UiState::new(app, Some(bridge)),
@@ -1548,13 +1547,15 @@ mod tests {
         rt.pointer_up(ax, ay);
         rt.frame(0.05);
         assert_eq!(
-            rt.state.app.empty_sub_error.as_deref(),
+            rt.state.subscriptions.import_error.as_deref(),
             Some("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径")
         );
         assert!(cmd_rx.try_recv().is_err());
 
         rt.update(|s, _| {
-            s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
+            s.subscriptions
+                .source_edit
+                .replace_text("sub.nebula.cloud/abc");
         });
         rt.frame(0.10);
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
@@ -1562,7 +1563,7 @@ mod tests {
         rt.pointer_up(ax, ay);
         rt.frame(0.15);
         assert_eq!(
-            rt.state.app.empty_sub_error.as_deref(),
+            rt.state.subscriptions.import_error.as_deref(),
             Some("订阅链接需要以 http:// 或 https:// 开头")
         );
 
@@ -1573,24 +1574,24 @@ mod tests {
         rt.frame(0.20);
         rt.frame(0.25);
         assert_eq!(
-            rt.state.sub_source_edit.text,
+            rt.state.subscriptions.source_edit.text,
             "https://sub.nebula.cloud/api/v1/client?token=demo"
         );
-        assert!(rt.state.app.empty_sub_error.is_none());
+        assert!(rt.state.subscriptions.import_error.is_none());
 
         let (ax, ay) = rt.find("pe-add-btn").expect("add button present");
         rt.pointer_down(ax, ay);
         rt.pointer_up(ax, ay);
         rt.frame(0.30);
-        assert!(rt.state.app.sub_importing);
+        assert!(rt.state.subscriptions.importing);
         let UiCommand::PreviewSubscription { request_id, source } =
             cmd_rx.try_recv().expect("preview")
         else {
             panic!("expected preview");
         };
         assert_eq!(source, "https://sub.nebula.cloud/api/v1/client?token=demo");
-        assert!(rt.state.sub_source_edit.is_secure());
-        assert!(!rt.state.sub_source_edit.is_revealed());
+        assert!(rt.state.subscriptions.source_edit.is_secure());
+        assert!(!rt.state.subscriptions.source_edit.is_revealed());
 
         ev_tx
             .send(BackendEvent::SubscriptionPreview {
@@ -1602,9 +1603,9 @@ mod tests {
             s.drain_backend_events();
         });
         rt.frame(0.35);
-        assert!(!rt.state.app.sub_importing);
+        assert!(!rt.state.subscriptions.importing);
         assert_eq!(
-            rt.state.app.empty_sub_error.as_deref(),
+            rt.state.subscriptions.import_error.as_deref(),
             Some("拉取订阅失败")
         );
 
@@ -1617,7 +1618,7 @@ mod tests {
         rt.resolve_file_dialog(Some(PathBuf::from("/tmp/office.yaml")))
             .expect("resolve dialog");
         rt.frame(0.45);
-        assert!(rt.state.app.sub_importing);
+        assert!(rt.state.subscriptions.importing);
         let UiCommand::PreviewSubscription { request_id, source } =
             cmd_rx.try_recv().expect("preview")
         else {
@@ -1653,7 +1654,7 @@ mod tests {
                 name: String::new(),
             }
         );
-        assert_eq!(rt.state.sub_source_edit.text, "/tmp/office.yaml");
+        assert_eq!(rt.state.subscriptions.source_edit.text, "/tmp/office.yaml");
 
         let populated = AppState::demo_fixture(ThemePreference::Dark, false).proxies;
         ev_tx.send(BackendEvent::Proxies(populated)).unwrap();
@@ -1667,8 +1668,8 @@ mod tests {
             s.drain_backend_events();
         });
         rt.frame(0.50);
-        assert!(!rt.state.app.sub_importing);
-        assert!(rt.state.sub_source_edit.text.is_empty());
+        assert!(!rt.state.subscriptions.importing);
+        assert!(rt.state.subscriptions.source_edit.text.is_empty());
         assert!(rt.find("px-empty").is_none());
         assert!(rt.find("px-search").is_some());
         assert!(rt.find("sub-pick-node").is_some());
@@ -1689,9 +1690,8 @@ mod tests {
         rt.pointer_up(cx, cy);
         rt.frame(0.05);
 
-        assert_eq!(rt.state.app.proxy_region, RegionFilter::All);
-        assert!(rt.state.app.proxy_search.is_empty());
-        assert!(rt.state.proxy_search_edit.text.is_empty());
+        assert_eq!(rt.state.proxy.region, RegionFilter::All);
+        assert!(rt.state.proxy.search.text.is_empty());
         assert!(rt.find("px-nodes-empty").is_none(), "nodes restored");
     }
 

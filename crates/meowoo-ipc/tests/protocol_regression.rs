@@ -20,18 +20,17 @@ use meowoo_ipc::{
 };
 use meowoo_model::{
     AppSettings, AppState, AppUpdateFailureStage, AppUpdateStatus, BackendEvent,
-    CompatibilityStatus, ConnectionEntry, ConnectionFilter, ConnectionMetadata,
-    ConnectionsSnapshot, CoreCapabilities, CoreConfigSnapshot, CoreStatus, CoreUpdateInfo,
-    DailyTrafficBucket, DailyWeightedBytes, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy,
-    DnsMode, DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary,
+    CompatibilityStatus, ConnectionEntry, ConnectionMetadata, ConnectionsSnapshot,
+    CoreCapabilities, CoreConfigSnapshot, CoreStatus, CoreUpdateInfo, DailyTrafficBucket,
+    DailyWeightedBytes, DelayHistoryEntry, DnsCacheStats, DnsConfigStrategy, DnsMode,
+    DnsQueryAnswer, DnsResultEntry, ExitInfo, HelperServiceState, HostTrafficSummary,
     LedgerCalibrationSource, LogEntry, LogLevel, ManualUpdateReason, OutboundMode, Page, Port,
-    ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, ProxySort, ProxyTrafficTotals,
-    QuickSwitchNode, RegionCode, RegionFilter, RuleEntry, RuleExtra, RuleHitSummary,
-    RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, SubscriptionKind,
-    SubscriptionMeta, SubscriptionUsageCalibration, SubscriptionUsageConfig,
-    SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt,
-    ThemePreference, ToastLevel, ToastNotice, TodayHostItem, TodayRuleHitItem,
-    TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes, TrafficWindow,
+    ProcessMemorySnapshot, ProxiesSnapshot, ProxyNode, ProxyTrafficTotals, QuickSwitchNode,
+    RuleEntry, RuleExtra, RuleHitSummary, RuleProviderEntry, RuleProvidersSnapshot, RulesSnapshot,
+    StatisticsSnapshot, SubscriptionKind, SubscriptionMeta, SubscriptionUsageCalibration,
+    SubscriptionUsageConfig, SubscriptionUsageSummary, SystemProxyConflictKind, SystemProxyState,
+    SystemProxyTakeoverPrompt, ThemePreference, ToastLevel, ToastNotice, TodayHostItem,
+    TodayRuleHitItem, TrafficAccountingSummary, TrafficRoute, TrafficSample, TrafficSplitBytes,
     TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
 };
 
@@ -796,18 +795,78 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
 }
 
 #[test]
+fn welcome_preserves_resident_data_and_ignores_legacy_window_controls() {
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, true);
+    app.page = Page::Settings;
+    app.focus_app_update = true;
+    app.app_update_confirmed = true;
+    app.testing_group = Some("OpenAI".into());
+    app.toast = Some(ToastNotice::new(
+        ToastLevel::Error,
+        "失败",
+        None,
+        Some("详情".into()),
+    ));
+    let mut wire = serde_json::to_value(IpcMessage::welcome(app.clone())).unwrap();
+    let state = wire["state"].as_object_mut().unwrap();
+    for key in [
+        "selected_group",
+        "proxy_region",
+        "proxy_sort",
+        "proxy_search",
+        "conn_filter",
+        "conn_search",
+        "conn_paused",
+        "selected_conn_id",
+        "rule_policy_filter",
+        "rule_search",
+        "add_rule_open",
+        "add_rule_draft",
+        "dns_query_draft",
+        "dns_search",
+        "log_level_filter",
+        "log_search",
+        "log_paused",
+        "add_sub_open",
+        "add_sub_name",
+        "add_sub_source",
+        "sub_importing",
+        "empty_sub_error",
+        "port_draft",
+        "toast_details_open",
+        "traffic_window",
+    ] {
+        assert!(!state.contains_key(key), "unexpected window field {key}");
+    }
+    for key in [
+        "tab",
+        "range",
+        "rank_dim",
+        "rank_live",
+        "selected_subscription_id",
+    ] {
+        assert!(
+            state["stats"].get(key).is_none(),
+            "unexpected stats selection {key}"
+        );
+    }
+    state.insert("conn_paused".into(), true.into());
+    state.insert("selected_group".into(), "stale".into());
+    state.insert("toast_details_open".into(), true.into());
+    state.get_mut("stats").unwrap()["selected_subscription_id"] = "stale".into();
+    let decoded = into_welcome_state(serde_json::from_value(wire).unwrap()).unwrap();
+    app.stats.selected_subscription_id = None;
+    assert_eq!(decoded, app);
+}
+
+#[test]
 fn app_state_and_auxiliary_app_state_types_roundtrip_losslessly() {
     let welcome_default = IpcMessage::welcome(AppState::default());
     assert_eq!(roundtrip_message(&welcome_default), welcome_default);
 
     let mut rich = AppState::demo_fixture(ThemePreference::Dark, true);
     rich.page = Page::Stats;
-    rich.proxy_region = RegionFilter::Region(RegionCode::Jp);
-    rich.proxy_sort = ProxySort::DelayAsc;
-    rich.proxy_search = "东京".into();
-    rich.conn_filter = ConnectionFilter::Proxy;
-    rich.conn_search = "chatgpt".into();
-    rich.traffic_window = TrafficWindow::Minutes5;
+    rich.stats.selected_subscription_id = None;
     rich.sysproxy_takeover = Some(SystemProxyTakeoverPrompt {
         endpoint: "PAC Auto-Config".into(),
         our_port: 7890,
@@ -825,7 +884,6 @@ fn app_state_and_auxiliary_app_state_types_roundtrip_losslessly() {
         Some("启动失败".into()),
         Some("stderr: bind failed".into()),
     ));
-    rich.toast_details_open = true;
     // Populate private `prev_conn_bytes` via `apply_event(BackendEvent::Connections(_))`.
     let conn_snap = rich.connections.clone();
     rich.apply_event(BackendEvent::Connections(conn_snap));

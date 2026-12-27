@@ -1487,9 +1487,134 @@ mod tests {
 
     use std::sync::mpsc;
 
-    use meowoo_model::ThemePreference;
+    use meowoo_model::{SubscriptionMeta, ThemePreference};
 
     use super::*;
+
+    #[test]
+    fn connection_pause_resume_rebaselines_without_multi_second_speed_spike() {
+        use meowoo_model::{ConnectionEntry, ConnectionsSnapshot};
+        let mut state = UiState::new(AppState::default(), None);
+        let snap = |up, down| ConnectionsSnapshot {
+            upload_total: up,
+            download_total: down,
+            memory: 0,
+            connections: vec![ConnectionEntry {
+                id: "c1".into(),
+                upload: up,
+                download: down,
+                chains: vec!["HK-01".into()],
+                ..Default::default()
+            }],
+        };
+
+        state.apply_window_event(BackendEvent::Connections(snap(100, 1_000)));
+        state.apply_window_event(BackendEvent::Connections(snap(150, 1_500)));
+        assert_eq!(state.app.connections.connections[0].up_speed, 50);
+        assert_eq!(state.app.connections.connections[0].down_speed, 500);
+
+        state.connections.selected_id = Some("c1".into());
+        state.connections.paused = true;
+        state.apply_window_event(BackendEvent::Connections(snap(10_000, 100_000)));
+        assert_eq!(state.app.connections.connections[0].download, 1_500);
+
+        assert_eq!(state.connections.selected_id.as_deref(), Some("c1"));
+        state.connections.paused = false;
+        state.apply_window_event(BackendEvent::Connections(snap(10_500, 105_000)));
+        assert_eq!(state.app.connections.connections[0].up_speed, 0);
+        assert_eq!(state.app.connections.connections[0].down_speed, 0);
+
+        state.apply_window_event(BackendEvent::Connections(snap(10_600, 105_800)));
+        assert_eq!(state.app.connections.connections[0].up_speed, 100);
+        assert_eq!(state.app.connections.connections[0].down_speed, 800);
+        state.apply_window_event(BackendEvent::Connections(ConnectionsSnapshot::default()));
+        assert!(state.connections.selected_id.is_none());
+    }
+
+    #[test]
+    fn proxy_selection_tracks_global_mode_and_hidden_groups() {
+        use meowoo_model::{CoreConfigSnapshot, ProxyNode, RegionCode, RegionFilter};
+        let mut ui = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        assert_eq!(ui.proxy.selected_group.as_deref(), Some("自动选择"));
+        let mut snapshot = ui.app.proxies.clone();
+        snapshot.proxies.insert(
+            "GLOBAL".into(),
+            ProxyNode {
+                name: "GLOBAL".into(),
+                proxy_type: "Selector".into(),
+                all: Some(vec!["自动选择".into(), "DIRECT".into()]),
+                now: Some("自动选择".into()),
+                ..Default::default()
+            },
+        );
+        ui.proxy.region = RegionFilter::Region(RegionCode::Jp);
+        ui.apply_window_event(BackendEvent::Config(CoreConfigSnapshot {
+            mode: "global".into(),
+            ..Default::default()
+        }));
+        assert_eq!(ui.proxy.region, RegionFilter::All);
+        ui.apply_window_event(BackendEvent::Proxies(snapshot.clone()));
+        assert_eq!(ui.proxy.selected_group.as_deref(), Some("GLOBAL"));
+        ui.proxy.selected_group = Some("OpenAI".into());
+        ui.apply_window_event(BackendEvent::Proxies(snapshot.clone()));
+        assert_eq!(ui.proxy.selected_group.as_deref(), Some("OpenAI"));
+        snapshot.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
+        ui.apply_window_event(BackendEvent::Proxies(snapshot));
+        assert_eq!(ui.proxy.selected_group.as_deref(), Some("GLOBAL"));
+        ui.set_mode(OutboundMode::Rule);
+        assert_eq!(ui.proxy.selected_group.as_deref(), Some("兜底"));
+    }
+
+    #[test]
+    fn selection_survives_live_upgrade_and_clears_when_the_session_ends() {
+        use meowoo_model::{PreUpgradeCore, UpgradeStage};
+        let mut ui = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        ui.connections.selected_id = Some("c1".into());
+        let previous = PreUpgradeCore::Alive(ui.app.core_status.live_session().unwrap());
+        ui.apply_window_event(BackendEvent::CoreStatus(CoreStatus::Upgrading {
+            previous,
+            from_version: "0.30.0".into(),
+            to_version: "0.31.0".into(),
+            stage: UpgradeStage::Authorizing,
+        }));
+        assert_eq!(ui.connections.selected_id.as_deref(), Some("c1"));
+        ui.apply_window_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting));
+        assert!(ui.connections.selected_id.is_none());
+    }
+
+    #[test]
+    fn reopening_a_window_keeps_the_page_and_notice_but_gets_fresh_controls() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, true);
+        app.page = Page::Connections;
+        app.apply_event(BackendEvent::Toast(ToastNotice::new(
+            ToastLevel::Error,
+            "测试",
+            None,
+            Some("详情".into()),
+        )));
+        app.active_port = Some(meowoo_model::Port::try_new(17890).unwrap());
+        let mut first = UiState::new(app, None);
+        first.port_edit.replace_text("20000");
+        first.logs.frozen = Some(first.app.logs.clone());
+        first.dns.query.replace_text("openai.com");
+        first.toast_details_open = true;
+        first.connections.paused = true;
+        first.connections.selected_id = Some("c1".into());
+        first.rules.draft.replace_text("DOMAIN,example.org,DIRECT");
+        first.app.release_transient_buffers();
+        assert_eq!(first.rules.draft.text, "DOMAIN,example.org,DIRECT");
+        assert_eq!(first.dns.query.text, "openai.com");
+        let second = UiState::new(first.app, None);
+        assert_eq!(second.port_edit.text, "17890");
+        assert_eq!(second.dns.query.text, "chatgpt.com");
+        assert!(second.logs.frozen.is_none());
+        assert_eq!(second.app.page, Page::Connections);
+        assert_eq!(second.app.toast.as_ref().unwrap().title, "测试");
+        assert!(!second.toast_details_open);
+        assert!(!second.connections.paused);
+        assert!(second.connections.selected_id.is_none());
+        assert!(second.rules.draft.text.is_empty());
+    }
 
     #[test]
     fn missing_acknowledgements_do_not_lock_future_exit_checks_or_rule_edits() {
@@ -1509,7 +1634,7 @@ mod tests {
         assert!(state.dispatch(UiCommand::SetMode(OutboundMode::Rule)));
         state.last_selection -= Duration::from_secs(31);
         let raw = "DOMAIN,draft.test,DIRECT";
-        state.pending_rule = Some(PendingRule {
+        state.rules.pending = Some(PendingRule {
             request_id: 56,
             draft: raw.into(),
             subscription_id: state.app.settings.active_subscription_id.clone(),
@@ -1518,8 +1643,8 @@ mod tests {
         tx.send(BackendEvent::ExitChecking(3)).unwrap();
         assert!(state.drain_backend_events());
         assert!(state.app.exit_request.is_none());
-        assert_eq!(state.add_rule_edit.text, raw);
-        assert!(state.pending_rule.is_none());
+        assert_eq!(state.rules.draft.text, raw);
+        assert!(state.rules.pending.is_none());
         tx.send(BackendEvent::ExitChecking(4)).unwrap();
         assert!(state.drain_backend_events());
         assert_eq!(state.app.exit_request, Some(4));
@@ -1629,7 +1754,7 @@ mod tests {
             AppState::demo_fixture(ThemePreference::Dark, false),
             Some(bridge),
         );
-        assert_eq!(live.app.traffic_window, TrafficWindow::Wave);
+        assert_eq!(live.traffic_window, TrafficWindow::Wave);
         assert!(live.should_animate_traffic_wave());
 
         let phase0 = live.traffic_wave_phase;
@@ -1640,10 +1765,10 @@ mod tests {
             "wave phase should advance smoothly with logical clock"
         );
 
-        live.app.traffic_window = TrafficWindow::Seconds60;
+        live.traffic_window = TrafficWindow::Seconds60;
         assert!(!live.should_animate_traffic_wave());
 
-        live.app.traffic_window = TrafficWindow::Wave;
+        live.traffic_window = TrafficWindow::Wave;
         live.app.page = Page::Proxies;
         assert!(!live.should_animate_traffic_wave());
 
