@@ -12,6 +12,13 @@ use crate::widgets::{
     search_box, seg_container, seg_item, table_empty_state,
 };
 
+fn set_filter(st: &mut UiState, filter: ConnectionFilter) {
+    if st.app.conn_filter != filter {
+        st.confirm_connections = None;
+        st.app.conn_filter = filter;
+    }
+}
+
 pub fn view(s: &UiState, p: &Palette) -> El {
     let total_conns = s.app.connections.connections.len();
     let trimmed_search = s.app.conn_search.trim();
@@ -60,21 +67,21 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 "全部",
                 s.app.conn_filter == ConnectionFilter::All,
                 p,
-                |st| st.app.conn_filter = ConnectionFilter::All,
+                |st| set_filter(st, ConnectionFilter::All),
             ),
             seg_item(
                 "cx-proxy",
                 "经代理",
                 s.app.conn_filter == ConnectionFilter::Proxy,
                 p,
-                |st| st.app.conn_filter = ConnectionFilter::Proxy,
+                |st| set_filter(st, ConnectionFilter::Proxy),
             ),
             seg_item(
                 "cx-direct",
                 "直连",
                 s.app.conn_filter == ConnectionFilter::Direct,
                 p,
-                |st| st.app.conn_filter = ConnectionFilter::Direct,
+                |st| set_filter(st, ConnectionFilter::Direct),
             ),
         ],
     );
@@ -219,7 +226,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     196.0,
                     p,
                     |st| &mut st.conn_search_edit,
-                    |st, _| st.app.conn_search = st.conn_search_edit.text.clone(),
+                    |st, _| {
+                        st.confirm_connections = None;
+                        st.app.conn_search.clone_from(&st.conn_search_edit.text);
+                    },
                 ))
                 .child(button_tonal(
                     "cx-pause",
@@ -297,6 +307,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             }
         };
         vec![table_empty_state("conn-empty-state", reason, p, |st| {
+            st.confirm_connections = None;
             st.app.conn_filter = ConnectionFilter::All;
             st.app.conn_search.clear();
             st.conn_search_edit.clear();
@@ -322,7 +333,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             None,
             &format!("加载更多 · 已显示 {loaded} / {filtered_count} 条"),
             p,
-            |st| st.conn_limit = st.conn_limit.saturating_add(120),
+            |st| {
+                st.confirm_connections = None;
+                st.conn_limit = st.conn_limit.saturating_add(120);
+            },
         ));
     }
     let rows_scroll = col()

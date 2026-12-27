@@ -152,13 +152,7 @@ fn route_bar(s: &UiState, p: &Palette) -> El {
 }
 
 pub fn view(s: &UiState, p: &Palette) -> El {
-    if s.app.settings.subscriptions.is_empty()
-        && s.app.proxies.leaf_node_count() == 0
-        && s.app.connections.connections.is_empty()
-        && !s.app.is_taking_over_traffic()
-        && s.app.session_down_bytes == 0
-        && s.app.session_up_bytes == 0
-    {
+    if s.shows_overview_welcome() {
         return col().w_full().gap(16.0).child(card(p).key("ov-welcome").w_full().padding(28.0).gap(16.0)
             .child(text("添加第一份订阅").font(sans(22.0,600.0)).color(p.ink))
             .child(text("导入订阅链接或本地配置，选择节点后开启系统代理。也可以只在需要的应用中指定本地代理。").font(sans(13.0,400.0)).color(p.ink2).wrap())

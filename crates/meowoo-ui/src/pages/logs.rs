@@ -30,13 +30,15 @@ fn redacted_log(message: &str) -> String {
     ]
     .iter()
     .filter_map(|needle| lower.find(needle))
+    .chain(meowoo_model::settings::credential_start(message))
     .min();
     if let Some(index) = cut {
         let prefix = &message[..index];
         let visible = prefix
             .rsplit_once(char::is_whitespace)
             .map_or("", |(head, _)| head);
-        format!("{visible} [已隐藏后续敏感内容]")
+        let gap = if visible.is_empty() { "" } else { " " };
+        format!("{visible}{gap}[已隐藏后续敏感内容]")
     } else {
         message.to_owned()
     }

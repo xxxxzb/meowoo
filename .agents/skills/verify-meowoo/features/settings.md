@@ -25,6 +25,7 @@ Settings let a user configure appearance and window material, manage subscriptio
 - The success card shows the active configuration and traffic capture status. Use `启用此订阅` for a saved profile, `选节点` to open Proxies or `开启系统代理` to route applications that follow system proxy settings. A conflicting proxy requires a separate takeover confirmation.
 - To switch profiles, click `使用`. To remove a profile, choose `更多` → `删除订阅…`, read the impact and fallback, then cancel or confirm.
 - Scroll down for Network/TUN, DNS, Application & Core Updates, and Logging.
+- In `绕过系统代理`, if `保存` or `恢复默认` cannot send the change, the editor keeps your draft and shows an inline retry message. Retry the same action without retyping.
 - `重启应用` keeps the running proxy. `升级内核` leaves the app open and warns about the brief interruption when the core switches. The restart button waits for a core update or rollback to finish.
 
 ## Driving it with verify-meowoo
@@ -54,6 +55,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - Drive `--scene settings-other-app`, `--scene settings-other-app-light`, `--scene settings-takeover`, `--scene settings-takeover-light`, `--scene settings-takeover-pac` at `960x640` / `1280x820` with `--chrome`; tap `sysproxy-takeover-confirm` (`mark:end` at `t=1.2`) and assert `sysproxy-takeover-card` disappears.
   - Tap `tb-sysproxy` then `set-sysproxy` on `--scene settings` and run `motion-audit --frames 60` to confirm 1-frame visual sync and zero idle draws.
 - **System proxy bypass editor (scroll `wheel dy: -240`):**
+  - Run `cargo test -p meowoo-ui --lib settings_sysproxy_bypass`. With the command queue full, both Save and Reset must keep the exact draft and the previous settings, leave the editor open and show `set-sysproxy-bypass-error`. Once the queue has space, retrying must send the deduplicated entries or defaults, clear the error and close the editor.
   - Drive `--scene settings-sysproxy-bypass`, `--scene settings-sysproxy-bypass-light` at `960x640` and `1280x820` with `--chrome`; assert `set-sysproxy-bypass-row`, `set-sysproxy-bypass-summary`, `set-sysproxy-bypass-form`, `set-sysproxy-bypass-in`, `set-sysproxy-bypass-reset`, `set-sysproxy-bypass-cancel`, `set-sysproxy-bypass-save` render cleanly without clipping or overlap.
   - On `--scene settings`, click `set-sysproxy-bypass-edit`, enter an invalid flag (`-setwebproxy`) or macOS reserved keyword (`Empty`) and click `set-sysproxy-bypass-save` to confirm `set-sysproxy-bypass-error` appears inline; enter valid entries (`127.0.0.1, corp.local`) and click `set-sysproxy-bypass-save` to confirm `set-sysproxy-bypass-form` closes and `set-sysproxy-bypass-count` updates to `2 项`; re-open and click `set-sysproxy-bypass-reset` to confirm one-click restore to `9 项`.
 - **Invalid port validation & light caret (scroll `wheel dy: -340`):**

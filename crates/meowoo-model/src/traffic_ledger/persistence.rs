@@ -81,6 +81,8 @@ pub(super) struct UsageFile<'a> {
     anchor_slot_delta: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     original_anchor_slot_delta: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weighted_carry: Option<u32>,
 }
 
 fn later_in_anchor_hour(samples: &Buckets<SubscriptionHour>, anchor: u64) -> u64 {
@@ -118,6 +120,7 @@ impl Serialize for SubscriptionUsageRecord {
             quarter_hours: Cow::Borrowed(&self.intervals),
             anchor_slot_delta: self.anchor_slot_delta.map(|n| n.saturating_add(extra)),
             original_anchor_slot_delta: self.anchor_slot_delta.filter(|_| extra > 0),
+            weighted_carry: self.weighted_carry,
         }
         .serialize(serializer)
     }
@@ -131,6 +134,7 @@ impl From<UsageFile<'_>> for SubscriptionUsageRecord {
             hourly: file.original_hours.map_or(file.hourly, Cow::into_owned),
             intervals: file.quarter_hours.into_owned(),
             anchor_slot_delta: file.original_anchor_slot_delta.or(file.anchor_slot_delta),
+            weighted_carry: file.weighted_carry,
             recent_weighted: BTreeMap::new(),
         }
     }

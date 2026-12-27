@@ -805,6 +805,7 @@ impl<
                 } else {
                     None
                 };
+                let source_changed = prev_keychain.as_deref() != Some(url.as_str());
                 let source_label = redact_subscription_url(&url);
                 if let Err(e) = meowoo_platform::keychain::store_async(
                     Arc::clone(&self.keychain),
@@ -870,6 +871,11 @@ impl<
                         error: Some("保存或应用订阅配置失败".into()),
                     });
                     return;
+                }
+                if source_changed {
+                    // Requests started during the edit still used the previous URL.
+                    self.subscriptions.cancel_refresh(&id);
+                    self.subscriptions.cancel_usage(&id);
                 }
                 if !prev_was_remote {
                     let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));

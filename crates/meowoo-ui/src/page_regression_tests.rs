@@ -130,6 +130,45 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
 }
 
 #[test]
+fn changing_connection_filters_cancels_pending_close_all() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    let total = rt.state.app.connections.connections.len();
+    click_key(&mut rt, "cx-close-all", 0.1);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "cx-search", 0.2);
+    rt.paste("chatgpt");
+    rt.frame(0.3);
+    assert!(rt.find("cx-confirm").is_none());
+    assert!(rt.find("cx-close-matched").is_some());
+    assert!(rt.find("conn-c2").is_some());
+    click_key(&mut rt, "cx-close-all", 0.4);
+    assert_eq!(
+        rt.state
+            .confirm_connections
+            .as_ref()
+            .map(|(ids, hidden)| (ids.len(), *hidden)),
+        Some((total, total - 1))
+    );
+    click_key(&mut rt, "cx-search-clear", 0.45);
+    assert!(rt.state.confirm_connections.is_none());
+    assert!(rt.state.app.conn_search.is_empty());
+    rt.paste("chatgpt");
+    rt.frame(0.46);
+    click_key(&mut rt, "cx-close-all", 0.48);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "cx-direct", 0.5);
+    assert!(rt.find("cx-confirm").is_none());
+    assert!(rt.find("cx-close-matched").is_none());
+    click_key(&mut rt, "cx-close-all", 0.9);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "cx-clear-filter", 1.0);
+    assert!(rt.find("cx-confirm").is_none());
+    assert!(rt.find("conn-c2").is_some());
+    assert_eq!(rt.state.app.connections.connections.len(), total);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn opening_drawer_cancels_close_all_so_one_escape_dismisses_it() {
     let (mut rt, rx) = make_runtime(Page::Connections);
     let initial_count = rt.state.app.connections.connections.len();
@@ -188,6 +227,32 @@ fn rules_search_matches_config_types_in_live_rows_without_folding_domains() {
                 "{query} row {i}"
             );
         }
+    }
+}
+
+#[test]
+fn cancel_rule_draft_allows_fresh_connection_prefill() {
+    let draft = "DOMAIN,previous.test,DIRECT";
+    for (close, expected) in [
+        ("add-rule-cancel", "DOMAIN,chatgpt.com,OpenAI"),
+        ("rule-add-open", draft),
+    ] {
+        let (mut rt, _rx) = make_runtime(Page::Rules);
+        click_key(&mut rt, "rule-add-open", 0.1);
+        rt.frame(0.7);
+        click_key(&mut rt, "add-rule-input", 0.8);
+        replace_focused_input_via_keyboard(&mut rt, draft, 0.9);
+        assert_eq!(rt.state.add_rule_edit.text, draft);
+        click_key(&mut rt, close, 1.0);
+        assert!(!rt.state.app.add_rule_open);
+        click_key(&mut rt, "nav-Connections", 1.1);
+        rt.frame(1.7);
+        click_key(&mut rt, "conn-c2", 1.8);
+        rt.frame(2.4);
+        click_key(&mut rt, "drawer-add-rule", 2.5);
+        assert_eq!(rt.state.app.page, Page::Rules);
+        assert!(rt.state.app.add_rule_open);
+        assert_eq!(rt.state.add_rule_edit.text, expected, "{close}");
     }
 }
 
@@ -440,6 +505,87 @@ fn dns_lookup_does_not_relabel_a_pending_site_check_or_show_a_previous_answer() 
         rt.state.app.dns_answer.as_ref().unwrap().name,
         "example.test"
     );
+}
+
+#[test]
+fn search_clear_preserves_other_filters_and_returns_focus_for_typing() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    click_key(&mut rt, "lv-wrn", 0.05);
+    click_key(&mut rt, "log-pause", 0.1);
+    assert!(rt.find("log-search-clear").is_none());
+    click_key(&mut rt, "log-search", 0.2);
+    replace_focused_input_via_keyboard(&mut rt, "12:27:47", 0.3);
+    assert!(rt.find("log-7").is_some());
+    click_key(&mut rt, "log-search-clear", 0.5);
+    assert!(rt.find("log-search-clear").is_none());
+    assert!(rt.state.log_search_edit.text.is_empty() && rt.state.app.log_search.is_empty());
+    assert_eq!(rt.state.app.log_level_filter, Some(LogLevel::Warning));
+    assert!(rt.state.app.log_paused && rt.find("log-6").is_none());
+    replace_focused_input_via_keyboard(&mut rt, "测试", 0.7);
+    assert_eq!(rt.state.app.log_search, "测试");
+    assert!(rt.find("log-empty-state").is_some());
+}
+
+#[test]
+fn log_copy_omits_inline_credentials_and_matches_the_preview() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    for (i, message) in [
+        "连接失败 user:demo-value@node.test",
+        "连接失败 ops@example.test:demo-value@node.test",
+        "连接失败 user:demo value@node.test",
+        "连接失败 `uuid` = demo-value",
+        "连接失败 UUID = demo-value",
+        r#"连接失败 {"private_key":"demo-value"}"#,
+        "连接失败 auth-str: demo-value /config",
+        "连接失败 12:27:47 host:443",
+        "连接失败 12:27:47 host:443 联系人 ops@example.test",
+        "连接失败 12:27:47 host:443 联系人: ops@example.test",
+        "连接失败 host:443 via @backup",
+        "连接失败 gateway:443 via @backup",
+        "连接失败 12:27:47 host:443 @ Tokyo",
+        "连接失败 [::1]:443 via @backup",
+        "12:27:47 host:443 连接失败 user:demo value@node.test",
+        "12:27:47 host:443 连接失败 user:123 value@node.test",
+        "12:27:47 host:443 连接失败 user:123 value:2@node.test",
+        "12:27:47 host:443 连接失败 user:123 email test@node.test",
+        "12:27:47 host:443 连接失败 alice.smith:1234 demo@node.test",
+        "12:27:47 host:443 连接失败 proxy.example:443 demo@node.test",
+        "12:27:47 host:443 连接失败 user:123\tvalue 2@node.test",
+        "12:27:47 host:443 连接失败 ops@example.test:123 value@node.test",
+        "12:27:47 host:443 连接失败 user:demo-value@node.test via @backup",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = i as f64 * 2.0;
+        rt.update(|s, _| {
+            s.app.logs.clear();
+            s.app.logs.push_back(meowoo_model::LogEntry {
+                id: i as u64,
+                message: message.into(),
+                ..Default::default()
+            });
+        });
+        rt.frame(t + 0.1);
+        click_key(&mut rt, &format!("log-{i}"), t + 0.5);
+        rt.frame(t + 1.0);
+        click_key(&mut rt, "log-copy", t + 1.1);
+        let copied = clip.text().unwrap();
+        let expected = if message.starts_with("12:27:47") {
+            "12:27:47 host:443 连接失败 [已隐藏后续敏感内容]"
+        } else if message.contains("demo") {
+            "连接失败 [已隐藏后续敏感内容]"
+        } else {
+            message
+        };
+        assert_eq!(copied.as_str(), expected, "{message}");
+        assert_eq!(
+            texts_under_key(&rt, "log-preview"),
+            [format!("复制预览 · {expected}")]
+        );
+    }
 }
 
 #[test]
@@ -940,13 +1086,24 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
             under_helper: false,
         }))
         .expect("send core running");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+        assert!(s.app.core_is_serving());
+        assert!(s.should_schedule_poll_timer());
+        assert!(!s.should_animate_traffic_wave());
+    });
+    rt.frame(0.025);
+    assert!(rt.find("ov-welcome").is_some());
+    assert!(rt.find("ov-traffic-chart").is_none());
     ev_tx
         .send(BackendEvent::Proxies(snap.clone()))
         .expect("send untested proxies");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
+        assert!(s.should_animate_traffic_wave());
     });
     rt.frame(0.05);
+    assert!(rt.find("ov-traffic-chart").is_some());
 
     assert_eq!(
         texts_under_key(&rt, "ov-exit-stability"),
@@ -11049,6 +11206,53 @@ fn toast_detail_expand_and_collapse_holds_bounds_and_emits_zero_plus_lighter_acr
 }
 
 #[test]
+fn settings_sysproxy_bypass_keeps_draft_and_retries_when_queue_is_full() {
+    for (action, expected) in [
+        (
+            "set-sysproxy-bypass-save",
+            vec!["127.0.0.1".into(), "corp.local".into()],
+        ),
+        (
+            "set-sysproxy-bypass-reset",
+            meowoo_model::default_system_proxy_bypass(),
+        ),
+    ] {
+        let (mut rt, _rx) = make_runtime(Page::Settings);
+        let (full, commands) = mpsc::sync_channel(1);
+        full.try_send(UiCommand::ReloadConfig).unwrap();
+        rt.update(|s, tx| {
+            s.bridge.as_mut().unwrap().command_tx = full;
+            s.app.settings.system_proxy_bypass = vec!["office.local".into()];
+            tx.scroll_center_in_instant("content-scroll", "set-sysproxy-bypass-row");
+        });
+        rt.frame(0.05);
+        click_key(&mut rt, "set-sysproxy-bypass-edit", 0.1);
+        rt.frame(0.5);
+        click_key(&mut rt, "set-sysproxy-bypass-in", 0.6);
+        let draft = "127.0.0.1, corp.local\n127.0.0.1";
+        replace_focused_input_via_keyboard(&mut rt, draft, 0.7);
+        click_key(&mut rt, action, 0.8);
+        assert_eq!(rt.state.sysproxy_bypass_edit.text, draft);
+        assert_eq!(rt.state.app.settings.system_proxy_bypass, ["office.local"]);
+        assert!(
+            texts_under_key(&rt, "set-sysproxy-bypass-error")
+                .join("")
+                .contains("重试")
+        );
+        assert_eq!(commands.try_recv().unwrap(), UiCommand::ReloadConfig);
+        rt.frame(1.2);
+        click_key(&mut rt, action, 1.3);
+        assert!(!rt.state.sysproxy_bypass_open);
+        assert!(rt.state.sysproxy_bypass_error.is_none());
+        assert_eq!(rt.state.app.settings.system_proxy_bypass, expected);
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            UiCommand::SetSystemProxyBypass(expected)
+        );
+    }
+}
+
+#[test]
 fn settings_sysproxy_bypass_editor_validates_saves_resets_and_fits_both_viewports() {
     use meowoo_model::default_system_proxy_bypass;
 
@@ -12378,9 +12582,10 @@ fn connection_paging_counts_unloaded_rows_before_bulk_close() {
     click_key(&mut rt, "cx-close-all", 0.2);
     let (ids, hidden) = rt.state.confirm_connections.as_ref().unwrap();
     assert_eq!((ids.len(), *hidden), (123, 3));
-    click_key(&mut rt, "cx-cancel", 0.3);
-    rt.update(|s, _| s.conn_limit += 120);
-    rt.frame(0.5);
+    rt.update(|_, tx| tx.scroll_center_in_instant("conn-list-scroll", "cx-load-more"));
+    rt.frame(0.4);
+    click_key(&mut rt, "cx-load-more", 0.5);
+    assert!(rt.state.confirm_connections.is_none());
     assert!(rt.find("cx-load-more").is_none());
     click_key(&mut rt, "cx-close-all", 0.6);
     assert_eq!(rt.state.confirm_connections.as_ref().unwrap().1, 0);

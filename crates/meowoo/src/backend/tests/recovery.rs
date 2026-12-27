@@ -97,12 +97,17 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
             (200, 650),
             (503, 700),
             (200, 715),
+            (200, 716),
+            (200, 717),
+            (200, 717),
+            (200, 718),
         ] {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 2048];
             assert!(stream.read(&mut buffer).await.unwrap() > 0);
+            let node = if total >= 715 { "香港 0.5x" } else { "proxy" };
             let body = format!(
-                r#"{{"downloadTotal":{total},"connections":[{{"id":"test","chains":["proxy"],"download":{total}}}]}}"#
+                r#"{{"downloadTotal":{total},"connections":[{{"id":"test","chains":["{node}"],"download":{total}}}]}}"#
             );
             let response = format!(
                 "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -158,6 +163,42 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
     assert_eq!(
         summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
         50
+    );
+    after_update
+        .finish_subscription_interval(&client, mode, &settings, now)
+        .await;
+    settings.active_subscription_id = Some("third".into());
+    after_update
+        .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+        .await;
+    let summary = after_update
+        .next_summary_to_emit(true, true, now, &settings)
+        .unwrap();
+    assert_eq!(summary.today.proxy_down, 717);
+    assert_eq!(
+        summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+        51
+    );
+    assert_eq!(
+        summary.subscription_usages["third"].cycle_weighted_proxy_bytes,
+        1
+    );
+    after_update
+        .finish_subscription_interval(&client, mode, &settings, now)
+        .await;
+    settings.active_subscription_id = Some("second".into());
+    let cursor = after_update.checkpoint_for_update(now).unwrap();
+    let mut resumed = TrafficAccountingRuntime::load(temp.path().join("ledger.json"), now);
+    resumed
+        .resume_live_core(&client, mode, &settings, now, Some(cursor))
+        .await;
+    let summary = resumed
+        .next_summary_to_emit(true, true, now, &settings)
+        .unwrap();
+    assert_eq!(summary.today.proxy_down, 718);
+    assert_eq!(
+        summary.subscription_usages["second"].cycle_weighted_proxy_bytes,
+        51
     );
     server.await.unwrap();
 }

@@ -1558,16 +1558,19 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
         waker,
     ));
 
-    // Wait for startup ActivePort + initial SystemProxy(Off) so the main loop is live.
+    // The initial proxy snapshot precedes core startup. A toggle then would be deferred.
     let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_initial_sysproxy = false;
+    let mut running = false;
     while tokio::time::Instant::now() < ready_deadline {
         while let Ok(ev) = ev_rx.try_recv() {
-            if matches!(ev, BackendEvent::SystemProxy(SystemProxyState::Off)) {
-                saw_initial_sysproxy = true;
+            match ev {
+                BackendEvent::SystemProxy(SystemProxyState::Off) => saw_initial_sysproxy = true,
+                BackendEvent::CoreStatus(status) => running = status.is_running(),
+                _ => {}
             }
         }
-        if saw_initial_sysproxy {
+        if saw_initial_sysproxy && running {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1576,6 +1579,7 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
         saw_initial_sysproxy,
         "backend did not emit initial SystemProxy"
     );
+    assert!(running, "core must be ready before timing the proxy write");
 
     let started = tokio::time::Instant::now();
     cmd_tx
