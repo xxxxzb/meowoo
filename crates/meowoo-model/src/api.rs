@@ -454,6 +454,9 @@ impl ConnectionEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ConnectionsSnapshot {
+    /// The last interval was measured before the queue discarded an intermediate sample.
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub rates_sampled: bool,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub upload_total: u64,
     #[serde(deserialize_with = "deserialize_null_default")]
@@ -462,6 +465,31 @@ pub struct ConnectionsSnapshot {
     pub memory: u64,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub connections: Vec<ConnectionEntry>,
+}
+
+impl ConnectionsSnapshot {
+    #[must_use]
+    pub fn byte_totals(&self) -> BTreeMap<String, (u64, u64)> {
+        self.connections
+            .iter()
+            .map(|conn| (conn.id.clone(), (conn.upload, conn.download)))
+            .collect()
+    }
+
+    pub fn measure_rates(&mut self, previous: &BTreeMap<String, (u64, u64)>) {
+        if self.rates_sampled {
+            return;
+        }
+        for conn in &mut self.connections {
+            let (up, down) = previous
+                .get(&conn.id)
+                .copied()
+                .unwrap_or((conn.upload, conn.download));
+            conn.up_speed = conn.upload.saturating_sub(up);
+            conn.down_speed = conn.download.saturating_sub(down);
+        }
+        self.rates_sampled = true;
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

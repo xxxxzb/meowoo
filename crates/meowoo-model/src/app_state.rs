@@ -664,18 +664,8 @@ impl AppState {
                 }
             }
             BackendEvent::Connections(mut snap) => {
-                let mut next_prev = BTreeMap::new();
-                for conn in &mut snap.connections {
-                    if let Some(&(prev_up, prev_down)) = self.prev_conn_bytes.get(&conn.id) {
-                        conn.up_speed = conn.upload.saturating_sub(prev_up);
-                        conn.down_speed = conn.download.saturating_sub(prev_down);
-                    } else {
-                        conn.up_speed = 0;
-                        conn.down_speed = 0;
-                    }
-                    next_prev.insert(conn.id.clone(), (conn.upload, conn.download));
-                }
-                self.prev_conn_bytes = next_prev;
+                snap.measure_rates(&self.prev_conn_bytes);
+                self.prev_conn_bytes = snap.byte_totals();
                 if snap.download_total > 0 {
                     self.session_down_bytes = snap.download_total;
                 }
@@ -2058,6 +2048,7 @@ impl AppState {
             ),
         ];
         state.connections = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: state.session_up_bytes,
             download_total: state.session_down_bytes,
             memory: state.core_memory_bytes.unwrap_or(0),
@@ -2506,6 +2497,7 @@ mod tests {
         }));
 
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 100,
             download_total: 200,
             memory: 250_000_000,
@@ -3468,6 +3460,7 @@ mod tests {
             under_helper: false,
         }));
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 1_000,
             download_total: 5_000,
             memory: 0,
@@ -3494,6 +3487,7 @@ mod tests {
             under_helper: false,
         }));
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 200,
             download_total: 800,
             memory: 0,

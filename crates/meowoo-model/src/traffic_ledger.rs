@@ -1772,6 +1772,7 @@ mod tests {
             for download in counters {
                 let chains = if download == raw { vec![] } else { vec![node] };
                 let snap = ConnectionsSnapshot {
+                    rates_sampled: false,
                     upload_total: 0,
                     download_total: download,
                     memory: 0,
@@ -1800,6 +1801,7 @@ mod tests {
         let mut sampler = TrafficSampler::new();
         for (total, download, expected) in [(3, 3, 2), (4, 1, 0), (5, 2, 1)] {
             let snap = ConnectionsSnapshot {
+                rates_sampled: false,
                 upload_total: 0,
                 download_total: total,
                 memory: 0,
@@ -1872,6 +1874,7 @@ mod tests {
 
         // Poll 1: one proxy connection + one direct connection.
         let snap1 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 400,
             download_total: 1_500,
             memory: 0,
@@ -1893,6 +1896,7 @@ mod tests {
 
         // Poll 2: both connections advance; only incremental deltas are emitted.
         let snap2 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 900,
             download_total: 2_600,
             memory: 0,
@@ -1914,6 +1918,7 @@ mod tests {
 
         // Poll 3: core restarted unexpectedly (totals dropped below previous snapshot).
         let snap3 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 50,
             download_total: 250,
             memory: 0,
@@ -1937,6 +1942,7 @@ mod tests {
 
         // Short-lived DIRECT + Proxy traffic both opened & closed between polls.
         let snap = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 1_500,
             download_total: 5_000,
             memory: 0,
@@ -1994,6 +2000,7 @@ mod tests {
 
         // Poll 1: active proxy connection visible.
         let snap1 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 2_048,
             download_total: 4_096,
             memory: 0,
@@ -2017,6 +2024,7 @@ mod tests {
         // Poll 2: proxy connection closed (0 extra bytes), while a short-lived DIRECT connection
         // opened and closed between polls with 1024 up / 4096 down.
         let snap2 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 3_072,
             download_total: 8_192,
             memory: 0,

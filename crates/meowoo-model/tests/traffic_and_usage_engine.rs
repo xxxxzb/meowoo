@@ -191,6 +191,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
     let mut ledger = TrafficLedger::default();
 
     let snap_hist = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB,
         download_total: 60 * GIB,
         memory: 0,
@@ -230,6 +231,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
     assert_eq!(view_t0.remaining_bytes, Some(160 * GIB));
 
     let snap_t1 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB,
         memory: 0,
@@ -287,6 +289,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
 
     settings.subscriptions[0].usage_sync_error = Some("订阅链接返回 HTTP 404".into());
     let snap_t3 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB + 9 * GIB,
         memory: 0,
@@ -334,6 +337,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
     );
 
     let snap_t4 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB + 3 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB + 9 * GIB + 8 * GIB,
         memory: 0,
@@ -393,6 +397,7 @@ fn bootstrap_zero_x_free_node_is_scoped_and_preserves_zero_weighted_bytes() {
     let mut ledger = TrafficLedger::default();
 
     let snap = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 2 * GIB,
         download_total: 8 * GIB,
         memory: 0,
@@ -574,6 +579,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     let cfg = StatsUsageConfig::default();
 
     let snap1 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 600,
         memory: 0,
@@ -592,6 +598,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d1.proxy_weighted_bytes, 0);
 
     let snap2 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 1_000,
         memory: 0,
@@ -607,6 +614,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d2.proxy_weighted_bytes, 0);
 
     let snap3 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 1_600,
         memory: 0,
@@ -621,6 +629,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d3.split.proxy_down, 0);
 
     let snap4 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 2_200,
         memory: 0,
@@ -657,6 +666,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d4.proxy_weighted_bytes, 200);
 
     let snap5a = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 500,
         download_total: 3_200,
         memory: 0,
@@ -672,6 +682,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d5a.proxy_weighted_bytes, 3_000);
 
     let snap5b = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 700,
         download_total: 4_700,
         memory: 0,
@@ -703,6 +714,7 @@ fn unified_routing_classification_excludes_dns_global_empty_and_never_double_cou
 
     let ts = local_ts(d(2026, 12, 18), 12, 0, 0) as u64;
     let snap = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 2_600,
         memory: 0,
@@ -844,6 +856,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
 
     ledger.calibrate_subscription("sub-a", cal_78_8g, ts_dec17_cal);
     let active_conns_182m = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 22 * MIB,
         download_total: 160 * MIB,
         memory: 0,
@@ -956,6 +969,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec18,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: GIB,
             memory: 0,
@@ -978,6 +992,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec19,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 2 * GIB,
             memory: 0,
@@ -1003,6 +1018,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec20,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 3 * GIB,
             memory: 0,
@@ -1019,6 +1035,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec20 + 60,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 8 * GIB,
             memory: 0,
@@ -1077,6 +1094,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
     let WeightedConnectionSampleOutcome::Complete(post_restart) = sampler
         .sample_connections_weighted(
             &ConnectionsSnapshot {
+                rates_sampled: false,
                 upload_total: 0,
                 download_total: GIB,
                 memory: 0,

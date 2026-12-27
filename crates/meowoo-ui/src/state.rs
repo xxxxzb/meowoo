@@ -1496,6 +1496,7 @@ mod tests {
         use meowoo_model::{ConnectionEntry, ConnectionsSnapshot};
         let mut state = UiState::new(AppState::default(), None);
         let snap = |up, down| ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: up,
             download_total: down,
             memory: 0,

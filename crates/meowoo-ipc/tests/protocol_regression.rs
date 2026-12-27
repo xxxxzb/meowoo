@@ -497,6 +497,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             testing: true,
         },
         BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 2048,
             download_total: 8192,
             memory: 14_000_000,

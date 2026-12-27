@@ -152,6 +152,7 @@ fn connections_page_renders_non_empty_backend_snapshot_with_unresolved_ips() {
     // Deliver a snapshot matching real meow-rs domain traffic where destinationIP/sourceIP were null -> "".
     ev_tx
         .send(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 1024,
             download_total: 8192,
             memory: 13_975_552,

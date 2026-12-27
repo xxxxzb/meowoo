@@ -1060,6 +1060,7 @@ fn load_calibrated_usage_scene(s: &mut UiState, theme: ThemePreference) {
             .insert("东京 03 · 1.5x".into(), tokyo_mult);
     }
     s.app.connections = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 22 * MIB,
         download_total: 160 * MIB,
         memory: 0,
