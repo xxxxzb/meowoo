@@ -21,6 +21,7 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 
 - Click sidebar items (`概览`..`设置`) or press `Cmd+1`..`Cmd+8`, `Cmd+,`, `Cmd+O`.
 - Click `tb-theme` in the top toolbar or choose appearance in Settings.
+- Search on Proxies, the chain editor, Connections, Rules, DNS or Logs. The × button replaces the shortcut hint while the field has text. Click it to clear only the keyword and continue typing.
 - Click `tb-tun` or `tb-sysproxy` in the top toolbar to toggle traffic takeover from any page.
 
 ## Driving it with verify-meowoo
@@ -37,6 +38,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - Drive `--scene toast-long-title-light` and `--scene toast-port-fallback-light` at `--size 960x640 --chrome` and inspect PNG wrapping.
   - Drive `--scene toast-detail`, `--scene toast-detail-light`, `--scene toast-detail-glass`, and `--scene toast-detail-light-glass` at `--size 960x640` with a script tapping `toast-more` then `toast-collapse` and `--strip 370,360,440,280 --frames 126 --every 6`; inspect every `.strip.png` and mid-transition `.png` to confirm zero white-flash blowout and zero button overflow outside `toast-card`.
 - **Navigation, shortcuts & theme toggle:**
+  - On `--scene logs`, tap `lv-wrn`, pause the stream and search for `12:27:47`. Tap `log-search-clear`, then type again without clicking the field. Check the level and pause state stay selected. Repeat for `cx-search-clear` with a connection filter and `dns-search-clear` after paging through matches.
   - On `--scene overview`, tap `nav-Proxies` (`t=0.1`), tap `tb-theme` (`t=0.3`), `mark:end` (`t=0.5`); assert `page-Proxies` present, `page-Overview` absent.
   - Press `Cmd+,` (`t=0.1`, `mark:end` at `t=0.3`) on `--scene overview`; assert `page-Settings`, `theme-深色`, `theme-浅色` present.
 - **Toolbar TUN stress & states:** drive `--scene rules-toolbar-stress` (`tb-tun-warn-dot`) and `--scene rules-toolbar-stress-busy` (`tb-tun-busy-dot`) at `960x640` and `1280x820` with `--chrome --crop toolbar`; inspect `--scene settings-tun-running`, `--scene settings-tun-running-light`, `--scene settings-tun-installing`, `--scene settings-tun-blocked`, `--scene settings-tun-mismatch` with `--crop toolbar`.

@@ -8,6 +8,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 - Settings and empty Proxies share validation for remote subscriptions, node links, YAML and files. Preview errors distinguish parsing failures, core lookup and launch failures, temporary file errors and a failed core check. A failed preview cannot be confirmed.
 - Subscription imports exclude quota and expiry notices from node counts and strategy groups. Regenerating the runtime config also filters cached profiles.
 - Subscription downloads and usage queries follow bounded redirects without sending a `Referer`. An HTTPS hop cannot redirect back to HTTP.
+- After a remote source change is saved, late refresh and usage responses from the old URL cannot replace the new nodes or usage, even when both URLs share a host.
 
 - `proxies-groups-card-layout`: left strategy-group card (`px-groups-card`) tightly frames all `grp-*` rows at `1280x820` and `960x640` in dark and light modes.
 - `proxies-group-reorder`: dragging a `grp-*` row (`px-groups-reorder-hint`) reorders and persists per subscription without changing selection; plain tap selects.
@@ -34,6 +35,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 - Run `cargo test -p meowoo-core-manager subscription_notices` for cached YAML and empty-group rejection. In `live-backend`, the URI import test loads a quota notice before JP Test and checks the core exposes only the real node from the pair.
 - Run `cargo test -p meowoo --bin meowoo subscription_import::usage_sync_clears_expiry` offline. A profile refresh or `同步机场用量` updates the expiry date for a valid timestamp, retains it for a missing or invalid timestamp and clears it for `expire=0` (no expiry). Check both the subscription event and the settings reloaded from disk, including when missing usage counters force a local estimate.
 - Run `cargo test -p meowoo-core-manager subscription_redirects_` to check request headers at a second loopback origin and the HTTPS downgrade policy.
+- Run `cargo test -p meowoo --bin meowoo subscription_import::remote_edit_discards_late_refresh`. In an isolated run, edit an active subscription to a different path on the same host. While the edit is downloading, request `同步机场用量` and `更新`. Let the edit finish first. Verify the new nodes and usage survive both late responses and a restart. If saving the edit fails, the old requests should still take effect.
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 

@@ -299,14 +299,23 @@ impl NodeMultiplier {
     /// Applies this multiplier to a byte count using round-half-up integer arithmetic.
     #[must_use]
     pub const fn apply_bytes(self, bytes: u64) -> u64 {
-        let product = (bytes as u128).saturating_mul(self.0 as u128);
-        let rounded =
-            product.saturating_add((MULTIPLIER_SCALE / 2) as u128) / (MULTIPLIER_SCALE as u128);
-        if rounded > u64::MAX as u128 {
+        self.apply_bytes_with_carry(bytes, Self::initial_carry()).0
+    }
+
+    pub(crate) const fn initial_carry() -> u32 {
+        MULTIPLIER_SCALE / 2
+    }
+
+    pub(crate) const fn apply_bytes_with_carry(self, bytes: u64, carry: u32) -> (u64, u32) {
+        let scale = MULTIPLIER_SCALE as u128;
+        let scaled = bytes as u128 * self.0 as u128 + (carry % MULTIPLIER_SCALE) as u128;
+        let whole = scaled / scale;
+        let billed = if whole > u64::MAX as u128 {
             u64::MAX
         } else {
-            rounded as u64
-        }
+            whole as u64
+        };
+        (billed, (scaled % scale) as u32)
     }
 }
 

@@ -385,6 +385,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                             submit_new_rule,
                         ))
                         .child(button_tonal("add-rule-cancel", None, "取消", p, |st| {
+                            st.add_rule_edit.clear();
                             st.app.add_rule_open = false;
                         })),
                 )

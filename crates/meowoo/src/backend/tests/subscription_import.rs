@@ -242,6 +242,90 @@ async fn usage_sync_clears_expiry_only_when_the_provider_explicitly_returns_zero
 }
 
 #[tokio::test]
+async fn remote_edit_discards_late_refresh_and_usage_only_after_source_change_commits() {
+    const OLD: &str = "https://example.invalid/old";
+    const NEW: &str = "https://example.invalid/new";
+    for (url, fail_save) in [(NEW, false), (NEW, true), (OLD, false)] {
+        let (_temp, mut rt, events) = fixture();
+        rt.settings.subscriptions.push(SubscriptionMeta {
+            id: "remote".into(),
+            name: "Original".into(),
+            kind: SubscriptionKind::Remote,
+            source_label: redact_subscription_url(OLD),
+            ..Default::default()
+        });
+        rt.settings.active_subscription_id = Some("remote".into());
+        rt.keychain.store("subscription:remote", OLD).unwrap();
+        let now = unix_now();
+        rt.subscriptions
+            .start(SubscriptionRequest::Edit("remote".into()), async move {
+                Download::Edit {
+                    id: "remote".into(),
+                    name: "Updated".into(),
+                    url: url.into(),
+                    result: Ok(remote_profile(now)),
+                }
+            });
+        let edit = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
+
+        // Queue both requests before the backend handles the edit response.
+        rt.subscriptions
+            .start(SubscriptionRequest::Usage("remote".into()), async move {
+                let mut info = remote_profile(now).userinfo;
+                info.used_bytes = Some(42);
+                Download::Usage {
+                    id: "remote".into(),
+                    result: Ok(info),
+                }
+            });
+        let old_body = YAML.replace("Tokyo 01", "Old node");
+        let mut refresh = remote_profile(now);
+        refresh.body = old_body.clone();
+        rt.subscriptions
+            .start(SubscriptionRequest::Refresh("remote".into()), async move {
+                Download::Refresh {
+                    id: "remote".into(),
+                    result: Ok(refresh),
+                }
+            });
+
+        if fail_save {
+            std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+        }
+        let download = rt.subscriptions.complete(edit, &rt.emit).unwrap();
+        rt.finish_subscription(download).await;
+        let edit_ok = events.try_iter().find_map(|event| match event {
+            BackendEvent::SubscriptionEditFinished { ok, .. } => Some(ok),
+            _ => None,
+        });
+        assert_eq!(edit_ok, Some(!fail_save));
+        if fail_save {
+            std::fs::remove_dir(&rt.dirs.settings_json).unwrap();
+        }
+        while let Some(result) = rt.subscriptions.tasks.join_next_with_id().await {
+            if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
+                rt.finish_subscription(download).await;
+            }
+        }
+
+        let changed = url == NEW && !fail_save;
+        assert_eq!(
+            rt.keychain.load("subscription:remote").unwrap().as_deref(),
+            Some(if changed { NEW } else { OLD })
+        );
+        assert_eq!(
+            std::fs::read_to_string(rt.dirs.profile_path("remote")).unwrap(),
+            if changed { YAML } else { old_body.as_str() }
+        );
+        let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+        assert_eq!(
+            saved.subscriptions[0].used_bytes,
+            Some(if changed { 920 } else { 42 })
+        );
+    }
+}
+
+#[tokio::test]
 async fn sync_refresh_and_edit_keep_the_header_cycle_across_month_rollover() {
     let now = unix_now();
     let reset = utc_month_start(now);

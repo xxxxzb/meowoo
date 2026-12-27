@@ -5,8 +5,8 @@ use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, CoreStatus, DnsConfigStrategy, DnsMode,
     HelperServiceState, LogLevel, Port, SubscriptionKind, SubscriptionMeta, SystemProxyState,
     ThemePreference, TunStatus, UiCommand, UpdateChannel, UpgradeStage, UsageSourceState,
-    WindowMaterial, default_system_proxy_bypass, format_system_proxy_bypass_for_editor,
-    parse_system_proxy_bypass_input, summarize_system_proxy_bypass,
+    WindowMaterial, default_system_proxy_bypass, parse_system_proxy_bypass_input,
+    summarize_system_proxy_bypass,
 };
 use rune::{Cursor, El, Shadow, TextEdit, Transition, col, el, icon, row, text};
 
@@ -1178,12 +1178,7 @@ fn system_proxy_bypass_row(s: &UiState, p: &Palette) -> El {
 
 fn submit_sysproxy_bypass(st: &mut UiState) {
     match parse_system_proxy_bypass_input(&st.sysproxy_bypass_edit.text) {
-        Ok(entries) => {
-            st.sysproxy_bypass_error = None;
-            if st.dispatch(UiCommand::SetSystemProxyBypass(entries)) {
-                st.close_sysproxy_bypass_edit();
-            }
-        }
+        Ok(entries) => apply_sysproxy_bypass(st, entries),
         Err(err) => {
             st.sysproxy_bypass_error = Some(err.user_summary_zh());
         }
@@ -1191,12 +1186,14 @@ fn submit_sysproxy_bypass(st: &mut UiState) {
 }
 
 fn reset_sysproxy_bypass(st: &mut UiState) {
-    let defaults = default_system_proxy_bypass();
-    st.sysproxy_bypass_edit
-        .replace_text(format_system_proxy_bypass_for_editor(&defaults));
-    st.sysproxy_bypass_error = None;
-    if st.dispatch(UiCommand::SetSystemProxyBypass(defaults)) {
+    apply_sysproxy_bypass(st, default_system_proxy_bypass());
+}
+
+fn apply_sysproxy_bypass(st: &mut UiState, entries: Vec<String>) {
+    if st.dispatch(UiCommand::SetSystemProxyBypass(entries)) {
         st.close_sysproxy_bypass_edit();
+    } else {
+        st.sysproxy_bypass_error = Some("未能提交绕过列表，请重试".into());
     }
 }
 

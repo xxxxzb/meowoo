@@ -548,7 +548,7 @@ pub fn themed_text_input(edit: &TextEdit, style: TextStyle, p: &Palette) -> El {
 }
 
 pub fn search_box(
-    key: impl Into<String>,
+    key: &'static str,
     edit: &TextEdit,
     placeholder: &str,
     width: f32,
@@ -579,13 +579,28 @@ pub fn search_box(
                 .on_edit(edit_access)
                 .on_input_change(on_change),
         )
-        .child(
+        .child(if edit.text.is_empty() {
             el().px(5.0)
                 .py(1.0)
                 .radius(4.0)
                 .border(1.0, p.line2)
-                .child(text("⌘F").font(mono(10.0, 400.0)).color(p.ink3)),
-        )
+                .child(text("⌘F").font(mono(10.0, 400.0)).color(p.ink3))
+        } else {
+            el().key(format!("{key}-clear"))
+                .role("button")
+                .label("清除搜索")
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .cursor(Cursor::Pointer)
+                .hover(p.nav_hover)
+                .center()
+                .child(icon(&icons::CLOSE, 16.0).color(p.ink2))
+                .on_press_tx(move |st: &mut UiState, tx| {
+                    edit_access(st).clear();
+                    on_change(st, tx);
+                    tx.focus(key, true);
+                })
+        })
 }
 
 pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {

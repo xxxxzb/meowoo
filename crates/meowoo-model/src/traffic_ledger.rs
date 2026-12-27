@@ -1205,6 +1205,8 @@ struct ConnCursor {
     upload: u64,
     download: u64,
     category: TrafficCategory,
+    #[serde(default = "NodeMultiplier::initial_carry")]
+    weighted_carry: u32,
 }
 
 /// Pending fallback when short-lived connections closed between two `/connections` polls
@@ -1361,13 +1363,16 @@ impl TrafficSampler {
         for (id, (conn, upload, download)) in deduped {
             let chains = conn.chains.as_slice();
             let (category, leaf_node) = classify_chains(chains);
-            let (du, dd) = match self.prev_conns.get(id) {
-                Some(prev) if upload < prev.upload || download < prev.download => {
-                    (upload, download)
-                }
-                Some(prev) => (upload - prev.upload, download - prev.download),
-                None => (upload, download),
-            };
+            let prev = self
+                .prev_conns
+                .get(id)
+                .filter(|prev| upload >= prev.upload && download >= prev.download);
+            let (du, dd) = prev.map_or((upload, download), |prev| {
+                (upload - prev.upload, download - prev.download)
+            });
+            let mut weighted_carry = prev
+                .filter(|prev| prev.category == category)
+                .map_or_else(NodeMultiplier::initial_carry, |prev| prev.weighted_carry);
             if du > 0 || dd > 0 {
                 ranks.observe(
                     conn,
@@ -1384,8 +1389,11 @@ impl TrafficSampler {
                             (Some(cfg), Some(leaf)) => resolve_node_multiplier(leaf, cfg).0,
                             _ => NodeMultiplier::ONE,
                         };
+                        let (billed, carry) =
+                            mult.apply_bytes_with_carry(raw_total, weighted_carry);
+                        weighted_carry = carry;
                         base_proxy_weighted_bytes =
-                            base_proxy_weighted_bytes.saturating_add(mult.apply_bytes(raw_total));
+                            base_proxy_weighted_bytes.saturating_add(billed);
                         active_routes.observe(TrafficCategory::Proxy);
                     }
                     TrafficCategory::Direct => {
@@ -1419,6 +1427,7 @@ impl TrafficSampler {
                     upload,
                     download,
                     category,
+                    weighted_carry,
                 },
             );
         }
@@ -1720,6 +1729,60 @@ mod tests {
             rule_payload: String::new(),
             down_speed: 0,
             up_speed: 0,
+        }
+    }
+
+    #[test]
+    fn sampler_fractional_multiplier_rounds_once_per_connection() {
+        let cfg = StatsUsageConfig::default();
+        for (node, counters, expected) in [
+            ("香港 0.5倍率 2号", [511, 511, 1_024], 512),
+            ("东京 0.25x", [1, 2, 3], 1),
+        ] {
+            let mut sampler = TrafficSampler::new();
+            let mut raw = 0;
+            let mut billed = 0;
+            for download in counters {
+                let snap = ConnectionsSnapshot {
+                    upload_total: 0,
+                    download_total: download,
+                    memory: 0,
+                    connections: vec![make_conn("proxy", &[node], 0, download)],
+                };
+                let WeightedConnectionSampleOutcome::Complete(sample) =
+                    sampler.sample_connections_weighted(&snap, OutboundMode::Rule, Some(&cfg))
+                else {
+                    panic!("all bytes belong to the open connection");
+                };
+                raw += sample.split.proxy_total();
+                billed += sample.proxy_weighted_bytes;
+                assert_eq!(raw, download);
+                assert_eq!(
+                    billed,
+                    resolve_node_multiplier(node, &cfg).0.apply_bytes(raw)
+                );
+            }
+            assert_eq!(billed, expected);
+        }
+    }
+
+    #[test]
+    fn sampler_fractional_multiplier_resets_on_connection_id_reuse() {
+        let cfg = StatsUsageConfig::default();
+        let mut sampler = TrafficSampler::new();
+        for (total, download, expected) in [(3, 3, 2), (4, 1, 1), (5, 2, 0)] {
+            let snap = ConnectionsSnapshot {
+                upload_total: 0,
+                download_total: total,
+                memory: 0,
+                connections: vec![make_conn("reused", &["香港 0.5x"], 0, download)],
+            };
+            let WeightedConnectionSampleOutcome::Complete(sample) =
+                sampler.sample_connections_weighted(&snap, OutboundMode::Rule, Some(&cfg))
+            else {
+                panic!("all bytes belong to the open connection");
+            };
+            assert_eq!(sample.proxy_weighted_bytes, expected);
         }
     }
 

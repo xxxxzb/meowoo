@@ -5,6 +5,7 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 ## Sub-features
 
 - Search until one of seven rows matches, click `cx-close-matched` and check the six unrelated IDs survive. No matching action should be offered for an empty result. `cx-close-all` shows the hidden count. Check Escape and `cx-cancel`, then `cx-confirm` with a new connection created after the prompt appeared.
+- Editing or clearing the search, switching filter pills, clearing filters or loading more rows cancels a pending “全部断开” confirmation. A fresh prompt counts hidden connections under the new filters.
 - With over 120 connections, load more rows and verify the total confirmation includes unshown rows. Confirm a sniffed host can seed a rule. A fake IP without a domain must not be copied or inserted.
 - In `conn-drawer`, use `drawer-locate-rule`, `drawer-dns`, `drawer-logs`, and `drawer-add-rule`. Verify the prefilled search or rule and that returning preserves the connection filter.
 
@@ -24,6 +25,10 @@ Connections and drawer let a user inspect active proxy/direct connections, filte
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
 - **Baseline & card framing:** drive `--scene connections` and `--scene connections-light` at `1280x820` and `960x640` with `--chrome` (plus `--crop conn-table-card`). Assert `page-Connections`, `cx-active-count`, `cx-search`, `conn-table-card`, `conn-table-header`, and `conn-c2` are present.
+- **Change filters during close-all confirmation**
+  - On `--scene connections`, tap `cx-close-all` and check the prompt shows 7 total and 0 hidden. Enter `chatgpt` in `cx-search`. Only `conn-c2` should match. Check that `cx-confirm` disappears and `cx-close-matched` returns.
+  - Tap `cx-close-all` again and check the prompt shows 7 total and 6 hidden. Tap `cx-direct` and verify that both `cx-confirm` and `cx-close-matched` are absent.
+  - Tap `cx-close-all` once more, then `cx-clear-filter`. Verify that `cx-confirm` disappears, all seven rows return, and `cx-active-count` stays at 7 throughout.
 - **Empty vs no-match reset:**
   - Drive `--scene connections-empty --chrome`; assert `conn-empty-state` and `cx-active-count` present, `cx-clear-filter` and `cx-filtered-count` absent.
   - Drive `--scene connections-nomatch --chrome` (and `--scene connections-nomatch-light --size 960x640`); assert `conn-empty-state`, `cx-clear-filter`, `cx-active-count`, `cx-filtered-count` present and `conn-c2` absent.

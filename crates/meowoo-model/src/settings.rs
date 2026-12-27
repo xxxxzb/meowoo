@@ -142,18 +142,25 @@ pub fn alias_repeats_credential_field(name: &str, key: &str, value: &str) -> boo
     }
 }
 
-fn contains_subscription_credential(name: &str) -> bool {
-    name.match_indices([':', '=']).any(|(i, _)| {
-        let key = name[..i]
-            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+#[must_use]
+pub fn credential_start(text: &str) -> Option<usize> {
+    let field = text.match_indices([':', '=']).find_map(|(i, _)| {
+        let prefix =
+            text[..i].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        let key = prefix
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             .next()
             .unwrap_or_default();
-        credential_field(key).is_some()
-    }) || name.split_whitespace().any(|word| {
-        word.split_once('@')
-            .is_some_and(|(user, _)| user.contains(':'))
-    })
+        credential_field(key).map(|_| prefix.len() - key.len())
+    });
+    let login = text
+        .split_whitespace()
+        .find(|word| {
+            word.split_once('@')
+                .is_some_and(|(user, _)| user.contains(':'))
+        })
+        .and_then(|word| text.find(word));
+    field.into_iter().chain(login).min()
 }
 
 pub fn validate_subscription_name(name: &str) -> Result<(), &'static str> {
@@ -175,7 +182,7 @@ fn validate_name(name: &str, keep_legacy_label: bool) -> Result<(), &'static str
     if name.contains("://") {
         return Err("订阅名称不能包含链接，请将链接填入来源。");
     }
-    if contains_subscription_credential(name) {
+    if credential_start(name).is_some() {
         return Err("订阅名称不能包含凭据，请修改名称。");
     }
     const PROFILE_ERROR: &str = "订阅名称看起来像配置内容，请修改名称。";
