@@ -179,15 +179,12 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
         }],
         ..AppSettings::default()
     };
-    settings.usage_estimates.insert(
-        "sub-main".into(),
-        StatsUsageConfig {
-            quota_bytes: None,
-            reset_day: 15,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-main")) = StatsUsageConfig {
+        quota_bytes: None,
+        reset_day: 15,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
 
     let usage_cfg = settings.usage_estimate_for(Some("sub-main"));
     let mut sampler = TrafficSampler::new();
@@ -385,15 +382,12 @@ fn bootstrap_zero_x_free_node_is_scoped_and_preserves_zero_weighted_bytes() {
 
     let ts = local_ts(d(2026, 12, 18), 12, 0, 0) as u64;
     let mut settings = AppSettings::default();
-    settings.usage_estimates.insert(
-        BOOTSTRAP_RULE_SCOPE.into(),
-        StatsUsageConfig {
-            quota_bytes: Some(100 * GIB),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..Default::default()
-        },
-    );
+    *settings.usage_estimate_mut(None) = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..Default::default()
+    };
     let usage_cfg = settings.usage_estimate_for(None);
     let mut sampler = TrafficSampler::new();
     let mut ledger = TrafficLedger::default();
@@ -512,13 +506,10 @@ fn settings_reset_day_always_takes_precedence_across_anchor_record_and_summarize
         }],
         ..Default::default()
     };
-    settings.usage_estimates.insert(
-        "sub-r".into(),
-        StatsUsageConfig {
-            reset_day: 15,
-            ..Default::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-r")) = StatsUsageConfig {
+        reset_day: 15,
+        ..Default::default()
+    };
 
     let sum_jan02 = ledger.summarize_with_settings(ts_jan02, &settings);
     let sub_jan02 = &sum_jan02.subscription_usages["sub-r"];
@@ -818,24 +809,18 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         ],
         ..AppSettings::default()
     };
-    settings.usage_estimates.insert(
-        "sub-a".into(),
-        StatsUsageConfig {
-            quota_bytes: Some(quota_150g),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
-    settings.usage_estimates.insert(
-        "sub-b".into(),
-        StatsUsageConfig {
-            quota_bytes: Some(100 * GIB),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-a")) = StatsUsageConfig {
+        quota_bytes: Some(quota_150g),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
+    *settings.usage_estimate_mut(Some("sub-b")) = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
 
     let cfg_a = settings.usage_estimate_for(Some("sub-a"));
     let mut sampler = TrafficSampler::new();
@@ -1643,4 +1628,31 @@ fn imported_settings_anchor_excludes_traffic_that_moves_into_the_cycle_before_ca
         assert_eq!(view.post_anchor_delta_bytes, 10);
         assert_eq!(view.curve.points, [Some(53), Some(60)]);
     }
+}
+
+#[test]
+fn only_explicit_usage_configs_add_plans_and_sync_clocks() {
+    let mut settings = AppSettings::default();
+    settings.toggle_favorite_node("boot");
+    settings.active_subscription_id = Some("rules-only".into());
+    settings
+        .active_rule_overlay_mut()
+        .record_append("MATCH,DIRECT");
+    let now = 1_796_131_200;
+    let mut ledger = TrafficLedger::default();
+    assert!(!ledger.sync_subscription_clocks(&settings, now));
+    assert!(
+        ledger
+            .summarize_plans_with_settings(now, &settings)
+            .subscription_usages
+            .is_empty()
+    );
+
+    settings.usage_estimate_mut(Some("plan")).reset_day = 17;
+    assert!(ledger.sync_subscription_clocks(&settings, now));
+    settings.prune_default_usage_estimate(Some("rules-only"));
+    let summary = ledger.summarize_plans_with_settings(now, &settings);
+    assert_eq!(summary.subscription_usages.len(), 1);
+    assert_eq!(ledger.effective_reset_day("plan", &settings), 17);
+    assert!(summary.subscription_usages.contains_key("plan"));
 }

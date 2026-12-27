@@ -1103,7 +1103,7 @@ impl AppState {
     /// Unified subscription usage resolver shared across Overview, Menubar, Settings, and Stats.
     ///
     /// Evaluates authoritative provider headers first, falling back seamlessly to per-subscription
-    /// local estimation (`usage_estimates`, fixture telemetry, persisted `TrafficAccountingSummary`,
+    /// local estimation (usage settings, fixture telemetry, persisted `TrafficAccountingSummary`,
     /// and live connection node breakdown).
     #[must_use]
     pub fn resolve_subscription_usage_view(
@@ -2527,15 +2527,12 @@ impl AppState {
 
         // Stats fixture (split-routing 4 windows + usage telemetry + local estimate config for backup-local)
         state.stats = StatsState::demo_fixture();
-        state.settings.usage_estimates.insert(
-            "backup-local".into(),
-            StatsUsageConfig {
-                quota_bytes: Some(200 * 1_073_741_824),
-                reset_day: 1,
-                auto_parse_multiplier: true,
-                ..StatsUsageConfig::default()
-            },
-        );
+        *state.settings.usage_estimate_mut(Some("backup-local")) = StatsUsageConfig {
+            quota_bytes: Some(200 * 1_073_741_824),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        };
 
         state
     }
