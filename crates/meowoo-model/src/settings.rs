@@ -145,21 +145,21 @@ pub fn alias_repeats_credential_field(name: &str, key: &str, value: &str) -> boo
 #[must_use]
 pub fn credential_start(text: &str) -> Option<usize> {
     let field = text.match_indices([':', '=']).find_map(|(i, _)| {
-        let prefix =
-            text[..i].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        let prefix = text[..i]
+            .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`'));
         let key = prefix
             .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
             .next()
             .unwrap_or_default();
         credential_field(key).map(|_| prefix.len() - key.len())
     });
-    let login = text
-        .split_whitespace()
-        .find(|word| {
-            word.split_once('@')
-                .is_some_and(|(user, _)| user.contains(':'))
-        })
-        .and_then(|word| text.find(word));
+    let login = text.rsplit_once('@').and_then(|(prefix, _)| {
+        let (user, _) = prefix.split_once(':')?;
+        Some(
+            user.rsplit_once(char::is_whitespace)
+                .map_or(0, |(_, name)| user.len() - name.len()),
+        )
+    });
     field.into_iter().chain(login).min()
 }
 
@@ -1321,6 +1321,9 @@ mod tests {
             "PROXY_AUTHORIZATION: Bearer example",
             "token=example",
             "user:example@node.invalid",
+            "ops@example.test:demo-value@node.invalid",
+            "user:demo value@node.invalid",
+            "`uuid` = demo-value",
             "https://user@example.invalid",
             "Office\nHome",
             "trojan://pw@node.invalid",

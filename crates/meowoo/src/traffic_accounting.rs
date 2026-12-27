@@ -217,6 +217,7 @@ impl TrafficAccountingRuntime {
         {
             self.unassigned_interval = true;
         }
+        self.sampler.reset_weighted_carry();
     }
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
@@ -267,6 +268,9 @@ impl TrafficAccountingRuntime {
                         .resolve_with_statistics_weighted(pending, stats.as_ref())
                 }
             };
+        if self.needs_baseline || active_subscription_id.is_none() {
+            self.sampler.reset_weighted_carry();
+        }
         if std::mem::take(&mut self.needs_baseline) {
             return Some(false);
         }

@@ -1205,8 +1205,6 @@ struct ConnCursor {
     upload: u64,
     download: u64,
     category: TrafficCategory,
-    #[serde(default = "NodeMultiplier::initial_carry")]
-    weighted_carry: u32,
 }
 
 /// Pending fallback when short-lived connections closed between two `/connections` polls
@@ -1258,6 +1256,8 @@ pub enum ConnectionSampleOutcome {
 pub struct TrafficSampler {
     prev_totals: Option<(u64, u64)>,
     prev_conns: BTreeMap<String, ConnCursor>,
+    #[serde(default)]
+    weighted_carry: Option<u32>,
     /// Cumulative bytes attributed for the current core lifetime, used to diff `/statistics`.
     core_attributed_direct: (u64, u64),
     core_attributed_reject: (u64, u64),
@@ -1273,10 +1273,16 @@ impl TrafficSampler {
         Self::default()
     }
 
+    /// Start rounding a new subscription's usage without losing the live byte counters.
+    pub fn reset_weighted_carry(&mut self) {
+        self.weighted_carry = None;
+    }
+
     /// Resets live per-process cursors when the supervised `meow` core stops or restarts.
     pub fn reset_for_core_restart(&mut self) {
         self.prev_totals = None;
         self.prev_conns.clear();
+        self.reset_weighted_carry();
         self.core_attributed_direct = (0, 0);
         self.core_attributed_reject = (0, 0);
         self.core_attributed_dns = (0, 0);
@@ -1363,16 +1369,13 @@ impl TrafficSampler {
         for (id, (conn, upload, download)) in deduped {
             let chains = conn.chains.as_slice();
             let (category, leaf_node) = classify_chains(chains);
-            let prev = self
-                .prev_conns
-                .get(id)
-                .filter(|prev| upload >= prev.upload && download >= prev.download);
-            let (du, dd) = prev.map_or((upload, download), |prev| {
-                (upload - prev.upload, download - prev.download)
-            });
-            let mut weighted_carry = prev
-                .filter(|prev| prev.category == category)
-                .map_or_else(NodeMultiplier::initial_carry, |prev| prev.weighted_carry);
+            let (du, dd) = match self.prev_conns.get(id) {
+                Some(prev) if upload < prev.upload || download < prev.download => {
+                    (upload, download)
+                }
+                Some(prev) => (upload - prev.upload, download - prev.download),
+                None => (upload, download),
+            };
             if du > 0 || dd > 0 {
                 ranks.observe(
                     conn,
@@ -1389,9 +1392,12 @@ impl TrafficSampler {
                             (Some(cfg), Some(leaf)) => resolve_node_multiplier(leaf, cfg).0,
                             _ => NodeMultiplier::ONE,
                         };
-                        let (billed, carry) =
-                            mult.apply_bytes_with_carry(raw_total, weighted_carry);
-                        weighted_carry = carry;
+                        let (billed, carry) = mult.apply_bytes_with_carry(
+                            raw_total,
+                            self.weighted_carry
+                                .unwrap_or_else(NodeMultiplier::initial_carry),
+                        );
+                        self.weighted_carry = Some(carry);
                         base_proxy_weighted_bytes =
                             base_proxy_weighted_bytes.saturating_add(billed);
                         active_routes.observe(TrafficCategory::Proxy);
@@ -1427,7 +1433,6 @@ impl TrafficSampler {
                     upload,
                     download,
                     category,
-                    weighted_carry,
                 },
             );
         }
@@ -1733,7 +1738,7 @@ mod tests {
     }
 
     #[test]
-    fn sampler_fractional_multiplier_rounds_once_per_connection() {
+    fn sampler_fractional_multiplier_keeps_remainder_across_idle_polls() {
         let cfg = StatsUsageConfig::default();
         for (node, counters, expected) in [
             ("香港 0.5倍率 2号", [511, 511, 1_024], 512),
@@ -1743,11 +1748,12 @@ mod tests {
             let mut raw = 0;
             let mut billed = 0;
             for download in counters {
+                let chains = if download == raw { vec![] } else { vec![node] };
                 let snap = ConnectionsSnapshot {
                     upload_total: 0,
                     download_total: download,
                     memory: 0,
-                    connections: vec![make_conn("proxy", &[node], 0, download)],
+                    connections: vec![make_conn("proxy", &chains, 0, download)],
                 };
                 let WeightedConnectionSampleOutcome::Complete(sample) =
                     sampler.sample_connections_weighted(&snap, OutboundMode::Rule, Some(&cfg))
@@ -1767,10 +1773,10 @@ mod tests {
     }
 
     #[test]
-    fn sampler_fractional_multiplier_resets_on_connection_id_reuse() {
+    fn sampler_fractional_multiplier_counts_new_bytes_after_connection_id_reuse() {
         let cfg = StatsUsageConfig::default();
         let mut sampler = TrafficSampler::new();
-        for (total, download, expected) in [(3, 3, 2), (4, 1, 1), (5, 2, 0)] {
+        for (total, download, expected) in [(3, 3, 2), (4, 1, 0), (5, 2, 1)] {
             let snap = ConnectionsSnapshot {
                 upload_total: 0,
                 download_total: total,
@@ -1784,6 +1790,28 @@ mod tests {
             };
             assert_eq!(sample.proxy_weighted_bytes, expected);
         }
+    }
+
+    #[test]
+    fn sampler_fractional_multiplier_rounds_short_connections_together() {
+        let snapshot = ConnectionsSnapshot {
+            download_total: 1024,
+            connections: (0..1024)
+                .map(|i| make_conn(&i.to_string(), &["香港 0.5x"], 0, 1))
+                .collect(),
+            ..Default::default()
+        };
+        let WeightedConnectionSampleOutcome::Complete(sample) = TrafficSampler::new()
+            .sample_connections_weighted(
+                &snapshot,
+                OutboundMode::Rule,
+                Some(&StatsUsageConfig::default()),
+            )
+        else {
+            panic!("all bytes belong to open connections");
+        };
+        assert_eq!(sample.split.proxy_total(), 1024);
+        assert_eq!(sample.proxy_weighted_bytes, 512);
     }
 
     #[test]

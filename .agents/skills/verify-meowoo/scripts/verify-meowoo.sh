@@ -231,21 +231,15 @@ cmd_motion_audit() {
 cmd_assert_key() {
   local tree_file="${1:?tree file required}"
   shift
-  local present=() absent=()
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --present) present+=("${2:?}"); shift 2 ;;
-      --absent) absent+=("${2:?}"); shift 2 ;;
-      *) echo "Unknown assert-key arg: $1" >&2; exit 2 ;;
-    esac
-  done
+  uv run python - "$tree_file" "$@" <<'PY'
+import argparse, json, sys
 
-  uv run python - "$tree_file" "${present[*]:-}" "${absent[*]:-}" <<'PY'
-import json, sys
-
-tree_path, present_raw, absent_raw = sys.argv[1], sys.argv[2], sys.argv[3]
-present = [k for k in present_raw.split() if k]
-absent = [k for k in absent_raw.split() if k]
+parser = argparse.ArgumentParser(prog="assert-key", allow_abbrev=False)
+parser.add_argument("tree_path")
+parser.add_argument("--present", action="append", default=[])
+parser.add_argument("--absent", action="append", default=[])
+args = parser.parse_args()
+tree_path, present, absent = args.tree_path, args.present, args.absent
 
 with open(tree_path, "r", encoding="utf-8") as f:
     data = json.load(f)

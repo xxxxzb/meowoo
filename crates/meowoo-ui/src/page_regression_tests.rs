@@ -533,6 +533,9 @@ fn log_copy_omits_inline_credentials_and_matches_the_preview() {
     rt.use_clipboard(&clip);
     for (i, message) in [
         "连接失败 user:demo-value@node.test",
+        "连接失败 ops@example.test:demo-value@node.test",
+        "连接失败 user:demo value@node.test",
+        "连接失败 `uuid` = demo-value",
         "连接失败 UUID = demo-value",
         r#"连接失败 {"private_key":"demo-value"}"#,
         "连接失败 auth-str: demo-value /config",
@@ -555,7 +558,7 @@ fn log_copy_omits_inline_credentials_and_matches_the_preview() {
         rt.frame(t + 1.0);
         click_key(&mut rt, "log-copy", t + 1.1);
         let copied = clip.text().unwrap();
-        let expected = if message.contains("demo-value") {
+        let expected = if message.contains("demo") {
             "连接失败 [已隐藏后续敏感内容]"
         } else {
             message

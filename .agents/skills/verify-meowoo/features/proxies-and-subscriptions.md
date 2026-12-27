@@ -23,6 +23,7 @@ Proxies and subscriptions guide first-time users from an empty node list through
 ## How to get to it (user POV)
 
 - Open `代理` (`nav-Proxies` or `Cmd+2`) with nodes to select/drag groups (`grp-*`), switch nodes, or search (`Cmd+F` / `px-search`).
+- In `proxies`, search for `东京`, tap `px-search-clear`, then type `香港` without refocusing. Check the result with `assert-key TREE.json --present "px-favorite-香港 01" --absent "px-favorite-东京 01"` to cover keys containing spaces.
 - Tap the star on a node to save or remove it without switching. Tap `收藏`, `最近使用` or `低倍率 <1x` to narrow the group and tap the same filter to turn it off. Use `展开名称` and `收起名称` to change how names wrap.
 - With no nodes, use `pe-url-in`, `pe-paste`, `pe-add-btn`, or `pe-import-file` inside `px-empty`.
 - When filters match nothing, click `px-clear-filter`.
