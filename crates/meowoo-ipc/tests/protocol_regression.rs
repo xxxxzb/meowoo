@@ -232,6 +232,45 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
 
 #[test]
 fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
+    let mut custom_settings = AppSettings {
+        theme: ThemePreference::Light,
+        mixed_port: Port::try_new(17890).unwrap(),
+        allow_lan: true,
+        dns_strategy: DnsConfigStrategy::Override,
+        ipv6: true,
+        dns_mode: DnsMode::RedirHost,
+        dns_upstream: "https://dns.alidns.com/dns-query".into(),
+        log_level: LogLevel::Debug,
+        launch_at_login: true,
+        auto_check_app_update: false,
+        update_channel: UpdateChannel::Alpha,
+        active_subscription_id: Some("sub-1".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "sub-1".into(),
+            name: "示例订阅".into(),
+            kind: SubscriptionKind::Remote,
+            source_label: "example.invalid".into(),
+            has_local_source: false,
+            node_count: 12,
+            used_bytes: Some(5_120),
+            total_bytes: Some(100_000),
+            expire_date: Some("2027-01-01".into()),
+            updated_label: Some("刚刚".into()),
+            updated_at_unix: None,
+            userinfo_synced_at_unix: Some(1_765_000_000),
+            usage_sync_error: None,
+            display_number: Some(2),
+        }],
+        ..AppSettings::default()
+    };
+
+    custom_settings.toggle_favorite_node("香港 01");
+    custom_settings.record_recent_node("日本 02");
+    let usage = custom_settings.usage_estimate_mut(Some("sub-1"));
+    usage.system_notifications_enabled = true;
+    usage
+        .fired_alerts_by_cycle
+        .insert("2026-12-01".into(), vec![80]);
     let mut proxies_map = BTreeMap::new();
     proxies_map.insert(
         "节点选择".into(),
@@ -511,7 +550,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
             ipv6: true,
             tun_enable: true,
         }),
-        BackendEvent::Settings(Box::default()),
+        BackendEvent::Settings(Box::new(custom_settings)),
         BackendEvent::ActivePort(Port::try_new(7890).unwrap()),
         BackendEvent::SystemProxy(SystemProxyState::Ours { port: 7890 }),
         BackendEvent::SystemProxyTakeoverRequired(SystemProxyTakeoverPrompt {

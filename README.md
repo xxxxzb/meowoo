@@ -258,6 +258,8 @@ Meowoo.app/Contents/MacOS/
     └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + 统一深浅双模主题)
 ```
 
+窗口和常驻进程需要使用同一版 IPC 协议。窗口只发送本次编辑的偏好和目标订阅。保存或清除用量设置时，常驻进程先把待提交的变更写入账本，再原子替换设置文件。窗口收到对应请求的回执后才确认成功。若进程中途退出，重启时以设置文件为准恢复账本。每个订阅的偏好在内存中集中管理，磁盘仍保留原有六张表的 JSON 格式。
+
 仓库按职责拆分为 **11 个独立 Rust crate**，由 [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs) 在测试期静态守护依赖边界：
 
 | Crate | 职责 | 边界约束 |

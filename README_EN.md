@@ -255,6 +255,8 @@ Meowoo.app/Contents/MacOS/
     └── meowoo-ui   (only crate allowed to depend on rune · 8 pages + unified dark/light theme)
 ```
 
+The window and resident must use the same IPC version. The window sends only the preference being edited and its target subscription. To save or clear usage preferences, the resident stages the change in the ledger and atomically replaces the settings file. The window waits for a matching receipt. After an interruption, the resident uses the saved settings to decide whether to replay the staged change. Each subscription owns its preferences in memory. The JSON file retains the six legacy maps.
+
 The workspace is split into **11 crates** with dependency boundaries enforced by [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs):
 
 | Crate | Responsibility | Boundary rule |
