@@ -2038,6 +2038,7 @@ mod tests {
         state.proxy_group_order = Some(vec!["节点选择".into()]);
         state.node_favorites = Some(vec!["香港 01".into()]);
         state.node_recents = Some(vec!["日本 01".into()]);
+        state.dialer_overrides = Some([("出口".into(), "前置".into())].into());
 
         apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription(target_id.clone()));
 

@@ -8976,7 +8976,8 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
     ui_app.settings.theme = next_saved.theme;
     ui_app.settings.window_material = next_saved.window_material;
-    ui_app.settings.subscription_states = next_saved.subscription_states.clone();
+    *ui_app.settings.usage_estimate_mut(Some(&sub_id)) =
+        next_saved.usage_estimate_for(Some(&sub_id));
     ui_app.settings.auto_check_app_update = false;
     ui_app.settings.update_channel = UpdateChannel::Alpha;
     ui_app.settings.log_level = LogLevel::Debug;
@@ -15807,7 +15808,12 @@ rules:
     .await
     .unwrap();
     drop(pending);
-    assert!(saved().dialer_overrides("demo").is_none());
+    assert!(
+        saved()
+            .subscription_states
+            .values()
+            .all(|state| state.dialer_overrides.is_none())
+    );
     tx.send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await

@@ -61,7 +61,10 @@ fn saved_preferences(dirs: &AppDirs) -> Option<Preferences> {
         if !valid_id(&sub.id) {
             continue;
         }
-        if let Some(config) = settings.usage_estimate(&sub.id)
+        if let Some(config) = settings
+            .subscription_states
+            .get(&sub.id)
+            .and_then(|state| state.usage_estimate.as_ref())
             && has_plan(&sub, config)
             && config.reset_offset != BillingOffset::default()
         {
@@ -304,16 +307,9 @@ mod tests {
             assert!(!path(&dirs).exists());
             assert!(loaded.privacy_mode && loaded.manual_exit_check);
             assert_eq!(loaded.mixed_port.get(), port);
-            assert_eq!(
-                loaded.usage_estimate("test").unwrap().reset_offset,
-                330.into()
-            );
-            assert!(
-                !loaded
-                    .usage_estimate("test")
-                    .unwrap()
-                    .system_notifications_enabled
-            );
+            let config = loaded.usage_estimate("test").unwrap();
+            assert_eq!(config.reset_offset, 330.into());
+            assert!(!config.system_notifications_enabled);
             assert!(
                 loaded
                     .subscription_states
