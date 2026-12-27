@@ -1087,6 +1087,24 @@ pub fn resolve_usage_view_with_node_bytes(
     accounting: Option<&TrafficAccountingSummary>,
     fallback_node_raw_bytes: Option<&[(String, u64)]>,
 ) -> ResolvedUsageView {
+    resolve_usage_view_with_totals(
+        sub,
+        cfg,
+        telemetry,
+        accounting,
+        fallback_node_raw_bytes,
+        None,
+    )
+}
+
+pub(crate) fn resolve_usage_view_with_totals(
+    sub: Option<&SubscriptionMeta>,
+    cfg: &StatsUsageConfig,
+    telemetry: Option<&UsageCycleTelemetry>,
+    accounting: Option<&TrafficAccountingSummary>,
+    fallback_node_raw_bytes: Option<&[(String, u64)]>,
+    released_totals: Option<(u64, u64)>,
+) -> ResolvedUsageView {
     let sub_id = sub.map(|s| s.id.clone()).unwrap_or_default();
     let scope_key = AppSettings::rule_scope_key(sub.map(|s| s.id.as_str()));
     let sub_name = sub.map_or_else(|| "默认配置".into(), |s| s.name.clone());
@@ -1201,12 +1219,18 @@ pub fn resolve_usage_view_with_node_bytes(
         .collect();
     node_breakdown.sort_by_key(|row| std::cmp::Reverse(row.weighted_bytes));
 
-    let node_raw_sum = node_breakdown
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.raw_bytes));
-    let node_weighted_sum = node_breakdown
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.weighted_bytes));
+    let (node_raw_sum, node_weighted_sum) = if node_breakdown.is_empty() {
+        released_totals.unwrap_or_default()
+    } else {
+        node_breakdown
+            .iter()
+            .fold((0u64, 0u64), |(raw, weighted), row| {
+                (
+                    raw.saturating_add(row.raw_bytes),
+                    weighted.saturating_add(row.weighted_bytes),
+                )
+            })
+    };
 
     let ledger_cycle_weighted: Option<u64> = ledger_sub.map(|s| s.cycle_weighted_proxy_bytes);
     let ledger_in_cycle = ledger_sub.is_some_and(|ls| {

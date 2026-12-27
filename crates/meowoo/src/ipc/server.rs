@@ -248,6 +248,7 @@ impl SharedServer {
                 BackendEvent::Connections(_)
                 | BackendEvent::LogsBatch(_)
                 | BackendEvent::DnsResults(_)
+                | BackendEvent::DnsQueryAnswer(_)
                 | BackendEvent::RuleProviders(_) => return,
                 BackendEvent::Statistics(stats) => stats.proxies.clear(),
                 _ => {}

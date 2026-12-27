@@ -20,8 +20,8 @@ use crate::settings::{
 };
 use crate::stats::{
     ResolvedUsageView, SplitPeriodData, StatsRange, StatsState, StatsUsageConfig,
-    aggregate_connection_node_bytes, build_split_period_from_accounting,
-    resolve_usage_view_with_node_bytes,
+    aggregate_connection_node_bytes, build_split_period_from_accounting, resolve_node_multiplier,
+    resolve_usage_view_with_totals,
 };
 use crate::traffic_ledger::{TrafficAccountingSummary, TrafficRoute};
 use crate::traffic_stats::{TrafficCategory, classify_chains};
@@ -418,6 +418,13 @@ pub enum BackendEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReleasedUsage {
+    scope: String,
+    raw_bytes: u64,
+    weighted_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     pub page: Page,
@@ -490,6 +497,7 @@ pub struct AppState {
     // Lightweight per-node proxy totals retained only in `popover_snapshot()` so menubar
     // local estimation stays bit-for-bit identical to main views without cloning connections.
     popover_node_raw_bytes: Vec<(String, u64)>,
+    released_usage: Option<ReleasedUsage>,
 }
 
 impl Default for AppState {
@@ -554,6 +562,7 @@ impl Default for AppState {
             stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
             popover_node_raw_bytes: Vec::new(),
+            released_usage: None,
         }
     }
 }
@@ -672,6 +681,8 @@ impl AppState {
                 if snap.upload_total > 0 {
                     self.session_up_bytes = snap.upload_total;
                 }
+                self.released_usage = None;
+                self.popover_node_raw_bytes.clear();
                 self.connections = snap;
             }
             BackendEvent::Rules(rules) => {
@@ -854,6 +865,9 @@ impl AppState {
 
     fn invalidate_subscription_snapshots(&mut self) {
         self.invalidate_route();
+        self.dns_answer = None;
+        self.dns_results.clear();
+        self.clear_connection_snapshots();
         self.proxies = ProxiesSnapshot::default();
         self.testing_group = None;
         self.proxy_dialers.clear();
@@ -1040,7 +1054,14 @@ impl AppState {
         {
             nodes.retain(|(name, _)| self.proxies.proxies.contains_key(name));
         }
-        resolve_usage_view_with_node_bytes(sub, &cfg, tel, accounting, conn_nodes.as_deref())
+        let totals = self
+            .released_usage
+            .as_ref()
+            .filter(|usage| {
+                usage.scope == scope_key && scope_key == self.settings.active_rule_scope_key()
+            })
+            .map(|usage| (usage.raw_bytes, usage.weighted_bytes));
+        resolve_usage_view_with_totals(sub, &cfg, tel, accounting, conn_nodes.as_deref(), totals)
     }
 
     /// Resolves the subscription usage view model for the currently active subscription
@@ -1073,8 +1094,7 @@ impl AppState {
         if live.is_none() || live != previous {
             self.session_down_bytes = 0;
             self.session_up_bytes = 0;
-            self.connections = ConnectionsSnapshot::default();
-            self.reset_connection_baseline();
+            self.clear_connection_snapshots();
         }
         if let Some(v) = self
             .core_status
@@ -1112,12 +1132,43 @@ impl AppState {
         self.prev_conn_bytes.clear();
     }
 
+    fn clear_connection_snapshots(&mut self) {
+        self.connections = ConnectionsSnapshot::default();
+        self.reset_connection_baseline();
+        self.popover_node_raw_bytes.clear();
+        self.released_usage = None;
+    }
+
     /// Drops foreground tables while preserving totals, routing state.
     pub fn release_transient_buffers(&mut self) {
+        if !self.connections.connections.is_empty() || !self.popover_node_raw_bytes.is_empty() {
+            let nodes = if self.connections.connections.is_empty() {
+                std::mem::take(&mut self.popover_node_raw_bytes)
+            } else {
+                aggregate_connection_node_bytes(&self.connections)
+            };
+            let cfg = self
+                .settings
+                .usage_estimate_for(self.settings.active_subscription_id.as_deref());
+            let mut usage = ReleasedUsage {
+                scope: self.settings.active_rule_scope_key().to_owned(),
+                raw_bytes: 0,
+                weighted_bytes: 0,
+            };
+            for (name, bytes) in nodes {
+                let (multiplier, _) = resolve_node_multiplier(&name, &cfg);
+                usage.raw_bytes = usage.raw_bytes.saturating_add(bytes);
+                usage.weighted_bytes = usage
+                    .weighted_bytes
+                    .saturating_add(multiplier.apply_bytes(bytes));
+            }
+            self.released_usage = Some(usage);
+        }
         self.connections.connections = Vec::new();
         self.reset_connection_baseline();
         self.logs = VecDeque::new();
         self.dns_results = Vec::new();
+        self.dns_answer = None;
         self.rule_providers.providers.clear();
         self.statistics.proxies.clear();
     }
@@ -1178,6 +1229,7 @@ impl AppState {
             route_revision: self.route_revision,
             stats: popover_stats,
             popover_node_raw_bytes,
+            released_usage: self.released_usage.clone(),
             ..Self::empty_popover()
         }
     }
@@ -1245,6 +1297,7 @@ impl AppState {
             stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
             popover_node_raw_bytes: Vec::new(),
+            released_usage: None,
         }
     }
 
