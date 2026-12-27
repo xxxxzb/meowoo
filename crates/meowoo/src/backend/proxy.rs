@@ -1,4 +1,43 @@
 use super::*;
+use meowoo_model::{CoreConfigSnapshot, ProxiesSnapshot};
+
+fn validate_dialer(
+    snapshot: Option<&ProxiesSnapshot>,
+    exit: &str,
+    front: &str,
+) -> Result<(), &'static str> {
+    let available = snapshot.is_some_and(|snapshot| {
+        snapshot
+            .proxies
+            .get(exit)
+            .is_some_and(|n| n.is_chain_candidate(false))
+            && snapshot
+                .proxies
+                .get(front)
+                .is_some_and(|n| n.is_chain_candidate(true))
+    });
+    if !available {
+        return Err("节点不可用，请刷新后重新选择");
+    }
+    if exit == front || front.trim().is_empty() {
+        return Err("请选择不同的前置代理和出口节点");
+    }
+    Ok(())
+}
+
+fn mode_snapshot(
+    settings: &AppSettings,
+    active_port: Port,
+    mode: OutboundMode,
+) -> CoreConfigSnapshot {
+    CoreConfigSnapshot {
+        mixed_port: active_port.get(),
+        allow_lan: settings.allow_lan,
+        mode: mode.as_api_str().to_string(),
+        log_level: settings.log_level.as_api_str().to_string(),
+        ..CoreConfigSnapshot::default()
+    }
+}
 
 impl<
     B: SystemProxyBackend + 'static,
@@ -7,45 +46,24 @@ impl<
 > BackendRuntime<B, H, K>
 {
     pub(super) async fn set_mode(&mut self, next_mode: OutboundMode) {
-        if let Some(c) = self.client.as_ref() {
-            if let Err(e) = c.set_mode(next_mode).await {
-                self.emit
-                    .toast_formatted_error("切换出站模式失败", format_client_error(&e));
-                if let Ok(cfg) = c.configs().await {
-                    self.emit.send(BackendEvent::Config(cfg));
-                }
-            } else {
-                self.mode = next_mode;
-                persist_session_outbound_mode(
-                    &mut self.settings,
-                    next_mode,
-                    &self.dirs,
-                    &self.emit,
-                );
-                if let Ok(cfg) = c.configs().await {
-                    self.emit.send(BackendEvent::Config(cfg));
-                } else {
-                    self.emit
-                        .send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
-                            mixed_port: self.active_port.get(),
-                            allow_lan: self.settings.allow_lan,
-                            mode: next_mode.as_api_str().to_string(),
-                            log_level: self.settings.log_level.as_api_str().to_string(),
-                            ..meowoo_model::CoreConfigSnapshot::default()
-                        }));
-                }
-            }
+        let client = self.client.as_ref();
+        let applied = if let Some(core) = client
+            && let Err(err) = core.set_mode(next_mode).await
+        {
+            self.emit
+                .toast_formatted_error("切换出站模式失败", format_client_error(&err));
+            false
         } else {
             self.mode = next_mode;
             persist_session_outbound_mode(&mut self.settings, next_mode, &self.dirs, &self.emit);
-            self.emit
-                .send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
-                    mixed_port: self.active_port.get(),
-                    allow_lan: self.settings.allow_lan,
-                    mode: next_mode.as_api_str().to_string(),
-                    log_level: self.settings.log_level.as_api_str().to_string(),
-                    ..meowoo_model::CoreConfigSnapshot::default()
-                }));
+            true
+        };
+        if !network::publish_live_config(client, &self.emit).await && applied {
+            self.emit.send(BackendEvent::Config(mode_snapshot(
+                &self.settings,
+                self.active_port,
+                next_mode,
+            )));
         }
         self.invalidate_route(true);
     }
@@ -95,64 +113,88 @@ impl<
                 .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
             return;
         }
-        let mut candidate = self.settings.clone();
-        if let Some(front) = front {
+        if let Some(front) = front.as_deref() {
             let current = match &self.client {
                 Some(core) => core.proxies().await.ok(),
                 None => None,
             };
-            let valid = current.as_ref().is_some_and(|snapshot| {
-                snapshot
-                    .proxies
-                    .get(&exit)
-                    .is_some_and(|n| n.is_chain_candidate(false))
-                    && snapshot
-                        .proxies
-                        .get(&front)
-                        .is_some_and(|n| n.is_chain_candidate(true))
-            });
-            if !valid {
-                self.emit
-                    .toast(ToastLevel::Warning, "节点不可用，请刷新后重新选择", None);
+            if let Err(message) = validate_dialer(current.as_ref(), &exit, front) {
+                self.emit.toast(ToastLevel::Warning, message, None);
                 return;
             }
-            if exit == front || front.trim().is_empty() {
-                self.emit
-                    .toast(ToastLevel::Warning, "请选择不同的前置代理和出口节点", None);
-                return;
-            }
+        }
+        let mut candidate = self.settings.clone();
+        if let Some(front) = front {
             candidate.set_dialer_override(subscription_id, exit, front);
         } else {
             candidate.remove_dialer_override(&subscription_id, &exit);
         }
         if self
-            .apply_settings_change(&candidate, self.streams.visibility())
+            .commit_settings(candidate, SettingsChange::Edit)
             .await
+            .is_some()
         {
-            self.settings = candidate;
             self.emit.toast(ToastLevel::Success, "链式代理已更新", None);
         }
     }
 
-    pub(super) fn test_chain_delay(&mut self, exit: String) {
-        spawn_group_delay_test(
-            self.client.as_ref(),
-            &mut self.delay_test,
-            &self.shutdown,
-            &self.emit,
-            exit,
-            DelayTestOrigin::Chain,
-        );
-    }
-
-    pub(super) fn test_group_delay(&mut self, group: String) {
+    pub(super) fn test_delay(
+        &mut self,
+        subscription_id: Option<String>,
+        group: String,
+        origin: DelayTestOrigin,
+    ) {
+        if subscription_id != self.settings.active_subscription_id {
+            self.emit
+                .toast(ToastLevel::Warning, "订阅已切换，请重新测速", None);
+            return;
+        }
         spawn_group_delay_test(
             self.client.as_ref(),
             &mut self.delay_test,
             &self.shutdown,
             &self.emit,
             group,
-            DelayTestOrigin::Manual,
+            origin,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meowoo_model::ProxyNode;
+
+    #[test]
+    fn offline_mode_snapshot_uses_the_running_port_and_requested_mode() {
+        let settings = AppSettings {
+            mixed_port: Port::DEFAULT_MIXED,
+            allow_lan: true,
+            last_session_outbound_mode: Some(OutboundMode::Direct),
+            ..Default::default()
+        };
+        let config = mode_snapshot(&settings, Port::DEV_MIXED, OutboundMode::Global);
+        assert_eq!(config.mixed_port, Port::DEV_MIXED.get());
+        assert_eq!(config.mode, "global");
+        assert!(config.allow_lan);
+    }
+
+    #[test]
+    fn a_group_can_front_a_chain_but_cannot_be_its_exit() {
+        let mut snapshot = ProxiesSnapshot::default();
+        for (name, all) in [("leaf", None), ("group", Some(vec!["leaf".into()]))] {
+            snapshot.proxies.insert(
+                name.into(),
+                ProxyNode {
+                    name: name.into(),
+                    all,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(validate_dialer(Some(&snapshot), "leaf", "group").is_ok());
+        assert!(validate_dialer(Some(&snapshot), "group", "leaf").is_err());
+        assert!(validate_dialer(Some(&snapshot), "leaf", "leaf").is_err());
+        assert!(validate_dialer(None, "leaf", "group").is_err());
     }
 }

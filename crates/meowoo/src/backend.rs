@@ -78,6 +78,7 @@ mod usage_alerts;
 use app_update::*;
 use core_update::*;
 use helper::*;
+use network::NetworkEdit;
 pub(crate) use settings::migrate_rule_placements;
 use settings::*;
 use streams::*;
@@ -1191,18 +1192,13 @@ impl<
                 front,
             } => self.set_dialer_proxy(subscription_id, exit, front).await,
             UiCommand::TestChainDelay {
-                ref subscription_id,
-                ..
-            }
-            | UiCommand::TestGroupDelay {
-                ref subscription_id,
-                ..
-            } if subscription_id != &self.settings.active_subscription_id => {
-                self.emit
-                    .toast(ToastLevel::Warning, "订阅已切换，请重新测速", None);
-            }
-            UiCommand::TestChainDelay { exit, .. } => self.test_chain_delay(exit),
-            UiCommand::TestGroupDelay { group, .. } => self.test_group_delay(group),
+                subscription_id,
+                exit,
+            } => self.test_delay(subscription_id, exit, DelayTestOrigin::Chain),
+            UiCommand::TestGroupDelay {
+                subscription_id,
+                group,
+            } => self.test_delay(subscription_id, group, DelayTestOrigin::Manual),
             UiCommand::CloseConnection(id) => {
                 if let Some(c) = self.client.as_ref() {
                     if let Err(e) = c.close_connection(&id).await {
@@ -1402,14 +1398,16 @@ impl<
                 }
             }
             UiCommand::SetMixedPort(new_port) => self.set_mixed_port(new_port).await,
-            UiCommand::SetAllowLan(v) => self.set_allow_lan(v).await,
+            UiCommand::SetAllowLan(v) => self.edit_network(NetworkEdit::AllowLan(v)).await,
             UiCommand::SetSystemProxyBypass(raw_entries) => {
                 self.set_system_proxy_bypass(raw_entries)
             }
-            UiCommand::SetDnsStrategy(strategy) => self.set_dns_strategy(strategy).await,
-            UiCommand::SetIpv6(enabled) => self.set_ipv6(enabled).await,
-            UiCommand::SetDnsMode(m) => self.set_dns_mode(m).await,
-            UiCommand::SetDnsUpstream(up) => self.set_dns_upstream(up).await,
+            UiCommand::SetDnsStrategy(strategy) => {
+                self.edit_network(NetworkEdit::DnsStrategy(strategy)).await
+            }
+            UiCommand::SetIpv6(enabled) => self.edit_network(NetworkEdit::Ipv6(enabled)).await,
+            UiCommand::SetDnsMode(m) => self.edit_network(NetworkEdit::DnsMode(m)).await,
+            UiCommand::SetDnsUpstream(up) => self.edit_network(NetworkEdit::DnsUpstream(up)).await,
             UiCommand::SetLogLevel(level) => self.set_log_level(level).await,
             UiCommand::SetLaunchAtLogin(enabled) => self.set_login_item(enabled),
             UiCommand::SetAutoCheckAppUpdate(enabled) => self.set_auto_check_app_update(enabled),

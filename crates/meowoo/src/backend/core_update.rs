@@ -178,6 +178,24 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) async fn set_update_channel(&mut self, channel: UpdateChannel) {
+        if channel != self.settings.update_channel
+            && edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                next.update_channel = channel;
+            })
+        {
+            self.core_updates.checks = tokio::task::JoinSet::new();
+            self.core_updates.pending_upgrade_channel = None;
+            self.emit.send(BackendEvent::CoreUpdateChecking(false));
+            if !self.core_updates.downloads.is_empty() {
+                self.core_updates.downloads.shutdown().await;
+                self.handle_core_event(CoreEvent::UpgradeCanceled).await;
+                self.emit
+                    .toast(ToastLevel::Info, "更新通道已切换，已取消原通道升级", None);
+            }
+        }
+    }
+
     pub(super) async fn rollback_pending_helper_core(&mut self) -> Result<(), String> {
         if !self.core_updates.helper_rollback_pending {
             return Ok(());

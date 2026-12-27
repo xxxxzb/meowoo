@@ -233,6 +233,33 @@ impl SubscriptionJobs {
         });
     }
 
+    pub(super) fn cancel_source_requests(&mut self, id: &str) {
+        self.cancel_refresh(id);
+        self.cancel_usage(id);
+    }
+
+    pub(super) fn start_remote_edit(
+        &mut self,
+        id: &str,
+        name: &str,
+        url: &str,
+        emit: &Emitter,
+    ) -> Result<(), String> {
+        let fetcher = SubscriptionFetcher::new()
+            .map_err(|err| emit.import_error("初始化下载器失败", format_config_gen_error(&err)))?;
+        let (id, name, url) = (id.to_owned(), name.to_owned(), url.to_owned());
+        self.start(SubscriptionRequest::Edit(id.clone()), async move {
+            let result = fetcher.fetch(&url).await;
+            Download::Edit {
+                id,
+                name,
+                url,
+                result,
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn cancel_edit(&mut self, id: &str, emit: &Emitter) {
         self.active.retain(|_, task| {
             if matches!(&task.operation, SubscriptionRequest::Edit(key) if key == id) {
@@ -897,8 +924,7 @@ impl<
                 }
                 if source_changed {
                     // Requests started during the edit still used the previous URL.
-                    self.subscriptions.cancel_refresh(&id);
-                    self.subscriptions.cancel_usage(&id);
+                    self.subscriptions.cancel_source_requests(&id);
                 }
                 if !prev_was_remote {
                     let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
@@ -1310,16 +1336,13 @@ impl<
             return false;
         }
 
-        let is_active = self.settings.active_subscription_id.as_deref() == Some(id);
-        let committed = if is_active {
-            self.apply_settings_change(&next, self.streams.visibility().with_tray())
-                .await
+        let change = if self.settings.active_subscription_id.as_deref() == Some(id) {
+            SettingsChange::RefreshProfile
         } else {
-            save_or_notify(&self.dirs, &next, &self.emit)
+            SettingsChange::Persist
         };
-        if committed {
-            self.settings = next;
-        } else {
+        let committed = self.commit_settings(next, change).await.is_some();
+        if !committed {
             let restored = match previous {
                 Some(bytes) => atomic_write_private(&path, &bytes),
                 None => std::fs::remove_file(&path),
@@ -1328,15 +1351,9 @@ impl<
                 self.emit
                     .toast_formatted_error("恢复原订阅失败", format_io_error("恢复订阅文件", &err));
             }
+            self.publish_settings();
         }
-        if !is_active || !committed {
-            self.emit
-                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
-        }
-        self.emit.send(BackendEvent::Subscriptions(
-            self.settings.subscriptions.clone(),
-            self.settings.active_subscription_id.clone(),
-        ));
+        self.publish_subscriptions();
         committed
     }
 
@@ -1349,30 +1366,18 @@ impl<
         let count = meta.node_count;
         let mut next = self.settings.clone();
         next.subscriptions.push(meta);
-        let committed = if activate {
+        let change = if activate {
             next.active_subscription_id = Some(id.clone());
-            self.apply_settings_change_inner(
-                SettingsChange::Switch(&mut next),
-                self.streams.visibility(),
-            )
-            .await
-        } else if save_or_notify(&self.dirs, &next, &self.emit) {
-            self.emit
-                .send(BackendEvent::Settings(Box::new(next.clone())));
-            Some(AppliedSettings::default())
+            SettingsChange::Switch
         } else {
-            None
+            SettingsChange::Persist
         };
         if let Some(AppliedSettings {
             proxies,
             usage_alerted,
-        }) = committed
+        }) = self.commit_settings(next, change).await
         {
-            self.settings = next;
-            self.emit.send(BackendEvent::Subscriptions(
-                self.settings.subscriptions.clone(),
-                self.settings.active_subscription_id.clone(),
-            ));
+            self.publish_subscriptions();
             if !usage_alerted {
                 self.emit.toast(
                     ToastLevel::Success,
@@ -1401,12 +1406,8 @@ impl<
         } else {
             let _ = std::fs::remove_file(self.dirs.profile_path(&id));
             let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
-            self.emit
-                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
-            self.emit.send(BackendEvent::Subscriptions(
-                self.settings.subscriptions.clone(),
-                self.settings.active_subscription_id.clone(),
-            ));
+            self.publish_settings();
+            self.publish_subscriptions();
             false
         }
     }
