@@ -4,7 +4,7 @@ See [`../SKILL.md`](../SKILL.md) for build/launch, `doctor`, `verify-meowoo.sh` 
 
 ## Feature entry contract
 
-Each feature file starts with an H1 title + one-paragraph summary, followed by four H2 sections in order: `Sub-features`, `How to get to it (user POV)`, `Driving it with verify-meowoo`, and `Gotchas`. Index completeness and heading order are enforced by `repo_hygiene.rs`; `--scene` names are enforced against `SCENES` by `page_regression_tests.rs`.
+Each feature file starts with an H1 title + one-paragraph summary, followed by four H2 sections in order: `Sub-features`, `How to get to it (user POV)`, `Driving it with verify-meowoo`, and `Gotchas`. Index completeness and heading order are enforced by `repo_hygiene.rs`; `--scene` names are enforced against `SCENES` by `page_regression_tests/scenes.rs`.
 
 ## Features
 

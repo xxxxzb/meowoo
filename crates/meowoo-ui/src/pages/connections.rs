@@ -13,18 +13,18 @@ use crate::widgets::{
 };
 
 fn set_filter(st: &mut UiState, filter: ConnectionFilter) {
-    if st.app.conn_filter != filter {
-        st.confirm_connections = None;
-        st.app.conn_filter = filter;
+    if st.connections.filter != filter {
+        st.connections.confirm = None;
+        st.connections.filter = filter;
     }
 }
 
 pub fn view(s: &UiState, p: &Palette) -> El {
     let total_conns = s.app.connections.connections.len();
-    let trimmed_search = s.app.conn_search.trim();
+    let trimmed_search = s.connections.search.text.trim();
     let query = trimmed_search.to_ascii_lowercase();
     let mut filter_parts = Vec::new();
-    match s.app.conn_filter {
+    match s.connections.filter {
         ConnectionFilter::All => {}
         ConnectionFilter::Proxy => filter_parts.push("经代理".into()),
         ConnectionFilter::Direct => filter_parts.push("直连".into()),
@@ -40,7 +40,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         .connections
         .iter()
         .filter(|c| {
-            let mode_ok = match s.app.conn_filter {
+            let mode_ok = match s.connections.filter {
                 ConnectionFilter::All => true,
                 ConnectionFilter::Proxy => !c.is_direct(),
                 ConnectionFilter::Direct => c.is_direct(),
@@ -56,7 +56,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         })
         .collect();
     let filtered_count = filtered.len();
-    let loaded = filtered_count.min(s.conn_limit);
+    let loaded = filtered_count.min(s.connections.limit);
 
     let filter_seg = seg_container(
         "connections:filter-seg",
@@ -65,21 +65,21 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             seg_item(
                 "cx-all",
                 "全部",
-                s.app.conn_filter == ConnectionFilter::All,
+                s.connections.filter == ConnectionFilter::All,
                 p,
                 |st| set_filter(st, ConnectionFilter::All),
             ),
             seg_item(
                 "cx-proxy",
                 "经代理",
-                s.app.conn_filter == ConnectionFilter::Proxy,
+                s.connections.filter == ConnectionFilter::Proxy,
                 p,
                 |st| set_filter(st, ConnectionFilter::Proxy),
             ),
             seg_item(
                 "cx-direct",
                 "直连",
-                s.app.conn_filter == ConnectionFilter::Direct,
+                s.connections.filter == ConnectionFilter::Direct,
                 p,
                 |st| set_filter(st, ConnectionFilter::Direct),
             ),
@@ -141,7 +141,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         );
 
     let mut bulk = row().items_center().gap(6.0);
-    if let Some((ids, hidden)) = &s.confirm_connections {
+    if let Some((ids, hidden)) = &s.connections.confirm {
         let count = ids.len();
         bulk = bulk
             .child(
@@ -150,7 +150,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     .color(p.bad_ink),
             )
             .child(button_tonal("cx-cancel", None, "取消", p, |st| {
-                st.confirm_connections = None
+                st.connections.confirm = None
             }))
             .child(button_ghost(
                 "cx-confirm",
@@ -160,7 +160,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 true,
                 p,
                 |st| {
-                    if let Some((ids, _)) = st.confirm_connections.take() {
+                    if let Some((ids, _)) = st.connections.confirm.take() {
                         st.dispatch(UiCommand::CloseConnections(ids));
                     }
                 },
@@ -195,7 +195,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                         .map(|c| c.id.clone())
                         .collect();
                     let hidden = ids.len().saturating_sub(loaded);
-                    st.confirm_connections = Some((ids, hidden));
+                    st.connections.confirm = Some((ids, hidden));
                 },
             ));
         }
@@ -221,30 +221,29 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 .gap(8.0)
                 .child(search_box(
                     "cx-search",
-                    &s.conn_search_edit,
+                    &s.connections.search,
                     "域名、进程或规则",
                     196.0,
                     p,
-                    |st| &mut st.conn_search_edit,
+                    |st| &mut st.connections.search,
                     |st, _| {
-                        st.confirm_connections = None;
-                        st.app.conn_search.clone_from(&st.conn_search_edit.text);
+                        st.connections.confirm = None;
                     },
                 ))
                 .child(button_tonal(
                     "cx-pause",
-                    Some(if s.app.conn_paused {
+                    Some(if s.connections.paused {
                         &icons::PLAY
                     } else {
                         &icons::PAUSE
                     }),
-                    if s.app.conn_paused {
+                    if s.connections.paused {
                         "继续"
                     } else {
                         "暂停"
                     },
                     p,
-                    |st| st.app.conn_paused = !st.app.conn_paused,
+                    |st| st.connections.paused = !st.connections.paused,
                 )),
         )
         .child(bulk);
@@ -307,10 +306,9 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             }
         };
         vec![table_empty_state("conn-empty-state", reason, p, |st| {
-            st.confirm_connections = None;
-            st.app.conn_filter = ConnectionFilter::All;
-            st.app.conn_search.clear();
-            st.conn_search_edit.clear();
+            st.connections.confirm = None;
+            st.connections.filter = ConnectionFilter::All;
+            st.connections.search.clear();
         })]
     } else {
         visible
@@ -319,7 +317,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             .map(|(idx, c)| {
                 connection_row(
                     c,
-                    s.app.selected_conn_id.as_deref() == Some(&c.id),
+                    s.connections.selected_id.as_deref() == Some(&c.id),
                     idx + 1 == row_count,
                     p,
                 )
@@ -334,8 +332,8 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             &format!("加载更多 · 已显示 {loaded} / {filtered_count} 条"),
             p,
             |st| {
-                st.confirm_connections = None;
-                st.conn_limit = st.conn_limit.saturating_add(120);
+                st.connections.confirm = None;
+                st.connections.limit = st.connections.limit.saturating_add(120);
             },
         ));
     }
@@ -414,8 +412,8 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: &Palett
         .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press(move |st: &mut UiState| {
-            st.confirm_connections = None;
-            st.app.selected_conn_id = Some(select_id.clone());
+            st.connections.confirm = None;
+            st.connections.selected_id = Some(select_id.clone());
         })
         .child(
             row()
@@ -478,9 +476,9 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: &Palett
                 .center()
                 .on_press(move |st: &mut UiState| {
                     if st.dispatch(UiCommand::CloseConnection(close_id.clone()))
-                        && st.app.selected_conn_id.as_deref() == Some(close_id.as_str())
+                        && st.connections.selected_id.as_deref() == Some(close_id.as_str())
                     {
-                        st.app.selected_conn_id = None;
+                        st.connections.selected_id = None;
                     }
                 })
                 .child(icon(&icons::CLOSE, 12.0).color(p.ink3)),
@@ -499,7 +497,7 @@ fn connection_row(c: &ConnectionEntry, selected: bool, is_last: bool, p: &Palett
 
 /// Slide-over detail drawer mounted on the right edge when a connection is selected.
 pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
-    let sel_id = s.app.selected_conn_id.as_deref()?;
+    let sel_id = s.connections.selected_id.as_deref()?;
     let conn = s
         .app
         .connections
@@ -625,7 +623,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
             p,
             move |st| {
                 st.go(meowoo_model::Page::Rules);
-                st.focus_rule(&query);
+                st.rules.focus(&query);
             },
         ))
         .child(button_tonal(
@@ -643,7 +641,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                     return;
                 };
                 st.go(meowoo_model::Page::Dns);
-                st.dns_query_edit.replace_text(domain);
+                st.dns.query.replace_text(domain);
                 st.site_report = None;
                 st.site_request = None;
                 super::dns::submit_dns_query(st);
@@ -656,9 +654,8 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
             p,
             move |st| {
                 st.go(meowoo_model::Page::Logs);
-                st.app.log_level_filter = None;
-                st.app.log_search = for_log.clone();
-                st.log_search_edit.replace_text(&for_log);
+                st.logs.level = None;
+                st.logs.search.replace_text(&for_log);
             },
         ))
         .child(button_tonal(
@@ -676,8 +673,8 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                     return;
                 };
                 st.go(meowoo_model::Page::Rules);
-                if st.add_rule_edit.text.is_empty() {
-                    st.add_rule_edit.replace_text(draft);
+                if st.rules.draft.text.is_empty() {
+                    st.rules.draft.replace_text(draft);
                 } else {
                     st.show_toast(
                         meowoo_model::ToastLevel::Info,
@@ -685,7 +682,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                         None,
                     );
                 }
-                st.app.add_rule_open = true;
+                st.rules.add_open = true;
             },
         ));
 
@@ -822,7 +819,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                             .press_scale(0.92)
                             .cursor(Cursor::Pointer)
                             .center()
-                            .on_press(|st: &mut UiState| st.app.selected_conn_id = None)
+                            .on_press(|st: &mut UiState| st.connections.selected_id = None)
                             .child(icon(&icons::CLOSE, 13.0).color(p.ink2)),
                     ),
             )
@@ -884,7 +881,7 @@ pub fn detail_drawer(s: &UiState, p: &Palette) -> Option<El> {
                             .center()
                             .on_press(move |st: &mut UiState| {
                                 if st.dispatch(UiCommand::CloseConnection(close_id.clone())) {
-                                    st.app.selected_conn_id = None;
+                                    st.connections.selected_id = None;
                                 }
                             })
                             .child(text("断开连接").font(sans(12.0, 500.0)).color(p.bad_ink)),

@@ -657,22 +657,45 @@ pub struct AppSettings {
     pub last_session_outbound_mode: Option<OutboundMode>,
     pub active_subscription_id: Option<String>,
     pub subscriptions: Vec<SubscriptionMeta>,
-    /// Per-subscription (or bootstrap) structured rule overlays (`add` / `reorder` / `disable`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub rule_overlays: BTreeMap<String, RuleOverlay>,
-    /// Per-subscription local quota estimation, billing reset day, node multiplier & alert configs.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub usage_estimates: BTreeMap<String, StatsUsageConfig>,
-    /// Per-subscription (or bootstrap) strategy-group order the user dragged into place on the
-    /// Proxies page; groups not listed keep their default order after the listed ones.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub proxy_group_orders: BTreeMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub node_favorites: BTreeMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub node_recents: BTreeMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(flatten, serialize_with = "serialize_subscription_states")]
+    pub subscription_states: BTreeMap<String, SubscriptionState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SubscriptionState {
+    pub rule_overlay: Option<RuleOverlay>,
+    pub usage_estimate: Option<StatsUsageConfig>,
+    pub proxy_group_order: Option<Vec<String>>,
+    pub node_favorites: Option<Vec<String>>,
+    pub node_recents: Option<Vec<String>>,
+    pub dialer_overrides: Option<BTreeMap<String, String>>,
+}
+
+fn serialize_subscription_states<S: serde::Serializer>(
+    states: &BTreeMap<String, SubscriptionState>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap;
+
+    let mut maps = serializer.serialize_map(None)?;
+    macro_rules! write_map {
+        ($name:literal, $field:ident) => {{
+            let entries: BTreeMap<_, _> = states
+                .iter()
+                .filter_map(|(scope, state)| Some((scope, state.$field.as_ref()?)))
+                .collect();
+            if !entries.is_empty() {
+                maps.serialize_entry($name, &entries)?;
+            }
+        }};
+    }
+    write_map!("rule_overlays", rule_overlay);
+    write_map!("usage_estimates", usage_estimate);
+    write_map!("proxy_group_orders", proxy_group_order);
+    write_map!("node_favorites", node_favorites);
+    write_map!("node_recents", node_recents);
+    write_map!("dialer_overrides", dialer_overrides);
+    maps.end()
 }
 
 fn deserialize_present_dns_strategy<'de, D>(
@@ -834,12 +857,12 @@ impl Default for RawAppSettings {
             last_session_outbound_mode: d.last_session_outbound_mode,
             active_subscription_id: d.active_subscription_id,
             subscriptions: d.subscriptions,
-            rule_overlays: d.rule_overlays,
-            usage_estimates: d.usage_estimates,
-            proxy_group_orders: d.proxy_group_orders,
-            node_favorites: d.node_favorites,
-            node_recents: d.node_recents,
-            dialer_overrides: d.dialer_overrides,
+            rule_overlays: BTreeMap::new(),
+            usage_estimates: BTreeMap::new(),
+            proxy_group_orders: BTreeMap::new(),
+            node_favorites: BTreeMap::new(),
+            node_recents: BTreeMap::new(),
+            dialer_overrides: BTreeMap::new(),
         }
     }
 }
@@ -860,6 +883,31 @@ impl<'de> Deserialize<'de> for AppSettings {
             Some(entries) => sanitize_loaded_system_proxy_bypass(entries),
             None => default_system_proxy_bypass(),
         };
+        let mut subscription_states = BTreeMap::<String, SubscriptionState>::new();
+        for (scope, value) in raw.rule_overlays {
+            subscription_states.entry(scope).or_default().rule_overlay = Some(value);
+        }
+        for (scope, value) in raw.usage_estimates {
+            subscription_states.entry(scope).or_default().usage_estimate = Some(value);
+        }
+        for (scope, value) in raw.proxy_group_orders {
+            subscription_states
+                .entry(scope)
+                .or_default()
+                .proxy_group_order = Some(value);
+        }
+        for (scope, value) in raw.node_favorites {
+            subscription_states.entry(scope).or_default().node_favorites = Some(value);
+        }
+        for (scope, value) in raw.node_recents {
+            subscription_states.entry(scope).or_default().node_recents = Some(value);
+        }
+        for (scope, value) in raw.dialer_overrides {
+            subscription_states
+                .entry(scope)
+                .or_default()
+                .dialer_overrides = Some(value);
+        }
         Ok(Self {
             theme: raw.theme,
             privacy_mode: raw.privacy_mode,
@@ -881,12 +929,7 @@ impl<'de> Deserialize<'de> for AppSettings {
             last_session_outbound_mode: raw.last_session_outbound_mode,
             active_subscription_id: raw.active_subscription_id,
             subscriptions: raw.subscriptions,
-            rule_overlays: raw.rule_overlays,
-            usage_estimates: raw.usage_estimates,
-            proxy_group_orders: raw.proxy_group_orders,
-            node_favorites: raw.node_favorites,
-            node_recents: raw.node_recents,
-            dialer_overrides: raw.dialer_overrides,
+            subscription_states,
         })
     }
 }
@@ -914,12 +957,7 @@ impl Default for AppSettings {
             last_session_outbound_mode: None,
             active_subscription_id: None,
             subscriptions: Vec::new(),
-            rule_overlays: BTreeMap::new(),
-            usage_estimates: BTreeMap::new(),
-            proxy_group_orders: BTreeMap::new(),
-            node_favorites: BTreeMap::new(),
-            node_recents: BTreeMap::new(),
-            dialer_overrides: BTreeMap::new(),
+            subscription_states: BTreeMap::new(),
         }
     }
 }
@@ -987,7 +1025,7 @@ impl AppSettings {
             self.pin_subscription_numbers(index);
             self.subscriptions.remove(index);
         }
-        self.remove_subscription_state(id);
+        self.subscription_states.remove(id);
     }
 
     #[must_use]
@@ -1035,10 +1073,34 @@ impl AppSettings {
         Self::rule_scope_key(self.active_subscription_id.as_deref())
     }
 
+    fn active_state(&self) -> Option<&SubscriptionState> {
+        self.subscription_states.get(self.active_rule_scope_key())
+    }
+
+    fn active_state_mut(&mut self) -> &mut SubscriptionState {
+        let scope = self.active_rule_scope_key().to_owned();
+        self.subscription_states.entry(scope).or_default()
+    }
+
+    fn edit_state(&mut self, scope: String, edit: impl FnOnce(&mut SubscriptionState)) {
+        use std::collections::btree_map::Entry;
+
+        let mut entry = match self.subscription_states.entry(scope) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(entry) => entry.insert_entry(SubscriptionState::default()),
+        };
+        edit(entry.get_mut());
+        if *entry.get() == SubscriptionState::default() {
+            entry.remove();
+        }
+    }
+
     #[must_use]
     pub fn rule_overlay_for(&self, subscription_id: Option<&str>) -> Option<&RuleOverlay> {
-        self.rule_overlays
-            .get(Self::rule_scope_key(subscription_id))
+        self.subscription_states
+            .get(Self::rule_scope_key(subscription_id))?
+            .rule_overlay
+            .as_ref()
             .filter(|overlay| !overlay.is_empty())
     }
 
@@ -1047,123 +1109,144 @@ impl AppSettings {
         self.rule_overlay_for(self.active_subscription_id.as_deref())
     }
 
-    /// The active subscription's manual strategy-group order (empty when never reordered).
     #[must_use]
     pub fn proxy_group_order(&self) -> &[String] {
-        self.proxy_group_orders
-            .get(self.active_rule_scope_key())
-            .map_or(&[], Vec::as_slice)
+        self.active_state()
+            .and_then(|s| s.proxy_group_order.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn set_proxy_group_order(&mut self, order: Vec<String>) {
-        let key = self.active_rule_scope_key().to_string();
-        if order.is_empty() {
-            self.proxy_group_orders.remove(&key);
-        } else {
-            self.proxy_group_orders.insert(key, order);
-        }
+        self.edit_state(self.active_rule_scope_key().to_owned(), |state| {
+            state.proxy_group_order = (!order.is_empty()).then_some(order);
+        });
     }
 
     #[must_use]
     pub fn favorite_nodes(&self) -> &[String] {
-        self.node_favorites
-            .get(self.active_rule_scope_key())
-            .map_or(&[], Vec::as_slice)
+        self.active_state()
+            .and_then(|s| s.node_favorites.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn toggle_favorite_node(&mut self, name: &str) {
-        let key = self.active_rule_scope_key().to_owned();
-        let nodes = self.node_favorites.entry(key.clone()).or_default();
-        if let Some(index) = nodes.iter().position(|node| node == name) {
-            nodes.remove(index);
-            if nodes.is_empty() {
-                self.node_favorites.remove(&key);
+        self.edit_state(self.active_rule_scope_key().to_owned(), |state| {
+            let nodes = state.node_favorites.get_or_insert_default();
+            if let Some(index) = nodes.iter().position(|node| node == name) {
+                nodes.remove(index);
+                if nodes.is_empty() {
+                    state.node_favorites = None;
+                }
+            } else {
+                nodes.push(name.to_owned());
             }
-        } else {
-            nodes.push(name.to_owned());
-        }
+        });
     }
 
     #[must_use]
     pub fn recent_nodes(&self) -> &[String] {
-        self.node_recents
-            .get(self.active_rule_scope_key())
-            .map_or(&[], Vec::as_slice)
+        self.active_state()
+            .and_then(|s| s.node_recents.as_deref())
+            .unwrap_or_default()
     }
 
     pub fn record_recent_node(&mut self, name: &str) {
         const LIMIT: usize = 10;
-        let key = self.active_rule_scope_key().to_owned();
-        let nodes = self.node_recents.entry(key).or_default();
+        let nodes = self.active_state_mut().node_recents.get_or_insert_default();
         nodes.retain(|node| node != name);
         nodes.insert(0, name.to_owned());
         nodes.truncate(LIMIT);
     }
 
     pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
-        let key = self.active_rule_scope_key().to_string();
-        self.rule_overlays.entry(key).or_default()
+        self.active_state_mut().rule_overlay.get_or_insert_default()
     }
 
     pub fn prune_empty_rule_overlay(&mut self, subscription_id: Option<&str>) {
-        let key = Self::rule_scope_key(subscription_id);
-        if self
-            .rule_overlays
-            .get(key)
-            .is_some_and(RuleOverlay::is_empty)
-        {
-            self.rule_overlays.remove(key);
-        }
+        self.edit_state(Self::rule_scope_key(subscription_id).to_owned(), |state| {
+            state.rule_overlay.take_if(|overlay| overlay.is_empty());
+        });
+    }
+
+    #[must_use]
+    pub fn usage_estimate(&self, scope: &str) -> Option<&StatsUsageConfig> {
+        self.subscription_states.get(scope)?.usage_estimate.as_ref()
+    }
+
+    pub fn usage_estimates(&self) -> impl Iterator<Item = (&str, &StatsUsageConfig)> {
+        self.subscription_states
+            .iter()
+            .filter_map(|(scope, state)| Some((scope.as_str(), state.usage_estimate.as_ref()?)))
     }
 
     #[must_use]
     pub fn usage_estimate_for(&self, subscription_id: Option<&str>) -> StatsUsageConfig {
-        let key = Self::rule_scope_key(subscription_id);
-        self.usage_estimates.get(key).cloned().unwrap_or_default()
+        self.usage_estimate(Self::rule_scope_key(subscription_id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn existing_usage_estimate_mut(&mut self, scope: &str) -> Option<&mut StatsUsageConfig> {
+        self.subscription_states
+            .get_mut(scope)?
+            .usage_estimate
+            .as_mut()
     }
 
     pub fn usage_estimate_mut(&mut self, subscription_id: Option<&str>) -> &mut StatsUsageConfig {
-        let key = Self::rule_scope_key(subscription_id).to_string();
-        self.usage_estimates.entry(key).or_default()
+        let scope = Self::rule_scope_key(subscription_id).to_owned();
+        self.subscription_states
+            .entry(scope)
+            .or_default()
+            .usage_estimate
+            .get_or_insert_default()
+    }
+
+    pub fn remove_usage_estimate(&mut self, scope: &str) {
+        self.edit_state(scope.to_owned(), |state| state.usage_estimate = None);
     }
 
     pub fn prune_default_usage_estimate(&mut self, subscription_id: Option<&str>) {
-        let key = Self::rule_scope_key(subscription_id);
-        if self
-            .usage_estimates
-            .get(key)
-            .is_some_and(StatsUsageConfig::is_default_empty)
-        {
-            self.usage_estimates.remove(key);
-        }
+        self.edit_state(Self::rule_scope_key(subscription_id).to_owned(), |state| {
+            state.usage_estimate.take_if(|cfg| cfg.is_default_empty());
+        });
     }
 
-    /// Removes every per-subscription map entry scoped to `subscription_id`.
-    pub fn remove_subscription_state(&mut self, subscription_id: &str) {
-        self.rule_overlays.remove(subscription_id);
-        self.usage_estimates.remove(subscription_id);
-        self.proxy_group_orders.remove(subscription_id);
-        self.node_favorites.remove(subscription_id);
-        self.node_recents.remove(subscription_id);
-        self.dialer_overrides.remove(subscription_id);
+    #[must_use]
+    pub fn dialer_overrides(&self, scope: &str) -> Option<&BTreeMap<String, String>> {
+        self.subscription_states
+            .get(scope)?
+            .dialer_overrides
+            .as_ref()
     }
 
-    /// Drops entries from every per-subscription map whose key is neither a live subscription
-    /// in `self.subscriptions`, the current `active_subscription_id`, nor [`BOOTSTRAP_RULE_SCOPE`].
+    pub fn set_dialer_override(&mut self, scope: String, exit: String, front: String) {
+        self.subscription_states
+            .entry(scope)
+            .or_default()
+            .dialer_overrides
+            .get_or_insert_default()
+            .insert(exit, front);
+    }
+
+    pub fn remove_dialer_override(&mut self, scope: &str, exit: &str) {
+        self.edit_state(scope.to_owned(), |state| {
+            if let Some(map) = &mut state.dialer_overrides {
+                map.remove(exit);
+                if map.is_empty() {
+                    state.dialer_overrides = None;
+                }
+            }
+        });
+    }
+
     pub fn prune_orphaned_subscription_state(&mut self) {
-        let subs = &self.subscriptions;
         let active = self.active_subscription_id.as_deref();
-        let is_live = |key: &String| {
-            key == BOOTSTRAP_RULE_SCOPE
-                || active == Some(key.as_str())
-                || subs.iter().any(|s| s.id == *key)
-        };
-        self.rule_overlays.retain(|k, _| is_live(k));
-        self.usage_estimates.retain(|k, _| is_live(k));
-        self.proxy_group_orders.retain(|k, _| is_live(k));
-        self.node_favorites.retain(|k, _| is_live(k));
-        self.node_recents.retain(|k, _| is_live(k));
-        self.dialer_overrides.retain(|k, _| is_live(k));
+        self.subscription_states.retain(|scope, _| {
+            scope == BOOTSTRAP_RULE_SCOPE
+                || active == Some(scope.as_str())
+                || self.subscriptions.iter().any(|s| s.id == *scope)
+        });
     }
 }
 
@@ -1512,7 +1595,7 @@ mod tests {
         assert!(settings.proxy_group_order().is_empty());
         settings.active_subscription_id = Some("a".into());
         settings.set_proxy_group_order(Vec::new());
-        assert!(settings.proxy_group_orders.is_empty());
+        assert!(settings.subscription_states.is_empty());
     }
 
     #[test]
@@ -1684,8 +1767,7 @@ mod tests {
         assert_eq!(parsed.dns_strategy, DnsConfigStrategy::Subscription);
         assert!(!parsed.ipv6);
         assert_eq!(parsed.dns_upstream, "https://223.5.5.5/dns-query");
-        assert!(parsed.rule_overlays.is_empty());
-        assert!(parsed.usage_estimates.is_empty());
+        assert!(parsed.subscription_states.is_empty());
     }
 
     #[test]
@@ -1786,6 +1868,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_node_maps_preserve_disjoint_scopes_and_bootstrap() {
+        use serde::de::value::{Error, MapDeserializer};
+
+        let entries = [
+            (
+                "node_favorites",
+                BTreeMap::from([("__default__", vec!["boot"]), ("a", vec!["favorite"])]),
+            ),
+            ("node_recents", BTreeMap::from([("b", vec!["recent"])])),
+            ("proxy_group_orders", BTreeMap::from([("a", vec!["group"])])),
+        ];
+        let mut settings =
+            AppSettings::deserialize(MapDeserializer::<_, Error>::new(entries.into_iter()))
+                .unwrap();
+        assert_eq!(settings.favorite_nodes(), ["boot"]);
+        settings.active_subscription_id = Some("a".into());
+        assert_eq!(settings.favorite_nodes(), ["favorite"]);
+        assert_eq!(settings.proxy_group_order(), ["group"]);
+        assert!(settings.recent_nodes().is_empty());
+        settings.active_subscription_id = Some("b".into());
+        assert_eq!(settings.recent_nodes(), ["recent"]);
+        assert!(settings.favorite_nodes().is_empty());
+        assert!(settings.proxy_group_order().is_empty());
+        settings.delete_subscription("a");
+        settings.prune_orphaned_subscription_state();
+        assert_eq!(settings.recent_nodes(), ["recent"]);
+        settings.active_subscription_id = Some("  ".into());
+        assert_eq!(settings.favorite_nodes(), ["boot"]);
+    }
+
+    #[test]
     fn rule_overlays_are_scoped_per_subscription_and_pruned_when_empty() {
         let mut settings = AppSettings::default();
         assert_eq!(settings.active_rule_scope_key(), BOOTSTRAP_RULE_SCOPE);
@@ -1818,7 +1931,7 @@ mod tests {
 
         settings.active_rule_overlay_mut().added_rules.clear();
         settings.prune_empty_rule_overlay(Some("sub-b"));
-        assert!(!settings.rule_overlays.contains_key("sub-b"));
+        assert!(!settings.subscription_states.contains_key("sub-b"));
     }
 
     #[test]
@@ -1853,60 +1966,6 @@ mod tests {
         assert!(remote.can_refresh());
     }
 
-    fn extract_braced_block<'a>(source: &'a str, marker: &str) -> Option<&'a str> {
-        let start = source.find(marker)?;
-        let rest = &source[start..];
-        let open = rest.find('{')?;
-        let mut depth = 0i32;
-        for (idx, ch) in rest[open..].char_indices() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(&rest[open..=open + idx]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        None
-    }
-
-    fn find_uncleaned_subscription_maps(source: &str) -> Vec<String> {
-        let prod = source.split("\n#[cfg(test)]").next().unwrap_or(source);
-        let Some(struct_body) = extract_braced_block(prod, "pub struct AppSettings") else {
-            return vec!["missing `pub struct AppSettings`".into()];
-        };
-        let remove_body =
-            extract_braced_block(prod, "pub fn remove_subscription_state").unwrap_or_default();
-        let prune_body = extract_braced_block(prod, "pub fn prune_orphaned_subscription_state")
-            .unwrap_or_default();
-
-        let mut violations = Vec::new();
-        for raw_line in struct_body.lines() {
-            let line = raw_line.split("//").next().unwrap_or("").trim();
-            if let Some(rest) = line.strip_prefix("pub ")
-                && let Some((field, ty)) = rest.split_once(':')
-                && ty.trim().starts_with("BTreeMap<String,")
-            {
-                let field = field.trim();
-                let needle = format!("self.{field}.");
-                if !remove_body.contains(&needle) {
-                    violations.push(format!(
-                        "AppSettings::{field} is missing from AppSettings::remove_subscription_state in crates/meowoo-model/src/settings.rs"
-                    ));
-                }
-                if !prune_body.contains(&needle) {
-                    violations.push(format!(
-                        "AppSettings::{field} is missing from AppSettings::prune_orphaned_subscription_state in crates/meowoo-model/src/settings.rs"
-                    ));
-                }
-            }
-        }
-        violations
-    }
-
     #[test]
     fn node_preferences_follow_the_subscription_and_recent_selection_order() {
         let mut settings = AppSettings::default();
@@ -1930,7 +1989,7 @@ mod tests {
         assert!(settings.recent_nodes().is_empty());
         settings.active_subscription_id = Some("a".into());
         settings.toggle_favorite_node("日本 02");
-        assert!(!settings.node_favorites.contains_key("a"));
+        assert!(settings.favorite_nodes().is_empty());
         assert_eq!(
             settings.recent_nodes().first().map(String::as_str),
             Some("8")
@@ -1938,115 +1997,61 @@ mod tests {
     }
 
     #[test]
-    fn per_subscription_map_cleanup_and_orphan_pruning_cover_every_map_field() {
-        let violations = find_uncleaned_subscription_maps(include_str!("settings.rs"));
-        assert!(
-            violations.is_empty(),
-            "every BTreeMap<String, _> field on AppSettings must be cleaned by remove_subscription_state and prune_orphaned_subscription_state:\n{}",
-            violations.join("\n")
-        );
-
+    fn deleting_and_pruning_scopes_preserves_bootstrap_active_and_listed_subscriptions() {
+        let state = SubscriptionState {
+            rule_overlay: Some(RuleOverlay::default()),
+            usage_estimate: Some(StatsUsageConfig::default()),
+            proxy_group_order: Some(vec!["group".into()]),
+            node_favorites: Some(vec!["favorite".into()]),
+            node_recents: Some(vec!["recent".into()]),
+            dialer_overrides: Some([("exit".into(), "front".into())].into()),
+        };
         let mut settings = AppSettings {
-            subscriptions: vec![SubscriptionMeta {
-                id: "sub-live".into(),
-                name: "Live".into(),
-                ..SubscriptionMeta::default()
-            }],
-            active_subscription_id: Some("sub-live".into()),
-            ..AppSettings::default()
+            active_subscription_id: Some("active-only".into()),
+            subscriptions: ["listed", "gone"]
+                .map(|id| SubscriptionMeta {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+            subscription_states: [
+                BOOTSTRAP_RULE_SCOPE,
+                "active-only",
+                "listed",
+                "gone",
+                "orphan",
+            ]
+            .map(|scope| (scope.into(), state.clone()))
+            .into(),
+            ..Default::default()
         };
-        for scope in [BOOTSTRAP_RULE_SCOPE, "sub-live", "sub-gone", "sub-stale"] {
-            settings
-                .rule_overlays
-                .entry(scope.into())
-                .or_default()
-                .record_append("DOMAIN-SUFFIX,test.invalid,DIRECT");
-            settings.usage_estimates.insert(
-                scope.into(),
-                StatsUsageConfig {
-                    quota_bytes: Some(1024),
-                    ..StatsUsageConfig::default()
-                },
-            );
-            settings
-                .dialer_overrides
-                .insert(scope.into(), BTreeMap::new());
-            settings
-                .proxy_group_orders
-                .insert(scope.into(), vec!["节点选择".into()]);
-            settings
-                .node_favorites
-                .insert(scope.into(), vec!["日本".into()]);
-            settings
-                .node_recents
-                .insert(scope.into(), vec!["日本".into()]);
-        }
-
-        settings.remove_subscription_state("sub-gone");
-        assert!(!settings.rule_overlays.contains_key("sub-gone"));
-        assert!(!settings.usage_estimates.contains_key("sub-gone"));
-        assert!(!settings.proxy_group_orders.contains_key("sub-gone"));
-        assert!(!settings.node_favorites.contains_key("sub-gone"));
-        assert!(!settings.node_recents.contains_key("sub-gone"));
-        assert!(!settings.dialer_overrides.contains_key("sub-gone"));
-        assert!(settings.proxy_group_orders.contains_key("sub-stale"));
-
-        // Simulates a stale UiCommand::SaveSettings re-inserting entries for a deleted subscription.
+        settings.delete_subscription("gone");
+        assert!(!settings.subscription_states.contains_key("gone"));
+        assert!(settings.subscription_states.contains_key("orphan"));
         settings.prune_orphaned_subscription_state();
-        for scope in [BOOTSTRAP_RULE_SCOPE, "sub-live"] {
-            assert!(settings.rule_overlays.contains_key(scope));
-            assert!(settings.usage_estimates.contains_key(scope));
-            assert!(settings.proxy_group_orders.contains_key(scope));
-            assert!(settings.node_favorites.contains_key(scope));
-            assert!(settings.node_recents.contains_key(scope));
-            assert!(settings.dialer_overrides.contains_key(scope));
+        assert_eq!(settings.subscription_states.len(), 3);
+        for scope in [BOOTSTRAP_RULE_SCOPE, "active-only", "listed"] {
+            assert_eq!(settings.subscription_states.get(scope), Some(&state));
         }
-        for orphan in ["sub-gone", "sub-stale"] {
-            assert!(!settings.rule_overlays.contains_key(orphan));
-            assert!(!settings.usage_estimates.contains_key(orphan));
-            assert!(!settings.proxy_group_orders.contains_key(orphan));
-            assert!(!settings.node_favorites.contains_key(orphan));
-            assert!(!settings.node_recents.contains_key(orphan));
-            assert!(!settings.dialer_overrides.contains_key(orphan));
-        }
-
-        // An active_subscription_id scope is preserved even if metadata list is empty.
-        let mut active_only = AppSettings {
-            active_subscription_id: Some("sub-active-only".into()),
-            ..AppSettings::default()
-        };
-        active_only
-            .usage_estimates
-            .insert("sub-active-only".into(), StatsUsageConfig::default());
-        active_only
-            .usage_estimates
-            .insert("sub-orphan".into(), StatsUsageConfig::default());
-        active_only.prune_orphaned_subscription_state();
-        assert!(active_only.usage_estimates.contains_key("sub-active-only"));
-        assert!(!active_only.usage_estimates.contains_key("sub-orphan"));
     }
 
     #[test]
-    fn subscription_map_guard_catches_forgotten_new_map_field() {
-        let bad = r#"
-pub struct AppSettings {
-    pub rule_overlays: BTreeMap<String, RuleOverlay>,
-    pub custom_notes: BTreeMap<String, String>,
-}
-impl AppSettings {
-    pub fn remove_subscription_state(&mut self, id: &str) {
-        self.rule_overlays.remove(id);
-    }
-    pub fn prune_orphaned_subscription_state(&mut self) {
-        self.rule_overlays.retain(|_, _| true);
-    }
-}
-"#;
-        let violations = find_uncleaned_subscription_maps(bad);
-        assert_eq!(violations.len(), 2, "{violations:?}");
-        assert!(violations[0].contains("custom_notes"));
-        assert!(violations[0].contains("remove_subscription_state"));
-        assert!(violations[1].contains("prune_orphaned_subscription_state"));
+    fn clearing_one_preference_keeps_its_neighbors_until_the_last_one_is_removed() {
+        let mut settings = AppSettings::default();
+        settings.toggle_favorite_node("node");
+        settings.set_proxy_group_order(vec!["group".into()]);
+        settings.active_rule_overlay_mut();
+        settings.usage_estimate_mut(None);
+        settings.set_dialer_override(BOOTSTRAP_RULE_SCOPE.into(), "exit".into(), "front".into());
+
+        settings.prune_empty_rule_overlay(None);
+        settings.prune_default_usage_estimate(None);
+        settings.set_proxy_group_order(Vec::new());
+        settings.remove_dialer_override(BOOTSTRAP_RULE_SCOPE, "exit");
+        assert_eq!(settings.favorite_nodes(), ["node"]);
+        assert!(settings.usage_estimate(BOOTSTRAP_RULE_SCOPE).is_none());
+        settings.toggle_favorite_node("node");
+        assert_eq!(settings, AppSettings::default());
     }
 
     #[test]

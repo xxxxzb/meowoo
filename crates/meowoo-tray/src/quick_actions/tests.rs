@@ -385,9 +385,8 @@ fn private_labels_keep_action_targets_but_hide_every_visible_identifier() {
 }
 
 #[test]
-fn copy_uses_only_the_serving_port_and_never_the_draft_or_saved_default() {
+fn copy_uses_only_the_serving_port_and_never_the_saved_default() {
     let mut app = running();
-    app.port_draft = "41999".into();
     assert_eq!(app.settings.mixed_port, Port::DEFAULT_MIXED);
     let current = quick(&app).copy_port.unwrap();
     assert_eq!(TrayCopy::Address.text(current), "http://127.0.0.1:17890");

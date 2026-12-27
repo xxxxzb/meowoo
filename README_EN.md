@@ -249,11 +249,15 @@ Meowoo.app/Contents/MacOS/
 │   │   └── helper.sock (versioned IPC)          ──▶ meowoo-helper (privileged TUN daemon)
 │   └── ui.sock (0600 + getpeereid same-UID check + flock single-instance meowoo.lock)
 │         ▲
-│         │ length-prefixed JSON frames (PROTOCOL_VERSION=3)
+│         │ length-prefixed JSON frames (PROTOCOL_VERSION=4)
 │         ▼
 └── meowoo-window   (on-demand GPU window binary · exits when the window closes)
     └── meowoo-ui   (only crate allowed to depend on rune · 8 pages + unified dark/light theme)
 ```
+
+The window and resident must use the same IPC version. The window sends only the preference being edited and its target subscription. To save or clear usage preferences, the resident stages the change in the ledger and atomically replaces the settings file. The window waits for a matching receipt. After an interruption, the resident uses the saved settings to decide whether to replay the staged change. Each subscription owns its preferences in memory. The JSON file retains the six legacy maps.
+
+IPC v4 reserves queue space for command results. Under pressure it coalesces high-frequency snapshots and drops excess logs. A window that exhausts the reliable queue disconnects. Reopening it fetches current state without replaying old receipts. Closing the last window releases foreground caches such as connections, logs and DNS results. The resident continues to manage the proxy, account for traffic and update the tray.
 
 The workspace is split into **11 crates** with dependency boundaries enforced by [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs):
 

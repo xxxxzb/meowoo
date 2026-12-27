@@ -265,7 +265,7 @@ mod tests {
             )
             .expect("send shutdown");
             stream.flush().expect("flush server frames");
-            assert_eq!(PROTOCOL_VERSION, 3);
+            assert_eq!(PROTOCOL_VERSION, 4);
         });
 
         let session =

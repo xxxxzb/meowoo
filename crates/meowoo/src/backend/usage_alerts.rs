@@ -1,27 +1,9 @@
-use std::collections::BTreeMap;
-
-use meowoo_model::{StatsUsageConfig, TrafficAccountingSummary, resolve_usage_view};
+use meowoo_model::{TrafficAccountingSummary, resolve_usage_view};
 
 use super::*;
 use crate::traffic_accounting::UsageAlert;
 
 const PENDING_ALERT_TTL_SECS: u64 = 30;
-
-pub(super) fn apply_preferences(
-    settings: &mut AppSettings,
-    mut incoming: BTreeMap<String, StatsUsageConfig>,
-) {
-    // A window may still hold the snapshot from before the last background crossing.
-    for config in incoming.values_mut() {
-        config.fired_alerts_by_cycle.clear();
-    }
-    for (id, config) in std::mem::take(&mut settings.usage_estimates) {
-        if !config.fired_alerts_by_cycle.is_empty() {
-            incoming.entry(id).or_default().fired_alerts_by_cycle = config.fired_alerts_by_cycle;
-        }
-    }
-    settings.usage_estimates = incoming;
-}
 
 // The final sample on the outgoing plan can fire after a switch was prepared.
 pub(super) fn carry_over_alerts(current: &AppSettings, next: &mut AppSettings) -> bool {
@@ -32,11 +14,14 @@ pub(super) fn carry_over_alerts(current: &AppSettings, next: &mut AppSettings) -
         .map(|s| s.id.as_str())
         .chain([AppSettings::rule_scope_key(None)])
     {
-        if let Some(cfg) = current.usage_estimates.get(scope)
+        if let Some(cfg) = current.usage_estimate(scope)
             && !cfg.fired_alerts_by_cycle.is_empty()
-            && next.usage_estimates.get(scope) != Some(cfg)
+            && next.usage_estimate(scope) != Some(cfg)
         {
-            next.usage_estimates.insert(scope.to_owned(), cfg.clone());
+            next.subscription_states
+                .entry(scope.to_owned())
+                .or_default()
+                .usage_estimate = Some(cfg.clone());
             changed = true;
         }
     }
@@ -110,7 +95,7 @@ fn retry_pending(
     emit: &Emitter,
 ) {
     accounting.pending_usage_alerts.retain(|alert| {
-        let Some(cfg) = settings.usage_estimates.get(&alert.scope) else {
+        let Some(cfg) = settings.usage_estimate(&alert.scope) else {
             return false;
         };
         let exists = if alert.scope == AppSettings::rule_scope_key(None) {
@@ -248,7 +233,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(capacity);
         (
             Emitter {
-                tx,
+                tx: tx.into(),
                 waker: Arc::new(Mutex::new(None)),
             },
             rx,
@@ -265,7 +250,7 @@ mod tests {
         settings
             .usage_estimate_mut(Some("active"))
             .system_notifications_enabled = true;
-        let stale = settings.clone();
+        let stale = settings.usage_estimate_for(Some("active"));
         let now = unix_now();
         let cycle = billing_cycle_key_utc(now, 1);
         let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
@@ -304,7 +289,10 @@ mod tests {
             &emit,
             |pct| {
                 assert_eq!(
-                    read().usage_estimates["active"].fired_alerts_by_cycle[&cycle],
+                    read()
+                        .usage_estimate("active")
+                        .unwrap()
+                        .fired_alerts_by_cycle[&cycle],
                     vec![80, 90]
                 );
                 sent.push(notification_script(pct));
@@ -320,7 +308,8 @@ mod tests {
             "background alerts must stay off the window channel"
         );
 
-        apply_preferences(&mut settings, stale.usage_estimates);
+        let cfg = settings.usage_estimate_mut(Some("active"));
+        cfg.alert_thresholds_pct = stale.alert_thresholds_pct;
         assert_eq!(settings, read());
         let mut restarted = read();
         let mut accounting = TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), now);
@@ -382,7 +371,10 @@ mod tests {
         );
         assert!(!toasts[0].summary.as_deref().unwrap().contains("1001"));
         assert_eq!(
-            read().usage_estimates["active"].fired_alerts_by_cycle[&cycle],
+            read()
+                .usage_estimate("active")
+                .unwrap()
+                .fired_alerts_by_cycle[&cycle],
             [80, 90, 100]
         );
     }
@@ -392,7 +384,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::from_root(tmp.path().into());
         let mut settings = plans();
-        settings.usage_estimates.remove("other");
+        settings.remove_usage_estimate("other");
         settings.subscriptions[1].used_bytes = Some(810);
         settings.subscriptions[1].total_bytes = Some(1000);
         let cfg = settings.usage_estimate_mut(Some("active"));
@@ -413,24 +405,29 @@ mod tests {
         assert_eq!(provider.len(), 1);
         assert!(!provider[0].notify_system);
         assert!(
-            settings.usage_estimates["active"]
+            settings
+                .usage_estimate("active")
+                .unwrap()
                 .fired_alerts_by_cycle
                 .is_empty()
         );
-        let mut stale = settings.usage_estimates.clone();
-        stale.remove("other");
-        apply_preferences(&mut settings, stale);
+        settings.usage_estimate_mut(Some("active")).alerts_enabled = true;
         assert_eq!(
-            settings.usage_estimates["other"].fired_alerts_by_cycle["2026-12-01"],
+            settings
+                .usage_estimate("other")
+                .unwrap()
+                .fired_alerts_by_cycle["2026-12-01"],
             [80]
         );
-        settings.usage_estimate_mut(Some("active")).alerts_enabled = true;
         let active = record(&dirs, &mut settings, &snapshot).unwrap();
         assert_eq!(active.len(), 1);
         assert!(active[0].notify_system);
         assert_eq!(active[0].threshold, 95);
         assert_eq!(
-            settings.usage_estimates["active"].fired_alerts_by_cycle["2026-11-15"],
+            settings
+                .usage_estimate("active")
+                .unwrap()
+                .fired_alerts_by_cycle["2026-11-15"],
             [95]
         );
         assert!(record(&dirs, &mut settings, &snapshot).unwrap().is_empty());
@@ -441,7 +438,10 @@ mod tests {
         assert!(reset[0].notify_system);
         assert_eq!(reset[0].threshold, 95);
         assert_eq!(
-            settings.usage_estimates["active"].fired_alerts_by_cycle["2026-12-15"],
+            settings
+                .usage_estimate("active")
+                .unwrap()
+                .fired_alerts_by_cycle["2026-12-15"],
             [95]
         );
     }
@@ -471,7 +471,10 @@ mod tests {
             config.reset_offset
         );
         assert_eq!(
-            settings.usage_estimates[scope].fired_alerts_by_cycle["2026-11-15"],
+            settings
+                .usage_estimate(scope)
+                .unwrap()
+                .fired_alerts_by_cycle["2026-11-15"],
             [80]
         );
         let next = ledger.summarize_with_settings(now + 60, &settings);
@@ -503,11 +506,14 @@ mod tests {
         let saved = crate::load_settings_with_env(&dirs, false, None);
         let cycle = billing_cycle_key_utc(now, 1);
         assert_eq!(
-            saved.usage_estimates["active"].fired_alerts_by_cycle[&cycle],
+            saved
+                .usage_estimate("active")
+                .unwrap()
+                .fired_alerts_by_cycle[&cycle],
             [80]
         );
         assert_eq!(
-            saved.usage_estimates["other"].fired_alerts_by_cycle[&cycle],
+            saved.usage_estimate("other").unwrap().fired_alerts_by_cycle[&cycle],
             [80, 90]
         );
         assert!(matches!(
@@ -591,7 +597,9 @@ mod tests {
         };
         poll(&mut settings);
         assert!(
-            settings.usage_estimates["active"]
+            settings
+                .usage_estimate("active")
+                .unwrap()
                 .fired_alerts_by_cycle
                 .is_empty()
         );

@@ -188,9 +188,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
             .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
             .cursor(Cursor::Pointer)
             .on_press(move |st: &mut UiState| {
-                let mut cfg = st.app.settings.clone();
-                cfg.theme = pref;
-                st.dispatch(UiCommand::SaveSettings(cfg));
+                st.dispatch(UiCommand::SetTheme(pref));
             })
             .child(preview)
             .child(
@@ -217,9 +215,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
                 mat == WindowMaterial::Solid,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.window_material = WindowMaterial::Solid;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Solid));
                 },
             ),
             seg_item(
@@ -228,9 +224,7 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
                 mat == WindowMaterial::Glass,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.window_material = WindowMaterial::Glass;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Glass));
                 },
             ),
         ],
@@ -316,8 +310,8 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
                     if let Err(message) =
                         meowoo_model::settings::validate_subscription_name(clip.text())
                     {
-                        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
-                        st.sub_edit_error = Some(message.into());
+                        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Name);
+                        st.subscriptions.edit_error = Some(message.into());
                         return true;
                     }
                     false
@@ -365,10 +359,12 @@ fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
                             if !content.text().contains('\n') {
                                 return false;
                             }
-                            st.sub_edit_source_edit.set_revealed(false);
-                            st.sub_edit_source_edit.replace_text(content.text().trim());
-                            st.sub_edit_source_dirty = true;
-                            st.sub_edit_error = None;
+                            st.subscriptions.edit_source.set_revealed(false);
+                            st.subscriptions
+                                .edit_source
+                                .replace_text(content.text().trim());
+                            st.subscriptions.edit_source_dirty = true;
+                            st.subscriptions.edit_error = None;
                             true
                         })
                         .on_input_change(move |st: &mut UiState, _| on_source_change(st))
@@ -488,24 +484,24 @@ fn edit_source_placeholder(sub: &SubscriptionMeta) -> String {
 
 fn subscriptions_section(s: &UiState, p: &Palette) -> El {
     let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
-        if st.app.add_sub_open {
+        if st.subscriptions.add_open {
             st.cancel_subscription_import();
         } else {
-            st.close_subscription_edit();
-            st.sub_more_id = None;
-            st.imported_sub_id = None;
-            st.app.add_sub_open = true;
+            st.subscriptions.close_edit();
+            st.subscriptions.more_id = None;
+            st.subscriptions.imported_id = None;
+            st.subscriptions.add_open = true;
         }
     });
 
     let mut cards_col = card(p).key("set-subscriptions-card").w_full();
-    if s.app.add_sub_open {
+    if s.subscriptions.add_open {
         cards_col = cards_col.child(super::subscription_import::form(s, p, false));
     } else if let Some(success) = super::subscription_import::success(s, p) {
         cards_col = cards_col.child(success);
     }
 
-    if s.app.settings.subscriptions.is_empty() && !s.app.add_sub_open {
+    if s.app.settings.subscriptions.is_empty() && !s.subscriptions.add_open {
         cards_col = cards_col.child(
             el().key("sub-empty").w_full().px(18.0).py(20.0).child(
                 text("尚未添加订阅。当前使用内置默认配置运行，点击右上角「添加订阅」导入链接或本地 YAML。")
@@ -625,8 +621,8 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
             }
 
             let more_id = sub.id.clone();
-            let more_open = s.sub_more_id.as_ref() == Some(&sub.id);
-            let editing_this = s.editing_sub_id.as_deref() == Some(sub.id.as_str());
+            let more_open = s.subscriptions.more_id.as_ref() == Some(&sub.id);
+            let editing_this = s.subscriptions.editing_id.as_deref() == Some(sub.id.as_str());
             let sub_for_edit = sub.clone();
             let mut actions = row()
                 .items_center()
@@ -665,8 +661,8 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                 false,
                 p,
                 move |st| {
-                    if st.editing_sub_id.as_deref() == Some(sub_for_edit.id.as_str()) {
-                        st.close_subscription_edit();
+                    if st.subscriptions.editing_id.as_deref() == Some(sub_for_edit.id.as_str()) {
+                        st.subscriptions.close_edit();
                     } else {
                         st.begin_subscription_edit(&sub_for_edit);
                     }
@@ -680,7 +676,7 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                 false,
                 p,
                 move |st| {
-                    st.sub_more_id = (!more_open).then(|| more_id.clone());
+                    st.subscriptions.more_id = (!more_open).then(|| more_id.clone());
                 },
             ));
 
@@ -727,8 +723,8 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                             true,
                             p,
                             move |st| {
-                                st.sub_more_id = None;
-                                st.sub_delete_id = Some(id.clone());
+                                st.subscriptions.more_id = None;
+                                st.subscriptions.delete_id = Some(id.clone());
                             },
                         )),
                 );
@@ -743,27 +739,27 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
                         save_key: "sub-edit-save",
                         cancel_key: "sub-edit-cancel",
                         error_key: "sub-edit-error",
-                        name_edit: &s.sub_edit_name_edit,
-                        source_edit: &s.sub_edit_source_edit,
+                        name_edit: &s.subscriptions.edit_name,
+                        source_edit: &s.subscriptions.edit_source,
                         source_placeholder: &placeholder,
-                        error: s.sub_edit_error.as_deref(),
-                        error_field: s.sub_edit_error_field,
-                        saving: s.sub_edit_saving,
+                        error: s.subscriptions.edit_error.as_deref(),
+                        error_field: s.subscriptions.edit_error_field,
+                        saving: s.subscriptions.edit_saving,
                         top_divider: true,
                         bottom_divider: i + 1 < len,
-                        name_accessor: |st| &mut st.sub_edit_name_edit,
-                        source_accessor: |st| &mut st.sub_edit_source_edit,
+                        name_accessor: |st| &mut st.subscriptions.edit_name,
+                        source_accessor: |st| &mut st.subscriptions.edit_source,
                         on_name_change: |st| {
-                            st.sub_edit_error = None;
-                            st.sub_edit_error_field = None;
+                            st.subscriptions.edit_error = None;
+                            st.subscriptions.edit_error_field = None;
                         },
                         on_source_change: |st| {
-                            st.sub_edit_source_dirty = true;
-                            st.sub_edit_error = None;
-                            st.sub_edit_error_field = None;
+                            st.subscriptions.edit_source_dirty = true;
+                            st.subscriptions.edit_error = None;
+                            st.subscriptions.edit_error_field = None;
                         },
                         on_submit: submit_subscription_edit,
-                        on_cancel: UiState::close_subscription_edit,
+                        on_cancel: |st| st.subscriptions.close_edit(),
                     },
                     p,
                 );
@@ -776,7 +772,7 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
 }
 
 pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
-    let id = s.sub_delete_id.as_deref()?;
+    let id = s.subscriptions.delete_id.as_deref()?;
     let settings = &s.app.settings;
     let sub = settings.subscriptions.iter().find(|sub| sub.id == id)?;
     let name = settings.subscription_label(sub);
@@ -797,7 +793,7 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
         "请先保留原始链接或配置，删除后无法撤销。"
     };
     let cancel = button_tonal("sub-delete-cancel", None, "取消", p, |st| {
-        st.sub_delete_id = None
+        st.subscriptions.delete_id = None
     })
     .focusable(true)
     .autofocus()
@@ -810,15 +806,15 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
         true,
         p,
         |st| {
-            let Some(id) = st.sub_delete_id.take() else {
+            let Some(id) = st.subscriptions.delete_id.take() else {
                 return;
             };
             if st.dispatch(UiCommand::DeleteSubscription(id.clone())) {
-                if st.editing_sub_id.as_ref() == Some(&id) {
-                    st.close_subscription_edit();
+                if st.subscriptions.editing_id.as_ref() == Some(&id) {
+                    st.subscriptions.close_edit();
                 }
-                if st.imported_sub_id.as_ref() == Some(&id) {
-                    st.imported_sub_id = None;
+                if st.subscriptions.imported_id.as_ref() == Some(&id) {
+                    st.subscriptions.imported_id = None;
                 }
             } else {
                 st.show_toast(
@@ -837,7 +833,7 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
             .key("sub-delete-impact").font(sans(13.0, 400.0).lh(21.0)).color(p.ink2).w_full().wrap())
         .child(text(change).key("sub-delete-target").font(sans(13.0, 500.0)).color(p.ink).w_full().max_lines(3))
         .child(row().w_full().justify_end().gap(8.0).pt(6.0).child(cancel).child(confirm))
-        .into_el().modal(true, |st: &mut UiState| st.sub_delete_id = None).focus_return(format!("sub-more-{id}"));
+        .into_el().modal(true, |st: &mut UiState| st.subscriptions.delete_id = None).focus_return(format!("sub-more-{id}"));
     Some(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(p.shadow_color(if p.dark { 0.48 } else { 0.22 }))
@@ -847,10 +843,10 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
 }
 
 fn submit_subscription_edit(st: &mut UiState) {
-    if st.sub_edit_saving {
+    if st.subscriptions.edit_saving {
         return;
     }
-    let Some(id) = st.editing_sub_id.clone() else {
+    let Some(id) = st.subscriptions.editing_id.clone() else {
         return;
     };
     let Some(existing) = st
@@ -861,53 +857,54 @@ fn submit_subscription_edit(st: &mut UiState) {
         .find(|s| s.id == id)
         .cloned()
     else {
-        st.close_subscription_edit();
+        st.subscriptions.close_edit();
         return;
     };
-    let name = st.sub_edit_name_edit.text.trim().to_string();
-    st.sub_edit_source_edit.set_revealed(false);
-    let raw_src = st.sub_edit_source_edit.text.trim().to_string();
-    let source_change =
-        if raw_src.is_empty() || st.sub_edit_loaded_source.as_deref() == Some(raw_src.as_str()) {
-            None
-        } else {
-            Some(raw_src)
-        };
+    let name = st.subscriptions.edit_name.text.trim().to_string();
+    st.subscriptions.edit_source.set_revealed(false);
+    let raw_src = st.subscriptions.edit_source.text.trim().to_string();
+    let source_change = if raw_src.is_empty()
+        || st.subscriptions.edit_loaded_source.as_deref() == Some(raw_src.as_str())
+    {
+        None
+    } else {
+        Some(raw_src)
+    };
 
     if let Err(message) = existing.validate_edit_name(&name, source_change.is_some()) {
-        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Name);
-        st.sub_edit_error = Some(message.into());
+        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Name);
+        st.subscriptions.edit_error = Some(message.into());
         return;
     }
     if let Some(source) = &source_change
         && let Err(message) = meowoo_model::validate_subscription_input(source)
     {
-        st.sub_edit_error_field = Some(SubscriptionFormErrorField::Source);
-        st.sub_edit_error = Some(message.into());
+        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Source);
+        st.subscriptions.edit_error = Some(message.into());
         return;
     }
     if source_change.is_none() && name == existing.name {
-        st.close_subscription_edit();
+        st.subscriptions.close_edit();
         return;
     }
-    st.sub_edit_error = None;
-    st.sub_edit_error_field = None;
+    st.subscriptions.edit_error = None;
+    st.subscriptions.edit_error_field = None;
     if source_change.is_none() {
         if st.dispatch(UiCommand::EditSubscription {
             id,
             name,
             source: None,
         }) {
-            st.close_subscription_edit();
+            st.subscriptions.close_edit();
         }
     } else if st.dispatch(UiCommand::EditSubscription {
         id: id.clone(),
         name,
         source: source_change,
     }) {
-        st.sub_edit_saving = true;
-        if let Some(session) = st.sub_edit_active_session {
-            st.sub_edit_inflight.push_back((id, session));
+        st.subscriptions.edit_saving = true;
+        if let Some(session) = st.subscriptions.edit_active_session {
+            st.subscriptions.edit_inflight.push_back((id, session));
         }
     }
 }
@@ -2258,9 +2255,9 @@ fn general_section(s: &UiState, p: &Palette) -> El {
                 false,
                 p,
                 |st| {
-                    let mut cfg = st.app.settings.clone();
-                    cfg.manual_exit_check = !cfg.manual_exit_check;
-                    st.dispatch(UiCommand::SaveSettings(cfg));
+                    st.dispatch(UiCommand::SetManualExitCheck(
+                        !st.app.settings.manual_exit_check,
+                    ));
                 },
             ),
             false,

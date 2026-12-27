@@ -83,7 +83,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
             .filter(|c| c.chains.first() == Some(&target.name))
     };
     let count = matches().count();
-    let live = app.core_is_serving() && app.mode != OutboundMode::Direct && !app.conn_paused;
+    let live = app.core_is_serving() && app.mode != OutboundMode::Direct && !s.connections.paused;
     let destination = matches().next().filter(|_| live).map(|c| {
         let name = c.metadata.display_host();
         if matches().all(|other| other.metadata.display_host() == name) {
@@ -96,7 +96,7 @@ pub(super) fn overview(s: &UiState, p: &Palette) -> Option<El> {
         "内核未运行".into()
     } else if app.mode == OutboundMode::Direct {
         "直连模式".into()
-    } else if app.conn_paused {
+    } else if s.connections.paused {
         "连接列表已暂停".into()
     } else if count == 0 {
         "暂无连接".into()
@@ -420,8 +420,7 @@ pub(super) fn editor(s: &UiState, edit: &ChainEditor, p: &Palette) -> El {
         ));
         if app
             .settings
-            .dialer_overrides
-            .get(&edit.subscription_id)
+            .dialer_overrides(&edit.subscription_id)
             .is_some_and(|map| map.contains_key(name))
         {
             header = header.child(button_ghost(

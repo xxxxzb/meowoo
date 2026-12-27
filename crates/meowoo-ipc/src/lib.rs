@@ -8,6 +8,7 @@
 //!   deterministic short-hash fallback that stays under macOS's 104-byte `sockaddr_un.sun_path` limit.
 
 pub mod client;
+pub mod delivery;
 pub mod framing;
 pub mod socket_path;
 
@@ -31,7 +32,7 @@ pub use socket_path::{
 };
 
 /// Bump whenever IPC message schemas, framing, or handshake semantics change incompatibly.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Role of a peer connecting to the resident backend `ui.sock` endpoint.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

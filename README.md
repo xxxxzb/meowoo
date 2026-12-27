@@ -252,11 +252,15 @@ Meowoo.app/Contents/MacOS/
 │   │   └── helper.sock (版本化 IPC)            ──▶ meowoo-helper (按需 TUN 特权助手)
 │   └── ui.sock (0600 + getpeereid 同 UID 校验 + flock 单实例锁 meowoo.lock)
 │         ▲
-│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=3)
+│         │ 长度前缀 JSON 帧 (PROTOCOL_VERSION=4)
 │         ▼
 └── meowoo-window   (按需 GPU 渲染窗口进程 · 关闭窗口后退出)
     └── meowoo-ui   (唯一允许依赖 rune 的 crate · 8 大主页面 + 统一深浅双模主题)
 ```
+
+窗口和常驻进程需要使用同一版 IPC 协议。窗口只发送本次编辑的偏好和目标订阅。保存或清除用量设置时，常驻进程先把待提交的变更写入账本，再原子替换设置文件。窗口收到对应请求的回执后才确认成功。若进程中途退出，重启时以设置文件为准恢复账本。每个订阅的偏好在内存中集中管理，磁盘仍保留原有六张表的 JSON 格式。
+
+IPC v4 为命令回执预留队列空间。队列拥堵时合并高频快照、丢弃超额日志。若窗口一直停止消费，可靠事件也排满了队列，连接会显式断开。重新打开窗口会获取最新状态，不会重放旧回执。最后一个窗口关闭后，常驻进程释放连接、日志、DNS 等前台缓存，继续接管代理、计量流量和更新托盘。
 
 仓库按职责拆分为 **11 个独立 Rust crate**，由 [architecture_dag.rs](crates/meowoo/tests/architecture_dag.rs) 在测试期静态守护依赖边界：
 

@@ -391,7 +391,7 @@ pub fn build_runtime_config_with_system_hosts(
         settings
             .active_subscription_id
             .as_ref()
-            .and_then(|id| settings.dialer_overrides.get(id)),
+            .and_then(|id| settings.dialer_overrides(id)),
     )
 }
 
@@ -1498,9 +1498,7 @@ rules: ['MATCH,Exit']"#;
             active_subscription_id: Some("a".into()),
             ..AppSettings::default()
         };
-        settings
-            .dialer_overrides
-            .insert("a".into(), [("Exit".into(), "Transit".into())].into());
+        settings.set_dialer_override("a".into(), "Exit".into(), "Transit".into());
         let build = |s: &AppSettings| {
             build_runtime_config(s, OutboundMode::Rule, false, Some(raw)).unwrap()
         };

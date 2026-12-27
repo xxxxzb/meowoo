@@ -45,10 +45,10 @@ fn redacted_log(message: &str) -> String {
 }
 
 pub fn view(s: &UiState, p: &Palette) -> El {
-    let lv = s.app.log_level_filter;
-    let logs = s.frozen_logs.as_ref().unwrap_or(&s.app.logs);
+    let lv = s.logs.level;
+    let logs = s.logs.frozen.as_ref().unwrap_or(&s.app.logs);
     let total_logs = logs.len();
-    let trimmed_search = s.app.log_search.trim();
+    let trimmed_search = s.logs.search.text.trim();
     let mut filter_parts = Vec::new();
     if let Some(level) = lv {
         filter_parts.push(level.label().into());
@@ -63,7 +63,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         p,
         vec![
             seg_item("lv-all", "全部", lv.is_none(), p, |st| {
-                st.app.log_level_filter = None;
+                st.logs.level = None;
             }),
             seg_item(
                 "lv-dbg",
@@ -71,7 +71,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 lv == Some(LogLevel::Debug),
                 p,
                 |st| {
-                    st.app.log_level_filter = Some(LogLevel::Debug);
+                    st.logs.level = Some(LogLevel::Debug);
                 },
             ),
             seg_item(
@@ -80,7 +80,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 lv == Some(LogLevel::Info),
                 p,
                 |st| {
-                    st.app.log_level_filter = Some(LogLevel::Info);
+                    st.logs.level = Some(LogLevel::Info);
                 },
             ),
             seg_item(
@@ -89,11 +89,11 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 lv == Some(LogLevel::Warning),
                 p,
                 |st| {
-                    st.app.log_level_filter = Some(LogLevel::Warning);
+                    st.logs.level = Some(LogLevel::Warning);
                 },
             ),
             seg_item("lv-err", "错误", lv == Some(LogLevel::Error), p, |st| {
-                st.app.log_level_filter = Some(LogLevel::Error);
+                st.logs.level = Some(LogLevel::Error);
             }),
         ],
     );
@@ -110,10 +110,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         .collect();
     let filtered_count = filtered.len();
 
-    let count_label = if filtered_count > s.log_limit {
+    let count_label = if filtered_count > s.logs.limit {
         format!(
             "已显示 {} / {filtered_count} 条 · 缓存 {total_logs} 条",
-            s.log_limit
+            s.logs.limit
         )
     } else if is_filtered && total_logs > 0 {
         format!("匹配 {filtered_count} / {total_logs} 条 · 最新在上")
@@ -146,25 +146,28 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 .gap(8.0)
                 .child(search_box(
                     "log-search",
-                    &s.log_search_edit,
+                    &s.logs.search,
                     "搜索时间、模块或内容",
                     196.0,
                     p,
-                    |st| &mut st.log_search_edit,
-                    |st, _| st.app.log_search = st.log_search_edit.text.clone(),
+                    |st| &mut st.logs.search,
+                    |_, _| {},
                 ))
                 .child(button_tonal(
                     "log-pause",
-                    Some(if s.app.log_paused {
+                    Some(if s.logs.frozen.is_some() {
                         &icons::PLAY
                     } else {
                         &icons::PAUSE
                     }),
-                    if s.app.log_paused { "继续" } else { "暂停" },
+                    if s.logs.frozen.is_some() {
+                        "继续"
+                    } else {
+                        "暂停"
+                    },
                     p,
                     |st| {
-                        st.app.log_paused = !st.app.log_paused;
-                        st.frozen_logs = st.app.log_paused.then(|| st.app.logs.clone());
+                        st.logs.frozen = st.logs.frozen.is_none().then(|| st.app.logs.clone());
                     },
                 ))
                 .child(button_ghost(
@@ -180,7 +183,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 )),
         );
 
-    let visible: Vec<_> = filtered.into_iter().take(s.log_limit).collect();
+    let visible: Vec<_> = filtered.into_iter().take(s.logs.limit).collect();
     let row_count = visible.len();
     let has_rows = !visible.is_empty();
     let rows: Vec<El> = if !has_rows {
@@ -195,9 +198,8 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             }
         };
         vec![table_empty_state("log-empty-state", reason, p, |st| {
-            st.app.log_level_filter = None;
-            st.app.log_search.clear();
-            st.log_search_edit.clear();
+            st.logs.level = None;
+            st.logs.search.clear();
         })]
     } else {
         visible
@@ -216,7 +218,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                     .role("button")
                     .label("展开或收起日志")
                     .on_press(move |st: &mut UiState| {
-                        st.log_expanded = (st.log_expanded != Some(id)).then_some(id)
+                        st.logs.expanded = (st.logs.expanded != Some(id)).then_some(id)
                     })
                     .key(format!("log-{}", entry.id))
                     .w_full()
@@ -268,7 +270,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 if entry.level == LogLevel::Error {
                     r = r.fill(p.bad_row);
                 }
-                if s.log_expanded == Some(id) {
+                if s.logs.expanded == Some(id) {
                     let preview = redacted_log(&entry.message);
                     col().w_full().child(r).child(
                         col()
@@ -328,7 +330,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             None,
             "加载更多",
             p,
-            |st| st.log_limit += 150,
+            |st| st.logs.limit += 150,
         ));
     }
     if has_rows {

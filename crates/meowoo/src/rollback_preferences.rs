@@ -61,7 +61,10 @@ fn saved_preferences(dirs: &AppDirs) -> Option<Preferences> {
         if !valid_id(&sub.id) {
             continue;
         }
-        if let Some(config) = settings.usage_estimates.get(&sub.id)
+        if let Some(config) = settings
+            .subscription_states
+            .get(&sub.id)
+            .and_then(|state| state.usage_estimate.as_ref())
             && has_plan(&sub, config)
             && config.reset_offset != BillingOffset::default()
         {
@@ -148,7 +151,10 @@ pub(crate) fn restore(dirs: &AppDirs, raw: &str, settings: &mut AppSettings) {
             if let Some(&offset) = prefs.reset_offset_minutes.get(id)
                 && offset != BillingOffset::default()
                 && valid_id(id)
-                && let Some(config) = settings.usage_estimates.get_mut(id)
+                && let Some(config) = settings
+                    .subscription_states
+                    .get_mut(id)
+                    .and_then(|state| state.usage_estimate.as_mut())
                 && has_plan(sub, config)
                 && let Some(entry) = doc["usage_estimates"][id].as_object_mut()
                 && !entry.contains_key("reset_offset_minutes")
@@ -205,8 +211,10 @@ mod tests {
             cfg.reset_day = cfg.reset_offset.date(NOW).day;
             cfg.system_notifications_enabled = true;
             settings
-                .node_favorites
-                .insert(id.into(), vec!["private node".into()]);
+                .subscription_states
+                .entry(id.into())
+                .or_default()
+                .node_favorites = Some(vec!["private node".into()]);
         }
         settings
     }
@@ -299,9 +307,15 @@ mod tests {
             assert!(!path(&dirs).exists());
             assert!(loaded.privacy_mode && loaded.manual_exit_check);
             assert_eq!(loaded.mixed_port.get(), port);
-            assert_eq!(loaded.usage_estimates["test"].reset_offset, 330.into());
-            assert!(!loaded.usage_estimates["test"].system_notifications_enabled);
-            assert!(loaded.node_favorites.is_empty());
+            let config = loaded.usage_estimate("test").unwrap();
+            assert_eq!(config.reset_offset, 330.into());
+            assert!(!config.system_notifications_enabled);
+            assert!(
+                loaded
+                    .subscription_states
+                    .values()
+                    .all(|state| state.node_favorites.is_none())
+            );
             back.sync_subscription_clocks(&loaded, NOW + 1);
             let summary = back.summarize_with_settings(NOW + 1, &loaded);
             assert_eq!(
@@ -331,7 +345,7 @@ mod tests {
         let loaded = load_settings_with_env(&dirs, false, None);
         assert!(!loaded.privacy_mode && !loaded.manual_exit_check);
         assert_eq!(
-            loaded.usage_estimates["test"].reset_offset,
+            loaded.usage_estimate("test").unwrap().reset_offset,
             BillingOffset::default()
         );
     }
@@ -343,18 +357,21 @@ mod tests {
         let mut settings = configured(&["kept", "removed", "no-plan", "cleared", "utc"]);
         snapshot(&dirs, &settings);
         settings.subscriptions.retain(|s| s.id != "removed");
-        settings.usage_estimates.remove("no-plan");
+        settings.remove_usage_estimate("no-plan");
         settings.usage_estimate_mut(Some("cleared")).quota_bytes = None;
         let mut old = old_writer(&settings);
         old["usage_estimates"]["utc"]["reset_offset_minutes"] = 0.into();
         rewrite(&dirs, &old);
         let loaded = load_settings_with_env(&dirs, false, None);
-        assert_eq!(loaded.usage_estimates["kept"].reset_offset, 330.into());
+        assert_eq!(
+            loaded.usage_estimate("kept").unwrap().reset_offset,
+            330.into()
+        );
         assert!(!loaded.subscriptions.iter().any(|s| s.id == "removed"));
-        assert!(!loaded.usage_estimates.contains_key("no-plan"));
+        assert!(loaded.usage_estimate("no-plan").is_none());
         for id in ["removed", "cleared", "utc"] {
             assert_eq!(
-                loaded.usage_estimates[id].reset_offset,
+                loaded.usage_estimate(id).unwrap().reset_offset,
                 BillingOffset::default()
             );
         }

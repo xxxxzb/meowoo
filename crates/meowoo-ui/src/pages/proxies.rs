@@ -59,17 +59,16 @@ impl NodeFilter {
 
 impl UiState {
     pub(crate) fn clear_proxy_filters(&mut self) {
-        self.node_filter = NodeFilter::All;
-        self.app.proxy_region = RegionFilter::All;
-        self.app.proxy_search.clear();
-        self.proxy_search_edit.clear();
+        self.proxy.node_filter = NodeFilter::All;
+        self.proxy.region = RegionFilter::All;
+        self.proxy.search.clear();
     }
 
     pub fn go_to_proxy_group(&mut self, group: Option<String>) {
         self.go(Page::Proxies);
-        self.focus_proxy_group = true;
+        self.proxy.focus_group = true;
         self.clear_proxy_filters();
-        self.app.selected_group = group
+        self.proxy.selected_group = group
             .filter(|name| self.app.proxy_page_group(name).is_some())
             .or_else(|| self.app.default_proxy_group().map(|g| g.name.clone()));
     }
@@ -97,7 +96,7 @@ impl UiState {
             })
             .map(|group| group.name.clone());
         self.go_to_proxy_group(target);
-        self.node_filter = NodeFilter::LowMultiplier;
+        self.proxy.node_filter = NodeFilter::LowMultiplier;
     }
 }
 
@@ -125,10 +124,9 @@ fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Mem
     let settings = &s.app.settings;
     let default_cfg = StatsUsageConfig::default();
     let cfg = settings
-        .usage_estimates
-        .get(settings.active_rule_scope_key())
+        .usage_estimate(settings.active_rule_scope_key())
         .unwrap_or(&default_cfg);
-    let search = s.app.proxy_search.trim();
+    let search = s.proxy.search.text.trim();
     let recent = settings.recent_nodes();
     let mut members: Vec<_> = group
         .into_iter()
@@ -137,7 +135,7 @@ fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Mem
             let info = s.app.proxies.proxies.get(name);
             let leaf = info.is_some_and(ProxyNode::is_leaf_node);
             let kind = info.map_or("未知", |n| n.proxy_type.as_str());
-            if let RegionFilter::Region(region) = s.app.proxy_region
+            if let RegionFilter::Region(region) = s.proxy.region
                 && (!leaf || classify_region(name) != region)
             {
                 return None;
@@ -150,7 +148,7 @@ fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Mem
             }
             let favorite = leaf && settings.favorite_nodes().contains(name);
             let multiplier = if leaf { multiplier(name, cfg) } else { None };
-            let matches = match s.node_filter {
+            let matches = match s.proxy.node_filter {
                 NodeFilter::All => true,
                 NodeFilter::Favorites => favorite,
                 NodeFilter::Recent => leaf && recent.contains(name),
@@ -167,12 +165,12 @@ fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Mem
             })
         })
         .collect();
-    if s.app.proxy_sort == ProxySort::DelayAsc {
+    if s.proxy.sort == ProxySort::DelayAsc {
         members.sort_by_key(|m| match m.delay {
             DelayStatus::Success(ms) => u32::from(ms),
             _ => u32::MAX,
         });
-    } else if s.node_filter == NodeFilter::Recent {
+    } else if s.proxy.node_filter == NodeFilter::Recent {
         members.sort_by_key(|m| recent.iter().position(|name| name == m.name));
     }
     members
@@ -192,11 +190,11 @@ fn node_grid_version(
     current_now.hash(&mut hasher);
     testing.hash(&mut hasher);
     cols.hash(&mut hasher);
-    s.app.proxy_region.hash(&mut hasher);
-    s.app.proxy_search.trim().hash(&mut hasher);
-    s.app.proxy_sort.hash(&mut hasher);
-    s.node_filter.hash(&mut hasher);
-    s.proxy_names_expanded.hash(&mut hasher);
+    s.proxy.region.hash(&mut hasher);
+    s.proxy.search.text.trim().hash(&mut hasher);
+    s.proxy.sort.hash(&mut hasher);
+    s.proxy.node_filter.hash(&mut hasher);
+    s.proxy.names_expanded.hash(&mut hasher);
     (s.app.uptime_secs / 60).hash(&mut hasher);
     (p.dark, p.translucent, p.appearance_matched).hash(&mut hasher);
     members.hash(&mut hasher);
@@ -225,8 +223,8 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     let group_count = groups.len();
     let global = s.app.global_proxy_group();
     let pinned = usize::from(global.is_some());
-    let group_drag = s.group_drag.filter(|d| d.dragging);
-    let active_group = s.app.selected_proxy_group();
+    let group_drag = s.proxy.drag.filter(|d| d.dragging);
+    let active_group = s.proxy.group(&s.app);
     let active_group_name = active_group.map_or("暂无策略组", |g| g.name.as_str());
 
     let group_rows: Vec<El> = global
@@ -258,11 +256,11 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 .press_scale(0.98)
                 .cursor(Cursor::Pointer)
                 .on_press(move |st: &mut UiState| {
-                    if std::mem::take(&mut st.group_drop_swallows_press) {
+                    if std::mem::take(&mut st.proxy.drop_swallows_press) {
                         return;
                     }
-                    st.app.selected_group = Some(name_clone.clone());
-                    st.app.proxy_region = RegionFilter::All;
+                    st.proxy.selected_group = Some(name_clone.clone());
+                    st.proxy.region = RegionFilter::All;
                 })
                 .child(
                     el().size(28.0, 28.0)
@@ -310,22 +308,22 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                     .on_drag(
                         move |st: &mut UiState, d: &mut Drag, tx: &mut Tx| match d.phase {
                             Phase::Down => {
-                                st.group_drop_swallows_press = false;
-                                st.group_drag = Some(GroupDrag::press(index));
+                                st.proxy.drop_swallows_press = false;
+                                st.proxy.drag = Some(GroupDrag::press(index));
                             }
                             Phase::Move => {
-                                if let Some(drag) = st.group_drag.as_mut() {
+                                if let Some(drag) = st.proxy.drag.as_mut() {
                                     tx.animated();
                                     drag.follow(group_count, d.dy, d.h, GROUP_ROW_GAP);
                                 }
                             }
                             Phase::Up => {
-                                let drop = st.group_drag.take().filter(|drag| drag.dragging);
+                                let drop = st.proxy.drag.take().filter(|drag| drag.dragging);
                                 // Rune queues this release's `on_press` only when it lands inside
                                 // the row, so only then is there a press to swallow.
                                 let inside =
                                     (0.0..=d.w).contains(&d.x) && (0.0..=d.h).contains(&d.y);
-                                st.group_drop_swallows_press =
+                                st.proxy.drop_swallows_press =
                                     drop.is_some() && !d.cancelled() && inside;
                                 if let Some(drag) = drop
                                     && !d.cancelled()
@@ -393,7 +391,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                         .w_full()
                         .font(sans(13.0, 500.0))
                         .color(p.ink),
-                    s.proxy_names_expanded,
+                    s.proxy.names_expanded,
                 )),
         );
     }
@@ -457,7 +455,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
     let core_running = s.app.core_status.is_running();
     let test_group_name = active_group_name.to_owned();
     let test_subscription = s.app.settings.active_subscription_id.clone();
-    let sort_active = s.app.proxy_sort == ProxySort::DelayAsc;
+    let sort_active = s.proxy.sort == ProxySort::DelayAsc;
 
     let head = row()
         .key("px-group-header")
@@ -477,7 +475,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                         .w_full()
                         .font(sans(24.0, 600.0).lh(29.0))
                         .color(p.ink),
-                    s.proxy_names_expanded,
+                    s.proxy.names_expanded,
                 ))
                 .child(
                     row()
@@ -506,7 +504,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                                 .grow(1.0)
                                 .font(sans(12.0, 500.0))
                                 .color(p.ink2),
-                            s.proxy_names_expanded,
+                            s.proxy.names_expanded,
                         )),
                 ),
         )
@@ -526,7 +524,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                             false,
                             p,
                             |st| {
-                                st.app.proxy_sort = match st.app.proxy_sort {
+                                st.proxy.sort = match st.proxy.sort {
                                     ProxySort::ConfigOrder => ProxySort::DelayAsc,
                                     ProxySort::DelayAsc => ProxySort::ConfigOrder,
                                 };
@@ -570,21 +568,21 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 .child(button_ghost(
                     "px-expand-names",
                     None,
-                    if s.proxy_names_expanded {
+                    if s.proxy.names_expanded {
                         "收起名称"
                     } else {
                         "展开名称"
                     },
-                    s.proxy_names_expanded,
+                    s.proxy.names_expanded,
                     false,
                     p,
-                    |st| st.proxy_names_expanded = !st.proxy_names_expanded,
+                    |st| st.proxy.names_expanded = !st.proxy.names_expanded,
                 )),
         );
 
-    let chips: Vec<El> = s
-        .app
-        .selected_group_region_counts()
+    let chips: Vec<El> = active_group
+        .map(|group| s.app.group_region_counts(group))
+        .unwrap_or_default()
         .into_iter()
         .map(|(rf, count)| {
             let label = match rf {
@@ -595,9 +593,9 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 format!("region-{label}"),
                 label,
                 Some(count),
-                s.app.proxy_region == rf,
+                s.proxy.region == rf,
                 p,
-                move |st| st.app.proxy_region = rf,
+                move |st| st.proxy.region = rf,
             )
         })
         .collect();
@@ -613,10 +611,10 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
             key,
             filter.label(),
             None,
-            s.node_filter == filter,
+            s.proxy.node_filter == filter,
             p,
             move |st| {
-                st.node_filter = if st.node_filter == filter {
+                st.proxy.node_filter = if st.proxy.node_filter == filter {
                     NodeFilter::All
                 } else {
                     filter
@@ -645,12 +643,12 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) -> El {
                 )
                 .child(search_box(
                     "px-search",
-                    &s.proxy_search_edit,
+                    &s.proxy.search,
                     "搜索节点",
                     if narrow { 176.0 } else { 200.0 },
                     p,
-                    |st| &mut st.proxy_search_edit,
-                    |st, _| st.app.proxy_search = st.proxy_search_edit.text.clone(),
+                    |st| &mut st.proxy.search,
+                    |_, _| {},
                 )),
         );
 
@@ -856,13 +854,13 @@ fn empty_state_view(s: &UiState, p: &Palette, content_w: f32, content_h: f32) ->
 
 fn nodes_empty_box(s: &UiState, p: &Palette) -> El {
     let mut parts = Vec::new();
-    if s.node_filter != NodeFilter::All {
-        parts.push(s.node_filter.label().to_owned());
+    if s.proxy.node_filter != NodeFilter::All {
+        parts.push(s.proxy.node_filter.label().to_owned());
     }
-    if let RegionFilter::Region(code) = s.app.proxy_region {
+    if let RegionFilter::Region(code) = s.proxy.region {
         parts.push(code.label().to_string());
     }
-    let trimmed_search = s.app.proxy_search.trim();
+    let trimmed_search = s.proxy.search.text.trim();
     if !trimmed_search.is_empty() {
         parts.push(format!("「{trimmed_search}」"));
     }
@@ -935,7 +933,7 @@ fn node_card(
                 .font(sans(13.0, 500.0))
                 .color(p.ink)
                 .grow(1.0),
-            s.proxy_names_expanded,
+            s.proxy.names_expanded,
         ));
     if selected {
         top = top.child(
@@ -967,9 +965,10 @@ fn node_card(
                 .cursor(Cursor::Pointer)
                 .hover(p.nav_hover)
                 .on_press(move |st: &mut UiState| {
-                    let mut settings = st.app.settings.clone();
-                    settings.toggle_favorite_node(&name);
-                    st.dispatch(UiCommand::SaveSettings(settings));
+                    st.dispatch(UiCommand::ToggleFavoriteNode {
+                        subscription_id: st.app.settings.active_subscription_id.clone(),
+                        node: name.clone(),
+                    });
                 })
                 .child(
                     text(if member.favorite { "★" } else { "☆" })

@@ -623,6 +623,48 @@ pub struct StatsUsageConfig {
     pub fired_alerts_by_cycle: BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsagePreferences {
+    pub quota_bytes: u64,
+    pub reset_day: u8,
+    pub reset_offset: BillingOffset,
+    pub auto_parse_multiplier: bool,
+    pub alerts_enabled: bool,
+    pub system_notifications_enabled: bool,
+    pub alert_thresholds_pct: Vec<u8>,
+}
+
+impl UsagePreferences {
+    pub fn apply_to(&self, config: &mut StatsUsageConfig, as_of: u64) -> Result<(), &'static str> {
+        if !(1..=100_000_u64 << 30).contains(&self.quota_bytes)
+            || !(1..=31).contains(&self.reset_day)
+        {
+            return Err("套餐总额或重置日超出范围");
+        }
+        config.quota_bytes = Some(self.quota_bytes);
+        config.reset_day = self.reset_day;
+        config.reset_offset = self.reset_offset;
+        config.auto_parse_multiplier = self.auto_parse_multiplier;
+        config.alerts_enabled = self.alerts_enabled;
+        config.system_notifications_enabled = self.system_notifications_enabled;
+        config
+            .alert_thresholds_pct
+            .clone_from(&self.alert_thresholds_pct);
+        config.normalize_thresholds();
+        if as_of > 0
+            && let Some(cal) = config
+                .calibration
+                .as_mut()
+                .filter(|c| c.anchored_at_unix > 0)
+        {
+            cal.cycle_key = self
+                .reset_offset
+                .cycle_key(cal.anchored_at_unix.min(as_of), self.reset_day);
+        }
+        Ok(())
+    }
+}
+
 impl Default for StatsUsageConfig {
     fn default() -> Self {
         Self {
@@ -670,7 +712,7 @@ impl StatsUsageConfig {
     }
 
     /// Converts quota and billing reset fields into the persistent [`SubscriptionUsageConfig`]
-    /// accepted by `UiCommand::ConfigureSubscriptionUsage`.
+    /// used by the resident ledger.
     #[must_use]
     pub fn to_ledger_config(&self) -> SubscriptionUsageConfig {
         SubscriptionUsageConfig {
@@ -1045,6 +1087,24 @@ pub fn resolve_usage_view_with_node_bytes(
     accounting: Option<&TrafficAccountingSummary>,
     fallback_node_raw_bytes: Option<&[(String, u64)]>,
 ) -> ResolvedUsageView {
+    resolve_usage_view_with_totals(
+        sub,
+        cfg,
+        telemetry,
+        accounting,
+        fallback_node_raw_bytes,
+        None,
+    )
+}
+
+pub(crate) fn resolve_usage_view_with_totals(
+    sub: Option<&SubscriptionMeta>,
+    cfg: &StatsUsageConfig,
+    telemetry: Option<&UsageCycleTelemetry>,
+    accounting: Option<&TrafficAccountingSummary>,
+    fallback_node_raw_bytes: Option<&[(String, u64)]>,
+    released_totals: Option<(u64, u64)>,
+) -> ResolvedUsageView {
     let sub_id = sub.map(|s| s.id.clone()).unwrap_or_default();
     let scope_key = AppSettings::rule_scope_key(sub.map(|s| s.id.as_str()));
     let sub_name = sub.map_or_else(|| "默认配置".into(), |s| s.name.clone());
@@ -1159,12 +1219,18 @@ pub fn resolve_usage_view_with_node_bytes(
         .collect();
     node_breakdown.sort_by_key(|row| std::cmp::Reverse(row.weighted_bytes));
 
-    let node_raw_sum = node_breakdown
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.raw_bytes));
-    let node_weighted_sum = node_breakdown
-        .iter()
-        .fold(0u64, |acc, r| acc.saturating_add(r.weighted_bytes));
+    let (node_raw_sum, node_weighted_sum) = if node_breakdown.is_empty() {
+        released_totals.unwrap_or_default()
+    } else {
+        node_breakdown
+            .iter()
+            .fold((0u64, 0u64), |(raw, weighted), row| {
+                (
+                    raw.saturating_add(row.raw_bytes),
+                    weighted.saturating_add(row.weighted_bytes),
+                )
+            })
+    };
 
     let ledger_cycle_weighted: Option<u64> = ledger_sub.map(|s| s.cycle_weighted_proxy_bytes);
     let ledger_in_cycle = ledger_sub.is_some_and(|ls| {
@@ -1918,10 +1984,15 @@ fn take_usage_alert(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatsState {
+    #[serde(skip)]
     pub tab: StatsTab,
+    #[serde(skip)]
     pub range: StatsRange,
+    #[serde(skip)]
     pub rank_dim: StatsRankDimension,
+    #[serde(skip)]
     pub rank_live: bool,
+    #[serde(skip)]
     pub selected_subscription_id: Option<String>,
     pub split_by_range: BTreeMap<StatsRange, SplitPeriodData>,
     pub usage_telemetry_by_sub: BTreeMap<String, UsageCycleTelemetry>,

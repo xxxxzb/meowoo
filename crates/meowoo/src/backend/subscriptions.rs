@@ -157,6 +157,7 @@ pub(super) struct TimedDownload {
 }
 
 pub(super) struct CompletedDownload {
+    receipt: Option<usage::SyncReceipt>,
     pub(super) download: Download,
     downloaded_at_unix: u64,
     preview_id: Option<u64>,
@@ -166,6 +167,7 @@ pub(super) struct CompletedDownload {
 }
 
 struct ActiveDownload {
+    receipt: Option<usage::SyncReceipt>,
     operation: SubscriptionRequest,
     handle: AbortHandle,
     update_usage: bool,
@@ -231,6 +233,33 @@ impl SubscriptionJobs {
         });
     }
 
+    pub(super) fn cancel_source_requests(&mut self, id: &str) {
+        self.cancel_refresh(id);
+        self.cancel_usage(id);
+    }
+
+    pub(super) fn start_remote_edit(
+        &mut self,
+        id: &str,
+        name: &str,
+        url: &str,
+        emit: &Emitter,
+    ) -> Result<(), String> {
+        let fetcher = SubscriptionFetcher::new()
+            .map_err(|err| emit.import_error("初始化下载器失败", format_config_gen_error(&err)))?;
+        let (id, name, url) = (id.to_owned(), name.to_owned(), url.to_owned());
+        self.start(SubscriptionRequest::Edit(id.clone()), async move {
+            let result = fetcher.fetch(&url).await;
+            Download::Edit {
+                id,
+                name,
+                url,
+                result,
+            }
+        });
+        Ok(())
+    }
+
     pub(super) fn cancel_edit(&mut self, id: &str, emit: &Emitter) {
         self.active.retain(|_, task| {
             if matches!(&task.operation, SubscriptionRequest::Edit(key) if key == id) {
@@ -265,6 +294,24 @@ impl SubscriptionJobs {
         operation: SubscriptionRequest,
         request: impl std::future::Future<Output = Download> + Send + 'static,
     ) {
+        self.start_tracked(operation, None, request);
+    }
+
+    pub(super) fn start_usage(
+        &mut self,
+        id: String,
+        receipt: usage::SyncReceipt,
+        request: impl std::future::Future<Output = Download> + Send + 'static,
+    ) {
+        self.start_tracked(SubscriptionRequest::Usage(id), Some(receipt), request);
+    }
+
+    fn start_tracked(
+        &mut self,
+        operation: SubscriptionRequest,
+        receipt: Option<usage::SyncReceipt>,
+        request: impl std::future::Future<Output = Download> + Send + 'static,
+    ) {
         let limit = Arc::clone(&self.limit);
         let task = self.tasks.spawn(async move {
             let _permit = limit.acquire().await;
@@ -289,6 +336,7 @@ impl SubscriptionJobs {
         self.active.insert(
             task.id(),
             ActiveDownload {
+                receipt,
                 operation,
                 handle: task,
                 update_usage,
@@ -312,6 +360,7 @@ impl SubscriptionJobs {
         }
         match result {
             Ok((_, response)) => Some(CompletedDownload {
+                receipt: task.receipt,
                 download: response.download,
                 downloaded_at_unix: response.downloaded_at_unix,
                 preview_id: match task.operation {
@@ -599,6 +648,7 @@ impl<
 
     pub(super) async fn finish_subscription(&mut self, completed: CompletedDownload) {
         let CompletedDownload {
+            receipt: _receipt,
             download,
             downloaded_at_unix,
             preview_id,
@@ -691,7 +741,7 @@ impl<
                             if res.userinfo.used_bytes.is_some() {
                                 set_usage_snapshot(sub, &res.userinfo);
                                 sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                                     cfg.calibration = None;
                                 }
                             } else if had_prev_provider_usage {
@@ -833,7 +883,7 @@ impl<
                 sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
                 set_usage_snapshot(sub, &res.userinfo);
                 sub.total_bytes = res.userinfo.total_bytes;
-                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                     cfg.calibration = None;
                 }
                 if !self.commit_profile_refresh(&id, &res.body, next).await {
@@ -874,8 +924,7 @@ impl<
                 }
                 if source_changed {
                     // Requests started during the edit still used the previous URL.
-                    self.subscriptions.cancel_refresh(&id);
-                    self.subscriptions.cancel_usage(&id);
+                    self.subscriptions.cancel_source_requests(&id);
                 }
                 if !prev_was_remote {
                     let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
@@ -923,7 +972,7 @@ impl<
                                     update_expiry(sub, userinfo.expire_unix);
                                     sub.mark_updated("刚刚校准", downloaded_at_unix);
                                 }
-                                if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
+                                if let Some(cfg) = next.existing_usage_estimate_mut(&sub_id) {
                                     cfg.calibration = None;
                                 }
                             }) {
@@ -1262,7 +1311,10 @@ impl<
         body: &str,
         mut next: AppSettings,
     ) -> bool {
-        if let Some(overlay) = next.rule_overlays.get_mut(id)
+        if let Some(overlay) = next
+            .subscription_states
+            .get_mut(id)
+            .and_then(|state| state.rule_overlay.as_mut())
             && overlay.has_insertions()
             && let Ok(base) = extract_base_rules(Some(body))
         {
@@ -1284,16 +1336,13 @@ impl<
             return false;
         }
 
-        let is_active = self.settings.active_subscription_id.as_deref() == Some(id);
-        let committed = if is_active {
-            self.apply_settings_change(&next, self.streams.visibility().with_tray())
-                .await
+        let change = if self.settings.active_subscription_id.as_deref() == Some(id) {
+            SettingsChange::RefreshProfile
         } else {
-            save_or_notify(&self.dirs, &next, &self.emit)
+            SettingsChange::Persist
         };
-        if committed {
-            self.settings = next;
-        } else {
+        let committed = self.commit_settings(next, change).await.is_some();
+        if !committed {
             let restored = match previous {
                 Some(bytes) => atomic_write_private(&path, &bytes),
                 None => std::fs::remove_file(&path),
@@ -1302,15 +1351,9 @@ impl<
                 self.emit
                     .toast_formatted_error("恢复原订阅失败", format_io_error("恢复订阅文件", &err));
             }
+            self.publish_settings();
         }
-        if !is_active || !committed {
-            self.emit
-                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
-        }
-        self.emit.send(BackendEvent::Subscriptions(
-            self.settings.subscriptions.clone(),
-            self.settings.active_subscription_id.clone(),
-        ));
+        self.publish_subscriptions();
         committed
     }
 
@@ -1323,30 +1366,18 @@ impl<
         let count = meta.node_count;
         let mut next = self.settings.clone();
         next.subscriptions.push(meta);
-        let committed = if activate {
+        let change = if activate {
             next.active_subscription_id = Some(id.clone());
-            self.apply_settings_change_inner(
-                SettingsChange::Switch(&mut next),
-                self.streams.visibility(),
-            )
-            .await
-        } else if save_or_notify(&self.dirs, &next, &self.emit) {
-            self.emit
-                .send(BackendEvent::Settings(Box::new(next.clone())));
-            Some(AppliedSettings::default())
+            SettingsChange::Switch
         } else {
-            None
+            SettingsChange::Persist
         };
         if let Some(AppliedSettings {
             proxies,
             usage_alerted,
-        }) = committed
+        }) = self.commit_settings(next, change).await
         {
-            self.settings = next;
-            self.emit.send(BackendEvent::Subscriptions(
-                self.settings.subscriptions.clone(),
-                self.settings.active_subscription_id.clone(),
-            ));
+            self.publish_subscriptions();
             if !usage_alerted {
                 self.emit.toast(
                     ToastLevel::Success,
@@ -1375,12 +1406,8 @@ impl<
         } else {
             let _ = std::fs::remove_file(self.dirs.profile_path(&id));
             let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
-            self.emit
-                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
-            self.emit.send(BackendEvent::Subscriptions(
-                self.settings.subscriptions.clone(),
-                self.settings.active_subscription_id.clone(),
-            ));
+            self.publish_settings();
+            self.publish_subscriptions();
             false
         }
     }
@@ -1642,7 +1669,7 @@ pub(super) async fn validate_candidate_profile(
     .map_err(|e| format_config_gen_error(&e))?;
     validate(base).await?;
     if let Some(id) = subscription_id
-        && eff.dialer_overrides.contains_key(id)
+        && eff.dialer_overrides(id).is_some()
     {
         eff.active_subscription_id = Some(id.to_owned());
         let with_dialers = build_runtime_config_with_system_hosts(

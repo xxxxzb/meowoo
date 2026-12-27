@@ -42,7 +42,7 @@ MEOWOO_DEMO=1 cargo run -p meowoo-window
    - `unsafe_code = "forbid"`、`await_holding_lock = "deny"`、`dbg_macro = "deny"`。
    - Clippy 以 `-D warnings` 作为门禁。
 3. **回归测试要求**
-   - 改动 UI 页面或交互：在 `crates/meowoo-ui/src/page_regression_tests.rs` 补充无头 `Runtime` 回归测试，并使用 `--snap` / `--chrome` 检查渲染截图。
+   - 改动 UI 页面或交互：在 `crates/meowoo-ui/src/page_regression_tests/` 补充无头 `Runtime` 回归测试，并使用 `--snap` / `--chrome` 检查渲染截图。
    - 改动核心监督状态机（`crates/meowoo-model/src/core_machine.rs`）：同步更新并运行形式化模型检验 `cargo test -p meowoo-model --test formal_core_machine -- --nocapture`。
    - 改动后台、内核托管、Helper 或平台适配：补充对应的 Rust 单元或集成测试。
 

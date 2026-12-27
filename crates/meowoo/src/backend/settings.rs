@@ -179,9 +179,11 @@ async fn verify_resolved_rules(
     Ok(())
 }
 
-pub(super) enum SettingsChange<'a> {
-    Edit(&'a AppSettings),
-    Switch(&'a mut AppSettings),
+pub(super) enum SettingsChange {
+    Persist,
+    Edit,
+    RefreshProfile,
+    Switch,
 }
 
 #[derive(Default)]
@@ -200,6 +202,22 @@ impl<
     K: CredentialStore + 'static,
 > BackendRuntime<B, H, K>
 {
+    pub(super) fn edit_active_preferences(
+        &mut self,
+        subscription_id: Option<String>,
+        edit: impl FnOnce(&mut AppSettings),
+    ) {
+        if subscription_id != self.settings.active_subscription_id {
+            self.emit
+                .send(BackendEvent::Settings(Box::new(self.settings.clone())));
+            return;
+        }
+        edit_settings(&self.dirs, &mut self.settings, &self.emit, |settings| {
+            edit(settings);
+            settings.prune_orphaned_subscription_state();
+        });
+    }
+
     pub(super) async fn sync_adopted_rules(
         &self,
         core: &CoreClient,
@@ -594,21 +612,122 @@ impl<
         disk.map_err(|err| err.to_string())
     }
 
-    pub(super) async fn apply_settings_change(
-        &mut self,
-        candidate: &AppSettings,
-        visibility: UiVisibility,
-    ) -> bool {
-        self.apply_settings_change_inner(SettingsChange::Edit(candidate), visibility)
-            .await
-            .is_some()
+    pub(super) async fn set_log_level(&mut self, level: meowoo_model::LogLevel) {
+        if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+            next.log_level = level;
+        }) {
+            return;
+        }
+        if let Some(c) = self.client.as_ref() {
+            if let Err(e) = c.set_log_level(level).await {
+                self.emit
+                    .toast_formatted_error("切换日志级别失败", format_client_error(&e));
+            } else {
+                self.streams
+                    .reconcile(Some(c), self.machine.has_live_core(), level, &self.emit);
+            }
+        }
     }
 
-    pub(super) async fn apply_settings_change_inner(
+    pub(super) fn set_login_item(&mut self, enabled: bool) {
+        match set_launch_at_login(enabled) {
+            Ok(()) => {
+                edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+                    next.launch_at_login = enabled;
+                });
+            }
+            Err(e) => {
+                self.publish_settings();
+                let formatted = format_login_item_error(&e);
+                self.emit.toast_with_detail(
+                    ToastLevel::Info,
+                    "无法修改登录项",
+                    Some(formatted.summary),
+                    formatted.detail,
+                );
+            }
+        }
+    }
+
+    pub(super) fn set_auto_check_app_update(&mut self, enabled: bool) {
+        if edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
+            next.auto_check_app_update = enabled;
+        }) {
+            self.app_updater.set_auto_check(enabled);
+        }
+    }
+
+    pub(super) fn set_privacy_mode(&mut self, enabled: bool) {
+        self.settings.privacy_mode = enabled;
+        let persisted = save_or_notify(&self.dirs, &self.settings, &self.emit);
+        self.emit
+            .send(BackendEvent::PrivacyMode { enabled, persisted });
+    }
+
+    pub(super) fn publish_settings(&self) {
+        self.emit
+            .send(BackendEvent::Settings(Box::new(self.settings.clone())));
+    }
+
+    pub(super) fn publish_subscriptions(&self) {
+        self.emit.send(BackendEvent::Subscriptions(
+            self.settings.subscriptions.clone(),
+            self.settings.active_subscription_id.clone(),
+        ));
+    }
+
+    pub(super) async fn commit_settings(
         &mut self,
-        change: SettingsChange<'_>,
-        visibility: UiVisibility,
+        mut candidate: AppSettings,
+        change: SettingsChange,
     ) -> Option<AppliedSettings> {
+        let visibility = self.streams.visibility();
+        let (visibility, switching) = match change {
+            SettingsChange::Persist => {
+                if !save_or_notify(&self.dirs, &candidate, &self.emit) {
+                    return None;
+                }
+                self.settings = candidate;
+                self.publish_settings();
+                return Some(AppliedSettings::default());
+            }
+            SettingsChange::Edit => (visibility, false),
+            SettingsChange::RefreshProfile => (visibility.with_tray(), false),
+            SettingsChange::Switch => (visibility.with_tray(), true),
+        };
+        let (yaml, usage_alerted) = self.activate_and_save(&mut candidate, switching).await?;
+        if self.settings.active_subscription_id != candidate.active_subscription_id
+            && let Some(test) = self.delay_test.take()
+        {
+            test.cancel();
+        }
+        self.settings = candidate;
+        self.publish_settings();
+        self.emit.send(BackendEvent::ProxyDialers(
+            meowoo_core_manager::config_gen::runtime_dialers(&yaml),
+        ));
+        let proxies = if let Some(c) = self.client.as_ref() {
+            if !visibility.main_visible
+                && (switching || (self.streams.is_hibernating() && visibility.popover_visible))
+            {
+                self.emit
+                    .send(BackendEvent::Rules(c.rules().await.unwrap_or_default()));
+            }
+            refresh_snapshots_for_visibility(c, visibility, &self.emit).await
+        } else {
+            None
+        };
+        Some(AppliedSettings {
+            proxies,
+            usage_alerted,
+        })
+    }
+
+    async fn activate_and_save(
+        &mut self,
+        candidate: &mut AppSettings,
+        record_subscription_transition: bool,
+    ) -> Option<(String, bool)> {
         let previous = match std::fs::read_to_string(&self.dirs.config_yaml) {
             Ok(yaml) => Some(yaml),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -619,10 +738,6 @@ impl<
                 );
                 return None;
             }
-        };
-        let (candidate, record_subscription_transition) = match &change {
-            SettingsChange::Edit(settings) => (*settings, false),
-            SettingsChange::Switch(settings) => (&**settings, true),
         };
         let eff = effective_settings(candidate, self.active_port);
         let applied = match self
@@ -639,13 +754,8 @@ impl<
                 return None;
             }
         };
-        let (candidate, usage_alerted) = match change {
-            SettingsChange::Edit(settings) => (settings, false),
-            SettingsChange::Switch(settings) => {
-                let alerted = usage_alerts::carry_over_alerts(&self.settings, settings);
-                (&*settings, alerted)
-            }
-        };
+        let usage_alerted = record_subscription_transition
+            && usage_alerts::carry_over_alerts(&self.settings, candidate);
         let mut wrote_yaml = false;
         let commit = match self.activate_hot_config(&applied).await {
             Ok(()) => atomic_write_private(&self.dirs.config_yaml, applied.yaml.as_bytes())
@@ -680,38 +790,7 @@ impl<
             }
             return None;
         }
-        let yaml = applied.yaml;
-        if self.settings.active_subscription_id != candidate.active_subscription_id
-            && let Some(test) = self.delay_test.take()
-        {
-            test.cancel();
-        }
-        self.emit
-            .send(BackendEvent::Settings(Box::new(candidate.clone())));
-        self.emit.send(BackendEvent::ProxyDialers(
-            meowoo_core_manager::config_gen::runtime_dialers(&yaml),
-        ));
-        let proxies = if let Some(c) = self.client.as_ref() {
-            if !visibility.main_visible
-                && (record_subscription_transition
-                    || (self.streams.is_hibernating() && visibility.popover_visible))
-            {
-                self.emit
-                    .send(BackendEvent::Rules(c.rules().await.unwrap_or_default()));
-            }
-            let visibility = if record_subscription_transition {
-                visibility.with_tray()
-            } else {
-                visibility
-            };
-            refresh_snapshots_for_visibility(c, visibility, &self.emit).await
-        } else {
-            None
-        };
-        Some(AppliedSettings {
-            proxies,
-            usage_alerted,
-        })
+        Some((applied.yaml, usage_alerted))
     }
 
     async fn prepare_hot_config(
@@ -732,10 +811,10 @@ impl<
         .map_err(|e| e.to_string())?;
 
         if let Some(id) = &eff.active_subscription_id
-            && let Some(requested) = eff.dialer_overrides.get(id)
-            && self.settings.dialer_overrides.get(id) != Some(requested)
+            && let Some(requested) = eff.dialer_overrides(id)
+            && self.settings.dialer_overrides(id) != Some(requested)
         {
-            let previous = self.settings.dialer_overrides.get(id);
+            let previous = self.settings.dialer_overrides(id);
             let rendered = meowoo_core_manager::config_gen::runtime_dialers(&yaml);
             if requested.iter().any(|(exit, front)| {
                 previous.and_then(|map| map.get(exit)) != Some(front)
@@ -941,7 +1020,10 @@ pub(super) fn profile_or_notify(
 
 pub(crate) fn migrate_rule_placements(dirs: &AppDirs, settings: &mut AppSettings) {
     let mut changed = false;
-    for (id, overlay) in &mut settings.rule_overlays {
+    for (id, state) in &mut settings.subscription_states {
+        let Some(overlay) = &mut state.rule_overlay else {
+            continue;
+        };
         if !overlay.needs_fallback_migration() {
             continue;
         }

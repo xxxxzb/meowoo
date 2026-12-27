@@ -167,7 +167,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
     let palette_key = (p.dark, p.translucent, p.appearance_matched);
     let ov_base = (s.overview_data_rev, palette_key);
 
-    let chart_el = if s.app.traffic_window == TrafficWindow::Wave {
+    let chart_el = if s.traffic_window == TrafficWindow::Wave {
         let wave_active = s.app.core_is_serving();
         let proxy_amp = if s.bridge.is_some() && wave_active {
             s.traffic_wave_proxy_amp
@@ -191,10 +191,10 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 p,
             ))
     } else {
-        let sample_n = s.app.traffic_window.sample_count();
+        let sample_n = s.traffic_window.sample_count();
         let history_hash =
             traffic_history_hash(&s.app.proxy_history, &s.app.direct_history, sample_n);
-        let chart_version = (s.app.traffic_window, palette_key, history_hash);
+        let chart_version = (s.traffic_window, palette_key, history_hash);
         memo("ov-traffic-chart", chart_version, || {
             let proxy_slice: Vec<u64> = s
                 .app
@@ -227,7 +227,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
         })
     };
 
-    let stage_key = if s.app.traffic_window == TrafficWindow::Wave {
+    let stage_key = if s.traffic_window == TrafficWindow::Wave {
         "ov-stage-wave"
     } else {
         "ov-stage-history"
@@ -245,23 +245,23 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             seg_item(
                 "win-wave",
                 "波形",
-                s.app.traffic_window == TrafficWindow::Wave,
+                s.traffic_window == TrafficWindow::Wave,
                 p,
-                |st| st.app.traffic_window = TrafficWindow::Wave,
+                |st| st.traffic_window = TrafficWindow::Wave,
             ),
             seg_item(
                 "win-60s",
                 "60 秒",
-                s.app.traffic_window == TrafficWindow::Seconds60,
+                s.traffic_window == TrafficWindow::Seconds60,
                 p,
-                |st| st.app.traffic_window = TrafficWindow::Seconds60,
+                |st| st.traffic_window = TrafficWindow::Seconds60,
             ),
             seg_item(
                 "win-5m",
                 "5 分钟",
-                s.app.traffic_window == TrafficWindow::Minutes5,
+                s.traffic_window == TrafficWindow::Minutes5,
                 p,
-                |st| st.app.traffic_window = TrafficWindow::Minutes5,
+                |st| st.traffic_window = TrafficWindow::Minutes5,
             ),
         ],
     );
@@ -972,7 +972,7 @@ fn exit_card(s: &UiState, p: &Palette) -> El {
                         && s.app.proxies.leaf_node_count() == 0
                     {
                         button_ghost("ov-add-sub", None, "添加订阅", true, false, p, |st| {
-                            st.app.add_sub_open = true;
+                            st.subscriptions.add_open = true;
                             st.go(Page::Settings);
                         })
                     } else if let Some(group) = s.app.primary_group_name() {

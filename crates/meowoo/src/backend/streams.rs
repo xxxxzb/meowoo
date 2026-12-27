@@ -280,6 +280,32 @@ impl Drop for StreamSupervisor {
     }
 }
 
+pub(super) async fn command_batch(
+    first: UiCommand,
+    rx: &mut async_mpsc::Receiver<UiCommand>,
+    main_visible: bool,
+) -> Vec<UiCommand> {
+    let opening = !main_visible
+        && matches!(
+            first,
+            UiCommand::SetUiVisibility {
+                main_visible: true,
+                ..
+            }
+        );
+    let mut batch = vec![first];
+    // The blocking bridge can wake the actor between two adjacent visibility messages.
+    if opening
+        && let Ok(Some(next)) = tokio::time::timeout(Duration::from_millis(4), rx.recv()).await
+    {
+        batch.push(next);
+    }
+    while let Ok(next) = rx.try_recv() {
+        batch.push(next);
+    }
+    coalesce_visibility_commands(batch)
+}
+
 pub(super) fn coalesce_visibility_commands(batch: Vec<UiCommand>) -> Vec<UiCommand> {
     let limit = batch
         .iter()

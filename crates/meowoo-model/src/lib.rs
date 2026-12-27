@@ -45,7 +45,7 @@ pub use settings::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DEFAULT_SYSTEM_PROXY_BYPASS, DnsConfigStrategy,
     HelperServiceState, MAX_SYSTEM_PROXY_BYPASS_ENTRIES, MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN,
     PAC_AUTO_CONFIG_ENDPOINT, PROXY_URI_SCHEMES, SubscriptionKind, SubscriptionMeta,
-    SubscriptionPreview, SubscriptionSourceInputKind, SystemProxyBypassError,
+    SubscriptionPreview, SubscriptionSourceInputKind, SubscriptionState, SystemProxyBypassError,
     SystemProxyConflictKind, SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
     classify_subscription_source, default_system_proxy_bypass,
     format_system_proxy_bypass_for_editor, parse_system_proxy_bypass_input,
@@ -56,9 +56,9 @@ pub use stats::{
     MultiplierSource, ResolvedUsageView, STATS_RETENTION_DAYS, SplitBucket, SplitPeriodData,
     SplitRankItem, StatsRange, StatsRankDimension, StatsState, StatsTab, StatsUsageConfig,
     USAGE_ALERT_THRESHOLDS, UsageAlertLevel, UsageAnchorSource, UsageCalibration, UsageCurveSeries,
-    UsageCycleTelemetry, UsageNodeBreakdownRow, UsageNodeBreakdownScope, UsageSourceState,
-    build_split_period_from_accounting, evaluate_usage_alert, resolve_node_multiplier,
-    resolve_usage_view,
+    UsageCycleTelemetry, UsageNodeBreakdownRow, UsageNodeBreakdownScope, UsagePreferences,
+    UsageSourceState, build_split_period_from_accounting, evaluate_usage_alert,
+    resolve_node_multiplier, resolve_usage_view,
 };
 pub use subscription_usage::{BillingCycle, BillingCycleRule, BillingOffset};
 pub use system_hosts::{

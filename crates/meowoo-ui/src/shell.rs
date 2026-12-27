@@ -178,7 +178,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
                                 .h_full()
                                 .fill(p.shadow_color(if p.dark { 0.45 } else { 0.18 }))
                                 .on_press(|st: &mut UiState| {
-                                    st.app.selected_conn_id = None;
+                                    st.connections.selected_id = None;
                                 }),
                         )
                         .child(drawer),
@@ -803,7 +803,7 @@ fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
             }
         }
         Page::Connections => {
-            if s.app.conn_paused {
+            if s.connections.paused {
                 "已暂停更新".into()
             } else {
                 "实时更新".into()

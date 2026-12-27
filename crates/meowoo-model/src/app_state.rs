@@ -1,4 +1,4 @@
-//! Complete UI read-model (`AppState`), UI-to-backend commands (`UiCommand`), and backend events.
+//! Shared read-model (`AppState`), UI-to-backend commands (`UiCommand`), and backend events.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -20,14 +20,14 @@ use crate::settings::{
 };
 use crate::stats::{
     ResolvedUsageView, SplitPeriodData, StatsRange, StatsState, StatsUsageConfig,
-    aggregate_connection_node_bytes, build_split_period_from_accounting,
-    resolve_usage_view_with_node_bytes,
+    aggregate_connection_node_bytes, build_split_period_from_accounting, resolve_node_multiplier,
+    resolve_usage_view_with_totals,
 };
-use crate::traffic_ledger::{SubscriptionUsageConfig, TrafficAccountingSummary, TrafficRoute};
+use crate::traffic_ledger::{TrafficAccountingSummary, TrafficRoute};
 use crate::traffic_stats::{TrafficCategory, classify_chains};
 use crate::types::{
-    CompatibilityStatus, ConnectionFilter, CoreVersion, DnsMode, LogLevel, OutboundMode, Page,
-    Port, ProxySort, RegionFilter, ThemePreference, TrafficWindow, UpdateChannel,
+    CompatibilityStatus, CoreVersion, DnsMode, LogLevel, OutboundMode, Page, Port, RegionFilter,
+    ThemePreference, UpdateChannel,
 };
 
 pub const TRAFFIC_HISTORY_CAPACITY: usize = 300;
@@ -263,19 +263,33 @@ pub enum UiCommand {
         source: Option<String>,
     },
     DeleteSubscription(String),
-    ConfigureSubscriptionUsage {
+    SaveUsagePreferences {
+        request_id: u64,
         subscription_id: String,
-        config: SubscriptionUsageConfig,
+        preferences: Option<crate::stats::UsagePreferences>,
     },
     CalibrateSubscriptionUsage {
         subscription_id: String,
         used_bytes: u64,
     },
-    SyncSubscriptionUsage(String),
+    SyncSubscriptionUsage {
+        request_id: u64,
+        subscription_id: String,
+    },
     RetryCore,
     OpenLogFolder,
     RevealConfigFile,
-    SaveSettings(AppSettings),
+    SetTheme(ThemePreference),
+    SetWindowMaterial(crate::WindowMaterial),
+    SetManualExitCheck(bool),
+    SetProxyGroupOrder {
+        subscription_id: Option<String>,
+        order: Vec<String>,
+    },
+    ToggleFavoriteNode {
+        subscription_id: Option<String>,
+        node: String,
+    },
     WindowPage(Page),
     SetUiVisibility {
         main_visible: bool,
@@ -368,6 +382,15 @@ pub enum BackendEvent {
     UpdateRestore(UpdateRestore),
     RequestAppQuitForUpdate,
     Subscriptions(Vec<SubscriptionMeta>, Option<String>),
+    UsagePreferencesSaved {
+        request_id: u64,
+        subscription_id: String,
+        result: Result<(), String>,
+    },
+    SubscriptionUsageSyncFinished {
+        request_id: u64,
+        subscription_id: String,
+    },
     SubscriptionPreview {
         request_id: u64,
         result: Result<crate::settings::SubscriptionPreview, String>,
@@ -392,6 +415,13 @@ pub enum BackendEvent {
     ConfigPath(String),
     SystemHostsRuleCount(usize),
     Toast(ToastNotice),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ReleasedUsage {
+    scope: String,
+    raw_bytes: u64,
+    weighted_bytes: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -430,7 +460,6 @@ pub struct AppState {
     pub up_history: VecDeque<u64>,
     pub proxy_history: VecDeque<u64>,
     pub direct_history: VecDeque<u64>,
-    pub traffic_window: TrafficWindow,
     pub traffic_accounting: TrafficAccountingSummary,
     pub client_memory_bytes: Option<u64>,
     pub core_memory_bytes: Option<u64>,
@@ -458,38 +487,8 @@ pub struct AppState {
     pub route_revision: u64,
     pub core_update: Option<CoreUpdateInfo>,
 
-    pub selected_group: Option<String>,
-    pub proxy_region: RegionFilter,
-    pub proxy_sort: ProxySort,
-    pub proxy_search: String,
     pub testing_group: Option<String>,
-
-    pub conn_filter: ConnectionFilter,
-    pub conn_search: String,
-    pub conn_paused: bool,
-    pub selected_conn_id: Option<String>,
-
-    pub rule_policy_filter: Option<String>,
-    pub rule_search: String,
-    pub add_rule_open: bool,
-    pub add_rule_draft: String,
-
-    pub dns_query_draft: String,
-    pub dns_search: String,
-
-    pub log_level_filter: Option<LogLevel>,
-    pub log_search: String,
-    pub log_paused: bool,
-
-    pub add_sub_open: bool,
-    pub add_sub_name: String,
-    pub add_sub_source: String,
-    pub sub_importing: bool,
-    pub empty_sub_error: Option<String>,
-    pub port_draft: String,
-
     pub toast: Option<ToastNotice>,
-    pub toast_details_open: bool,
 
     pub stats: StatsState,
 
@@ -498,6 +497,7 @@ pub struct AppState {
     // Lightweight per-node proxy totals retained only in `popover_snapshot()` so menubar
     // local estimation stays bit-for-bit identical to main views without cloning connections.
     popover_node_raw_bytes: Vec<(String, u64)>,
+    released_usage: Option<ReleasedUsage>,
 }
 
 impl Default for AppState {
@@ -533,7 +533,6 @@ impl Default for AppState {
             up_history: VecDeque::from(vec![0; 60]),
             proxy_history: VecDeque::from(vec![0; 60]),
             direct_history: VecDeque::from(vec![0; 60]),
-            traffic_window: TrafficWindow::Wave,
             traffic_accounting: TrafficAccountingSummary::default(),
             client_memory_bytes: None,
             core_memory_bytes: None,
@@ -558,35 +557,12 @@ impl Default for AppState {
             exit_request: None,
             route_revision: 0,
             core_update: None,
-            selected_group: None,
-            proxy_region: RegionFilter::All,
-            proxy_sort: ProxySort::ConfigOrder,
-            proxy_search: String::new(),
             testing_group: None,
-            conn_filter: ConnectionFilter::All,
-            conn_search: String::new(),
-            conn_paused: false,
-            selected_conn_id: None,
-            rule_policy_filter: None,
-            rule_search: String::new(),
-            add_rule_open: false,
-            add_rule_draft: String::new(),
-            dns_query_draft: "chatgpt.com".into(),
-            dns_search: String::new(),
-            log_level_filter: Some(LogLevel::Info),
-            log_search: String::new(),
-            log_paused: false,
-            add_sub_open: false,
-            add_sub_name: String::new(),
-            add_sub_source: String::new(),
-            sub_importing: false,
-            empty_sub_error: None,
-            port_draft: Port::DEFAULT_MIXED.to_string(),
             toast: None,
-            toast_details_open: false,
             stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
             popover_node_raw_bytes: Vec::new(),
+            released_usage: None,
         }
     }
 }
@@ -672,7 +648,6 @@ impl AppState {
                 self.proxy_dialers = dialers;
             }
             BackendEvent::Proxies(snap) => {
-                let had_global = self.global_proxy_group().is_some();
                 if snap.proxies.iter().any(|(key, node)| {
                     node.now.as_ref()
                         != self
@@ -689,16 +664,6 @@ impl AppState {
                     self.invalidate_route();
                 }
                 self.proxies = snap;
-                if !had_global && self.global_proxy_group().is_some() {
-                    self.selected_group = Some("GLOBAL".into());
-                } else if self
-                    .selected_group
-                    .as_deref()
-                    .and_then(|name| self.proxy_page_group(name))
-                    .is_none()
-                {
-                    self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
-                }
             }
             BackendEvent::GroupDelayTesting { group, testing } => {
                 if testing {
@@ -708,33 +673,16 @@ impl AppState {
                 }
             }
             BackendEvent::Connections(mut snap) => {
-                if self.conn_paused {
-                    self.prev_conn_bytes.clear();
-                    return;
-                }
-                let mut next_prev = BTreeMap::new();
-                for conn in &mut snap.connections {
-                    if let Some(&(prev_up, prev_down)) = self.prev_conn_bytes.get(&conn.id) {
-                        conn.up_speed = conn.upload.saturating_sub(prev_up);
-                        conn.down_speed = conn.download.saturating_sub(prev_down);
-                    } else {
-                        conn.up_speed = 0;
-                        conn.down_speed = 0;
-                    }
-                    next_prev.insert(conn.id.clone(), (conn.upload, conn.download));
-                }
-                self.prev_conn_bytes = next_prev;
+                snap.measure_rates(&self.prev_conn_bytes);
+                self.prev_conn_bytes = snap.byte_totals();
                 if snap.download_total > 0 {
                     self.session_down_bytes = snap.download_total;
                 }
                 if snap.upload_total > 0 {
                     self.session_up_bytes = snap.upload_total;
                 }
-                if let Some(sel) = &self.selected_conn_id
-                    && !snap.connections.iter().any(|c| &c.id == sel)
-                {
-                    self.selected_conn_id = None;
-                }
+                self.released_usage = None;
+                self.popover_node_raw_bytes.clear();
                 self.connections = snap;
             }
             BackendEvent::Rules(rules) => {
@@ -764,10 +712,9 @@ impl AppState {
                 {
                     self.invalidate_route();
                 }
-                self.set_proxy_mode(mode);
+                self.mode = mode;
                 if let Ok(port) = Port::try_new(cfg.mixed_port) {
                     self.active_port = Some(port);
-                    self.port_draft = port.to_string();
                     if let Some(prompt) = &mut self.sysproxy_takeover {
                         prompt.our_port = port.get();
                     }
@@ -793,7 +740,6 @@ impl AppState {
                     self.invalidate_route();
                 }
                 self.active_port = Some(port);
-                self.port_draft = port.to_string();
                 if let Some(prompt) = &mut self.sysproxy_takeover {
                     prompt.our_port = port.get();
                 }
@@ -898,15 +844,10 @@ impl AppState {
                 self.settings.subscriptions = subs;
                 self.settings.active_subscription_id = active_id;
             }
-            BackendEvent::SubscriptionImportFinished { ok, error } => {
-                self.sub_importing = false;
-                if ok {
-                    self.empty_sub_error = None;
-                } else if self.page == Page::Proxies && self.proxies.leaf_node_count() == 0 {
-                    self.empty_sub_error = error;
-                }
-            }
-            BackendEvent::SubscriptionPreview { .. }
+            BackendEvent::SubscriptionImportFinished { .. }
+            | BackendEvent::SubscriptionPreview { .. }
+            | BackendEvent::UsagePreferencesSaved { .. }
+            | BackendEvent::SubscriptionUsageSyncFinished { .. }
             | BackendEvent::SubscriptionImportResult { .. }
             | BackendEvent::SubscriptionSourceLoaded { .. }
             | BackendEvent::SubscriptionEditFinished { .. } => {}
@@ -918,15 +859,16 @@ impl AppState {
             }
             BackendEvent::Toast(toast) => {
                 self.toast = Some(toast);
-                self.toast_details_open = false;
             }
         }
     }
 
     fn invalidate_subscription_snapshots(&mut self) {
         self.invalidate_route();
+        self.dns_answer = None;
+        self.dns_results.clear();
+        self.clear_connection_snapshots();
         self.proxies = ProxiesSnapshot::default();
-        self.selected_group = None;
         self.testing_group = None;
         self.proxy_dialers.clear();
         self.rules = RulesSnapshot::default();
@@ -1078,7 +1020,7 @@ impl AppState {
     /// Unified subscription usage resolver shared across Overview, Menubar, Settings, and Stats.
     ///
     /// Evaluates authoritative provider headers first, falling back seamlessly to per-subscription
-    /// local estimation (`usage_estimates`, fixture telemetry, persisted `TrafficAccountingSummary`,
+    /// local estimation (usage settings, fixture telemetry, persisted `TrafficAccountingSummary`,
     /// and live connection node breakdown).
     #[must_use]
     pub fn resolve_subscription_usage_view(
@@ -1112,7 +1054,14 @@ impl AppState {
         {
             nodes.retain(|(name, _)| self.proxies.proxies.contains_key(name));
         }
-        resolve_usage_view_with_node_bytes(sub, &cfg, tel, accounting, conn_nodes.as_deref())
+        let totals = self
+            .released_usage
+            .as_ref()
+            .filter(|usage| {
+                usage.scope == scope_key && scope_key == self.settings.active_rule_scope_key()
+            })
+            .map(|usage| (usage.raw_bytes, usage.weighted_bytes));
+        resolve_usage_view_with_totals(sub, &cfg, tel, accounting, conn_nodes.as_deref(), totals)
     }
 
     /// Resolves the subscription usage view model for the currently active subscription
@@ -1145,9 +1094,7 @@ impl AppState {
         if live.is_none() || live != previous {
             self.session_down_bytes = 0;
             self.session_up_bytes = 0;
-            self.connections = ConnectionsSnapshot::default();
-            self.prev_conn_bytes.clear();
-            self.selected_conn_id = None;
+            self.clear_connection_snapshots();
         }
         if let Some(v) = self
             .core_status
@@ -1181,19 +1128,49 @@ impl AppState {
         true
     }
 
-    /// Releases transient large buffers (connections, logs, DNS records) while keeping cumulative
-    /// totals, settings, and page drafts intact across main-window close/reopen.
-    pub fn release_transient_buffers(&mut self) {
-        self.connections.connections.clear();
-        self.connections.connections.shrink_to_fit();
+    pub fn reset_connection_baseline(&mut self) {
         self.prev_conn_bytes.clear();
-        self.selected_conn_id = None;
-        self.conn_paused = false;
-        self.logs.clear();
-        self.logs.shrink_to_fit();
-        self.log_paused = false;
-        self.dns_results.clear();
-        self.dns_results.shrink_to_fit();
+    }
+
+    fn clear_connection_snapshots(&mut self) {
+        self.connections = ConnectionsSnapshot::default();
+        self.reset_connection_baseline();
+        self.popover_node_raw_bytes.clear();
+        self.released_usage = None;
+    }
+
+    /// Drops foreground tables while preserving totals, routing state.
+    pub fn release_transient_buffers(&mut self) {
+        if !self.connections.connections.is_empty() || !self.popover_node_raw_bytes.is_empty() {
+            let nodes = if self.connections.connections.is_empty() {
+                std::mem::take(&mut self.popover_node_raw_bytes)
+            } else {
+                aggregate_connection_node_bytes(&self.connections)
+            };
+            let cfg = self
+                .settings
+                .usage_estimate_for(self.settings.active_subscription_id.as_deref());
+            let mut usage = ReleasedUsage {
+                scope: self.settings.active_rule_scope_key().to_owned(),
+                raw_bytes: 0,
+                weighted_bytes: 0,
+            };
+            for (name, bytes) in nodes {
+                let (multiplier, _) = resolve_node_multiplier(&name, &cfg);
+                usage.raw_bytes = usage.raw_bytes.saturating_add(bytes);
+                usage.weighted_bytes = usage
+                    .weighted_bytes
+                    .saturating_add(multiplier.apply_bytes(bytes));
+            }
+            self.released_usage = Some(usage);
+        }
+        self.connections.connections = Vec::new();
+        self.reset_connection_baseline();
+        self.logs = VecDeque::new();
+        self.dns_results = Vec::new();
+        self.dns_answer = None;
+        self.rule_providers.providers.clear();
+        self.statistics.proxies.clear();
     }
 
     /// Keep at most one rule so a snapshot without a fallback stays distinct from missing rules.
@@ -1252,6 +1229,7 @@ impl AppState {
             route_revision: self.route_revision,
             stats: popover_stats,
             popover_node_raw_bytes,
+            released_usage: self.released_usage.clone(),
             ..Self::empty_popover()
         }
     }
@@ -1290,7 +1268,6 @@ impl AppState {
             up_history: VecDeque::new(),
             proxy_history: VecDeque::new(),
             direct_history: VecDeque::new(),
-            traffic_window: TrafficWindow::Wave,
             traffic_accounting: TrafficAccountingSummary::default(),
             client_memory_bytes: None,
             core_memory_bytes: None,
@@ -1315,35 +1292,12 @@ impl AppState {
             exit_request: None,
             route_revision: 0,
             core_update: None,
-            selected_group: None,
-            proxy_region: RegionFilter::All,
-            proxy_sort: ProxySort::ConfigOrder,
-            proxy_search: String::new(),
             testing_group: None,
-            conn_filter: ConnectionFilter::All,
-            conn_search: String::new(),
-            conn_paused: false,
-            selected_conn_id: None,
-            rule_policy_filter: None,
-            rule_search: String::new(),
-            add_rule_open: false,
-            add_rule_draft: String::new(),
-            dns_query_draft: String::new(),
-            dns_search: String::new(),
-            log_level_filter: Some(LogLevel::Info),
-            log_search: String::new(),
-            log_paused: false,
-            add_sub_open: false,
-            add_sub_name: String::new(),
-            add_sub_source: String::new(),
-            sub_importing: false,
-            empty_sub_error: None,
-            port_draft: String::new(),
             toast: None,
-            toast_details_open: false,
             stats: StatsState::default(),
             prev_conn_bytes: BTreeMap::new(),
             popover_node_raw_bytes: Vec::new(),
+            released_usage: None,
         }
     }
 
@@ -1513,16 +1467,6 @@ impl AppState {
             .visible_groups_in(self.settings.proxy_group_order())
     }
 
-    pub fn set_proxy_mode(&mut self, mode: OutboundMode) {
-        if self.mode != mode {
-            self.mode = mode;
-            if mode == OutboundMode::Global || self.selected_group.as_deref() == Some("GLOBAL") {
-                self.selected_group = self.default_proxy_group().map(|g| g.name.clone());
-                self.proxy_region = RegionFilter::All;
-            }
-        }
-    }
-
     #[must_use]
     pub fn global_proxy_group(&self) -> Option<&ProxyNode> {
         self.proxies
@@ -1547,14 +1491,6 @@ impl AppState {
         self.primary_group_name()
             .and_then(|name| self.proxy_page_group(&name))
             .or_else(|| self.ordered_groups().into_iter().next())
-    }
-
-    #[must_use]
-    pub fn selected_proxy_group(&self) -> Option<&ProxyNode> {
-        self.selected_group
-            .as_deref()
-            .and_then(|name| self.proxy_page_group(name))
-            .or_else(|| self.default_proxy_group())
     }
 
     /// Returns the top 5 fastest/preferred options inside the primary selector group for the menubar flyout.
@@ -1842,10 +1778,9 @@ impl AppState {
         (tcp, udp)
     }
 
-    /// Region counts for the currently selected group's members.
     #[must_use]
-    pub fn selected_group_region_counts(&self) -> Vec<(RegionFilter, usize)> {
-        let Some(all) = self.selected_proxy_group().and_then(|g| g.all.as_deref()) else {
+    pub fn group_region_counts(&self, group: &ProxyNode) -> Vec<(RegionFilter, usize)> {
+        let Some(all) = group.all.as_deref() else {
             return Vec::new();
         };
         let mut by_region = [0usize; crate::types::RegionCode::ORDER.len()];
@@ -2049,7 +1984,6 @@ impl AppState {
                 ..Default::default()
             },
         );
-        state.selected_group = Some("自动选择".into());
 
         // Connections
         let conn_defs = [
@@ -2167,6 +2101,7 @@ impl AppState {
             ),
         ];
         state.connections = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: state.session_up_bytes,
             download_total: state.session_down_bytes,
             memory: state.core_memory_bytes.unwrap_or(0),
@@ -2502,15 +2437,12 @@ impl AppState {
 
         // Stats fixture (split-routing 4 windows + usage telemetry + local estimate config for backup-local)
         state.stats = StatsState::demo_fixture();
-        state.settings.usage_estimates.insert(
-            "backup-local".into(),
-            StatsUsageConfig {
-                quota_bytes: Some(200 * 1_073_741_824),
-                reset_day: 1,
-                auto_parse_multiplier: true,
-                ..StatsUsageConfig::default()
-            },
-        );
+        *state.settings.usage_estimate_mut(Some("backup-local")) = StatsUsageConfig {
+            quota_bytes: Some(200 * 1_073_741_824),
+            reset_day: 1,
+            auto_parse_multiplier: true,
+            ..StatsUsageConfig::default()
+        };
 
         state
     }
@@ -2618,6 +2550,7 @@ mod tests {
         }));
 
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 100,
             download_total: 200,
             memory: 250_000_000,
@@ -2630,7 +2563,7 @@ mod tests {
     }
 
     #[test]
-    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode_and_snapshots() {
+    fn global_proxy_group_is_pinned_outside_saved_order_and_tracks_mode() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, false);
         let mut snapshot = state.proxies.clone();
         let global = ProxyNode {
@@ -2641,29 +2574,23 @@ mod tests {
             ..Default::default()
         };
         snapshot.proxies.insert("GLOBAL".into(), global);
-        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
+        state.apply_event(BackendEvent::Proxies(snapshot));
         assert!(state.global_proxy_group().is_none());
         state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
             mode: "global".into(),
             ..Default::default()
         }));
-        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
+        assert_eq!(state.default_proxy_group().unwrap().name, "GLOBAL");
         assert!(state.ordered_groups().iter().all(|g| g.name != "GLOBAL"));
         assert_eq!(
-            state.selected_group_region_counts(),
+            state.group_region_counts(state.default_proxy_group().unwrap()),
             [
                 (RegionFilter::All, 3),
                 (RegionFilter::Region(crate::RegionCode::Hk), 1),
             ]
         );
-        state.selected_group = Some("OpenAI".into());
-        state.apply_event(BackendEvent::Proxies(snapshot.clone()));
-        assert_eq!(state.selected_group.as_deref(), Some("OpenAI"));
-        snapshot.proxies.get_mut("OpenAI").unwrap().hidden = Some(true);
-        state.apply_event(BackendEvent::Proxies(snapshot));
-        assert_eq!(state.selected_group.as_deref(), Some("GLOBAL"));
-        state.set_proxy_mode(OutboundMode::Rule);
-        assert_eq!(state.selected_group.as_deref(), Some("兜底"));
+        state.mode = OutboundMode::Rule;
+        assert_eq!(state.default_proxy_group().unwrap().name, "兜底");
         assert!(state.proxy_page_group("GLOBAL").is_none());
         assert!(state.proxy_page_group("香港 02").is_none());
     }
@@ -2700,7 +2627,6 @@ mod tests {
         let fallback = Port::try_new(17890).expect("valid port");
         state.apply_event(BackendEvent::ActivePort(fallback));
         assert_eq!(state.active_mixed_port(), fallback);
-        assert_eq!(state.port_draft, "17890");
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
@@ -2716,7 +2642,6 @@ mod tests {
             ..CoreConfigSnapshot::default()
         }));
         assert_eq!(state.active_mixed_port(), fallback);
-        assert_eq!(state.port_draft, "17890");
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
@@ -2940,11 +2865,11 @@ mod tests {
     }
 
     #[test]
-    fn release_transient_buffers_clears_and_shrinks_while_preserving_totals_and_drafts() {
+    fn release_transient_buffers_clears_and_shrinks_while_preserving_totals_and_page() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
-        state.dns_query_draft = "openai.com".into();
-        state.add_rule_draft = "DOMAIN-SUFFIX,rust-lang.org,节点选择".into();
         state.page = Page::Dns;
+        state.statistics.download_total = 1024;
+        state.statistics.proxies.entry("node".into()).or_default();
 
         let snapshot = state.connections.clone();
         state.apply_event(BackendEvent::Connections(snapshot));
@@ -2953,6 +2878,7 @@ mod tests {
         assert!(!state.logs.is_empty());
         assert!(!state.dns_results.is_empty());
         assert!(!state.prev_conn_bytes.is_empty());
+        assert!(!state.rule_providers.providers.is_empty());
 
         let expected_down = state.session_down_bytes;
         let expected_up = state.session_up_bytes;
@@ -2969,14 +2895,15 @@ mod tests {
         assert!(state.dns_results.is_empty());
         assert_eq!(state.dns_results.capacity(), 0);
         assert!(state.prev_conn_bytes.is_empty());
+        assert!(state.rule_providers.providers.is_empty());
+        assert!(state.statistics.proxies.is_empty());
+        assert_eq!(state.statistics.download_total, 1024);
 
         assert_eq!(state.session_down_bytes, expected_down);
         assert_eq!(state.session_up_bytes, expected_up);
         assert_eq!(state.proxies.proxies.len(), expected_proxies);
         assert_eq!(state.rules.rules.len(), expected_rules);
         assert_eq!(state.down_history.len(), expected_hist);
-        assert_eq!(state.dns_query_draft, "openai.com");
-        assert_eq!(state.add_rule_draft, "DOMAIN-SUFFIX,rust-lang.org,节点选择");
         assert_eq!(state.page, Page::Dns);
     }
 
@@ -3093,21 +3020,13 @@ mod tests {
     }
 
     #[test]
-    fn release_transient_buffers_resets_paused_flags_and_selection_for_reopen() {
+    fn released_tables_accept_new_snapshots_on_reopen() {
         let mut state = AppState::demo_fixture(ThemePreference::Dark, true);
         let fresh_conns = state.connections.clone();
         let fresh_logs: Vec<LogEntry> = state.logs.iter().cloned().collect();
-        let first_id = fresh_conns.connections[0].id.clone();
-
-        state.conn_paused = true;
-        state.log_paused = true;
-        state.selected_conn_id = Some(first_id);
 
         state.release_transient_buffers();
 
-        assert!(!state.conn_paused);
-        assert!(!state.log_paused);
-        assert!(state.selected_conn_id.is_none());
         assert!(state.connections.connections.is_empty());
         assert_eq!(state.connections.connections.capacity(), 0);
         assert!(state.logs.is_empty());
@@ -3367,7 +3286,6 @@ mod tests {
         state.apply_event(BackendEvent::CoreStatus(machine.status.clone()));
         state.system_proxy = SystemProxyState::Ours { port: 7890 };
         state.current_down_bps = 2000;
-        state.selected_conn_id = Some("old".into());
         state.sync_uptime_at(1_764_640_100);
         machine.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
@@ -3384,7 +3302,6 @@ mod tests {
         assert_eq!(state.core_status_label(), "原内核已退出");
         assert_eq!(state.uptime_secs, 0);
         assert_eq!(state.current_down_bps, 0);
-        assert!(state.selected_conn_id.is_none());
     }
 
     #[test]
@@ -3396,7 +3313,6 @@ mod tests {
         state.current_down_bps = 456;
         state.session_down_bytes = 789;
         state.core_memory_bytes = Some(1024);
-        state.selected_conn_id = Some("live".into());
         state.sync_uptime_at(1_764_640_100);
         let offer = CoreUpdateInfo {
             latest_version: "0.31.0".into(),
@@ -3428,7 +3344,6 @@ mod tests {
         assert_eq!(state.core_memory_bytes, Some(2048));
         state.apply_event(BackendEvent::CoreStatus(running.clone()));
         assert_eq!(state.core_update, Some(offer));
-        assert_eq!(state.selected_conn_id.as_deref(), Some("live"));
         assert_eq!(state.session_down_bytes, 789);
         assert_eq!(state.uptime_secs, 120);
 
@@ -3440,7 +3355,6 @@ mod tests {
         assert!(state.core_update.is_none());
         state.apply_event(BackendEvent::CoreStatus(running));
         assert_eq!(state.session_down_bytes, 0);
-        assert!(state.selected_conn_id.is_none());
     }
 
     #[test]
@@ -3590,7 +3504,7 @@ mod tests {
     }
 
     #[test]
-    fn core_stop_and_restart_clear_stale_connections_selection_and_session_totals() {
+    fn core_stop_and_restart_clear_stale_connections_and_session_totals() {
         let mut state = AppState::default();
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
@@ -3599,6 +3513,7 @@ mod tests {
             under_helper: false,
         }));
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 1_000,
             download_total: 5_000,
             memory: 0,
@@ -3610,14 +3525,12 @@ mod tests {
                 ..Default::default()
             }],
         }));
-        state.selected_conn_id = Some("c1".into());
         assert_eq!(state.connections.connections.len(), 1);
         assert_eq!(state.session_down_bytes, 5_000);
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
         assert!(state.connections.connections.is_empty());
         assert!(state.prev_conn_bytes.is_empty());
-        assert!(state.selected_conn_id.is_none());
         assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
 
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
@@ -3627,6 +3540,7 @@ mod tests {
             under_helper: false,
         }));
         state.apply_event(BackendEvent::Connections(ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 200,
             download_total: 800,
             memory: 0,
@@ -3638,7 +3552,6 @@ mod tests {
                 ..Default::default()
             }],
         }));
-        state.selected_conn_id = Some("c2".into());
         state.apply_event(BackendEvent::CoreStatus(CoreStatus::Running {
             version: "0.30.0".into(),
             pid: Some(21),
@@ -3647,42 +3560,6 @@ mod tests {
         }));
         assert!(state.connections.connections.is_empty());
         assert!(state.prev_conn_bytes.is_empty());
-        assert!(state.selected_conn_id.is_none());
         assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
-    }
-
-    #[test]
-    fn connection_pause_resume_rebaselines_without_multi_second_speed_spike() {
-        let mut state = AppState::default();
-        let snap = |up, down| ConnectionsSnapshot {
-            upload_total: up,
-            download_total: down,
-            memory: 0,
-            connections: vec![ConnectionEntry {
-                id: "c1".into(),
-                upload: up,
-                download: down,
-                chains: vec!["HK-01".into()],
-                ..Default::default()
-            }],
-        };
-
-        state.apply_event(BackendEvent::Connections(snap(100, 1_000)));
-        state.apply_event(BackendEvent::Connections(snap(150, 1_500)));
-        assert_eq!(state.connections.connections[0].up_speed, 50);
-        assert_eq!(state.connections.connections[0].down_speed, 500);
-
-        state.conn_paused = true;
-        state.apply_event(BackendEvent::Connections(snap(10_000, 100_000)));
-        assert_eq!(state.connections.connections[0].download, 1_500);
-
-        state.conn_paused = false;
-        state.apply_event(BackendEvent::Connections(snap(10_500, 105_000)));
-        assert_eq!(state.connections.connections[0].up_speed, 0);
-        assert_eq!(state.connections.connections[0].down_speed, 0);
-
-        state.apply_event(BackendEvent::Connections(snap(10_600, 105_800)));
-        assert_eq!(state.connections.connections[0].up_speed, 100);
-        assert_eq!(state.connections.connections[0].down_speed, 800);
     }
 }

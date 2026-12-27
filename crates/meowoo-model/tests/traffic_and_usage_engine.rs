@@ -179,21 +179,19 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
         }],
         ..AppSettings::default()
     };
-    settings.usage_estimates.insert(
-        "sub-main".into(),
-        StatsUsageConfig {
-            quota_bytes: None,
-            reset_day: 15,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-main")) = StatsUsageConfig {
+        quota_bytes: None,
+        reset_day: 15,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
 
     let usage_cfg = settings.usage_estimate_for(Some("sub-main"));
     let mut sampler = TrafficSampler::new();
     let mut ledger = TrafficLedger::default();
 
     let snap_hist = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB,
         download_total: 60 * GIB,
         memory: 0,
@@ -233,6 +231,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
     assert_eq!(view_t0.remaining_bytes, Some(160 * GIB));
 
     let snap_t1 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB,
         memory: 0,
@@ -290,6 +289,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
 
     settings.subscriptions[0].usage_sync_error = Some("订阅链接返回 HTTP 404".into());
     let snap_t3 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB + 9 * GIB,
         memory: 0,
@@ -337,6 +337,7 @@ fn provider_baseline_plus_post_anchor_weighted_delta_timeline_valid_failed_rollo
     );
 
     let snap_t4 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 10 * GIB + 3 * GIB + 3 * GIB + 3 * GIB,
         download_total: 60 * GIB + 10 * GIB + 9 * GIB + 8 * GIB,
         memory: 0,
@@ -385,20 +386,18 @@ fn bootstrap_zero_x_free_node_is_scoped_and_preserves_zero_weighted_bytes() {
 
     let ts = local_ts(d(2026, 12, 18), 12, 0, 0) as u64;
     let mut settings = AppSettings::default();
-    settings.usage_estimates.insert(
-        BOOTSTRAP_RULE_SCOPE.into(),
-        StatsUsageConfig {
-            quota_bytes: Some(100 * GIB),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..Default::default()
-        },
-    );
+    *settings.usage_estimate_mut(None) = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..Default::default()
+    };
     let usage_cfg = settings.usage_estimate_for(None);
     let mut sampler = TrafficSampler::new();
     let mut ledger = TrafficLedger::default();
 
     let snap = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 2 * GIB,
         download_total: 8 * GIB,
         memory: 0,
@@ -512,13 +511,10 @@ fn settings_reset_day_always_takes_precedence_across_anchor_record_and_summarize
         }],
         ..Default::default()
     };
-    settings.usage_estimates.insert(
-        "sub-r".into(),
-        StatsUsageConfig {
-            reset_day: 15,
-            ..Default::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-r")) = StatsUsageConfig {
+        reset_day: 15,
+        ..Default::default()
+    };
 
     let sum_jan02 = ledger.summarize_with_settings(ts_jan02, &settings);
     let sub_jan02 = &sum_jan02.subscription_usages["sub-r"];
@@ -583,6 +579,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     let cfg = StatsUsageConfig::default();
 
     let snap1 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 600,
         memory: 0,
@@ -601,6 +598,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d1.proxy_weighted_bytes, 0);
 
     let snap2 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 1_000,
         memory: 0,
@@ -616,6 +614,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d2.proxy_weighted_bytes, 0);
 
     let snap3 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 1_600,
         memory: 0,
@@ -630,6 +629,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d3.split.proxy_down, 0);
 
     let snap4 = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 2_200,
         memory: 0,
@@ -666,6 +666,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d4.proxy_weighted_bytes, 200);
 
     let snap5a = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 500,
         download_total: 3_200,
         memory: 0,
@@ -681,6 +682,7 @@ fn sampler_skew_debt_prevents_pure_direct_leakage_into_proxy_and_handles_dedup_a
     assert_eq!(d5a.proxy_weighted_bytes, 3_000);
 
     let snap5b = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 700,
         download_total: 4_700,
         memory: 0,
@@ -712,6 +714,7 @@ fn unified_routing_classification_excludes_dns_global_empty_and_never_double_cou
 
     let ts = local_ts(d(2026, 12, 18), 12, 0, 0) as u64;
     let snap = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 0,
         download_total: 2_600,
         memory: 0,
@@ -818,24 +821,18 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         ],
         ..AppSettings::default()
     };
-    settings.usage_estimates.insert(
-        "sub-a".into(),
-        StatsUsageConfig {
-            quota_bytes: Some(quota_150g),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
-    settings.usage_estimates.insert(
-        "sub-b".into(),
-        StatsUsageConfig {
-            quota_bytes: Some(100 * GIB),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-a")) = StatsUsageConfig {
+        quota_bytes: Some(quota_150g),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
+    *settings.usage_estimate_mut(Some("sub-b")) = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        auto_parse_multiplier: true,
+        ..StatsUsageConfig::default()
+    };
 
     let cfg_a = settings.usage_estimate_for(Some("sub-a"));
     let mut sampler = TrafficSampler::new();
@@ -859,6 +856,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
 
     ledger.calibrate_subscription("sub-a", cal_78_8g, ts_dec17_cal);
     let active_conns_182m = ConnectionsSnapshot {
+        rates_sampled: false,
         upload_total: 22 * MIB,
         download_total: 160 * MIB,
         memory: 0,
@@ -971,6 +969,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec18,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: GIB,
             memory: 0,
@@ -993,6 +992,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec19,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 2 * GIB,
             memory: 0,
@@ -1018,6 +1018,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec20,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 3 * GIB,
             memory: 0,
@@ -1034,6 +1035,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
         &cfg_a,
         ts_dec20 + 60,
         ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 0,
             download_total: 8 * GIB,
             memory: 0,
@@ -1092,6 +1094,7 @@ fn manual_calibration_scenarios_a_b_c_d_billing_curve_persistence_and_provider_t
     let WeightedConnectionSampleOutcome::Complete(post_restart) = sampler
         .sample_connections_weighted(
             &ConnectionsSnapshot {
+                rates_sampled: false,
                 upload_total: 0,
                 download_total: GIB,
                 memory: 0,
@@ -1643,4 +1646,31 @@ fn imported_settings_anchor_excludes_traffic_that_moves_into_the_cycle_before_ca
         assert_eq!(view.post_anchor_delta_bytes, 10);
         assert_eq!(view.curve.points, [Some(53), Some(60)]);
     }
+}
+
+#[test]
+fn only_explicit_usage_configs_add_plans_and_sync_clocks() {
+    let mut settings = AppSettings::default();
+    settings.toggle_favorite_node("boot");
+    settings.active_subscription_id = Some("rules-only".into());
+    settings
+        .active_rule_overlay_mut()
+        .record_append("MATCH,DIRECT");
+    let now = 1_796_131_200;
+    let mut ledger = TrafficLedger::default();
+    assert!(!ledger.sync_subscription_clocks(&settings, now));
+    assert!(
+        ledger
+            .summarize_plans_with_settings(now, &settings)
+            .subscription_usages
+            .is_empty()
+    );
+
+    settings.usage_estimate_mut(Some("plan")).reset_day = 17;
+    assert!(ledger.sync_subscription_clocks(&settings, now));
+    settings.prune_default_usage_estimate(Some("rules-only"));
+    let summary = ledger.summarize_plans_with_settings(now, &settings);
+    assert_eq!(summary.subscription_usages.len(), 1);
+    assert_eq!(ledger.effective_reset_day("plan", &settings), 17);
+    assert!(summary.subscription_usages.contains_key("plan"));
 }

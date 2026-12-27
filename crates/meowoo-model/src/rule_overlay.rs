@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::RuleEntry;
 
-/// Scope key used in `AppSettings::rule_overlays` when no subscription is active (bootstrap mode).
+/// Scope key used in `AppSettings::subscription_states` when no subscription is active (bootstrap mode).
 pub const BOOTSTRAP_RULE_SCOPE: &str = "__default__";
 
 #[must_use]
@@ -141,7 +141,7 @@ impl From<StoredMove> for RuleMove {
 
 /// Structured user rule modifications layered over a subscription's (or bootstrap) base rules.
 ///
-/// Stored per subscription scope in `AppSettings::rule_overlays` so:
+/// Stored per subscription scope in `AppSettings::subscription_states` so:
 /// - Original profile YAML files under `profiles/` are never mutated or corrupted.
 /// - Refreshing a subscription cleanly re-merges user additions, surviving reorders, and disables.
 /// - Switching subscriptions isolates each profile's rules and target proxy groups.

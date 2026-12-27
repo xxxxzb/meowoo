@@ -10,6 +10,7 @@
 //! - [`single_instance`]: `flock` + `ui.sock` liveness-probe single-instance lock independent of
 //!   `rune::single_instance`.
 
+pub mod events;
 pub mod server;
 pub mod single_instance;
 

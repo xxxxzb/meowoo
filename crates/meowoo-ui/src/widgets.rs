@@ -869,7 +869,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                         .center()
                         .on_press(|st: &mut UiState| {
                             st.app.toast = None;
-                            st.app.toast_details_open = false;
+                            st.toast_details_open = false;
                             st.toast_shown_at = None;
                         })
                         .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
@@ -888,7 +888,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
         );
     }
     if let Some(detail) = &toast.detail {
-        if s.app.toast_details_open {
+        if s.toast_details_open {
             let copy_text = detail.clone();
             inner = inner
                 .child(
@@ -945,7 +945,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                                 .cursor(Cursor::Pointer)
                                 .transition(Transition::none())
                                 .on_press_tx(|st: &mut UiState, tx| {
-                                    st.app.toast_details_open = false;
+                                    st.toast_details_open = false;
                                     tx.instant();
                                 })
                                 .child(text("收起").font(sans(11.0, 500.0)).color(p.accent)),
@@ -983,7 +983,7 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
                             .cursor(Cursor::Pointer)
                             .transition(Transition::none())
                             .on_press_tx(|st: &mut UiState, tx| {
-                                st.app.toast_details_open = true;
+                                st.toast_details_open = true;
                                 tx.instant();
                             })
                             .child(text("详情").font(sans(11.0, 500.0)).color(p.accent)),

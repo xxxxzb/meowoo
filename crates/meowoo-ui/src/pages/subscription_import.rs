@@ -31,9 +31,9 @@ pub(super) fn reveal_button(edit: &TextEdit, editing: bool, p: &Palette) -> El {
         p,
         move |st| {
             let editor = if editing {
-                &mut st.sub_edit_source_edit
+                &mut st.subscriptions.edit_source
             } else {
-                &mut st.sub_source_edit
+                &mut st.subscriptions.source_edit
             };
             editor.set_revealed(!editor.is_revealed());
         },
@@ -45,7 +45,7 @@ pub(crate) fn import_file(st: &mut UiState, path: &Path) {
         return;
     }
     let Some(source) = path.to_str() else {
-        st.app.empty_sub_error = Some("文件路径编码无效，请重新选择文件。".into());
+        st.subscriptions.import_error = Some("文件路径编码无效，请重新选择文件。".into());
         return;
     };
     st.set_import_source(source);
@@ -61,7 +61,9 @@ fn choose_file(_: &mut UiState, tx: &mut Tx) {
     tx.open_file(options, |st: &mut UiState, result, _| match result {
         Ok(Some(path)) => import_file(st, &path),
         Ok(None) => {}
-        Err(_) => st.app.empty_sub_error = Some("无法打开文件选择器，请检查文件访问权限。".into()),
+        Err(_) => {
+            st.subscriptions.import_error = Some("无法打开文件选择器，请检查文件访问权限。".into())
+        }
     });
 }
 
@@ -106,13 +108,13 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
             .child(shimmer_bar("sub-save-progress", p));
     }
 
-    let error = s.app.empty_sub_error.as_deref();
-    let mut source = themed_text_input(&s.sub_source_edit, mono(12.0, 400.0), p)
+    let error = s.subscriptions.import_error.as_deref();
+    let mut source = themed_text_input(&s.subscriptions.source_edit, mono(12.0, 400.0), p)
         .key(input_key)
         .grow(1.0)
         .min_w(0.0)
         .placeholder("订阅链接、节点链接、YAML 或路径", p.ink3)
-        .on_edit(|st: &mut UiState| &mut st.sub_source_edit)
+        .on_edit(|st: &mut UiState| &mut st.subscriptions.source_edit)
         .on_input_paste(|st: &mut UiState, clip, _| {
             if clip.text().contains('\n') {
                 st.set_import_source(clip.text());
@@ -123,11 +125,11 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
         })
         .on_input_change(|st: &mut UiState, _| st.invalidate_subscription_preview())
         .on_submit(|st: &mut UiState, _| st.preview_subscription());
-    let multiline = s.sub_source_edit.text.contains('\n');
+    let multiline = s.subscriptions.source_edit.text.contains('\n');
     if !multiline {
         source = source.single_line();
     } else {
-        source = source.max_h(if s.sub_source_edit.is_revealed() {
+        source = source.max_h(if s.subscriptions.source_edit.is_revealed() {
             64.0
         } else {
             24.0
@@ -139,7 +141,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
         } else {
             "sub-source-field"
         })
-        .h(if multiline && s.sub_source_edit.is_revealed() {
+        .h(if multiline && s.subscriptions.source_edit.is_revealed() {
             72.0
         } else {
             34.0
@@ -156,9 +158,9 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
         .border(1.0, if error.is_some() { p.bad } else { p.field_line })
         .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .child(source)
-        .child(reveal_button(&s.sub_source_edit, false, p));
+        .child(reveal_button(&s.subscriptions.source_edit, false, p));
     let mut inputs = row().w_full().gap(8.0).items_center();
-    if !empty || s.sub_preview.is_some() {
+    if !empty || s.subscriptions.preview.is_some() {
         inputs = inputs.child(
             el().w(140.0)
                 .h(34.0)
@@ -169,13 +171,13 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                 .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                 .items_center()
                 .child(
-                    themed_text_input(&s.sub_name_edit, sans(12.0, 400.0), p)
+                    themed_text_input(&s.subscriptions.name_edit, sans(12.0, 400.0), p)
                         .key("sub-name-in")
                         .single_line()
                         .w_full()
                         .min_w(0.0)
                         .placeholder("名称（自动命名）", p.ink3)
-                        .on_edit(|st: &mut UiState| &mut st.sub_name_edit)
+                        .on_edit(|st: &mut UiState| &mut st.subscriptions.name_edit)
                         .on_input_paste(move |st: &mut UiState, clip, tx| {
                             if meowoo_model::settings::subscription_name_contains_source(
                                 clip.text(),
@@ -186,15 +188,15 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                             }
                             false
                         })
-                        .on_input_change(|st: &mut UiState, _| st.app.empty_sub_error = None)
+                        .on_input_change(|st: &mut UiState, _| st.subscriptions.import_error = None)
                         .on_submit(|st: &mut UiState, _| st.preview_subscription()),
                 ),
         );
     }
     inputs = inputs.child(field);
-    if s.sub_preview.is_none() {
+    if s.subscriptions.preview.is_none() {
         inputs = inputs.child(
-            if s.app.sub_importing {
+            if s.subscriptions.importing {
                 button_primary_busy(
                     preview_key,
                     &icons::REFRESH,
@@ -220,7 +222,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                 .font(sans(11.5, 500.0).lh(16.0))
                 .color(p.bad_ink),
         );
-    } else if s.app.sub_importing {
+    } else if s.subscriptions.importing {
         body = body.child(shimmer_bar(
             if empty {
                 "pe-import-shimmer"
@@ -232,8 +234,8 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
     }
 
     let mut actions = row().w_full().items_center().gap(4.0);
-    if let Some(preview) = &s.sub_preview {
-        let name = s.sub_name_edit.text.trim();
+    if let Some(preview) = &s.subscriptions.preview {
+        let name = s.subscriptions.name_edit.text.trim();
         let label = if meowoo_model::settings::subscription_name_contains_source(name) {
             "请修改名称".to_owned()
         } else {
@@ -334,7 +336,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
                 move |_, tx| {
                     tx.read_clipboard(move |st: &mut UiState, clip, tx| {
                         if clip.text().trim().is_empty() {
-                            st.app.empty_sub_error = Some("剪贴板里没有内容".into());
+                            st.subscriptions.import_error = Some("剪贴板里没有内容".into());
                         } else {
                             st.set_import_source(clip.text());
                         }
@@ -345,7 +347,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
             .child(text("也可拖入文件").font(sans(11.5, 400.0)).color(p.ink3));
     }
     actions = actions.child(el().grow(1.0));
-    if !empty || !s.sub_source_edit.text.is_empty() {
+    if !empty || !s.subscriptions.source_edit.text.is_empty() {
         actions = actions.child(button_ghost(
             "sub-cancel",
             None,
@@ -356,7 +358,7 @@ pub(super) fn form(s: &UiState, p: &Palette, empty: bool) -> El {
             UiState::cancel_subscription_import,
         ));
     }
-    if s.sub_preview.is_some() {
+    if s.subscriptions.preview.is_some() {
         actions = actions
             .child(button_tonal("sub-import-only", None, "仅导入", p, |st| {
                 st.confirm_subscription(false)
@@ -380,7 +382,7 @@ pub(super) fn current_name(s: &UiState) -> String {
 }
 
 fn takeover_status(s: &UiState) -> &'static str {
-    if s.app.update_restore.is_active() || s.sub_proxy_pending {
+    if s.app.update_restore.is_active() || s.subscriptions.proxy_pending {
         return "正在确认系统代理状态…";
     }
     if !s.app.core_status.is_running() {
@@ -398,7 +400,7 @@ fn takeover_status(s: &UiState) -> &'static str {
 }
 
 pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
-    let id = s.imported_sub_id.as_ref()?;
+    let id = s.subscriptions.imported_id.as_ref()?;
     let sub = s
         .app
         .settings
@@ -407,7 +409,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
         .find(|sub| &sub.id == id)?;
     let active = s.app.settings.active_subscription_id.as_ref() == Some(id);
     let label = s.app.settings.subscription_label(sub);
-    let title = if s.sub_switch_pending {
+    let title = if s.subscriptions.switch_pending {
         format!("已导入「{label}」 · 正在切换配置…")
     } else if active {
         format!("已导入并启用「{label}」")
@@ -416,7 +418,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
     };
     let mut actions = row().w_full().gap(8.0).items_center();
     let mut explanation = None;
-    if s.sub_switch_pending {
+    if s.subscriptions.switch_pending {
         actions = actions.child(shimmer_bar("sub-switch-progress", p));
     } else if active {
         if s.app.proxies.leaf_node_count() > 0 {
@@ -426,9 +428,8 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
                 "选节点",
                 p,
                 |st, tx| {
-                    st.app.proxy_region = RegionFilter::All;
-                    st.app.proxy_search.clear();
-                    st.proxy_search_edit.clear();
+                    st.proxy.region = RegionFilter::All;
+                    st.proxy.search.clear();
                     st.go(Page::Proxies);
                     tx.scroll_center_in("content-scroll", "px-groups-card");
                 },
@@ -436,7 +437,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
         }
         if s.app.core_status.is_running()
             && !s.app.update_restore.is_active()
-            && !s.sub_proxy_pending
+            && !s.subscriptions.proxy_pending
         {
             explanation = Some(match s.app.mode {
                 OutboundMode::Direct => {
@@ -490,7 +491,7 @@ pub(super) fn success(s: &UiState, p: &Palette) -> Option<El> {
         false,
         false,
         p,
-        |st| st.imported_sub_id = None,
+        |st| st.subscriptions.imported_id = None,
     ));
     let mut card = col()
         .key("sub-success")

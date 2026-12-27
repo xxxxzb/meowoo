@@ -9,9 +9,9 @@ use jiff::{Timestamp, tz::TimeZone};
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
 use meowoo_model::{
-    AppSettings, BillingOffset, OutboundMode, SubscriptionUsageConfig,
-    TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary, TrafficLedger, TrafficSampler,
-    WeightedConnectionSampleOutcome,
+    AppSettings, BillingOffset, OutboundMode, SampledTrafficDelta, StatsUsageConfig,
+    SubscriptionUsageConfig, TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary,
+    TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
 };
 use tracing::warn;
 
@@ -50,12 +50,29 @@ pub(crate) struct UsageAlert {
     pub(crate) notify_system: bool,
 }
 
+#[derive(PartialEq, Eq)]
+struct SamplePlan {
+    subscription: Option<String>,
+    usage: StatsUsageConfig,
+    mode: OutboundMode,
+    include_domains: bool,
+}
+
+pub(crate) struct TrafficSample {
+    plan: SamplePlan,
+    version: u64,
+    sampler: TrafficSampler,
+    delta: SampledTrafficDelta,
+    now_unix: u64,
+}
+
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
 pub(crate) struct TrafficAccountingRuntime {
     pub(crate) tray_usage: Option<TrayUsage>,
     pub(crate) pending_usage_alerts: Vec<UsageAlert>,
     ledger_path: PathBuf,
     ledger: TrafficLedger,
+    sample_version: u64,
     sampler: TrafficSampler,
     unassigned_interval: bool,
     needs_baseline: bool,
@@ -64,13 +81,61 @@ pub(crate) struct TrafficAccountingRuntime {
     last_emitted: Option<TrafficAccountingSummary>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingUsage {
+    scope: String,
+    config: Option<meowoo_model::StatsUsageConfig>,
+    at: u64,
+}
+
+#[derive(serde::Serialize)]
+struct PreparedLedger<'a> {
+    #[serde(flatten)]
+    ledger: &'a TrafficLedger,
+    pending_usage: PendingUsage,
+}
+
+#[derive(serde::Deserialize)]
+struct Recovery {
+    pending_usage: PendingUsage,
+}
+
 impl TrafficAccountingRuntime {
     /// Loads `traffic_ledger.json` if present, prunes buckets older than 90 days,
     /// and immediately persists the pruned ledger if expired buckets were removed.
+    #[cfg(test)]
     pub(crate) fn load(ledger_path: PathBuf, now_unix: u64) -> Self {
+        Self::load_for_settings(ledger_path, now_unix, &AppSettings::default())
+    }
+
+    pub(crate) fn load_for_settings(
+        ledger_path: PathBuf,
+        now_unix: u64,
+        settings: &AppSettings,
+    ) -> Self {
+        let mut recovered = false;
         let mut ledger = match std::fs::read_to_string(&ledger_path) {
             Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
-                Ok(parsed) => parsed,
+                Ok(mut parsed) => {
+                    if raw.contains("\"pending_usage\"")
+                        && let Ok(Recovery {
+                            pending_usage: pending,
+                        }) = serde_json::from_str(&raw)
+                    {
+                        if settings.usage_estimate(&pending.scope) == pending.config.as_ref()
+                            && (pending.scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
+                                || settings.subscriptions.iter().any(|s| s.id == pending.scope))
+                        {
+                            parsed.configure_subscription(
+                                &pending.scope,
+                                pending.config.unwrap_or_default().to_ledger_config(),
+                                pending.at,
+                            );
+                        }
+                        recovered = true;
+                    }
+                    parsed
+                }
                 Err(err) => {
                     warn!(
                         error = %err,
@@ -107,11 +172,13 @@ impl TrafficAccountingRuntime {
         if dirty {
             ledger.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         }
+        dirty |= recovered;
         let mut rt = Self {
             tray_usage: None,
             pending_usage_alerts: Vec::new(),
             ledger_path,
             ledger,
+            sample_version: 0,
             sampler: TrafficSampler::new(),
             unassigned_interval: false,
             needs_baseline: false,
@@ -154,6 +221,7 @@ impl TrafficAccountingRuntime {
     }
 
     pub(crate) fn reset_core_cursor(&mut self) {
+        self.invalidate_samples();
         self.sampler.reset_for_core_restart();
         self.unassigned_interval = false;
         self.needs_baseline = false;
@@ -245,43 +313,95 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         timeout: Duration,
     ) -> Option<bool> {
+        let sample = self
+            .start_sample(client, mode, settings, now_unix, timeout)
+            .await?;
+        self.commit_sample(sample, mode, settings)
+    }
+
+    pub(crate) fn invalidate_samples(&mut self) {
+        self.sample_version = self.sample_version.wrapping_add(1);
+    }
+
+    pub(crate) fn sample_version(&self) -> u64 {
+        self.sample_version
+    }
+
+    fn sample_plan(&self, mode: OutboundMode, settings: &AppSettings) -> SamplePlan {
+        let scope = (!self.unassigned_interval).then(|| settings.active_rule_scope_key());
+        let mut usage = settings.usage_estimate_for(scope);
+        if let Some(id) = scope {
+            usage.reset_day = self.ledger.effective_reset_day(id, settings);
+            usage.reset_offset = self.effective_reset_offset(id, settings);
+        }
+        SamplePlan {
+            subscription: scope.map(str::to_owned),
+            usage,
+            mode,
+            include_domains: self.ledger.domain_history_enabled() && self.domain_baseline_ready,
+        }
+    }
+
+    pub(crate) fn start_sample(
+        &mut self,
+        client: &CoreClient,
+        mode: OutboundMode,
+        settings: &AppSettings,
+        now_unix: u64,
+        timeout: Duration,
+    ) -> impl Future<Output = Option<TrafficSample>> + use<> {
+        self.invalidate_samples();
+        let version = self.sample_version;
         let client = client.clone().with_timeout(timeout);
-        let snap = client.connections().await.ok()?;
-        let active_subscription_id = if std::mem::take(&mut self.unassigned_interval) {
-            None
-        } else {
-            Some(settings.active_rule_scope_key())
-        };
-        let usage_cfg = settings.usage_estimate_for(active_subscription_id);
-        let include_domains = self.ledger.domain_history_enabled() && self.domain_baseline_ready;
-        self.domain_baseline_ready = true;
-        let sampled =
-            match self
-                .sampler
-                .sample_with_history(&snap, mode, Some(&usage_cfg), include_domains)
-            {
+        let mut sampler = self.sampler.clone();
+        let plan = self.sample_plan(mode, settings);
+        async move {
+            let snap = client.connections().await.ok()?;
+            let delta = match sampler.sample_with_history(
+                &snap,
+                plan.mode,
+                Some(&plan.usage),
+                plan.include_domains,
+            ) {
                 WeightedConnectionSampleOutcome::Complete(d) => d,
                 WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) => {
                     let stats = client.statistics().await.ok();
-                    self.sampler
-                        .resolve_with_statistics_weighted(pending, stats.as_ref())
+                    sampler.resolve_with_statistics_weighted(pending, stats.as_ref())
                 }
             };
+            Some(TrafficSample {
+                plan,
+                version,
+                sampler,
+                delta,
+                now_unix,
+            })
+        }
+    }
+
+    pub(crate) fn commit_sample(
+        &mut self,
+        sample: TrafficSample,
+        mode: OutboundMode,
+        settings: &AppSettings,
+    ) -> Option<bool> {
+        if sample.version != self.sample_version || sample.plan != self.sample_plan(mode, settings)
+        {
+            return None;
+        }
+        self.sampler = sample.sampler;
+        self.domain_baseline_ready = true;
+        self.unassigned_interval = false;
         if std::mem::take(&mut self.needs_baseline) {
             return Some(false);
         }
-        let reset_day = active_subscription_id
-            .map(|id| self.ledger.effective_reset_day(id, settings))
-            .unwrap_or(1);
         let zone = TimeZone::system();
         let changed = self.ledger.record_sample_with_local_time(
-            now_unix,
-            sampled,
-            active_subscription_id,
-            reset_day,
-            active_subscription_id
-                .map(|id| self.effective_reset_offset(id, settings))
-                .unwrap_or_default(),
+            sample.now_unix,
+            sample.delta,
+            sample.plan.subscription.as_deref(),
+            sample.plan.usage.reset_day,
+            sample.plan.usage.reset_offset,
             |ts| offset_at(&zone, ts),
         );
         if changed {
@@ -364,6 +484,7 @@ impl TrafficAccountingRuntime {
         if self.ledger.domain_history_enabled() == enabled && !self.dirty {
             return true;
         }
+        self.invalidate_samples();
         self.ledger.set_domain_history(enabled);
         self.last_emitted = None;
         self.dirty = true;
@@ -372,6 +493,44 @@ impl TrafficAccountingRuntime {
         }
         self.ledger.set_domain_history(false);
         false
+    }
+
+    pub(crate) fn commit_usage_preferences(
+        &mut self,
+        scope: &str,
+        current: &AppSettings,
+        next: &AppSettings,
+        now: u64,
+        save: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        let config = next.usage_estimate(scope);
+        let target = next.usage_estimate_for(Some(scope)).to_ledger_config();
+        if config == current.usage_estimate(scope) {
+            let mut ledger = self.ledger.clone();
+            ledger.configure_subscription(scope, target, now);
+            atomic_write_private(&self.ledger_path, &serde_json::to_vec(&ledger)?)?;
+            self.ledger = ledger;
+            self.dirty = false;
+            return Ok(());
+        }
+
+        // The settings rename commits the prepared change. Recovery replays it only on a match.
+        let prepared = PreparedLedger {
+            ledger: &self.ledger,
+            pending_usage: PendingUsage {
+                scope: scope.to_owned(),
+                config: config.cloned(),
+                at: now,
+            },
+        };
+        atomic_write_private(&self.ledger_path, &serde_json::to_vec(&prepared)?)?;
+        let result = save();
+        if result.is_ok() {
+            self.ledger.configure_subscription(scope, target, now);
+        }
+        self.dirty = true;
+        self.flush_if_dirty(now);
+        result
     }
 
     pub(crate) fn configure_subscription(
@@ -618,6 +777,53 @@ mod tests {
                 ..Default::default()
             }],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn pending_usage_recovers_only_after_settings_commit_and_only_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let mut old = provider_settings(now, 10);
+        old.usage_estimate_mut(Some("sub")).quota_bytes = Some(500);
+        let mut ledger = TrafficLedger::default();
+        ledger.configure_subscription(
+            "sub",
+            old.usage_estimate_for(Some("sub")).to_ledger_config(),
+            now,
+        );
+        ledger.calibrate_subscription("sub", 120, now);
+        let mut new = old.clone();
+        new.usage_estimate_mut(Some("sub")).quota_bytes = None;
+        new.prune_default_usage_estimate(Some("sub"));
+        for (saved, committed) in [(&old, false), (&new, true)] {
+            let prepared = PreparedLedger {
+                ledger: &ledger,
+                pending_usage: PendingUsage {
+                    scope: "sub".into(),
+                    config: new.usage_estimate("sub").cloned(),
+                    at: now + 1,
+                },
+            };
+            std::fs::write(&path, serde_json::to_vec(&prepared).unwrap()).unwrap();
+            for _ in 0..2 {
+                let rt = TrafficAccountingRuntime::load_for_settings(path.clone(), now + 2, saved);
+                let record = &rt.ledger.subscription_usage["sub"];
+                assert_eq!(
+                    record.config.quota_bytes,
+                    if committed { None } else { Some(500) }
+                );
+                assert_eq!(
+                    record.calibration.baseline_used_bytes,
+                    if committed { 0 } else { 120 }
+                );
+                assert!(
+                    !std::fs::read_to_string(&path)
+                        .unwrap()
+                        .contains("pending_usage")
+                );
+            }
         }
     }
 
@@ -1544,9 +1750,7 @@ mod tests {
             subscriptions: vec![sub.clone()],
             ..Default::default()
         };
-        settings
-            .usage_estimates
-            .insert("sub-cal".into(), cfg.clone());
+        *settings.usage_estimate_mut(Some("sub-cal")) = cfg.clone();
 
         let mut rt = TrafficAccountingRuntime::load(path.clone(), ts_dec14);
         rt.calibrate_subscription("sub-cal", 90 * GIB, ts_dec14);

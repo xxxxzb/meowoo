@@ -545,14 +545,13 @@ impl TrafficLedger {
     }
 
     /// Resolves the effective billing reset day (`1..=31`) for `subscription_id`:
-    /// explicit `settings.usage_estimates` entry wins over persisted `record.config.reset_day`,
+    /// an explicit usage estimate wins over persisted `record.config.reset_day`,
     /// defaulting to `1` only when neither specifies a reset day.
     #[must_use]
     pub fn effective_reset_day(&self, subscription_id: &str, settings: &AppSettings) -> u8 {
         let scope = AppSettings::rule_scope_key(Some(subscription_id));
         settings
-            .usage_estimates
-            .get(scope)
+            .usage_estimate(scope)
             .map(|c| c.reset_day)
             .or_else(|| {
                 self.subscription_usage
@@ -571,8 +570,7 @@ impl TrafficLedger {
     ) -> BillingOffset {
         let scope = AppSettings::rule_scope_key(Some(subscription_id));
         settings
-            .usage_estimates
-            .get(scope)
+            .usage_estimate(scope)
             .map(|cfg| cfg.reset_offset)
             .or_else(|| {
                 self.subscription_usage
@@ -584,9 +582,9 @@ impl TrafficLedger {
 
     pub fn sync_subscription_clocks(&mut self, settings: &AppSettings, now_unix: u64) -> bool {
         let mut changed = false;
-        for (id, cfg) in &settings.usage_estimates {
+        for (id, cfg) in settings.usage_estimates() {
             let reset_day = cfg.reset_day.clamp(1, 31);
-            let record = self.subscription_usage.entry(id.clone()).or_default();
+            let record = self.subscription_usage.entry(id.to_owned()).or_default();
             changed |= record.restore_settings_anchor(cfg, now_unix);
             if record.config.reset_day != Some(reset_day)
                 || record.config.reset_offset != cfg.reset_offset
@@ -928,7 +926,7 @@ impl TrafficLedger {
     }
 
     /// Builds a compact UI-ready aggregation at `now_unix`, honoring per-subscription `reset_day`
-    /// from `settings.usage_estimates`.
+    /// from settings.
     #[must_use]
     pub fn summarize_with_settings(
         &self,
@@ -949,7 +947,7 @@ impl TrafficLedger {
             now_unix,
             &settings.subscriptions,
             settings.active_subscription_id.as_deref(),
-            Some(&settings.usage_estimates),
+            Some(settings),
             offset_at,
         )
     }
@@ -959,7 +957,7 @@ impl TrafficLedger {
         now_unix: u64,
         subscriptions: &[SubscriptionMeta],
         active_subscription_id: Option<&str>,
-        usage_estimates: Option<&BTreeMap<String, StatsUsageConfig>>,
+        settings: Option<&AppSettings>,
         offset_at: impl Fn(u64) -> i32,
     ) -> TrafficAccountingSummary {
         let local_offset_seconds = offset_at(now_unix);
@@ -1031,12 +1029,7 @@ impl TrafficLedger {
             sampled_rankings: PeriodRankings::summarize(&self.daily_ranks, today_day),
             domain_history_enabled: self.domain_history_enabled,
             daily_history,
-            ..self.summarize_plans(
-                now_unix,
-                subscriptions,
-                active_subscription_id,
-                usage_estimates,
-            )
+            ..self.summarize_plans(now_unix, subscriptions, active_subscription_id, settings)
         }
     }
 
@@ -1050,7 +1043,7 @@ impl TrafficLedger {
             now_unix,
             &settings.subscriptions,
             settings.active_subscription_id.as_deref(),
-            Some(&settings.usage_estimates),
+            Some(settings),
         )
     }
 
@@ -1059,7 +1052,7 @@ impl TrafficLedger {
         now_unix: u64,
         subscriptions: &[SubscriptionMeta],
         active_subscription_id: Option<&str>,
-        usage_estimates: Option<&BTreeMap<String, StatsUsageConfig>>,
+        settings: Option<&AppSettings>,
     ) -> TrafficAccountingSummary {
         let meta_by_id: BTreeMap<&str, &SubscriptionMeta> = subscriptions
             .iter()
@@ -1075,15 +1068,16 @@ impl TrafficLedger {
             .map(String::as_str)
             .chain(meta_by_id.keys().copied())
             .chain(
-                usage_estimates
+                settings
                     .into_iter()
-                    .flat_map(|map| map.keys().map(String::as_str)),
+                    .flat_map(AppSettings::usage_estimates)
+                    .map(|(scope, _)| scope),
             )
             .collect::<std::collections::BTreeSet<_>>();
         for sub_id in ids {
             let record = self.subscription_usage.get(sub_id).unwrap_or(&empty);
             let meta = meta_by_id.get(sub_id).copied();
-            let cfg = usage_estimates.and_then(|map| map.get(sub_id));
+            let cfg = settings.and_then(|s| s.usage_estimate(sub_id));
             let reset_day = cfg
                 .map(|c| c.reset_day)
                 .or(record.config.reset_day)
@@ -1778,6 +1772,7 @@ mod tests {
             for download in counters {
                 let chains = if download == raw { vec![] } else { vec![node] };
                 let snap = ConnectionsSnapshot {
+                    rates_sampled: false,
                     upload_total: 0,
                     download_total: download,
                     memory: 0,
@@ -1806,6 +1801,7 @@ mod tests {
         let mut sampler = TrafficSampler::new();
         for (total, download, expected) in [(3, 3, 2), (4, 1, 0), (5, 2, 1)] {
             let snap = ConnectionsSnapshot {
+                rates_sampled: false,
                 upload_total: 0,
                 download_total: total,
                 memory: 0,
@@ -1878,6 +1874,7 @@ mod tests {
 
         // Poll 1: one proxy connection + one direct connection.
         let snap1 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 400,
             download_total: 1_500,
             memory: 0,
@@ -1899,6 +1896,7 @@ mod tests {
 
         // Poll 2: both connections advance; only incremental deltas are emitted.
         let snap2 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 900,
             download_total: 2_600,
             memory: 0,
@@ -1920,6 +1918,7 @@ mod tests {
 
         // Poll 3: core restarted unexpectedly (totals dropped below previous snapshot).
         let snap3 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 50,
             download_total: 250,
             memory: 0,
@@ -1943,6 +1942,7 @@ mod tests {
 
         // Short-lived DIRECT + Proxy traffic both opened & closed between polls.
         let snap = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 1_500,
             download_total: 5_000,
             memory: 0,
@@ -2000,6 +2000,7 @@ mod tests {
 
         // Poll 1: active proxy connection visible.
         let snap1 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 2_048,
             download_total: 4_096,
             memory: 0,
@@ -2023,6 +2024,7 @@ mod tests {
         // Poll 2: proxy connection closed (0 extra bytes), while a short-lived DIRECT connection
         // opened and closed between polls with 1024 up / 4096 down.
         let snap2 = ConnectionsSnapshot {
+            rates_sampled: false,
             upload_total: 3_072,
             download_total: 8_192,
             memory: 0,

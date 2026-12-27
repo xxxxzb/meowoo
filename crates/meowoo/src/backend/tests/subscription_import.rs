@@ -437,12 +437,19 @@ async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
     window
         .usage_estimate_mut(Some("remote"))
         .alert_thresholds_pct = vec![91];
-    rt.handle_command(UiCommand::SaveSettings(window.clone()))
-        .await;
+    rt.handle_command(usage_save(
+        "remote",
+        &window.usage_estimate_for(Some("remote")),
+    ))
+    .await;
     let toasts = titles();
     assert_eq!(toasts.len(), 1);
     assert!(toasts[0].contains("91%"));
-    rt.handle_command(UiCommand::SaveSettings(window)).await;
+    rt.handle_command(usage_save(
+        "remote",
+        &window.usage_estimate_for(Some("remote")),
+    ))
+    .await;
     assert!(titles().is_empty());
 }
 
@@ -509,7 +516,10 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     assert!(events.try_recv().is_err());
     assert_eq!(tray.try_recv().unwrap(), ("first".into(), 810));
     assert_eq!(
-        rt.settings.usage_estimates["first"].fired_alerts_by_cycle[&cycle],
+        rt.settings
+            .usage_estimate("first")
+            .unwrap()
+            .fired_alerts_by_cycle[&cycle],
         [80]
     );
     *rt.emit.waker.lock().unwrap() = None;
@@ -525,11 +535,13 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     let saved = crate::load_settings_with_env(&rt.dirs, false, None);
     assert_eq!(saved.active_subscription_id.as_deref(), Some("second"));
     assert_eq!(
-        saved.usage_estimates["first"].fired_alerts_by_cycle[&cycle],
+        saved.usage_estimate("first").unwrap().fired_alerts_by_cycle[&cycle],
         [80, 90]
     );
     assert!(
-        saved.usage_estimates["second"]
+        saved
+            .usage_estimate("second")
+            .unwrap()
             .fired_alerts_by_cycle
             .is_empty()
     );
@@ -556,7 +568,10 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     .await;
     assert_eq!(tray.try_recv().unwrap(), ("second".into(), 830));
     assert_eq!(
-        rt.settings.usage_estimates["second"].fired_alerts_by_cycle[&cycle],
+        rt.settings
+            .usage_estimate("second")
+            .unwrap()
+            .fired_alerts_by_cycle[&cycle],
         [80]
     );
     assert!(events.try_recv().is_err());
@@ -589,7 +604,10 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     assert_eq!(toasts.len(), 1);
     assert!(toasts[0].title.contains("90%"));
     assert_eq!(
-        rt.settings.usage_estimates["second"].fired_alerts_by_cycle[&cycle],
+        rt.settings
+            .usage_estimate("second")
+            .unwrap()
+            .fired_alerts_by_cycle[&cycle],
         [80, 90]
     );
 }

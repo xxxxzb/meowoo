@@ -75,16 +75,16 @@ fn fields_clipboard_and_name_paste_share_masked_preview_and_cancel_at_960() {
             rt.paste(NODE);
         }
         rt.frame(0.2);
-        assert_eq!(rt.state.sub_source_edit.text, NODE, "{target}");
-        assert!(rt.state.sub_name_edit.text.is_empty());
-        assert!(rt.state.sub_source_edit.is_secure());
-        assert!(!rt.state.sub_source_edit.is_revealed());
+        assert_eq!(rt.state.subscriptions.source_edit.text, NODE, "{target}");
+        assert!(rt.state.subscriptions.name_edit.text.is_empty());
+        assert!(rt.state.subscriptions.source_edit.is_secure());
+        assert!(!rt.state.subscriptions.source_edit.is_revealed());
         click_key(&mut rt, "sub-reveal", 0.25);
-        assert!(rt.state.sub_source_edit.is_revealed());
+        assert!(rt.state.subscriptions.source_edit.is_revealed());
         click_key(&mut rt, if empty { "pe-add-btn" } else { "sub-save" }, 0.30);
         let request_id = next_preview(&rx, NODE);
         deliver(&mut rt, &tx, node_preview(request_id), 0.4);
-        assert!(!rt.state.sub_source_edit.is_revealed());
+        assert!(!rt.state.subscriptions.source_edit.is_revealed());
         let preview = texts_under_key(&rt, "sub-preview").join(" ");
         assert!(
             preview.contains("Tokyo")
@@ -108,7 +108,7 @@ fn fields_clipboard_and_name_paste_share_masked_preview_and_cancel_at_960() {
             rx.try_recv().unwrap(),
             UiCommand::DiscardSubscriptionPreview(request_id)
         );
-        assert!(rt.state.sub_source_edit.text.is_empty());
+        assert!(rt.state.subscriptions.source_edit.text.is_empty());
         assert!(rt.find("sub-preview").is_none());
     }
 }
@@ -121,8 +121,11 @@ fn one_line_yaml_never_goes_into_a_public_name_field() {
     click_key(&mut rt, "sub-name-in", 0.2);
     rt.paste(yaml);
     rt.frame(0.3);
-    assert_eq!(rt.state.sub_source_edit.text, yaml);
-    assert!(rt.state.sub_name_edit.text.is_empty() && !rt.state.sub_source_edit.is_revealed());
+    assert_eq!(rt.state.subscriptions.source_edit.text, yaml);
+    assert!(
+        rt.state.subscriptions.name_edit.text.is_empty()
+            && !rt.state.subscriptions.source_edit.is_revealed()
+    );
     click_key(&mut rt, "sub-save", 0.4);
     let request = next_preview(&rx, yaml);
     click_key(&mut rt, "sub-cancel", 0.5);
@@ -138,7 +141,7 @@ fn one_line_yaml_never_goes_into_a_public_name_field() {
     click_key(&mut rt, "sub-edit-name-in", 0.7);
     rt.paste(yaml);
     rt.frame(0.8);
-    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    assert_eq!(rt.state.subscriptions.edit_name.text, "Nebula Cloud");
     assert!(rt.find("sub-edit-error").is_some());
     assert!(rx.try_recv().is_err());
 }
@@ -158,7 +161,7 @@ fn editing_only_the_source_keeps_a_legacy_name_and_masks_the_new_source() {
     rt.frame(0.25);
     click_key(&mut rt, "sub-edit-save", 0.3);
     assert!(rt.find("sub-edit-error").is_none());
-    assert!(!rt.state.sub_edit_source_edit.is_revealed());
+    assert!(!rt.state.subscriptions.edit_source.is_revealed());
     assert_eq!(
         rx.try_recv().unwrap(),
         UiCommand::EditSubscription {
@@ -180,18 +183,18 @@ fn edit_name_distinguishes_config_like_labels_from_links_and_credentials() {
     click_key(&mut rt, "sub-edit-name-in", 0.2);
     rt.paste("password: example-password");
     rt.frame(0.25);
-    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    assert_eq!(rt.state.subscriptions.edit_name.text, "Nebula Cloud");
     let message = texts_under_key(&rt, "sub-edit-error").join("");
     assert!(message.contains("凭据") && !message.contains("example-password"));
     rt.paste(NODE);
     rt.frame(0.30);
-    assert_eq!(rt.state.sub_edit_name_edit.text, "Nebula Cloud");
+    assert_eq!(rt.state.subscriptions.edit_name.text, "Nebula Cloud");
     assert!(
         texts_under_key(&rt, "sub-edit-error")
             .join("")
             .contains("链接")
     );
-    rt.update(|st, _| st.sub_edit_name_edit.replace_text("rules: 办公"));
+    rt.update(|st, _| st.subscriptions.edit_name.replace_text("rules: 办公"));
     rt.frame(0.35);
     click_key(&mut rt, "sub-edit-save", 0.4);
     let message = texts_under_key(&rt, "sub-edit-error").join("");
@@ -218,13 +221,13 @@ fn dropped_and_selected_files_preserve_failed_draft_and_ignore_stale_responses()
         0.2,
     );
     assert_eq!(texts_under_key(&rt, "sub-add-error"), ["文件不存在"]);
-    assert_eq!(rt.state.sub_source_edit.text, missing);
-    assert!(rt.state.app.add_sub_open);
+    assert_eq!(rt.state.subscriptions.source_edit.text, missing);
+    assert!(rt.state.subscriptions.add_open);
     click_key(&mut rt, "sub-import-file", 0.3);
     assert_eq!(rt.file_dialog().unwrap().0, rune::FileDialogKind::Open);
     rt.resolve_file_dialog(None).unwrap();
     rt.frame(0.35);
-    assert_eq!(rt.state.sub_source_edit.text, missing);
+    assert_eq!(rt.state.subscriptions.source_edit.text, missing);
     click_key(&mut rt, "sub-import-file", 0.4);
     rt.resolve_file_dialog(Some("./Fixed Profile.yml".into()))
         .unwrap();
@@ -233,7 +236,7 @@ fn dropped_and_selected_files_preserve_failed_draft_and_ignore_stale_responses()
     click_key(&mut rt, "sub-url-in", 0.5);
     rt.paste(YAML);
     rt.frame(0.6);
-    assert_eq!(rt.state.sub_source_edit.text, YAML);
+    assert_eq!(rt.state.subscriptions.source_edit.text, YAML);
     assert_eq!(
         rx.try_recv().unwrap(),
         UiCommand::DiscardSubscriptionPreview(file_id)
@@ -241,7 +244,7 @@ fn dropped_and_selected_files_preserve_failed_draft_and_ignore_stale_responses()
     click_key(&mut rt, "sub-save", 0.65);
     let yaml_id = next_preview(&rx, YAML);
     deliver(&mut rt, &tx, node_preview(file_id), 0.7);
-    assert!(rt.state.app.sub_importing && rt.find("sub-preview").is_none());
+    assert!(rt.state.subscriptions.importing && rt.find("sub-preview").is_none());
     deliver(
         &mut rt,
         &tx,
@@ -251,7 +254,7 @@ fn dropped_and_selected_files_preserve_failed_draft_and_ignore_stale_responses()
         },
         0.8,
     );
-    assert_eq!(rt.state.sub_source_edit.text, YAML);
+    assert_eq!(rt.state.subscriptions.source_edit.text, YAML);
     assert_eq!(texts_under_key(&rt, "sub-add-error"), ["请检查 YAML"]);
     assert_eq!(rt.state.app.settings, original);
     assert!(rx.try_recv().is_err());
@@ -295,8 +298,8 @@ fn import_only_retries_and_waits_for_explicit_activation_and_proxy_confirmation(
         },
         0.45,
     );
-    assert_eq!(rt.state.sub_source_edit.text, NODE);
-    assert_eq!(rt.state.sub_name_edit.text, "Nebula Cloud");
+    assert_eq!(rt.state.subscriptions.source_edit.text, NODE);
+    assert_eq!(rt.state.subscriptions.name_edit.text, "Nebula Cloud");
     assert_eq!(texts_under_key(&rt, "sub-add-error"), ["写入失败"]);
     click_key(&mut rt, "sub-import-only", 0.5);
     assert_eq!(rx.try_recv().unwrap(), expected);
@@ -321,9 +324,9 @@ fn import_only_retries_and_waits_for_explicit_activation_and_proxy_confirmation(
         0.55,
     );
     assert!(
-        !rt.state.app.add_sub_open
-            && rt.state.sub_source_edit.text.is_empty()
-            && rt.state.sub_name_edit.text.is_empty()
+        !rt.state.subscriptions.add_open
+            && rt.state.subscriptions.source_edit.text.is_empty()
+            && rt.state.subscriptions.name_edit.text.is_empty()
     );
     assert_eq!(
         rt.state.app.settings.active_subscription_id.as_deref(),
@@ -381,7 +384,7 @@ fn success_explains_conflicts_and_existing_tun_without_forcing_takeover() {
     let (mut rt, rx, tx) = make_event_runtime(Page::Proxies);
     rt.on_key = Some(on_key);
     rt.update(|st, _| {
-        st.imported_sub_id = Some("nebula".into());
+        st.subscriptions.imported_id = Some("nebula".into());
         st.app.system_proxy = SystemProxyState::OtherApp {
             endpoint: "127.0.0.1:6152".into(),
         };
