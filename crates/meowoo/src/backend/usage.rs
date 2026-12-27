@@ -241,7 +241,7 @@ mod tests {
     async fn usage_receipt_follows_cancellation_panic_and_completion() {
         let (tx, events) = std::sync::mpsc::sync_channel(16);
         let emit = Arc::new(Emitter {
-            tx,
+            tx: tx.into(),
             waker: Default::default(),
         });
         let mut jobs = SubscriptionJobs::default();

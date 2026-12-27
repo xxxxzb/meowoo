@@ -387,7 +387,7 @@ mod tests {
                 CoreClient::new(ControlEndpoint::Tcp(listener.local_addr().unwrap()), None);
             let (tx, events) = mpsc::sync_channel(64);
             let emit = Arc::new(Emitter {
-                tx,
+                tx: tx.into(),
                 waker: Default::default(),
             });
             let shutdown = CancellationToken::new();
