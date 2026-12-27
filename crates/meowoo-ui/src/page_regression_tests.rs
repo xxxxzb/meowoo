@@ -540,6 +540,9 @@ fn log_copy_omits_inline_credentials_and_matches_the_preview() {
         r#"连接失败 {"private_key":"demo-value"}"#,
         "连接失败 auth-str: demo-value /config",
         "连接失败 12:27:47 host:443",
+        "连接失败 12:27:47 host:443 联系人 ops@example.test",
+        "连接失败 host:443 via @backup",
+        "12:27:47 host:443 连接失败 user:demo value@node.test",
     ]
     .into_iter()
     .enumerate()
@@ -558,7 +561,9 @@ fn log_copy_omits_inline_credentials_and_matches_the_preview() {
         rt.frame(t + 1.0);
         click_key(&mut rt, "log-copy", t + 1.1);
         let copied = clip.text().unwrap();
-        let expected = if message.contains("demo") {
+        let expected = if message.starts_with("12:27:47") {
+            "12:27:47 host:443 连接失败 [已隐藏后续敏感内容]"
+        } else if message.contains("demo") {
             "连接失败 [已隐藏后续敏感内容]"
         } else {
             message

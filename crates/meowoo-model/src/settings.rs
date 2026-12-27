@@ -154,11 +154,20 @@ pub fn credential_start(text: &str) -> Option<usize> {
         credential_field(key).map(|_| prefix.len() - key.len())
     });
     let login = text.rsplit_once('@').and_then(|(prefix, _)| {
-        let (user, _) = prefix.split_once(':')?;
-        Some(
-            user.rsplit_once(char::is_whitespace)
-                .map_or(0, |(_, name)| user.len() - name.len()),
-        )
+        prefix.match_indices(':').find_map(|(i, _)| {
+            let value = &prefix[i + 1..];
+            if let Some((first, _)) = value.split_once(char::is_whitespace)
+                && (prefix.ends_with(char::is_whitespace)
+                    || first.bytes().all(|b| b.is_ascii_digit() || b == b':'))
+            {
+                return None;
+            }
+            let user = &prefix[..i];
+            Some(
+                user.rsplit_once(char::is_whitespace)
+                    .map_or(0, |(_, name)| i - name.len()),
+            )
+        })
     });
     field.into_iter().chain(login).min()
 }
@@ -1330,7 +1339,14 @@ mod tests {
         ] {
             assert!(subscription_name_contains_source(name));
         }
-        for name in ["", "Office: Home", "Tokyo 01", "proxy.example:443"] {
+        for name in [
+            "",
+            "Office: Home",
+            "Tokyo 01",
+            "proxy.example:443",
+            "香港: 备用 @ 2",
+            "Office: Tokyo @ Home",
+        ] {
             assert!(!subscription_name_contains_source(name));
         }
     }

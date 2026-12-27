@@ -17,7 +17,9 @@ use crate::format::format_day_epoch_utc;
 use crate::settings::{AppSettings, SubscriptionMeta};
 use crate::stats::{StatsRange, StatsUsageConfig, resolve_node_multiplier};
 use crate::subscription_usage::{BillingCycle, BillingOffset};
-use crate::traffic_stats::{NodeMultiplier, TrafficCategory, classify_chain_leaf, classify_chains};
+use crate::traffic_stats::{
+    MULTIPLIER_SCALE, NodeMultiplier, TrafficCategory, classify_chain_leaf, classify_chains,
+};
 use crate::types::OutboundMode;
 
 /// Current serialized schema version of `traffic_ledger.json`.
@@ -246,6 +248,7 @@ pub struct SubscriptionUsageRecord {
     hourly: BTreeMap<u64, SubscriptionHour>,
     intervals: BTreeMap<u64, SubscriptionHour>,
     anchor_slot_delta: Option<u64>,
+    weighted_carry: Option<u32>,
     // A delayed response can split a quarter-hour already sampled in this process.
     recent_weighted: BTreeMap<u64, u64>,
 }
@@ -388,6 +391,28 @@ fn prune_while<T>(items: &mut BTreeMap<u64, T>, expired: impl Fn(u64) -> bool) -
 }
 
 impl SubscriptionUsageRecord {
+    fn bill_sample(&mut self, now: u64, bytes: u64, correction_milli: i64) -> u64 {
+        if self.weighted_carry.is_none() && correction_milli == 0 {
+            return bytes;
+        }
+        let zone = self.config.reset_offset;
+        let cycle =
+            BillingCycle::for_monthly_reset(zone.date(now), self.config.reset_day.unwrap_or(1));
+        let carry = self
+            .weighted_carry
+            .filter(|_| {
+                self.intervals.last_key_value().is_some_and(|(&slot, _)| {
+                    cycle.contains_date(zone.date(slot.saturating_mul(SLOT)))
+                })
+            })
+            .unwrap_or_else(NodeMultiplier::initial_carry);
+        let scale = i64::from(MULTIPLIER_SCALE);
+        let adjusted = i64::from(carry % MULTIPLIER_SCALE) + correction_milli;
+        let remainder = adjusted.rem_euclid(scale) as u32;
+        self.weighted_carry = (remainder != NodeMultiplier::initial_carry()).then_some(remainder);
+        bytes.saturating_add_signed(adjusted.div_euclid(scale))
+    }
+
     fn samples(&self, now: u64) -> impl Iterator<Item = (u64, &SubscriptionHour)> {
         let start = now.saturating_sub(TRAFFIC_RETENTION_DAYS * SECS_PER_DAY);
         self.hourly
@@ -667,6 +692,7 @@ impl TrafficLedger {
         let SampledTrafficDelta {
             split,
             proxy_weighted_bytes,
+            correction_milli,
             unclassified_bytes,
             mut ranks,
         } = sample;
@@ -696,6 +722,8 @@ impl TrafficLedger {
             let scope = AppSettings::rule_scope_key(Some(raw_sub_id));
             let record = self.subscription_usage.entry(scope.to_owned()).or_default();
             record.update_clock(reset_day, reset_offset, now_unix);
+            let proxy_weighted_bytes =
+                record.bill_sample(now_unix, proxy_weighted_bytes, correction_milli);
             let bucket = record.intervals.entry(slot).or_default();
             bucket.upload = bucket.upload.saturating_add(split.proxy_up);
             bucket.download = bucket.download.saturating_add(split.proxy_down);
@@ -1222,6 +1250,8 @@ pub struct PendingStatisticsFallback {
 pub struct SampledTrafficDelta {
     pub split: TrafficSplitBytes,
     pub proxy_weighted_bytes: u64,
+    // Exact sample = whole bytes + this signed fraction, independent of the sampler's prior polls.
+    correction_milli: i64,
     pub unclassified_bytes: u64,
     ranks: SampleRanks,
 }
@@ -1273,16 +1303,11 @@ impl TrafficSampler {
         Self::default()
     }
 
-    /// Start rounding a new subscription's usage without losing the live byte counters.
-    pub fn reset_weighted_carry(&mut self) {
-        self.weighted_carry = None;
-    }
-
     /// Resets live per-process cursors when the supervised `meow` core stops or restarts.
     pub fn reset_for_core_restart(&mut self) {
         self.prev_totals = None;
         self.prev_conns.clear();
-        self.reset_weighted_carry();
+        self.weighted_carry = None;
         self.core_attributed_direct = (0, 0);
         self.core_attributed_reject = (0, 0);
         self.core_attributed_dns = (0, 0);
@@ -1357,6 +1382,11 @@ impl TrafficSampler {
         let mut next_conns = BTreeMap::new();
         let mut base_delta = TrafficSplitBytes::default();
         let mut base_proxy_weighted_bytes = 0u64;
+        let initial_carry = self
+            .weighted_carry
+            .unwrap_or_else(NodeMultiplier::initial_carry)
+            % MULTIPLIER_SCALE;
+        let mut carry = initial_carry;
         let mut active_reject_up = 0u64;
         let mut active_reject_down = 0u64;
         let mut active_unattributed_up = 0u64;
@@ -1392,12 +1422,8 @@ impl TrafficSampler {
                             (Some(cfg), Some(leaf)) => resolve_node_multiplier(leaf, cfg).0,
                             _ => NodeMultiplier::ONE,
                         };
-                        let (billed, carry) = mult.apply_bytes_with_carry(
-                            raw_total,
-                            self.weighted_carry
-                                .unwrap_or_else(NodeMultiplier::initial_carry),
-                        );
-                        self.weighted_carry = Some(carry);
+                        let (billed, remainder) = mult.apply_bytes_with_carry(raw_total, carry);
+                        carry = remainder;
                         base_proxy_weighted_bytes =
                             base_proxy_weighted_bytes.saturating_add(billed);
                         active_routes.observe(TrafficCategory::Proxy);
@@ -1477,9 +1503,11 @@ impl TrafficSampler {
         self.core_attributed_dns.0 = self.core_attributed_dns.0.saturating_add(active_dns_up);
         self.core_attributed_dns.1 = self.core_attributed_dns.1.saturating_add(active_dns_down);
 
+        self.weighted_carry = Some(carry);
         let mut sampled = SampledTrafficDelta {
             split: base_delta,
             proxy_weighted_bytes: base_proxy_weighted_bytes,
+            correction_milli: i64::from(carry) - i64::from(initial_carry),
             unclassified_bytes: active_unattributed_up.saturating_add(active_unattributed_down),
             ranks,
         };
@@ -1812,6 +1840,36 @@ mod tests {
         };
         assert_eq!(sample.split.proxy_total(), 1024);
         assert_eq!(sample.proxy_weighted_bytes, 512);
+    }
+
+    #[test]
+    fn sampler_fractional_multiplier_starts_each_billing_cycle_independently() {
+        let mut ledger = TrafficLedger::default();
+        let mut sampler = TrafficSampler::new();
+        let sub = SubscriptionMeta {
+            id: "sub".into(),
+            ..Default::default()
+        };
+        let cfg = StatsUsageConfig::default();
+        let reset = 1_767_225_600; // 2026-01-01 UTC
+        for (now, total) in [(reset - 1, 1), (reset, 2), (reset + 1, 3)] {
+            let snap = ConnectionsSnapshot {
+                download_total: total,
+                connections: vec![make_conn("node", &["香港 0.5x"], 0, total)],
+                ..Default::default()
+            };
+            let WeightedConnectionSampleOutcome::Complete(sample) =
+                sampler.sample_connections_weighted(&snap, OutboundMode::Rule, Some(&cfg))
+            else {
+                panic!("no closed connections");
+            };
+            ledger.record_sample(now, sample, Some(&sub.id), 1, BillingOffset::default(), 0);
+            let summary = ledger.summarize(now, std::slice::from_ref(&sub), Some(&sub.id));
+            assert_eq!(
+                summary.subscription_usages["sub"].cycle_weighted_proxy_bytes,
+                1
+            );
+        }
     }
 
     #[test]
