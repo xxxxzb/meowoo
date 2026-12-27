@@ -669,11 +669,7 @@ async fn run_backend_with_deps_and_hosts<
                 let Some(first_cmd) = maybe_cmd else {
                     break;
                 };
-                let mut batch = vec![first_cmd];
-                while let Ok(next_cmd) = async_cmd_rx.try_recv() {
-                    batch.push(next_cmd);
-                }
-                let batch = coalesce_visibility_commands(batch);
+                let batch = command_batch(first_cmd, &mut async_cmd_rx, rt.streams.is_main_visible()).await;
 
                 let mut should_quit = false;
                 let mut should_sample_memory = false;

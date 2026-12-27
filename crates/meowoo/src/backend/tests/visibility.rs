@@ -467,3 +467,25 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
 
     accept_task.abort();
 }
+
+#[tokio::test]
+async fn opening_and_immediate_close_in_separate_bridge_wakes_stay_hidden() {
+    let open = UiCommand::SetUiVisibility {
+        main_visible: true,
+        popover_visible: false,
+    };
+    let close = UiCommand::SetUiVisibility {
+        main_visible: false,
+        popover_visible: false,
+    };
+    let (tx, mut rx) = async_mpsc::channel(8);
+    let (batch, ()) = tokio::join!(biased;
+        command_batch(open.clone(), &mut rx, false),
+        async {
+            tx.try_send(close.clone()).unwrap();
+            tx.try_send(UiCommand::ReloadConfig).unwrap();
+        },
+    );
+    assert_eq!(batch, [close, UiCommand::ReloadConfig]);
+    assert_eq!(command_batch(open.clone(), &mut rx, false).await, [open]);
+}
