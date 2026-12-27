@@ -361,3 +361,43 @@ async fn usage_sync_errors_always_finish_the_request_once() {
     .await;
     assert_eq!(events.try_iter().filter(|e| matches!(e,BackendEvent::SubscriptionUsageSyncFinished {request_id:71, subscription_id} if subscription_id == "missing")).count(),1);
 }
+
+#[tokio::test]
+async fn clear_commits_the_removal_of_an_explicit_default_after_sync_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let settings = AppSettings {
+        subscriptions: vec![SubscriptionMeta {
+            id: "a".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    save_settings(&dirs, &settings).unwrap();
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    rt.handle_command(UiCommand::SyncSubscriptionUsage {
+        request_id: 6,
+        subscription_id: "a".into(),
+    })
+    .await;
+    let load = || crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(load().usage_estimate("a"), Some(&Default::default()));
+    rt.handle_command(UiCommand::SaveUsagePreferences {
+        request_id: 7,
+        subscription_id: "a".into(),
+        preferences: None,
+    })
+    .await;
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        BackendEvent::UsagePreferencesSaved {
+            request_id: 7,
+            result: Ok(()),
+            ..
+        }
+    )));
+    assert!(rt.settings.usage_estimate("a").is_none());
+    assert!(load().usage_estimate("a").is_none());
+}

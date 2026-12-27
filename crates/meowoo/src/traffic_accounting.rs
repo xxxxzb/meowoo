@@ -84,7 +84,7 @@ pub(crate) struct TrafficAccountingRuntime {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PendingUsage {
     scope: String,
-    config: meowoo_model::StatsUsageConfig,
+    config: Option<meowoo_model::StatsUsageConfig>,
     at: u64,
 }
 
@@ -122,13 +122,13 @@ impl TrafficAccountingRuntime {
                             pending_usage: pending,
                         }) = serde_json::from_str(&raw)
                     {
-                        if settings.usage_estimate_for(Some(&pending.scope)) == pending.config
+                        if settings.usage_estimate(&pending.scope) == pending.config.as_ref()
                             && (pending.scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
                                 || settings.subscriptions.iter().any(|s| s.id == pending.scope))
                         {
                             parsed.configure_subscription(
                                 &pending.scope,
-                                pending.config.to_ledger_config(),
+                                pending.config.unwrap_or_default().to_ledger_config(),
                                 pending.at,
                             );
                         }
@@ -503,9 +503,9 @@ impl TrafficAccountingRuntime {
         now: u64,
         save: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        let config = next.usage_estimate_for(Some(scope));
-        let target = config.to_ledger_config();
-        if config == current.usage_estimate_for(Some(scope)) {
+        let config = next.usage_estimate(scope);
+        let target = next.usage_estimate_for(Some(scope)).to_ledger_config();
+        if config == current.usage_estimate(scope) {
             let mut ledger = self.ledger.clone();
             ledger.configure_subscription(scope, target, now);
             atomic_write_private(&self.ledger_path, &serde_json::to_vec(&ledger)?)?;
@@ -519,7 +519,7 @@ impl TrafficAccountingRuntime {
             ledger: &self.ledger,
             pending_usage: PendingUsage {
                 scope: scope.to_owned(),
-                config,
+                config: config.cloned(),
                 at: now,
             },
         };
@@ -802,7 +802,7 @@ mod tests {
                 ledger: &ledger,
                 pending_usage: PendingUsage {
                     scope: "sub".into(),
-                    config: new.usage_estimate_for(Some("sub")),
+                    config: new.usage_estimate("sub").cloned(),
                     at: now + 1,
                 },
             };
