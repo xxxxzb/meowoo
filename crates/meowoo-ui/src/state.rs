@@ -814,6 +814,20 @@ impl UiState {
         self.bridge.is_some() || self.has_auto_dismissing_toast()
     }
 
+    pub(crate) fn shows_overview_welcome(&self) -> bool {
+        self.app.settings.subscriptions.is_empty()
+            && self.app.connections.connections.is_empty()
+            && !self.app.is_taking_over_traffic()
+            && self.app.session_down_bytes == 0
+            && self.app.session_up_bytes == 0
+            && !self
+                .app
+                .proxies
+                .proxies
+                .values()
+                .any(|node| node.is_leaf_node())
+    }
+
     /// Returns true while the live main window is viewing Overview in `TrafficWindow::Wave` mode
     /// with an active core so the 176pt live waveform updates smoothly at 60fps.
     #[must_use]
@@ -824,6 +838,7 @@ impl UiState {
             && self.app.page == Page::Overview
             && self.app.traffic_window == TrafficWindow::Wave
             && self.app.core_is_serving()
+            && !self.shows_overview_welcome()
     }
 
     /// Advances the Overview live traffic waveform phase and eases both Proxy/Direct amplitudes

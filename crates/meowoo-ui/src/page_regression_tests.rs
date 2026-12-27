@@ -1086,13 +1086,24 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
             under_helper: false,
         }))
         .expect("send core running");
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+        assert!(s.app.core_is_serving());
+        assert!(s.should_schedule_poll_timer());
+        assert!(!s.should_animate_traffic_wave());
+    });
+    rt.frame(0.025);
+    assert!(rt.find("ov-welcome").is_some());
+    assert!(rt.find("ov-traffic-chart").is_none());
     ev_tx
         .send(BackendEvent::Proxies(snap.clone()))
         .expect("send untested proxies");
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
+        assert!(s.should_animate_traffic_wave());
     });
     rt.frame(0.05);
+    assert!(rt.find("ov-traffic-chart").is_some());
 
     assert_eq!(
         texts_under_key(&rt, "ov-exit-stability"),
