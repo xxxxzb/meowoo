@@ -672,6 +672,7 @@ fn degrade_subscription_usage_preserves_provider_source_instead_of_manual() {
         "sub-remote",
         "订阅链接返回 HTTP 403",
         now_unix,
+        None,
     ));
 
     let summary = rt

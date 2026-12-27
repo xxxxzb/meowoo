@@ -7,8 +7,8 @@ use crate::icons;
 use crate::state::UiState;
 use crate::theme::{LIST_FADE_BOTTOM, LIST_FADE_TOP, Palette, mono, motion, sans};
 use crate::widgets::{
-    TableEmptyReason, button_ghost, button_tonal, card, quoted_search_filter, search_box,
-    seg_container, seg_item, table_empty_state,
+    TableEmptyReason, button_ghost, button_tonal, card, contains_ascii_case_insensitive,
+    quoted_search_filter, search_box, seg_container, seg_item, table_empty_state,
 };
 
 fn redacted_log(message: &str) -> String {
@@ -47,7 +47,6 @@ pub fn view(s: &UiState, p: &Palette) -> El {
     let logs = s.frozen_logs.as_ref().unwrap_or(&s.app.logs);
     let total_logs = logs.len();
     let trimmed_search = s.app.log_search.trim();
-    let q = trimmed_search.to_ascii_lowercase();
     let mut filter_parts = Vec::new();
     if let Some(level) = lv {
         filter_parts.push(level.label().into());
@@ -100,11 +99,11 @@ pub fn view(s: &UiState, p: &Palette) -> El {
     let filtered: Vec<_> = logs
         .iter()
         .filter(|entry| {
-            let lv_ok = lv.is_none_or(|min| entry.level >= min);
-            let q_ok = q.is_empty()
-                || entry.message.to_ascii_lowercase().contains(&q)
-                || entry.module.to_ascii_lowercase().contains(&q);
-            lv_ok && q_ok
+            lv.is_none_or(|min| entry.level >= min)
+                && (trimmed_search.is_empty()
+                    || contains_ascii_case_insensitive(&entry.timestamp, trimmed_search)
+                    || contains_ascii_case_insensitive(&entry.message, trimmed_search)
+                    || contains_ascii_case_insensitive(&entry.module, trimmed_search))
         })
         .collect();
     let filtered_count = filtered.len();
@@ -146,7 +145,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 .child(search_box(
                     "log-search",
                     &s.log_search_edit,
-                    "搜索日志",
+                    "搜索时间、模块或内容",
                     196.0,
                     p,
                     |st| &mut st.log_search_edit,

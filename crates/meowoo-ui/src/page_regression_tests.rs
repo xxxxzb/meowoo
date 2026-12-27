@@ -130,6 +130,68 @@ fn connections_page_filters_opens_drawer_and_closes_all() {
 }
 
 #[test]
+fn opening_drawer_cancels_close_all_so_one_escape_dismisses_it() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    let initial_count = rt.state.app.connections.connections.len();
+    click_key(&mut rt, "cx-close-all", 0.1);
+    assert!(rt.find("cx-confirm").is_some());
+    click_key(&mut rt, "conn-c2", 0.4);
+    rt.frame(0.8);
+    assert!(rt.find("conn-drawer").is_some());
+    assert!(rt.find("cx-confirm").is_none());
+    rt.update(|s, tx| {
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert!(on_key(s, &escape, tx));
+    });
+    rt.frame(1.2);
+    assert!(rt.find("conn-drawer").is_none());
+    assert_eq!(rt.state.app.connections.connections.len(), initial_count);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn rules_search_matches_config_types_in_live_rows_without_folding_domains() {
+    let (mut rt, _rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.rules.rules = [
+            ("DomainSuffix", "example.test", "DIRECT"),
+            ("IPCIDR", "10.0.0.0/8", "DIRECT"),
+            ("Domain", "domainsuffix.test", "IPCIDR"),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (kind, payload, proxy))| meowoo_model::RuleEntry {
+            index,
+            rule_type: kind.into(),
+            payload: payload.into(),
+            proxy: proxy.into(),
+            ..Default::default()
+        })
+        .collect();
+    });
+    rt.frame(0.05);
+    click_key(&mut rt, "rule-search", 0.1);
+    for (query, expected, time) in [
+        ("DOMAIN-SUFFIX", Some(0), 0.2),
+        ("ip-cidr", Some(1), 0.3),
+        ("-", None, 0.4),
+        ("#3", Some(2), 0.5),
+    ] {
+        replace_focused_input_via_keyboard(&mut rt, query, time);
+        for i in 0..3 {
+            assert_eq!(
+                rt.find(&format!("rule-{i}")).is_some(),
+                Some(i) == expected,
+                "{query} row {i}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rules_page_filters_adds_toggles_and_refreshes_providers() {
     let (mut rt, cmd_rx, tx) = make_event_runtime(Page::Rules);
 
@@ -219,6 +281,178 @@ fn dns_page_queries_and_flushes_caches() {
         cmd_rx.try_recv().expect("FlushFakeIp dispatched"),
         UiCommand::FlushFakeIp
     );
+}
+
+#[test]
+fn dns_record_search_distinguishes_no_matches_and_resets_without_losing_records() {
+    let (mut rt, _rx) = make_runtime(Page::Dns);
+    click_key(&mut rt, "dns-search", 0.05);
+    replace_focused_input_via_keyboard(&mut rt, " 120.92.78.98 ", 0.1);
+    let rows = texts_under_key(&rt, "dns-table-card");
+    assert!(rows.iter().any(|t| t == "www.bilibili.com"), "{rows:?}");
+    assert!(!rows.iter().any(|t| t == "github.com"));
+
+    replace_focused_input_via_keyboard(&mut rt, "absent.test", 0.2);
+    assert!(
+        texts_under_key(&rt, "dns-empty-state")
+            .join("")
+            .contains("absent.test")
+    );
+    click_key(&mut rt, "dns-clear-filter", 0.3);
+    assert!(rt.state.app.dns_search.is_empty() && rt.state.dns_search_edit.text.is_empty());
+    assert!(
+        texts_under_key(&rt, "dns-table-card")
+            .iter()
+            .any(|t| t == "github.com")
+    );
+    rt.update(|s, _| s.app.dns_results.clear());
+    rt.frame(0.4);
+    assert_eq!(
+        texts_under_key(&rt, "dns-empty-state"),
+        ["暂无 DNS 解析记录"]
+    );
+    assert!(rt.find("dns-clear-filter").is_none());
+}
+
+#[test]
+fn dns_records_beyond_first_page_are_searchable_and_reachable() {
+    let (mut rt, _rx) = make_runtime(Page::Dns);
+    rt.update(|s, _| {
+        s.app.dns_results = (0..121)
+            .map(|i| meowoo_model::DnsResultEntry {
+                name: format!("host{i}.test"),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.05);
+    assert!(rt.find("dns-load-more").is_some());
+    click_key(&mut rt, "dns-search", 0.1);
+    replace_focused_input_via_keyboard(&mut rt, "HOST120", 0.15);
+    assert!(rt.find("dns-load-more").is_none());
+    assert!(
+        texts_under_key(&rt, "dns-table-card")
+            .iter()
+            .any(|t| t == "host120.test")
+    );
+    replace_focused_input_via_keyboard(&mut rt, " ", 0.2);
+    rt.update(|_, tx| tx.scroll_center_in_instant("content-scroll", "dns-load-more"));
+    rt.frame(0.3);
+    click_key(&mut rt, "dns-load-more", 0.4);
+    assert!(rt.find("dns-load-more").is_none());
+    assert!(
+        texts_under_key(&rt, "dns-table-card")
+            .iter()
+            .any(|t| t == "host120.test")
+    );
+}
+
+#[test]
+fn dns_lookup_explains_empty_or_offline_submissions() {
+    let (mut rt, rx) = make_runtime(Page::Dns);
+    click_key(&mut rt, "dns-query-input", 0.05);
+    replace_focused_input_via_keyboard(&mut rt, "  ", 0.1);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(0.15);
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "请输入要解析的域名"
+    );
+    rt.update(|s, _| {
+        s.app.core_status = CoreStatus::Stopped;
+        s.dns_query_edit.replace_text("localhost");
+    });
+    rt.frame(0.2);
+    click_key(&mut rt, "dns-query-btn", 0.25);
+    assert_eq!(rt.state.app.toast.as_ref().unwrap().title, "请先启动内核");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn dns_drawer_rejects_late_answers_when_the_command_queue_is_full() {
+    let (mut rt, rx, events) = make_event_runtime(Page::Dns);
+    let previous = rt.state.app.dns_answer.clone().unwrap();
+    click_key(&mut rt, "dns-query-btn", 0.1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::QueryDns(previous.name.clone())
+    );
+    click_key(&mut rt, "nav-Connections", 0.3);
+    click_key(&mut rt, "conn-c1", 0.8);
+    rt.frame(1.4);
+    let (full, _receiver) = mpsc::sync_channel(1);
+    full.try_send(UiCommand::RefreshExit).unwrap();
+    rt.update(|s, _| s.bridge.as_mut().unwrap().command_tx = full);
+    click_key(&mut rt, "drawer-dns", 1.5);
+    assert_ne!(rt.state.dns_query_edit.text, previous.name);
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "未能提交 DNS 查询，请重试"
+    );
+    events.send(BackendEvent::DnsQueryAnswer(previous)).unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    assert!(rt.state.app.dns_answer.is_none());
+    rt.frame(2.0);
+    click_key(&mut rt, "dns-diagnose", 2.1);
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "未能提交网站诊断，请重试"
+    );
+    assert!(rt.state.site_request.is_none());
+}
+
+#[test]
+fn dns_lookup_does_not_relabel_a_pending_site_check_or_show_a_previous_answer() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Dns);
+    let previous = rt.state.app.dns_answer.clone().unwrap();
+    click_key(&mut rt, "dns-diagnose", 0.05);
+    assert!(matches!(rx.try_recv(), Ok(UiCommand::DiagnoseSite { .. })));
+    click_key(&mut rt, "dns-query-input", 0.1);
+    replace_focused_input_via_keyboard(&mut rt, "Example.test.", 0.15);
+    click_key(&mut rt, "dns-query-btn", 0.2);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::QueryDns("Example.test.".into())
+    );
+    let site = texts_under_key(&rt, "dns-site-card").join("");
+    assert!(site.contains("正在检测 chatgpt.com"), "{site}");
+    assert!(rt.state.app.dns_answer.is_none());
+    tx.send(BackendEvent::DnsQueryAnswer(previous.clone()))
+        .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    assert!(rt.state.app.dns_answer.is_none());
+    tx.send(BackendEvent::DnsQueryAnswer(meowoo_model::DnsQueryAnswer {
+        name: "example.test".into(),
+        ..previous
+    }))
+    .unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    assert_eq!(
+        rt.state.app.dns_answer.as_ref().unwrap().name,
+        "example.test"
+    );
+}
+
+#[test]
+fn logs_search_matches_timestamp_and_respects_severity() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    click_key(&mut rt, "log-search", 0.05);
+    replace_focused_input_via_keyboard(&mut rt, "12:27:47", 0.1);
+    assert!(rt.find("log-6").is_some());
+    assert!(rt.find("log-7").is_some());
+    assert!(rt.find("log-5").is_none());
+    click_key(&mut rt, "lv-err", 0.15);
+    assert!(rt.find("log-6").is_none());
+    assert!(rt.find("log-7").is_some());
 }
 
 #[test]
@@ -12283,7 +12517,7 @@ fn delayed_probe_start_and_result_cannot_cross_selection_or_profile_reload() {
     rt.update(|s, _| {
         assert!(s.drain_backend_events());
         assert!(s.app.exit_ip.is_some());
-        s.site_request = Some(19);
+        s.site_request = Some((19, "example.test".into()));
         s.site_report = Some(Default::default());
     });
     tx.send(BackendEvent::RouteChanged {

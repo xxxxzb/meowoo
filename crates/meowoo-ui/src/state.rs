@@ -116,6 +116,7 @@ pub struct UiState {
     pub add_rule_edit: TextEdit,
     pub dns_query_edit: TextEdit,
     pub dns_search_edit: TextEdit,
+    pub(crate) dns_limit: usize,
     pub log_search_edit: TextEdit,
     pub conn_limit: usize,
     pub confirm_connections: Option<(Vec<String>, usize)>,
@@ -125,7 +126,7 @@ pub struct UiState {
     pub privacy_unconfirmed: bool,
     pending_selections: usize,
     last_selection: Instant,
-    pub site_request: Option<u64>,
+    pub site_request: Option<(u64, String)>,
     pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
     pub(crate) pending_rule: Option<PendingRule>,
     pub rule_limit: usize,
@@ -460,6 +461,7 @@ impl UiState {
             add_rule_edit: TextEdit::new(""),
             dns_query_edit,
             dns_search_edit: TextEdit::new(""),
+            dns_limit: crate::pages::dns::RECORD_PAGE_SIZE,
             log_search_edit: TextEdit::new(""),
             conn_limit: 120,
             confirm_connections: None,
@@ -943,6 +945,14 @@ impl UiState {
         let mut route_snapshot = false;
         for (index, ev) in events.into_iter().enumerate() {
             match &ev {
+                BackendEvent::DnsQueryAnswer(answer)
+                    if !answer
+                        .name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(self.app.dns_query_draft.trim_end_matches('.')) =>
+                {
+                    continue;
+                }
                 BackendEvent::PrivacyMode { enabled, persisted } => {
                     if *enabled != self.app.settings.privacy_mode {
                         continue;
@@ -1043,7 +1053,9 @@ impl UiState {
             }
             match &ev {
                 BackendEvent::SiteDiagnosis(report)
-                    if self.site_request == Some(report.request) =>
+                    if self.site_request.as_ref().is_some_and(|(request, domain)| {
+                        *request == report.request && *domain == report.domain
+                    }) =>
                 {
                     self.site_request = None;
                     self.site_report = Some(report.clone());

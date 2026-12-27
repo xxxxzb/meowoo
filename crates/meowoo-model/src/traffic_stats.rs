@@ -493,6 +493,9 @@ fn parse_chinese_multiplier(name: &str) -> Option<NodeMultiplier> {
             continue;
         }
         if let Some((num_str, end)) = scan_number_forward(name, cursor) {
+            if !saw_explicit_kv_sep && name[end..].trim_start().starts_with('号') {
+                continue;
+            }
             let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
             if after_ok && let Some(mult) = parse_multiplier_number(num_str) {
                 return Some(mult);
@@ -736,6 +739,31 @@ mod tests {
             classify_chains(&["新加坡 01".into(), "GLOBAL".into()]),
             (TrafficCategory::Proxy, Some("新加坡 01"))
         );
+    }
+
+    #[test]
+    fn node_multiplier_keeps_attached_rate_before_node_number() {
+        let cfg = crate::StatsUsageConfig::default();
+        let (rate, source) = crate::resolve_node_multiplier("香港 0.5倍率 2号", &cfg);
+        assert_eq!(source, crate::MultiplierSource::AutoParsed);
+        assert_eq!(rate.apply_bytes(1_024), 512);
+        assert_eq!(parse_node_multiplier("香港 倍率 2号"), None);
+
+        for name in [
+            "香港 节点#2倍率0.5倍",
+            "香港 2倍率 0.5倍",
+            "香港 0.5倍率2号",
+            "香港 2 倍率 0.5",
+            "香港 2倍率:0.5",
+            "香港 02倍率 0.5",
+            "香港 HK2倍率 0.5",
+        ] {
+            assert_eq!(
+                parse_node_multiplier(name),
+                Some(NodeMultiplier::from_milli(500)),
+                "{name}"
+            );
+        }
     }
 
     #[test]
