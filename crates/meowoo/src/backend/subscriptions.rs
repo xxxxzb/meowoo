@@ -714,7 +714,7 @@ impl<
                             if res.userinfo.used_bytes.is_some() {
                                 set_usage_snapshot(sub, &res.userinfo);
                                 sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                                     cfg.calibration = None;
                                 }
                             } else if had_prev_provider_usage {
@@ -856,7 +856,7 @@ impl<
                 sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
                 set_usage_snapshot(sub, &res.userinfo);
                 sub.total_bytes = res.userinfo.total_bytes;
-                if let Some(cfg) = next.usage_estimates.get_mut(&id) {
+                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
                     cfg.calibration = None;
                 }
                 if !self.commit_profile_refresh(&id, &res.body, next).await {
@@ -946,7 +946,7 @@ impl<
                                     update_expiry(sub, userinfo.expire_unix);
                                     sub.mark_updated("刚刚校准", downloaded_at_unix);
                                 }
-                                if let Some(cfg) = next.usage_estimates.get_mut(&sub_id) {
+                                if let Some(cfg) = next.existing_usage_estimate_mut(&sub_id) {
                                     cfg.calibration = None;
                                 }
                             }) {
@@ -1285,7 +1285,10 @@ impl<
         body: &str,
         mut next: AppSettings,
     ) -> bool {
-        if let Some(overlay) = next.rule_overlays.get_mut(id)
+        if let Some(overlay) = next
+            .subscription_states
+            .get_mut(id)
+            .and_then(|state| state.rule_overlay.as_mut())
             && overlay.has_insertions()
             && let Ok(base) = extract_base_rules(Some(body))
         {
@@ -1665,7 +1668,7 @@ pub(super) async fn validate_candidate_profile(
     .map_err(|e| format_config_gen_error(&e))?;
     validate(base).await?;
     if let Some(id) = subscription_id
-        && eff.dialer_overrides.contains_key(id)
+        && eff.dialer_overrides(id).is_some()
     {
         eff.active_subscription_id = Some(id.to_owned());
         let with_dialers = build_runtime_config_with_system_hosts(

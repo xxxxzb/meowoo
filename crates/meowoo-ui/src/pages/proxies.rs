@@ -125,8 +125,7 @@ fn filtered_members<'a>(s: &'a UiState, group: Option<&'a ProxyNode>) -> Vec<Mem
     let settings = &s.app.settings;
     let default_cfg = StatsUsageConfig::default();
     let cfg = settings
-        .usage_estimates
-        .get(settings.active_rule_scope_key())
+        .usage_estimate(settings.active_rule_scope_key())
         .unwrap_or(&default_cfg);
     let search = s.app.proxy_search.trim();
     let recent = settings.recent_nodes();

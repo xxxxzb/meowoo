@@ -8130,13 +8130,10 @@ fn stats_inactive_subscription_excludes_active_nodes_and_global_history() {
             kind: SubscriptionKind::LocalFile,
             ..Default::default()
         });
-        app.settings.usage_estimates.insert(
-            id.into(),
-            StatsUsageConfig {
-                quota_bytes: Some(1 << 30),
-                ..Default::default()
-            },
-        );
+        *app.settings.usage_estimate_mut(Some(id)) = StatsUsageConfig {
+            quota_bytes: Some(1 << 30),
+            ..Default::default()
+        };
     }
     let mut ledger = TrafficLedger::default();
     ledger.record_delta(
@@ -8213,16 +8210,13 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
         kind: SubscriptionKind::LocalFile,
         ..SubscriptionMeta::default()
     }];
-    app.settings.usage_estimates.insert(
-        "live-sub".into(),
-        StatsUsageConfig {
-            quota_bytes: Some(100 * GIB),
-            reset_day: 1,
-            alerts_enabled: true,
-            alert_thresholds_pct: vec![80, 90, 100],
-            ..StatsUsageConfig::default()
-        },
-    );
+    *app.settings.usage_estimate_mut(Some("live-sub")) = StatsUsageConfig {
+        quota_bytes: Some(100 * GIB),
+        reset_day: 1,
+        alerts_enabled: true,
+        alert_thresholds_pct: vec![80, 90, 100],
+        ..StatsUsageConfig::default()
+    };
 
     let mut rt = Runtime::new(
         UiState::new(app, Some(bridge)),
@@ -8293,7 +8287,12 @@ fn stats_live_traffic_accounting_drives_split_usage_and_once_per_cycle_backend_a
     assert!(t80.title.contains("80%"));
     assert!(cmd_rx.try_recv().is_err());
     assert_eq!(
-        rt.state.app.settings.usage_estimates["live-sub"].fired_alerts_by_cycle["2026-12-01"],
+        rt.state
+            .app
+            .settings
+            .usage_estimate("live-sub")
+            .unwrap()
+            .fired_alerts_by_cycle["2026-12-01"],
         vec![80]
     );
 
@@ -8537,7 +8536,7 @@ fn overview_redesign_layout_today_stats_usage_ring_and_stats_navigation() {
     let mut unset_app = AppState::demo_fixture(ThemePreference::Dark, false);
     unset_app.page = Page::Overview;
     unset_app.settings.active_subscription_id = Some("backup-local".into());
-    unset_app.settings.usage_estimates.remove("backup-local");
+    unset_app.settings.remove_usage_estimate("backup-local");
     let mut rt = Runtime::new(
         UiState::new(unset_app, None),
         shell::view,
@@ -12351,8 +12350,10 @@ fn overview_chain_editor_filters_cycles_and_dispatches_scoped_changes_and_probe(
         ));
         st.app
             .settings
-            .dialer_overrides
-            .insert("nebula".into(), st.app.proxy_dialers.clone());
+            .subscription_states
+            .entry("nebula".into())
+            .or_default()
+            .dialer_overrides = Some(st.app.proxy_dialers.clone());
         st.bump_overview_rev();
     });
     rt.frame(0.8);

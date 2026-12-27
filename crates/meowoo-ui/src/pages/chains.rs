@@ -420,8 +420,7 @@ pub(super) fn editor(s: &UiState, edit: &ChainEditor, p: &Palette) -> El {
         ));
         if app
             .settings
-            .dialer_overrides
-            .get(&edit.subscription_id)
+            .dialer_overrides(&edit.subscription_id)
             .is_some_and(|map| map.contains_key(name))
         {
             header = header.child(button_ghost(

@@ -76,6 +76,35 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 }
 
 #[test]
+fn settings_keep_the_six_legacy_maps_sparse_in_both_directions() {
+    let legacy = serde_json::json!({
+        "rule_overlays": {"__default__": {"added_rules": ["MATCH,DIRECT"]}, "a": {}},
+        "usage_estimates": {"b": meowoo_model::StatsUsageConfig::default()},
+        "proxy_group_orders": {"a": ["group"]},
+        "node_favorites": {"__default__": ["boot"], "a": []},
+        "node_recents": {"b": ["recent"]},
+        "dialer_overrides": {"a": {"exit": "front"}, "b": {}}
+    });
+    let settings: AppSettings = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(settings.favorite_nodes(), ["boot"]);
+    assert_eq!(
+        settings.active_rule_overlay().unwrap().added_rules,
+        ["MATCH,DIRECT"]
+    );
+    assert!(settings.usage_estimate("a").is_none());
+    assert!(settings.usage_estimate("b").is_some());
+    assert_eq!(settings.dialer_overrides("a").unwrap()["exit"], "front");
+
+    let mut expected = serde_json::to_value(AppSettings::default()).unwrap();
+    assert!(expected.get("subscription_states").is_none());
+    for (name, map) in legacy.as_object().unwrap() {
+        assert!(expected.get(name).is_none());
+        expected[name] = map.clone();
+    }
+    assert_eq!(serde_json::to_value(&settings).unwrap(), expected);
+}
+
+#[test]
 fn all_ui_command_variants_roundtrip_through_ipc_framing() {
     let preferences = meowoo_model::UsagePreferences {
         quota_bytes: 200 << 30,

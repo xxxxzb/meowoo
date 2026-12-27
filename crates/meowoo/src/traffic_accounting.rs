@@ -1678,9 +1678,7 @@ mod tests {
             subscriptions: vec![sub.clone()],
             ..Default::default()
         };
-        settings
-            .usage_estimates
-            .insert("sub-cal".into(), cfg.clone());
+        *settings.usage_estimate_mut(Some("sub-cal")) = cfg.clone();
 
         let mut rt = TrafficAccountingRuntime::load(path.clone(), ts_dec14);
         rt.calibrate_subscription("sub-cal", 90 * GIB, ts_dec14);

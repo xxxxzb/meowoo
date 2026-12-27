@@ -748,10 +748,10 @@ impl<
         .map_err(|e| e.to_string())?;
 
         if let Some(id) = &eff.active_subscription_id
-            && let Some(requested) = eff.dialer_overrides.get(id)
-            && self.settings.dialer_overrides.get(id) != Some(requested)
+            && let Some(requested) = eff.dialer_overrides(id)
+            && self.settings.dialer_overrides(id) != Some(requested)
         {
-            let previous = self.settings.dialer_overrides.get(id);
+            let previous = self.settings.dialer_overrides(id);
             let rendered = meowoo_core_manager::config_gen::runtime_dialers(&yaml);
             if requested.iter().any(|(exit, front)| {
                 previous.and_then(|map| map.get(exit)) != Some(front)
@@ -957,7 +957,10 @@ pub(super) fn profile_or_notify(
 
 pub(crate) fn migrate_rule_placements(dirs: &AppDirs, settings: &mut AppSettings) {
     let mut changed = false;
-    for (id, overlay) in &mut settings.rule_overlays {
+    for (id, state) in &mut settings.subscription_states {
+        let Some(overlay) = &mut state.rule_overlay else {
+            continue;
+        };
         if !overlay.needs_fallback_migration() {
             continue;
         }

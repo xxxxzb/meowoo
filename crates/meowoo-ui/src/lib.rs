@@ -900,7 +900,7 @@ fn load_overview_usage_scene(
     s.app.settings.active_subscription_id = Some(sub_id.into());
     s.app.stats.selected_subscription_id = Some(sub_id.into());
     if clear_local_quota {
-        s.app.settings.usage_estimates.remove(sub_id);
+        s.app.settings.remove_usage_estimate(sub_id);
     }
 }
 
@@ -915,7 +915,7 @@ fn load_stats_usage_scene(
     s.app.stats.tab = StatsTab::Usage;
     s.app.stats.selected_subscription_id = Some(sub_id.into());
     if clear_local_quota {
-        s.app.settings.usage_estimates.remove(sub_id);
+        s.app.settings.remove_usage_estimate(sub_id);
     }
     if open_modal {
         s.open_stats_usage_modal();

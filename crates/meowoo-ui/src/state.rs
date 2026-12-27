@@ -2022,34 +2022,26 @@ mod tests {
     }
 
     #[test]
-    fn optimistic_delete_subscription_cleans_all_per_subscription_maps() {
+    fn optimistic_delete_subscription_clears_its_scope() {
         let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
         let target_id = app.settings.subscriptions[0].id.clone();
-        app.settings
-            .rule_overlays
+        let state = app
+            .settings
+            .subscription_states
             .entry(target_id.clone())
-            .or_default()
+            .or_default();
+        state
+            .rule_overlay
+            .get_or_insert_default()
             .record_append("DOMAIN-SUFFIX,example.test,DIRECT");
-        app.settings
-            .usage_estimates
-            .insert(target_id.clone(), Default::default());
-        app.settings
-            .proxy_group_orders
-            .insert(target_id.clone(), vec!["节点选择".into()]);
-        app.settings
-            .node_favorites
-            .insert(target_id.clone(), vec!["香港 01".into()]);
-        app.settings
-            .node_recents
-            .insert(target_id.clone(), vec!["日本 01".into()]);
+        state.usage_estimate = Some(Default::default());
+        state.proxy_group_order = Some(vec!["节点选择".into()]);
+        state.node_favorites = Some(vec!["香港 01".into()]);
+        state.node_recents = Some(vec!["日本 01".into()]);
 
         apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription(target_id.clone()));
 
-        assert!(!app.settings.rule_overlays.contains_key(&target_id));
-        assert!(!app.settings.usage_estimates.contains_key(&target_id));
-        assert!(!app.settings.proxy_group_orders.contains_key(&target_id));
-        assert!(!app.settings.node_favorites.contains_key(&target_id));
-        assert!(!app.settings.node_recents.contains_key(&target_id));
+        assert!(!app.settings.subscription_states.contains_key(&target_id));
     }
 
     #[test]

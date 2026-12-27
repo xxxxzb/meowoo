@@ -382,7 +382,7 @@ async fn proxy_preferences_persist_only_successful_leaf_selections_and_survive_s
     let saved = crate::load_settings_with_env(&dirs, false, None);
     assert_eq!(saved.recent_nodes(), ["A"]);
     assert_eq!(saved.favorite_nodes(), ["B"]);
-    assert!(!saved.node_favorites.contains_key("deleted"));
+    assert!(!saved.subscription_states.contains_key("deleted"));
 }
 
 #[tokio::test]
@@ -499,9 +499,9 @@ async fn live_backend_chain_refresh_validates_the_inactive_subscriptions_own_fro
                 ..Default::default()
             },
         ],
-        dialer_overrides: [("local".into(), [("Exit".into(), "Front".into())].into())].into(),
         ..Default::default()
     };
+    settings.set_dialer_override("local".into(), "Exit".into(), "Front".into());
     let original = r#"proxies:
   - {name: Exit, type: http, server: 127.0.0.1, port: 8080}
   - {name: Front, type: http, server: 127.0.0.1, port: 8081}
@@ -5591,7 +5591,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     )
     .expect("parse final settings");
     assert!(
-        !final_settings.rule_overlays.contains_key(&id_a),
+        !final_settings.subscription_states.contains_key(&id_a),
         "deleted subscription overlay must be pruned"
     );
 
@@ -8712,7 +8712,9 @@ async fn usage_alerts_calibration_does_not_consume_a_crossing_from_the_previous_
     };
     rt.handle_command(cmd).await;
     assert!(
-        rt.settings.usage_estimates["local"]
+        rt.settings
+            .usage_estimate("local")
+            .unwrap()
             .fired_alerts_by_cycle
             .is_empty()
     );
@@ -8724,7 +8726,10 @@ async fn usage_alerts_calibration_does_not_consume_a_crossing_from_the_previous_
     rt.sample_usage(UsageRefresh::Sample).await;
     let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
     assert_eq!(
-        rt.settings.usage_estimates["local"].fired_alerts_by_cycle[&cycle],
+        rt.settings
+            .usage_estimate("local")
+            .unwrap()
+            .fired_alerts_by_cycle[&cycle],
         [80]
     );
     assert!(
@@ -8795,8 +8800,8 @@ async fn usage_alerts_calibration_commands_keep_the_resident_thresholds_across_w
         }
     }
     assert_eq!(settings.active_subscription_id.as_deref(), Some("primary"));
-    assert!(!settings.usage_estimates.contains_key("primary"));
-    let backup = &settings.usage_estimates["backup"];
+    assert!(settings.usage_estimate("primary").is_none());
+    let backup = settings.usage_estimate("backup").unwrap();
     assert!(backup.system_notifications_enabled);
     assert_eq!(backup.fired_alerts_by_cycle[&cycle], [80, 90, 100]);
 }
@@ -8807,7 +8812,7 @@ fn legacy_usage_alerts_require_explicit_opt_in_for_system_notifications() {
         r#"{"usage_estimates":{"sub-1":{"alerts_enabled":true,"alert_thresholds_pct":[75,95],"fired_alerts_by_cycle":{"2026-12-01":[75]}}}}"#,
     )
     .unwrap();
-    let cfg = &settings.usage_estimates["sub-1"];
+    let cfg = settings.usage_estimate("sub-1").unwrap();
     assert!(cfg.alerts_enabled);
     assert!(!cfg.system_notifications_enabled);
     assert_eq!(cfg.alert_thresholds_pct, [75, 95]);
@@ -8836,27 +8841,24 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
         update_channel: UpdateChannel::Alpha,
         ..AppSettings::default()
     };
-    settings.usage_estimates.insert(
-        "sub-1".to_string(),
-        StatsUsageConfig {
-            quota_bytes: Some(200 * 1024 * 1024 * 1024),
-            reset_day: 15,
-            reset_offset: meowoo_model::BillingOffset::from(480),
-            auto_parse_multiplier: false,
-            node_multiplier_overrides: node_overrides,
-            alerts_enabled: true,
-            system_notifications_enabled: true,
-            alert_thresholds_pct: vec![75, 95, 100],
-            calibration: Some(UsageCalibration {
-                cycle_key: "2026-12".into(),
-                calibrated_used_bytes: 42_000_000_000,
-                baseline_weighted_bytes: 12_000_000_000,
-                updated_label: "2026-12-05".into(),
-                anchored_at_unix: 0,
-            }),
-            fired_alerts_by_cycle: fired,
-        },
-    );
+    *settings.usage_estimate_mut(Some("sub-1")) = StatsUsageConfig {
+        quota_bytes: Some(200 * 1024 * 1024 * 1024),
+        reset_day: 15,
+        reset_offset: meowoo_model::BillingOffset::from(480),
+        auto_parse_multiplier: false,
+        node_multiplier_overrides: node_overrides,
+        alerts_enabled: true,
+        system_notifications_enabled: true,
+        alert_thresholds_pct: vec![75, 95, 100],
+        calibration: Some(UsageCalibration {
+            cycle_key: "2026-12".into(),
+            calibrated_used_bytes: 42_000_000_000,
+            baseline_weighted_bytes: 12_000_000_000,
+            updated_label: "2026-12-05".into(),
+            anchored_at_unix: 0,
+        }),
+        fired_alerts_by_cycle: fired,
+    };
 
     let serialized = serde_json::to_string_pretty(&settings).expect("serialize AppSettings");
     let roundtripped: AppSettings =
@@ -8865,16 +8867,12 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
     assert_eq!(roundtripped.dns_upstream, "https://1.1.1.1/dns-query");
     assert_eq!(
         roundtripped
-            .usage_estimates
-            .get("sub-1")
+            .usage_estimate("sub-1")
             .and_then(|c| c.quota_bytes),
         Some(200 * 1024 * 1024 * 1024)
     );
     assert_eq!(
-        roundtripped
-            .usage_estimates
-            .get("sub-1")
-            .map(|c| c.reset_day),
+        roundtripped.usage_estimate("sub-1").map(|c| c.reset_day),
         Some(15)
     );
 
@@ -8890,7 +8888,7 @@ fn app_settings_json_roundtrip_preserves_usage_estimates_and_migrates_legacy_dns
         serde_json::from_value(legacy_val).expect("deserialize legacy settings");
     assert_eq!(migrated.dns_strategy, DnsConfigStrategy::Subscription);
     assert_eq!(migrated.dns_upstream, DEFAULT_DNS_UPSTREAM);
-    assert_eq!(migrated.usage_estimates, settings.usage_estimates);
+    assert_eq!(migrated.subscription_states, settings.subscription_states);
     assert_eq!(migrated.theme, settings.theme);
     assert_eq!(
         migrated.auto_check_app_update,
@@ -8969,19 +8967,16 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     let mut next_saved = ui_app.settings.clone();
     next_saved.theme = ThemePreference::Light;
     next_saved.window_material = meowoo_model::WindowMaterial::Glass;
-    next_saved.usage_estimates.insert(
-        sub_id.clone(),
-        StatsUsageConfig {
-            quota_bytes: Some(500 * 1024 * 1024 * 1024),
-            reset_day: 5,
-            ..StatsUsageConfig::default()
-        },
-    );
+    *next_saved.usage_estimate_mut(Some(&sub_id)) = StatsUsageConfig {
+        quota_bytes: Some(500 * 1024 * 1024 * 1024),
+        reset_day: 5,
+        ..StatsUsageConfig::default()
+    };
 
     ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
     ui_app.settings.theme = next_saved.theme;
     ui_app.settings.window_material = next_saved.window_material;
-    ui_app.settings.usage_estimates = next_saved.usage_estimates.clone();
+    ui_app.settings.subscription_states = next_saved.subscription_states.clone();
     ui_app.settings.auto_check_app_update = false;
     ui_app.settings.update_channel = UpdateChannel::Alpha;
     ui_app.settings.log_level = LogLevel::Debug;
@@ -9050,7 +9045,12 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
         ui_app.settings.window_material,
         meowoo_model::WindowMaterial::Glass
     );
-    assert_eq!(ui_app.settings.usage_estimates, next_saved.usage_estimates);
+    assert!(
+        ui_app
+            .settings
+            .usage_estimates()
+            .eq(next_saved.usage_estimates())
+    );
     assert!(!ui_app.settings.auto_check_app_update);
     assert_eq!(ui_app.settings.update_channel, UpdateChannel::Alpha);
     assert_eq!(ui_app.settings.log_level, LogLevel::Debug);
@@ -11781,9 +11781,11 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
         }
         SwitchWrongOrder => {
             initial
-                .rule_overlays
+                .subscription_states
                 .entry("next".into())
                 .or_default()
+                .rule_overlay
+                .get_or_insert_default()
                 .record_move(
                     meowoo_model::RuleRef::new("DOMAIN,new.test,DIRECT", 0),
                     RulePlacement::Top,
@@ -15743,7 +15745,7 @@ rules:
     let saved = || {
         serde_json::from_slice::<AppSettings>(&std::fs::read(&dirs.settings_json).unwrap()).unwrap()
     };
-    assert_eq!(saved().dialer_overrides["demo"]["Exit"], "Transit");
+    assert_eq!(saved().dialer_overrides("demo").unwrap()["Exit"], "Transit");
     assert_eq!(
         std::fs::read_to_string(dirs.profile_path("demo")).unwrap(),
         profile
@@ -15805,7 +15807,7 @@ rules:
     .await
     .unwrap();
     drop(pending);
-    assert!(saved().dialer_overrides.is_empty());
+    assert!(saved().dialer_overrides("demo").is_none());
     tx.send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
