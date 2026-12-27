@@ -1960,10 +1960,15 @@ fn take_usage_alert(
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StatsState {
+    #[serde(skip)]
     pub tab: StatsTab,
+    #[serde(skip)]
     pub range: StatsRange,
+    #[serde(skip)]
     pub rank_dim: StatsRankDimension,
+    #[serde(skip)]
     pub rank_live: bool,
+    #[serde(skip)]
     pub selected_subscription_id: Option<String>,
     pub split_by_range: BTreeMap<StatsRange, SplitPeriodData>,
     pub usage_telemetry_by_sub: BTreeMap<String, UsageCycleTelemetry>,

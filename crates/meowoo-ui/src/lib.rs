@@ -135,14 +135,17 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("proxies-empty-error", |s| {
         load_empty_proxies_scene(s, ThemePreference::Light);
-        s.sub_source_edit.replace_text("sub.nebula.cloud/abc");
-        s.app.empty_sub_error = Some("订阅链接需要以 http:// 或 https:// 开头".into());
+        s.subscriptions
+            .source_edit
+            .replace_text("sub.nebula.cloud/abc");
+        s.subscriptions.import_error = Some("订阅链接需要以 http:// 或 https:// 开头".into());
     }),
     ("proxies-empty-busy", |s| {
         load_empty_proxies_scene(s, ThemePreference::Dark);
-        s.sub_source_edit
+        s.subscriptions
+            .source_edit
             .replace_text("https://sub.nebula.cloud/api/v1/client?token=demo");
-        s.app.sub_importing = true;
+        s.subscriptions.importing = true;
     }),
     ("proxies-nomatch", |s| {
         load_nomatch_proxies_scene(s, ThemePreference::Dark)
@@ -168,11 +171,11 @@ static SCENES: &[SceneSpec] = &[
     }),
     ("drawer", |s| {
         load_scene(s, Page::Connections, ThemePreference::Dark, false);
-        s.app.selected_conn_id = Some("c2".into());
+        s.connections.selected_id = Some("c2".into());
     }),
     ("drawer-light", |s| {
         load_scene(s, Page::Connections, ThemePreference::Light, false);
-        s.app.selected_conn_id = Some("c2".into());
+        s.connections.selected_id = Some("c2".into());
     }),
     ("stats", |s| {
         load_scene(s, Page::Stats, ThemePreference::Dark, false)
@@ -796,9 +799,17 @@ fn load_scene(s: &mut UiState, page: Page, theme: ThemePreference, dns_caps: boo
     s.stats_calibrate_error = None;
     s.stats_calibrate_edit.clear();
     s.port_error = None;
-    s.cancel_subscription_import();
-    s.dns_query_edit.replace_text(&s.app.dns_query_draft);
-    s.port_edit.replace_text(&s.app.port_draft);
+    s.invalidate_subscription_preview();
+    s.subscriptions = Default::default();
+    s.proxy = state::ProxyState::demo(&s.app);
+    s.connections = Default::default();
+    s.logs = Default::default();
+    s.rules = Default::default();
+    s.dns = Default::default();
+    s.traffic_window = TrafficWindow::Wave;
+    s.toast_details_open = false;
+    s.port_edit
+        .replace_text(s.app.active_mixed_port().to_string());
     s.bump_overview_rev();
 }
 
@@ -835,7 +846,7 @@ fn load_toast_detail_scene(s: &mut UiState, theme: ThemePreference, material: Wi
                 .into(),
         ),
     ));
-    s.app.toast_details_open = false;
+    s.toast_details_open = false;
 }
 
 fn load_exit_stability_scene(s: &mut UiState, theme: ThemePreference, failures: bool) {
@@ -867,7 +878,7 @@ fn load_exit_stability_scene(s: &mut UiState, theme: ThemePreference, failures: 
 
 fn load_overview_5m_scene(s: &mut UiState, theme: ThemePreference, with_live_rate_jumps: bool) {
     load_scene(s, Page::Overview, theme, false);
-    s.app.traffic_window = TrafficWindow::Minutes5;
+    s.traffic_window = TrafficWindow::Minutes5;
     if with_live_rate_jumps {
         // Finite deterministic schedule spanning B/s, KB/s, and MB/s (1- to 5-char numbers)
         // followed by quiet settle time so `--trace` motion-lint verifies zero idle redraws.
@@ -1083,8 +1094,8 @@ fn load_sysproxy_conflict_scene(
     s.menubar_only = menubar_only;
     if let Ok(port) = Port::try_new(17890) {
         s.app.active_port = Some(port);
-        s.app.port_draft = port.to_string();
-        s.port_edit.replace_text(&s.app.port_draft);
+        s.port_edit
+            .replace_text(s.app.active_mixed_port().to_string());
     }
     let (endpoint, kind) = if pac {
         (
@@ -1139,34 +1150,27 @@ fn builtin_only_proxies() -> ProxiesSnapshot {
 fn load_empty_proxies_scene(s: &mut UiState, theme: ThemePreference) {
     load_scene(s, Page::Proxies, theme, false);
     s.app.proxies = builtin_only_proxies();
-    s.app.selected_group = None;
+    s.proxy.selected_group = None;
     s.app.settings.subscriptions.clear();
     s.app.settings.active_subscription_id = None;
-    s.sub_source_edit.clear();
-    s.app.empty_sub_error = None;
-    s.app.sub_importing = false;
 }
 
 fn load_nomatch_proxies_scene(s: &mut UiState, theme: ThemePreference) {
     load_scene(s, Page::Proxies, theme, false);
-    s.app.selected_group = Some("自动选择".into());
-    s.app.proxy_region = RegionFilter::Region(RegionCode::Us);
-    s.app.proxy_search = "东京".into();
-    s.proxy_search_edit.replace_text("东京");
+    s.proxy.region = RegionFilter::Region(RegionCode::Us);
+    s.proxy.search.replace_text("东京");
 }
 
 fn load_nomatch_connections_scene(s: &mut UiState, theme: ThemePreference) {
     load_scene(s, Page::Connections, theme, false);
-    s.app.conn_filter = ConnectionFilter::Direct;
-    s.app.conn_search = "chatgpt".into();
-    s.conn_search_edit.replace_text("chatgpt");
+    s.connections.filter = ConnectionFilter::Direct;
+    s.connections.search.replace_text("chatgpt");
 }
 
 fn load_nomatch_rules_scene(s: &mut UiState, theme: ThemePreference) {
     load_scene(s, Page::Rules, theme, false);
-    s.app.rule_policy_filter = Some("OpenAI".into());
-    s.app.rule_search = "bilibili".into();
-    s.rule_search_edit.replace_text("bilibili");
+    s.rules.policy = Some("OpenAI".into());
+    s.rules.search.replace_text("bilibili");
 }
 
 fn load_system_hosts_rules_scene(s: &mut UiState, theme: ThemePreference) {
@@ -1200,9 +1204,8 @@ fn load_system_hosts_rules_scene(s: &mut UiState, theme: ThemePreference) {
 
 fn load_nomatch_logs_scene(s: &mut UiState, theme: ThemePreference) {
     load_scene(s, Page::Logs, theme, false);
-    s.app.log_level_filter = Some(LogLevel::Error);
-    s.app.log_search = "不存在的关键词".into();
-    s.log_search_edit.replace_text("不存在的关键词");
+    s.logs.level = Some(LogLevel::Error);
+    s.logs.search.replace_text("不存在的关键词");
 }
 
 /// Launches the thin single-window Rune desktop process (`meowoo-window`) with explicit Rune CLI
@@ -1318,7 +1321,7 @@ fn on_poll(s: &mut UiState, clock: f64, tx: &mut Tx) -> bool {
         tx.scroll_center_in_instant("content-scroll", pages::settings::APP_UPDATE_ROW_KEY);
         changed = true;
     }
-    if std::mem::take(&mut s.focus_proxy_group) && s.app.page == Page::Proxies {
+    if std::mem::take(&mut s.proxy.focus_group) && s.app.page == Page::Proxies {
         tx.scroll_to_instant("content-scroll", 0.0, 0.0);
         changed = true;
     }
@@ -1363,10 +1366,10 @@ fn on_window_quit(s: &mut UiState, _tx: &mut Tx) {
 
 fn on_drop_files(st: &mut UiState, files: &[std::path::PathBuf], tx: &mut Tx) {
     if st.saving_subscription()
-        || st.sub_delete_id.is_some()
+        || st.subscriptions.delete_id.is_some()
         || st.stats_config_modal_open
         || st.app.sysproxy_takeover.is_some()
-        || st.sub_edit_saving
+        || st.subscriptions.edit_saving
     {
         return;
     }
@@ -1379,7 +1382,7 @@ fn on_drop_files(st: &mut UiState, files: &[std::path::PathBuf], tx: &mut Tx) {
         return;
     };
     if st.app.page != Page::Proxies || st.app.proxies.leaf_node_count() > 0 {
-        if st.editing_sub_id.is_some() {
+        if st.subscriptions.editing_id.is_some() {
             st.show_toast(
                 meowoo_model::ToastLevel::Info,
                 "请先保存或取消正在编辑的订阅。",
@@ -1388,8 +1391,8 @@ fn on_drop_files(st: &mut UiState, files: &[std::path::PathBuf], tx: &mut Tx) {
             return;
         }
         st.go(Page::Settings);
-        st.app.add_sub_open = true;
-        st.sub_more_id = None;
+        st.subscriptions.add_open = true;
+        st.subscriptions.more_id = None;
         tx.scroll_center_in_instant("content-scroll", "sub-add-form");
     }
     pages::subscription_import::import_file(st, file);
@@ -1435,7 +1438,7 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => {}
     }
     if matches!(ev.key, Key::Escape) {
-        if s.sub_delete_id.take().is_some() || s.sub_more_id.take().is_some() {
+        if s.subscriptions.delete_id.take().is_some() || s.subscriptions.more_id.take().is_some() {
             return true;
         }
         if s.chain_editor.take().is_some() {
@@ -1449,28 +1452,28 @@ fn on_key(s: &mut UiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.dismiss_sysproxy_takeover();
             return true;
         }
-        if s.confirm_connections.take().is_some() {
+        if s.connections.confirm.take().is_some() {
             return true;
         }
-        if s.app.page == Page::Settings && s.editing_sub_id.is_some() {
-            s.close_subscription_edit();
+        if s.app.page == Page::Settings && s.subscriptions.editing_id.is_some() {
+            s.subscriptions.close_edit();
             return true;
         }
-        if (s.app.page == Page::Settings && s.app.add_sub_open)
+        if (s.app.page == Page::Settings && s.subscriptions.add_open)
             || (s.app.page == Page::Proxies
                 && s.app.proxies.leaf_node_count() == 0
-                && !s.sub_source_edit.text.is_empty())
+                && !s.subscriptions.source_edit.text.is_empty())
         {
             s.cancel_subscription_import();
             return true;
         }
         if matches!(s.app.page, Page::Settings | Page::Proxies)
-            && s.imported_sub_id.take().is_some()
+            && s.subscriptions.imported_id.take().is_some()
         {
             return true;
         }
-        if s.app.selected_conn_id.is_some() {
-            s.app.selected_conn_id = None;
+        if s.connections.selected_id.is_some() {
+            s.connections.selected_id = None;
             return true;
         }
     }

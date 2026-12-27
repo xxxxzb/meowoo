@@ -168,13 +168,13 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
         );
     }
 
-    let trimmed_search = s.app.rule_search.trim();
+    let trimmed_search = s.rules.search.text.trim();
     let compact_type_query = trimmed_search
         .contains('-')
         .then(|| trimmed_search.replace('-', ""))
         .filter(|query| !query.is_empty());
     let mut filter_parts = Vec::new();
-    if let Some(pol) = &s.app.rule_policy_filter {
+    if let Some(pol) = &s.rules.policy {
         filter_parts.push(pol.clone());
     }
     if !trimmed_search.is_empty() {
@@ -199,11 +199,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
         .rules
         .iter()
         .filter(|r| {
-            let pol_ok = s
-                .app
-                .rule_policy_filter
-                .as_deref()
-                .is_none_or(|f| r.proxy == f);
+            let pol_ok = s.rules.policy.as_deref().is_none_or(|f| r.proxy == f);
             let q_ok = if let Some(id) = trimmed_search
                 .strip_prefix('#')
                 .and_then(|n| n.parse::<usize>().ok())
@@ -233,12 +229,12 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
         "rule-chip-all",
         "全部",
         Some(total_rules),
-        s.app.rule_policy_filter.is_none(),
+        s.rules.policy.is_none(),
         p,
-        |st| st.app.rule_policy_filter = None,
+        |st| st.rules.policy = None,
     )];
     for pol in policies.into_iter().take(7) {
-        let active = s.app.rule_policy_filter.as_deref() == Some(pol);
+        let active = s.rules.policy.as_deref() == Some(pol);
         let pol_c = pol.to_string();
         chips.push(chip(
             format!("rule-chip-{pol}"),
@@ -246,7 +242,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             None,
             active,
             p,
-            move |st| st.app.rule_policy_filter = Some(pol_c.clone()),
+            move |st| st.rules.policy = Some(pol_c.clone()),
         ));
     }
 
@@ -291,26 +287,26 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                 .gap(8.0)
                 .child(search_box(
                     "rule-search",
-                    &s.rule_search_edit,
+                    &s.rules.search,
                     "搜索规则内容",
                     if narrow { 176.0 } else { 210.0 },
                     p,
-                    |st| &mut st.rule_search_edit,
-                    |st, _| st.app.rule_search = st.rule_search_edit.text.clone(),
+                    |st| &mut st.rules.search,
+                    |_, _| {},
                 ))
                 .child(button_primary(
                     "rule-add-open",
                     Some(&icons::PLUS),
                     "添加规则",
                     p,
-                    |st| st.app.add_rule_open = !st.app.add_rule_open,
+                    |st| st.rules.add_open = !st.rules.add_open,
                 )),
         );
 
     page = page.child(tools);
 
     let fallback = first_fallback(&s.app.rules.rules);
-    if s.app.add_rule_open {
+    if s.rules.add_open {
         let position = fallback.map_or_else(
             || format!("末尾第 {} 条", total_rules + 1),
             |i| format!("第 {} 条 · 兜底规则之前", i + 1),
@@ -326,7 +322,8 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             "默认配置"
         };
         let duplicate = fallback.is_some()
-            && s.add_rule_edit
+            && s.rules
+                .draft
                 .text
                 .split_once(',')
                 .is_some_and(|(kind, _)| meowoo_model::rule_overlay::is_fallback(kind));
@@ -367,13 +364,13 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                                 .focus_within_ring(2.5, 1.0, p.focus_ring_color())
                                 .items_center()
                                 .child(
-                                    themed_text_input(&s.add_rule_edit, mono(12.0, 400.0), p)
+                                    themed_text_input(&s.rules.draft, mono(12.0, 400.0), p)
                                         .key("add-rule-input")
                                         .single_line()
                                         .w_full()
                                         .min_w(0.0)
                                         .placeholder("DOMAIN-SUFFIX,example.com,节点选择", p.ink3)
-                                        .on_edit(|st: &mut UiState| &mut st.add_rule_edit)
+                                        .on_edit(|st: &mut UiState| &mut st.rules.draft)
                                         .on_submit(|st: &mut UiState, _| submit_new_rule(st)),
                                 ),
                         )
@@ -385,8 +382,8 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
                             submit_new_rule,
                         ))
                         .child(button_tonal("add-rule-cancel", None, "取消", p, |st| {
-                            st.add_rule_edit.clear();
-                            st.app.add_rule_open = false;
+                            st.rules.draft.clear();
+                            st.rules.add_open = false;
                         })),
                 )
                 .into_el()
@@ -433,14 +430,14 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
     }
     header = header.child(el().w(34.0));
 
-    let visible: Vec<&RuleEntry> = filtered.into_iter().take(s.rule_limit).collect();
+    let visible: Vec<&RuleEntry> = filtered.into_iter().take(s.rules.limit).collect();
     let row_count = visible.len();
     let row_ctx = RuleRowCtx {
         revision: s
             .app
             .rules
             .edit_revision(s.app.settings.active_subscription_id.as_deref()),
-        saving: s.pending_rule.is_some(),
+        saving: s.rules.pending.is_some(),
         fallback,
         max_hits,
         total_rules,
@@ -461,9 +458,8 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             }
         };
         vec![table_empty_state("rule-empty-state", reason, p, |st| {
-            st.app.rule_policy_filter = None;
-            st.app.rule_search.clear();
-            st.rule_search_edit.clear();
+            st.rules.policy = None;
+            st.rules.search.clear();
         })]
     } else {
         visible
@@ -479,7 +475,7 @@ pub fn view(s: &UiState, p: &Palette, content_w: f32) -> El {
             None,
             "加载更多规则",
             p,
-            |st| st.rule_limit += 150,
+            |st| st.rules.limit += 150,
         ));
     }
     let rows_scroll = col()
@@ -525,8 +521,8 @@ struct RuleRowCtx {
 }
 
 fn submit_new_rule(st: &mut UiState) {
-    let trimmed = st.add_rule_edit.text.trim().to_string();
-    if st.pending_rule.is_some() {
+    let trimmed = st.rules.draft.text.trim().to_string();
+    if st.rules.pending.is_some() {
         st.show_toast(meowoo_model::ToastLevel::Info, "上一条规则正在保存", None);
         return;
     }
@@ -538,14 +534,14 @@ fn submit_new_rule(st: &mut UiState) {
             rule: trimmed.clone(),
         })
     {
-        st.pending_rule = Some(PendingRule {
+        st.rules.pending = Some(PendingRule {
             request_id,
             draft: trimmed,
             subscription_id: st.app.settings.active_subscription_id.clone(),
             submitted_at: std::time::Instant::now(),
         });
-        st.add_rule_edit.clear();
-        st.app.add_rule_open = false;
+        st.rules.draft.clear();
+        st.rules.add_open = false;
     }
 }
 

@@ -503,7 +503,6 @@ fn main() {
     initial_state.focus_app_update =
         !no_window && cli.page.is_none() && initial_page == Some(Page::Settings);
     initial_state.mode = settings.effective_outbound_mode();
-    initial_state.port_draft = settings.mixed_port.to_string();
     initial_state.settings = settings.clone();
     if after_app_update {
         initial_state.update_restore = meowoo_model::UpdateRestore::Restoring;
