@@ -164,11 +164,14 @@ struct UiClientChannels {
     ctrl_tx: tokio_mpsc::Sender<IpcMessage>,
     event_tx: events::EventSender,
     overflow: CancellationToken,
+    close_after_frame: CancellationToken,
 }
 
 impl UiClientChannels {
     fn is_live(&self) -> bool {
-        !self.overflow.is_cancelled() && !self.ctrl_tx.is_closed()
+        !self.overflow.is_cancelled()
+            && !self.close_after_frame.is_cancelled()
+            && !self.ctrl_tx.is_closed()
     }
 }
 
@@ -210,6 +213,7 @@ struct RegisteredUiClient {
     ctrl_rx: tokio_mpsc::Receiver<IpcMessage>,
     event_rx: events::EventReceiver,
     overflow: CancellationToken,
+    close_after_frame: CancellationToken,
 }
 
 struct AbortOnDrop<T>(Option<JoinHandle<T>>);
@@ -322,6 +326,7 @@ impl SharedServer {
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(CLIENT_CONTROL_CAPACITY);
         let (event_tx, event_rx) = events::channel(WINDOW_EVENT_CAPACITY);
         let overflow = CancellationToken::new();
+        let close_after_frame = CancellationToken::new();
         let Ok(mut hub) = self.hub.lock() else {
             return None;
         };
@@ -376,6 +381,7 @@ impl SharedServer {
                 ctrl_tx,
                 event_tx,
                 overflow: overflow.clone(),
+                close_after_frame: close_after_frame.clone(),
             },
         );
         Some(RegisteredUiClient {
@@ -384,6 +390,7 @@ impl SharedServer {
             ctrl_rx,
             event_rx,
             overflow,
+            close_after_frame,
         })
     }
 
@@ -766,10 +773,11 @@ impl IpcServerHandle {
     /// Broadcasts `IpcMessage::Shutdown { reason }` to all currently connected `UiWindow` clients
     /// and waits (bounded by `wait_timeout`) until every window client has disconnected.
     ///
+    /// Returns the number of windows that accepted the shutdown frame into their control queue.
     /// Used before replacing `Meowoo.app` during self-update so no active `meowoo-window` holds
     /// open handles inside the bundle being swapped.
     pub async fn shutdown_ui_clients(&self, reason: &str, wait_timeout: Duration) -> usize {
-        let targets: Vec<tokio_mpsc::Sender<IpcMessage>> = self
+        let targets: Vec<_> = self
             .shared
             .hub
             .lock()
@@ -777,19 +785,22 @@ impl IpcServerHandle {
                 hub.ui_clients
                     .values()
                     .filter(|ch| ch.is_live())
-                    .map(|ch| ch.ctrl_tx.clone())
+                    .map(|ch| (ch.ctrl_tx.clone(), ch.close_after_frame.clone()))
                     .collect()
             })
             .unwrap_or_default();
-        let notified = targets.len();
-        if notified == 0 {
+        if targets.is_empty() {
             return 0;
         }
         let msg = IpcMessage::Shutdown {
             reason: Some(reason.to_string()),
         };
-        for tx in targets {
-            let _ = tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, tx.send(msg.clone())).await;
+        let mut notified = 0;
+        for (tx, close_after_frame) in targets {
+            match tokio::time::timeout(SHUTDOWN_WRITE_TIMEOUT, tx.send(msg.clone())).await {
+                Ok(Ok(())) => notified += 1,
+                Ok(Err(_)) | Err(_) => close_after_frame.cancel(),
+            }
         }
         let deadline = tokio::time::Instant::now() + wait_timeout;
         while self.connected_ui_count() > 0 && tokio::time::Instant::now() < deadline {
@@ -1143,6 +1154,7 @@ async fn handle_ui_window(
         mut ctrl_rx,
         mut event_rx,
         overflow,
+        close_after_frame,
     }) = shared.register_ui_client()
     else {
         return;
@@ -1198,6 +1210,8 @@ async fn handle_ui_window(
                         break;
                     }
                 }
+                // Finish an in-flight frame before closing, even when the control queue is full.
+                _ = close_after_frame.cancelled() => break,
                 maybe_ctrl = ctrl_rx.recv() => {
                     let Some(msg) = maybe_ctrl else {
                         break;
@@ -1208,6 +1222,7 @@ async fn handle_ui_window(
                     }
                     if is_shutdown_msg {
                         sent_shutdown = true;
+                        break;
                     }
                 }
                 maybe_event = event_rx.recv() => {
@@ -1558,6 +1573,77 @@ mod event_delivery_tests {
         .await
         .unwrap();
         assert_eq!(first_result, result);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_skips_stalled_window_and_closes_at_frame_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let server = spawn_ipc_server(
+            IpcServerConfig::for_data_dir(tmp.path()),
+            AppState::default(),
+            tx,
+            None,
+        )
+        .unwrap();
+        let wait = Duration::from_secs(3);
+        let connect = async || {
+            let (mut peer, stream) = UnixStream::pair().unwrap();
+            tokio::spawn(handle_ui_window(
+                stream,
+                Arc::clone(&server.shared),
+                server.shutdown_tx.subscribe(),
+            ));
+            assert!(matches!(
+                read_async_frame(&mut peer, DEFAULT_MAX_FRAME_BYTES, wait).await,
+                Ok(Some(IpcMessage::Welcome { .. }))
+            ));
+            peer
+        };
+        tokio::time::timeout(wait, async {
+            let mut peer = connect().await;
+            server.publish_event(BackendEvent::LogsBatch(vec![meowoo_model::LogEntry {
+                message: "x".repeat(1024 * 1024),
+                ..Default::default()
+            }]));
+            let frame_len = peer.read_u32().await.unwrap() as usize;
+            for i in 0..CLIENT_CONTROL_CAPACITY {
+                let page = if i % 2 == 0 { Page::Dns } else { Page::Proxies };
+                assert_eq!(
+                    server.request_open_main_window(Some(page)),
+                    OpenMainWindowDecision::ForwardedToExisting
+                );
+            }
+            let mut healthy = connect().await;
+            assert_eq!(
+                server.shutdown_ui_clients("update", Duration::ZERO).await,
+                1
+            );
+            server.publish_event(BackendEvent::ExitChecking(345));
+            assert_eq!(
+                read_async_frame(&mut healthy, DEFAULT_MAX_FRAME_BYTES, wait)
+                    .await
+                    .unwrap(),
+                Some(IpcMessage::Shutdown {
+                    reason: Some("update".into())
+                })
+            );
+            assert!(
+                read_async_frame(&mut healthy, DEFAULT_MAX_FRAME_BYTES, wait)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let mut remaining = Vec::new();
+            peer.read_to_end(&mut remaining).await.unwrap();
+            assert_eq!(remaining.len(), frame_len);
+            while server.connected_ui_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         server.shutdown().await;
     }
 
