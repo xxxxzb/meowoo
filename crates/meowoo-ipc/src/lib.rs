@@ -8,6 +8,7 @@
 //!   deterministic short-hash fallback that stays under macOS's 104-byte `sockaddr_un.sun_path` limit.
 
 pub mod client;
+pub mod delivery;
 pub mod framing;
 pub mod socket_path;
 

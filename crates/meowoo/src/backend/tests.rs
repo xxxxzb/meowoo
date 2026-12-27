@@ -137,7 +137,13 @@ fn drain_events(rx: &mpsc::Receiver<BackendEvent>) -> Vec<BackendEvent> {
 fn test_emitter() -> (Arc<Emitter>, mpsc::Receiver<BackendEvent>) {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
-    (Arc::new(Emitter { tx: ev_tx, waker }), ev_rx)
+    (
+        Arc::new(Emitter {
+            tx: ev_tx.into(),
+            waker,
+        }),
+        ev_rx,
+    )
 }
 
 fn isolated_helper() -> HelperBridge<MacHelperInstaller> {
@@ -2279,7 +2285,7 @@ fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup
     // Deduplication suppresses identical frames and does NOT advance `last_emitted` on channel drop.
     let (tx, rx) = mpsc::sync_channel::<BackendEvent>(1);
     let emit = Emitter {
-        tx,
+        tx: tx.into(),
         waker: Arc::new(Mutex::new(None)),
     };
     let mut last = None;
@@ -6496,7 +6502,7 @@ async fn sysproxy_coordinator_retries_conflict_after_full_channel_under_on_chang
 {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(1);
     let emit = Arc::new(Emitter {
-        tx: ev_tx.clone(),
+        tx: ev_tx.clone().into(),
         waker: Arc::new(Mutex::new(None)),
     });
     let svc = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -6668,7 +6674,7 @@ async fn bootstrap_main_visible_state_cancels_mid_flight_without_leaking_or_mark
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
     let emit = Arc::new(Emitter {
-        tx: ev_tx,
+        tx: ev_tx.into(),
         waker: Arc::new(Mutex::new(Some(Box::new(move || {
             wake_counter.fetch_add(1, Ordering::Relaxed);
         })))),
@@ -10931,7 +10937,7 @@ fn profile_or_notify_keeps_raw_io_error_out_of_collapsed_summary() {
     };
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
     let emit = Emitter {
-        tx: ev_tx,
+        tx: ev_tx.into(),
         waker: Arc::new(Mutex::new(None)),
     };
 
@@ -12368,7 +12374,7 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     dirs.ensure_layout().unwrap();
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
     let emit = Arc::new(Emitter {
-        tx: ev_tx,
+        tx: ev_tx.into(),
         waker: Arc::new(Mutex::new(None)),
     });
     let shutdown = CancellationToken::new();

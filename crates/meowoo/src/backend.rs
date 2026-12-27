@@ -202,18 +202,40 @@ struct BackendRuntime<
     emit: Arc<Emitter>,
 }
 
+pub(crate) enum EventSink {
+    Pump(meowoo::ipc::events::EventSender),
+    #[cfg(test)]
+    Probe(mpsc::SyncSender<BackendEvent>),
+}
+
+#[cfg(test)]
+impl From<mpsc::SyncSender<BackendEvent>> for EventSink {
+    fn from(tx: mpsc::SyncSender<BackendEvent>) -> Self {
+        Self::Probe(tx)
+    }
+}
+
 struct Emitter {
-    tx: mpsc::SyncSender<BackendEvent>,
+    tx: EventSink,
     waker: SharedWaker,
 }
 
 impl Emitter {
     fn send(&self, ev: BackendEvent) {
-        let _ = self.try_send(ev);
+        self.deliver(ev, true);
     }
 
     fn try_send(&self, ev: BackendEvent) -> bool {
-        let sent = self.tx.try_send(ev).is_ok();
+        self.deliver(ev, false)
+    }
+
+    fn deliver(&self, ev: BackendEvent, wait: bool) -> bool {
+        let sent = match &self.tx {
+            EventSink::Pump(tx) if wait => tx.send(ev),
+            EventSink::Pump(tx) => tx.try_send(ev).unwrap_or(false),
+            #[cfg(test)]
+            EventSink::Probe(tx) => tx.try_send(ev).is_ok(),
+        };
         if sent
             && let Ok(guard) = self.waker.lock()
             && let Some(wake) = guard.as_ref()
@@ -247,7 +269,7 @@ impl Emitter {
 pub async fn run_backend_with_launch(
     launch: BackendLaunch,
     cmd_rx: mpsc::Receiver<UiCommand>,
-    ev_tx: mpsc::SyncSender<BackendEvent>,
+    ev_tx: impl Into<EventSink>,
     waker: SharedWaker,
 ) {
     if let SystemProxyPolicy::DisabledForIsolation { reason } = &launch.sysproxy_policy {
@@ -304,7 +326,7 @@ async fn run_backend_with_deps_and_hosts<
     after_app_update: bool,
     tray_usage: Option<crate::traffic_accounting::TrayUsage>,
     cmd_rx: mpsc::Receiver<UiCommand>,
-    ev_tx: mpsc::SyncSender<BackendEvent>,
+    ev_tx: impl Into<EventSink>,
     waker: SharedWaker,
 ) {
     let BackendDeps {
@@ -318,7 +340,10 @@ async fn run_backend_with_deps_and_hosts<
         on_before_app_update_handoff,
         shutdown,
     } = deps;
-    let emit = Arc::new(Emitter { tx: ev_tx, waker });
+    let emit = Arc::new(Emitter {
+        tx: ev_tx.into(),
+        waker,
+    });
     emit.send(BackendEvent::ConfigPath(
         dirs.config_yaml.to_string_lossy().into_owned(),
     ));
@@ -1887,3 +1912,32 @@ fn unix_now() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod event_delivery_tests {
+    use super::*;
+
+    #[test]
+    fn paused_pump_retains_ordered_subscription_results_through_log_flood() {
+        let (tx, mut rx) = meowoo::ipc::events::channel(256);
+        let emit = Emitter {
+            tx: EventSink::Pump(tx),
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let result = |request_id| BackendEvent::SubscriptionImportResult {
+            request_id,
+            result: Ok("plan".into()),
+        };
+        for id in [1, 2] {
+            for _ in 0..256 {
+                emit.send(BackendEvent::LogsBatch(vec![]));
+            }
+            emit.send(result(id));
+        }
+        drop(emit);
+        let results: Vec<_> = std::iter::from_fn(|| rx.blocking_recv())
+            .filter(|event| !matches!(event, BackendEvent::LogsBatch(_)))
+            .collect();
+        assert_eq!(results, [result(1), result(2)]);
+    }
+}

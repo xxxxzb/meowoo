@@ -233,7 +233,7 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel(capacity);
         (
             Emitter {
-                tx,
+                tx: tx.into(),
                 waker: Arc::new(Mutex::new(None)),
             },
             rx,

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use meowoo_ipc::delivery::WINDOW_EVENT_CAPACITY;
 use meowoo_ipc::{
     ClientRole, DEFAULT_MAX_FRAME_BYTES, FRAME_HEADER_LEN, IpcError, IpcMessage, WindowTarget,
     encode_frame_with_limit, resolve_ui_socket_path, validate_hello,
@@ -20,9 +21,11 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc as tokio_mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-const CLIENT_OUTBOUND_CAPACITY: usize = 512;
+use super::events;
+
 const CLIENT_CONTROL_CAPACITY: usize = 32;
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 /// Upper bound on pre-handshake frames so an unauthenticated peer cannot trigger large allocations.
@@ -159,7 +162,14 @@ impl OpenWindowTracker {
 struct UiClientChannels {
     page: Page,
     ctrl_tx: tokio_mpsc::Sender<IpcMessage>,
-    event_tx: tokio_mpsc::Sender<IpcMessage>,
+    event_tx: events::EventSender,
+    overflow: CancellationToken,
+}
+
+impl UiClientChannels {
+    fn is_live(&self) -> bool {
+        !self.overflow.is_cancelled() && !self.ctrl_tx.is_closed()
+    }
 }
 
 struct HubState {
@@ -180,7 +190,6 @@ const QUEUED_TOAST_TTL: Duration = Duration::from_secs(30);
 
 struct SharedServer {
     hub: Mutex<HubState>,
-    visibility_delivery_lock: tokio::sync::Mutex<()>,
     restore_changed: tokio::sync::Notify,
     backend_cmd_tx: std::sync::mpsc::SyncSender<UiCommand>,
     on_open_main_window: Option<GenerationalOpenMainWindowHandler>,
@@ -199,7 +208,8 @@ struct RegisteredUiClient {
     client_id: u64,
     welcome_msg: IpcMessage,
     ctrl_rx: tokio_mpsc::Receiver<IpcMessage>,
-    event_rx: tokio_mpsc::Receiver<IpcMessage>,
+    event_rx: events::EventReceiver,
+    overflow: CancellationToken,
 }
 
 struct AbortOnDrop<T>(Option<JoinHandle<T>>);
@@ -259,18 +269,18 @@ impl SharedServer {
             hub.state.current_direct_bps = 0;
         }
         let mut delivered = false;
-        if !hub.ui_clients.is_empty() {
-            let msg = IpcMessage::event(event);
-            // Never remove `Closed` entries here: `unregister_ui_client` owns client removal so
-            // disconnect visibility downgrade cannot be raced or swallowed.
-            for (&client_id, ch) in &hub.ui_clients {
-                match ch.event_tx.try_send(msg.clone()) {
-                    Ok(()) => delivered = true,
-                    Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
+        for (&client_id, ch) in &hub.ui_clients {
+            if !ch.is_live() {
+                continue;
+            }
+            match ch.event_tx.try_send(event.clone()) {
+                Ok(accepted) => delivered |= accepted,
+                Err(_) => {
+                    warn!(
                         client_id,
-                        "dropping ipc backend event for slow UI window client"
-                    ),
-                    Err(tokio_mpsc::error::TrySendError::Closed(_)) => {}
+                        "disconnecting slow UI after reliable IPC event backlog overflow"
+                    );
+                    ch.overflow.cancel();
                 }
             }
         }
@@ -310,7 +320,8 @@ impl SharedServer {
     fn register_ui_client(&self) -> Option<RegisteredUiClient> {
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel(CLIENT_CONTROL_CAPACITY);
-        let (event_tx, event_rx) = tokio_mpsc::channel(CLIENT_OUTBOUND_CAPACITY);
+        let (event_tx, event_rx) = events::channel(WINDOW_EVENT_CAPACITY);
+        let overflow = CancellationToken::new();
         let Ok(mut hub) = self.hub.lock() else {
             return None;
         };
@@ -364,6 +375,7 @@ impl SharedServer {
                 page,
                 ctrl_tx,
                 event_tx,
+                overflow: overflow.clone(),
             },
         );
         Some(RegisteredUiClient {
@@ -371,6 +383,7 @@ impl SharedServer {
             welcome_msg,
             ctrl_rx,
             event_rx,
+            overflow,
         })
     }
 
@@ -433,48 +446,57 @@ impl SharedServer {
     /// and `try_send`-dispatched inside the `hub` lock so they stay strictly ordered with
     /// disconnect downgrades.
     async fn dispatch_ui_command(&self, client_id: u64, cmd: UiCommand) {
-        if let UiCommand::WindowPage(page) = cmd {
-            if let Ok(mut hub) = self.hub.lock()
-                && let Some(window) = hub.ui_clients.get_mut(&client_id)
-            {
+        let (generation, cmd) = {
+            let Ok(mut hub) = self.hub.lock() else {
+                return;
+            };
+            let Some(window) = hub.ui_clients.get_mut(&client_id).filter(|ch| ch.is_live()) else {
+                return;
+            };
+            if let UiCommand::WindowPage(page) = cmd {
                 window.page = page;
+                return;
             }
-            return;
-        }
-        if let UiCommand::SetUiVisibility {
-            main_visible,
-            popover_visible,
-        } = cmd
-        {
-            let deferred = {
-                let Ok(mut hub) = self.hub.lock() else {
-                    return;
-                };
+            let generation = if let UiCommand::SetUiVisibility {
+                main_visible,
+                popover_visible,
+            } = cmd
+            {
                 hub.main_visible = main_visible;
                 hub.popover_visible = popover_visible;
                 hub.visibility_gen = hub.visibility_gen.wrapping_add(1);
-                let vis_gen = hub.visibility_gen;
-                match self.backend_cmd_tx.try_send(cmd) {
-                    Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => None,
-                    Err(std::sync::mpsc::TrySendError::Full(cmd)) => Some((vis_gen, cmd)),
-                }
+                Some(hub.visibility_gen)
+            } else {
+                None
             };
-            if let Some((vis_gen, cmd)) = deferred {
-                self.deliver_deferred_visibility(vis_gen, cmd).await;
+            match self.backend_cmd_tx.try_send(cmd) {
+                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                Err(std::sync::mpsc::TrySendError::Full(cmd)) => (generation, cmd),
             }
-            return;
-        }
-        self.forward_backend_command(cmd).await;
+        };
+        self.deliver_deferred_command(Some(client_id), generation, cmd)
+            .await;
     }
 
-    async fn deliver_deferred_visibility(&self, expected_gen: u64, mut cmd: UiCommand) {
-        let _delivery_guard = self.visibility_delivery_lock.lock().await;
+    async fn deliver_deferred_command(
+        &self,
+        client_id: Option<u64>,
+        expected_gen: Option<u64>,
+        mut cmd: UiCommand,
+    ) {
         loop {
+            tokio::time::sleep(Duration::from_millis(5)).await;
             let retry = {
                 let Ok(hub) = self.hub.lock() else {
                     return;
                 };
-                if hub.visibility_gen != expected_gen {
+                if expected_gen.is_some_and(|gen_id| hub.visibility_gen != gen_id)
+                    || client_id.is_some_and(|id| {
+                        !hub.ui_clients
+                            .get(&id)
+                            .is_some_and(UiClientChannels::is_live)
+                    })
+                {
                     return;
                 }
                 match self.backend_cmd_tx.try_send(cmd) {
@@ -483,7 +505,6 @@ impl SharedServer {
                 }
             };
             cmd = retry;
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
@@ -494,7 +515,7 @@ impl SharedServer {
                 return OpenMainWindowDecision::Deduplicated;
             };
 
-            let has_live_ui_client = hub.ui_clients.values().any(|ch| !ch.ctrl_tx.is_closed());
+            let has_live_ui_client = hub.ui_clients.values().any(UiClientChannels::is_live);
             if has_live_ui_client {
                 hub.open_window.in_flight = None;
                 let within_window =
@@ -510,6 +531,9 @@ impl SharedServer {
                     let msg = IpcMessage::OpenMainWindow { page };
                     let mut delivered = 0usize;
                     for (&client_id, ch) in &hub.ui_clients {
+                        if !ch.is_live() {
+                            continue;
+                        }
                         match ch.ctrl_tx.try_send(msg.clone()) {
                             Ok(()) => delivered += 1,
                             Err(tokio_mpsc::error::TrySendError::Full(_)) => warn!(
@@ -584,23 +608,6 @@ impl SharedServer {
         } else {
             false
         }
-    }
-
-    async fn forward_backend_command(&self, cmd: UiCommand) {
-        match self.backend_cmd_tx.try_send(cmd) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
-            Err(std::sync::mpsc::TrySendError::Full(cmd)) => {
-                self.send_backend_blocking(cmd).await;
-            }
-        }
-    }
-
-    async fn send_backend_blocking(&self, cmd: UiCommand) {
-        let tx = self.backend_cmd_tx.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = tx.send(cmd);
-        })
-        .await;
     }
 }
 
@@ -721,7 +728,7 @@ impl IpcServerHandle {
         let hub = self.shared.hub.lock().ok()?;
         hub.ui_clients
             .iter()
-            .filter(|(_, window)| !window.ctrl_tx.is_closed())
+            .filter(|(_, window)| window.is_live())
             .max_by_key(|(id, _)| *id)
             .map(|(_, window)| window.page)
     }
@@ -769,6 +776,7 @@ impl IpcServerHandle {
             .map(|hub| {
                 hub.ui_clients
                     .values()
+                    .filter(|ch| ch.is_live())
                     .map(|ch| ch.ctrl_tx.clone())
                     .collect()
             })
@@ -864,7 +872,6 @@ pub fn spawn_ipc_server_with_open_generation(
             open_window: OpenWindowTracker::new(),
             toast_queued_at: None,
         }),
-        visibility_delivery_lock: tokio::sync::Mutex::new(()),
         restore_changed: tokio::sync::Notify::new(),
         backend_cmd_tx,
         on_open_main_window,
@@ -1135,6 +1142,7 @@ async fn handle_ui_window(
         welcome_msg,
         mut ctrl_rx,
         mut event_rx,
+        overflow,
     }) = shared.register_ui_client()
     else {
         return;
@@ -1202,10 +1210,11 @@ async fn handle_ui_window(
                         sent_shutdown = true;
                     }
                 }
-                maybe_msg = event_rx.recv() => {
-                    let Some(msg) = maybe_msg else {
+                maybe_event = event_rx.recv() => {
+                    let Some(event) = maybe_event else {
                         break;
                     };
+                    let msg = IpcMessage::event(event);
                     if !write_client_frame(&mut write_half, &msg, max_frame_bytes, client_id, "event").await {
                         break;
                     }
@@ -1241,6 +1250,7 @@ async fn handle_ui_window(
                     break;
                 }
             }
+            _ = overflow.cancelled() => break,
             _ = writer_handle => {
                 let _ = writer_guard.take();
                 writer_finished = true;
@@ -1249,7 +1259,12 @@ async fn handle_ui_window(
             frame = read_async_frame(&mut read_half, max_frame_bytes, frame_read_timeout) => {
                 match frame {
                     Ok(Some(IpcMessage::Command { command })) => {
-                        shared.dispatch_ui_command(client_id, *command).await;
+                        tokio::select! {
+                            biased;
+                            _ = overflow.cancelled() => break,
+                            _ = shutdown_rx.changed() => break,
+                            _ = shared.dispatch_ui_command(client_id, *command) => {}
+                        }
                     }
                     Ok(Some(IpcMessage::OpenMainWindow { page })) => {
                         let _ = shared.handle_open_main_window(page);
@@ -1301,7 +1316,7 @@ async fn handle_ui_window(
         shared.unregister_ui_client(client_id, shutting_down)
     {
         shared
-            .deliver_deferred_visibility(vis_gen, deferred_downgrade)
+            .deliver_deferred_command(None, Some(vis_gen), deferred_downgrade)
             .await;
     }
 }
@@ -1488,4 +1503,105 @@ async fn read_async_frame<R: AsyncRead + Unpin>(
     }
 
     Ok(Some(serde_json::from_slice(&payload)?))
+}
+
+#[cfg(test)]
+mod event_delivery_tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn paused_writer_preserves_results_and_control_during_log_pressure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let server = spawn_ipc_server(
+            IpcServerConfig::for_data_dir(tmp.path()),
+            AppState::default(),
+            tx,
+            None,
+        )
+        .unwrap();
+        let mut window = server.shared.register_ui_client().unwrap();
+        let result = BackendEvent::SubscriptionImportResult {
+            request_id: 42,
+            result: Ok("plan".into()),
+        };
+        for _ in 0..1024 {
+            server.publish_event(BackendEvent::LogsBatch(vec![]));
+        }
+        server.publish_event(result.clone());
+        let page = Some(Page::Proxies);
+        assert_eq!(
+            server.request_open_main_window(page),
+            OpenMainWindowDecision::ForwardedToExisting
+        );
+        assert_eq!(server.shutdown_ui_clients("done", Duration::ZERO).await, 1);
+        assert_eq!(
+            window.ctrl_rx.try_recv().unwrap(),
+            IpcMessage::OpenMainWindow { page }
+        );
+        assert_eq!(
+            window.ctrl_rx.try_recv().unwrap(),
+            IpcMessage::Shutdown {
+                reason: Some("done".into())
+            }
+        );
+        let first_result = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = window.event_rx.recv().await.unwrap();
+                if !matches!(event, BackendEvent::LogsBatch(_)) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(first_result, result);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn reliable_overflow_revokes_new_and_deferred_commands_only_for_the_slow_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(UiCommand::Quit).unwrap();
+        let server = spawn_ipc_server(
+            IpcServerConfig::for_data_dir(tmp.path()),
+            AppState::default(),
+            tx,
+            None,
+        )
+        .unwrap();
+        let shared = &server.shared;
+        let slow = shared.register_ui_client().unwrap();
+        let pending = shared.dispatch_ui_command(slow.client_id, UiCommand::SetAllowLan(true));
+        tokio::pin!(pending);
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("command unexpectedly completed"),
+            _ = std::future::ready(()) => {}
+        }
+        for id in 0..WINDOW_EVENT_CAPACITY {
+            server.publish_event(BackendEvent::ExitChecking(id as u64));
+        }
+        let mut healthy = shared.register_ui_client().unwrap();
+        server.publish_event(BackendEvent::ExitChecking(999));
+        assert!(slow.overflow.is_cancelled());
+        assert_eq!(
+            healthy.event_rx.recv().await,
+            Some(BackendEvent::ExitChecking(999))
+        );
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::Quit);
+        pending.await;
+        shared
+            .dispatch_ui_command(slow.client_id, UiCommand::Quit)
+            .await;
+        assert!(rx.try_recv().is_err());
+        shared
+            .dispatch_ui_command(healthy.client_id, UiCommand::SetAllowLan(false))
+            .await;
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::SetAllowLan(false));
+        server.shutdown().await;
+    }
 }

@@ -5,7 +5,7 @@
 //! need a Tokio runtime.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::UnixStream;
@@ -19,13 +19,15 @@ use meowoo_model::{AppState, BackendEvent, Page, UiCommand};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::delivery::{EventQueue, WINDOW_EVENT_CAPACITY};
 use crate::{
-    ClientRole, IpcError, IpcMessage, WindowTarget, into_welcome_state, read_frame,
+    ClientRole, FrameDecoder, IpcError, IpcMessage, WindowTarget, into_welcome_state, read_frame,
     validate_welcome, write_frame,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 128;
-const EVENT_CHANNEL_CAPACITY: usize = 256;
+const EVENT_BACKLOG_CAPACITY: usize = 256;
+const EVENT_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIT_FLUSH_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -250,7 +252,7 @@ pub fn connect_ui_session_with_timeout(
     stream.set_read_timeout(None)?;
     stream.set_write_timeout(Some(DEFAULT_WRITE_TIMEOUT))?;
 
-    let mut read_stream = stream.try_clone()?;
+    let read_stream = stream.try_clone()?;
     let mut write_stream = stream.try_clone()?;
     let control = Arc::new(ClientControl {
         stream,
@@ -261,7 +263,7 @@ pub fn connect_ui_session_with_timeout(
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(COMMAND_CHANNEL_CAPACITY);
     let wake_cmd_tx = Arc::new(Mutex::new(Some(cmd_tx.clone())));
-    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(EVENT_CHANNEL_CAPACITY);
+    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(WINDOW_EVENT_CAPACITY);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<WindowControlMessage>();
 
     let waker_state = Arc::new(Mutex::new(WakerState::new()));
@@ -271,47 +273,12 @@ pub fn connect_ui_session_with_timeout(
     let reader_thread = std::thread::Builder::new()
         .name("meowoo-ipc-reader".into())
         .spawn(move || {
-            loop {
-                match read_frame(&mut read_stream) {
-                    Ok(Some(IpcMessage::Event { event })) => {
-                        match ev_tx.try_send(*event) {
-                            Ok(()) => {}
-                            Err(mpsc::TrySendError::Full(_)) => {
-                                warn!("dropping ipc backend event: UI event channel is full");
-                            }
-                            Err(mpsc::TrySendError::Disconnected(_)) => break,
-                        }
-                        wake_ui(&reader_waker);
-                    }
-                    Ok(Some(IpcMessage::OpenMainWindow { page })) => {
-                        let _ = ctrl_tx.send(WindowControlMessage::OpenMainWindow { page });
-                        wake_ui(&reader_waker);
-                    }
-                    Ok(Some(IpcMessage::ActivateWindow { target })) => {
-                        let _ = ctrl_tx.send(WindowControlMessage::ActivateWindow { target });
-                        wake_ui(&reader_waker);
-                    }
-                    Ok(Some(IpcMessage::Shutdown { reason })) => {
-                        let _ = ctrl_tx.send(WindowControlMessage::Shutdown { reason });
-                        wake_ui(&reader_waker);
-                        break;
-                    }
-                    Ok(Some(other)) => {
-                        debug!(
-                            kind = other.kind_name(),
-                            "ignoring unexpected ipc frame from server"
-                        );
-                    }
-                    Ok(None) => break,
-                    Err(err) => {
-                        if reader_control.connected.load(Ordering::Acquire) {
-                            debug!(error = %err, "ipc reader terminated");
-                        }
-                        break;
-                    }
-                }
+            if let Err(err) = read_messages(read_stream, ev_tx, &ctrl_tx, &reader_waker)
+                && reader_control.connected.load(Ordering::Acquire)
+            {
+                debug!(error = %err, "ipc reader terminated");
             }
-            reader_control.connected.store(false, Ordering::SeqCst);
+            reader_control.disconnect_now();
             let _ = ctrl_tx.send(WindowControlMessage::Disconnected);
             wake_ui(&reader_waker);
         })?;
@@ -381,6 +348,82 @@ pub fn connect_ui_session_with_timeout(
         reader_thread: Some(reader_thread),
         writer_thread: Some(writer_thread),
     })
+}
+
+fn read_messages(
+    mut stream: UnixStream,
+    events: mpsc::SyncSender<BackendEvent>,
+    controls: &mpsc::Sender<WindowControlMessage>,
+    waker: &Mutex<WakerState>,
+) -> Result<(), IpcError> {
+    let mut pending = EventQueue::new(1, EVENT_BACKLOG_CAPACITY);
+    let mut decoder = FrameDecoder::new();
+    let mut chunk = [0; 8192];
+    let mut retrying = false;
+    let mut wake = false;
+    loop {
+        while let Some(event) = pending.pop() {
+            match events.try_send(*event) {
+                Ok(()) => wake = true,
+                Err(mpsc::TrySendError::Disconnected(_)) => return Ok(()),
+                Err(mpsc::TrySendError::Full(event)) => {
+                    pending.restore_front(event);
+                    break;
+                }
+            }
+        }
+        if std::mem::take(&mut wake) {
+            wake_ui(waker);
+        }
+        let Some(msg) = decoder.next_frame()? else {
+            // Retry even on an idle socket. A timeout mid-frame must preserve the prefix.
+            let needs_retry = !pending.is_empty();
+            if needs_retry != retrying {
+                stream.set_read_timeout(needs_retry.then_some(EVENT_RETRY_INTERVAL))?;
+                retrying = needs_retry;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) if decoder.is_empty() => return Ok(()),
+                Ok(0) => return Err(IpcError::UnexpectedEof),
+                Ok(n) => decoder.push(&chunk[..n]),
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if retrying
+                        && matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) => {}
+                Err(err) => return Err(err.into()),
+            }
+            continue;
+        };
+        match msg {
+            IpcMessage::Event { event } => {
+                if pending.push(event).is_err() {
+                    warn!("disconnecting UI after reliable IPC event backlog overflow");
+                    return Ok(());
+                }
+            }
+            IpcMessage::OpenMainWindow { page } => {
+                let _ = controls.send(WindowControlMessage::OpenMainWindow { page });
+            }
+            IpcMessage::ActivateWindow { target } => {
+                let _ = controls.send(WindowControlMessage::ActivateWindow { target });
+            }
+            IpcMessage::Shutdown { reason } => {
+                let _ = controls.send(WindowControlMessage::Shutdown { reason });
+                return Ok(());
+            }
+            other => {
+                debug!(
+                    kind = other.kind_name(),
+                    "ignoring unexpected ipc frame from server"
+                );
+                continue;
+            }
+        }
+        wake = true;
+    }
 }
 
 /// Connects to `socket_path` as [`ClientRole::Launcher`], validates the versioned handshake,

@@ -514,7 +514,7 @@ fn main() {
     let sysproxy_policy = resolve_system_proxy_policy_from_env(false);
 
     let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
-    let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
+    let (ev_tx, mut ev_rx) = meowoo::ipc::events::channel(256);
     // Start backend in Hibernate stream profile until a `meowoo-window` connects and opens.
     let _ = cmd_tx.try_send(UiCommand::SetUiVisibility {
         main_visible: false,
@@ -590,16 +590,6 @@ fn main() {
                     }));
                 }
 
-                // Acknowledge self-update readiness only once the single-instance lock AND `ui.sock`
-                // server are live and ready to accept connections.
-                match meowoo_platform::app_update::acknowledge_update_ready_from_env() {
-                    Ok(true) => ipc_server.confirm_app_update(),
-                    Ok(false) => {}
-                    Err(err) => warn!(error = %err, "failed to acknowledge app update readiness"),
-                }
-
-                let _ = ready_tx.send(Ok(Arc::clone(&ipc_server)));
-
                 let pump_server = Arc::clone(&ipc_server);
                 let pump_tray = Arc::clone(&tray_for_backend);
                 let pump_handle = match std::thread::Builder::new()
@@ -607,7 +597,7 @@ fn main() {
                     .spawn(move || {
                         let mut rate_smoother = StatusBarRateSmoother::default();
                         let mut last_traffic_presentation: Option<StatusBarPresentation> = None;
-                        while let Ok(event) = ev_rx.recv() {
+                        while let Some(event) = ev_rx.blocking_recv() {
                             let is_takeover_prompt =
                                 matches!(event, BackendEvent::SystemProxyTakeoverRequired(_));
                             let is_traffic = matches!(event, BackendEvent::Traffic(_));
@@ -645,12 +635,18 @@ fn main() {
                             }
                         }
                     }) {
-                    Ok(handle) => Some(handle),
+                    Ok(handle) => handle,
                     Err(err) => {
-                        warn!(error = %err, "failed to spawn backend event pump thread");
-                        None
+                        let _ = ready_tx.send(Err(format!("failed to spawn backend event pump: {err}")));
+                        return None;
                     }
                 };
+                match meowoo_platform::app_update::acknowledge_update_ready_from_env() {
+                    Ok(true) => ipc_server.confirm_app_update(),
+                    Ok(false) => {}
+                    Err(err) => warn!(error = %err, "failed to acknowledge app update readiness"),
+                }
+                let _ = ready_tx.send(Ok(Arc::clone(&ipc_server)));
 
                 let sig_cmd_tx = cmd_tx_backend.clone();
                 let signal_task = tokio::spawn(async move {
@@ -739,7 +735,7 @@ fn main() {
                         shutdown: shutdown_token.clone(),
                     },
                     cmd_rx,
-                    ev_tx,
+                    backend::EventSink::Pump(ev_tx),
                     waker_slot,
                 )
                 .await;
@@ -752,7 +748,7 @@ fn main() {
                     .await;
                 ipc_server.shutdown().await;
                 window_mgr.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
-                pump_handle
+                Some(pump_handle)
             });
 
             rt.shutdown_timeout(Duration::from_secs(2));
