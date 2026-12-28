@@ -63,7 +63,7 @@ Paste a subscription URL, node link or YAML into the empty **Proxies** page or *
 
 Use **Rules** to add, move or disable rules. Meowoo saves edits per subscription and leaves the source YAML intact. New ordinary rules go before the first enabled catch-all rule.
 
-If rules disappear after an import or refresh, check for conflicting fields in `rule-providers`. Use paths like `providers/file.yaml` for local rule sets. The core resolves them relative to its working directory, under `home/providers/` in Meowoo’s data directory. Meowoo suspends rules that depend on rejected providers and removes invalid references from DNS policies. Valid members of a shared policy stay active. Fix the profile and refresh it to restore saved priorities and disabled states.
+If rules disappear after an import or refresh, check for conflicting fields in `rule-providers`. Use paths like `providers/file.yaml` for local rule sets. The core resolves these paths relative to its working directory. In standard mode this puts the files under `home/providers/` in Meowoo’s data directory. The privileged TUN helper uses a separate `MeowooHelper/home/providers/` directory. The two modes do not share local files. Meowoo suspends rules that depend on rejected providers and removes invalid references from DNS policies. Valid members of a shared policy stay active. Fix the profile and refresh it to restore saved priorities and disabled states.
 
 ## Checking your route and troubleshooting a site
 
