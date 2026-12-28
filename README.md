@@ -25,6 +25,10 @@
 
 </div>
 
+## 为什么叫 Meowoo
+
+**Meowoo** 源于底层托管的 [meow-rs](https://github.com/meow-rs/meow-rs) 内核，在 `Meow` 后面多拖了一点尾音，念起来就像猫咪轻声应和的一句「喵呜～」。
+
 ## 下载与安装
 
 支持 **macOS 13 及以上版本的 Apple Silicon Mac**。Meowoo v0.10.5 已内置 [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0。
@@ -259,8 +263,6 @@ MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 target/debug/meowoo --background
 ---
 
 ## 架构设计
-
-Meowoo 的名字来自它托管的 [meow-rs](https://github.com/meow-rs/meow-rs) 内核，读作「喵呜」。
 
 Meowoo 采用 **同 Bundle 双二进制架构**（`Meowoo.app/Contents/MacOS/meowoo` + `Meowoo.app/Contents/MacOS/meowoo-window`）：
 
