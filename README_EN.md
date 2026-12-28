@@ -16,7 +16,7 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 ![Rust 2024](https://img.shields.io/badge/Rust-Edition%202024-0c0e15?style=flat-square&logo=rust&logoColor=8d92ff)
 [![License MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-5b5fe0?style=flat-square)](LICENSE)
 
-**[Download ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [Usage forecasts](#traffic-tracking-and-usage-forecasts) · [Get started](#download-and-install) · [Screenshots](#screenshots) · [Updates](#app-and-core-updates) · [Build](#build-from-source)
+**[Download ↗](https://github.com/xxxxzb/meowoo/releases/latest)** · [Install](#download-and-install) · [Import profiles](#importing-and-switching-profiles) · [Usage forecasts](#traffic-tracking-and-usage-forecasts) · [Screenshots](#screenshots) · [Updates](#app-and-core-updates) · [Performance](#performance-and-memory) · [Build](#build-from-source)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
@@ -25,23 +25,53 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 
 </div>
 
-## Why the name "Meowoo"?
+## Download and install
 
-**Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"*.
+Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. Version 0.10.5 includes [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0.
+
+1. Download the file ending in `macos-arm64.dmg` or `macos-arm64.zip` from [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest). Open the disk image or unzip the archive, then drag **Meowoo.app** into Applications.
+2. Open **Settings → Subscriptions → Add subscription** (设置 → 订阅 → 添加订阅). Paste a subscription URL or choose a local Clash / mihomo YAML file. Check the preview and select **Import and activate** (导入并启用).
+3. Pick a node in **Proxies** (代理). Turn on **System Proxy** for apps that follow macOS proxy settings. Enabling **TUN** for the first time prompts you to install the privileged helper.
+4. Check the route, exit address and live traffic in **Overview** (概览). The core keeps running when you close the window. Use the paw icon in the menu bar to switch routes.
+
+<details>
+<summary>Verify your download and open the app for the first time</summary>
+
+Run this command in your download directory and compare the result with the matching entry in `SHA256SUMS.txt` on the same release page. For a ZIP download, substitute the `.zip` filename.
+
+```bash
+shasum -a 256 Meowoo-0.10.5-macos-arm64.dmg
+```
+
+The app is ad-hoc signed and has yet to be notarized by Apple. If macOS blocks the first launch, verify the source and checksum before looking for **Open Anyway** in System Settings → Privacy & Security.
+
+</details>
 
 ## Importing and switching profiles
 
-Paste a subscription URL, node link or YAML into **Proxies** or **Settings → Subscriptions**. You can also choose or drop a file. The preview shows the source and node count. Choose whether to activate the profile now or keep it for later. System proxy takeover requires a separate action. Deleting a subscription shows the affected preferences and fallback profile and keeps your source file intact.
+Paste a subscription URL, node link or YAML into the empty **Proxies** page or **Settings → Subscriptions → Add subscription**. You can also choose or drop a file. Check the source and node count in the preview. **Import only** (仅导入) keeps the current route. **Import and activate** (导入并启用) switches profiles. Both leave the System Proxy and TUN switches unchanged.
 
-Filter nodes by region, multiplier, favorites or recent use. From the menu bar you can switch profiles, select a favorite node or copy the current proxy address and shell commands.
+- **Choose a node** by region, multiplier, favorites or recent use. The menu bar lets you switch profiles, select a favorite node or copy the proxy address and shell commands.
+- **Change the source** under **Settings → Subscriptions → Edit**. Leave the source blank to rename the profile. Changing the source clears the previous manual usage calibration. Check the new plan’s allowance and reset day.
+- **Delete a subscription** from **More**. Review the affected preferences and fallback profile first. Deleting a subscription removes its URL from Keychain and leaves your original local file intact.
+
+**Supported share links**
+
+`ss://`, `trojan://`, `vless://`, `vmess://`, `hysteria2://`, `hy2://`, `anytls://`. Meowoo can also read plain text and Base64 subscription lists. Subscription URLs are stored in macOS Keychain.
+
+## Rules and DNS
+
+Use **Rules** to add, move or disable rules. Meowoo saves edits per subscription and leaves the source YAML intact. New ordinary rules go before the first enabled catch-all rule.
+
+If rules disappear after an import or refresh, check for conflicting fields in `rule-providers`. Use paths like `providers/file.yaml` for local rule sets. The core resolves them relative to its working directory, under `home/providers/` in Meowoo’s data directory. Meowoo suspends rules that depend on rejected providers and removes invalid references from DNS policies. Valid members of a shared policy stay active. Fix the profile and refresh it to restore saved priorities and disabled states.
 
 ## Checking your route and troubleshooting a site
 
 **Overview** shows whether Meowoo is listening locally, managing the system proxy or using TUN. The exit check reaches Cloudflare through the local proxy and reports the address for that request. Turn off automatic checks in **Settings → General** for manual checks only.
 
-Open **Overview → Website diagnostics** and type a domain. Meowoo queries DNS and sends an HTTPS HEAD request through the local proxy. The result distinguishes connections observed during the check from rule estimates. From a connection, jump to its matching rule or logs, look up its domain or draft a new rule. New ordinary rules go before the first enabled catch-all rule. You can still move them manually.
+Open **Overview → Website diagnostics** and type a domain. Meowoo queries DNS and sends an HTTPS HEAD request through the local proxy. The result distinguishes connections observed during the check from rule estimates. From a connection, jump to its matching rule or logs, look up its domain or draft a new rule.
 
-Use **截图隐私** on Overview before sharing a screenshot. The window shows a read-only summary until you leave privacy mode. Expand individual log entries to preview the redacted copy.
+Use **截图隐私** on Overview before sharing a screenshot. The window shows a read-only summary until you leave privacy mode. In **Logs**, pause the stream and filter by level or search by time, module or message. Expand an entry to preview the redacted text before copying it.
 
 ## Traffic tracking and usage forecasts
 
@@ -51,37 +81,20 @@ Traffic totals follow local calendar days. Historical rankings cover sampled con
 
 **Stats → Subscription usage** (统计 → 订阅用量) shows the remaining allowance, daily budget and forecast for the selected subscription. Viewing another plan leaves the active route unchanged. Set the monthly reset day and fixed UTC offset to match your provider. The default is UTC. Threshold checks continue while the window is closed. System notifications are optional.
 
-- **If you’ve synced usage before**, Meowoo adds subsequent local traffic to the last known total.
+- **If you’ve synced usage during this billing cycle**, Meowoo adds subsequent local proxy traffic to the last known total. After a reset, it estimates usage from local traffic and node multipliers for the new cycle until the next sync.
 - **If your provider supplies no usage data**, set your allowance and monthly reset day. Meowoo can account for different node multipliers.
 - **If you share a plan across devices**, calibrate the estimate with the total from your provider’s dashboard. Later traffic from other devices won’t appear automatically. Your provider determines the final bill.
 
-In this example, 164 GB of a 200 GB plan is already gone on day 18, leaving 36 GB. At that pace, projected usage for the 30-day cycle is **273.33 GB**, or **73.33 GB over the limit**.
+In the example below, the Mac has used 164 GB of a 200 GB allowance by day 18. The remaining 36 GB gives you **3 GB per day** for the next 12 days. At the current average of 9.11 GB per day, you’d run out in about **4 days** and exceed the monthly allowance by 73.33 GB.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/stats-dark.png">
   <img src="docs/screenshots/stats-light.png" alt="Local usage estimate, cycle forecast and node multipliers" width="100%" />
 </picture>
 
-## Download and install
-
-Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. The app includes the proxy core.
-
-1. Download the file ending in `macos-arm64.dmg` from [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest). Open it and drag **Meowoo.app** into Applications.
-2. Go to **Settings → Subscriptions → Add subscription** (设置 → 订阅 → 添加订阅). Paste a subscription URL or select a local YAML file. Meowoo parses Clash / mihomo profiles and share links locally.
-3. Select a node in **Proxies** (代理) and turn on **System Proxy** in the top right. For TUN mode, install the privileged helper when prompted.
-4. Check the exit node and live traffic in **Overview** (概览).
-
-Click the paw icon in the menu bar to switch nodes. When Meowoo handles traffic, live upload and download speeds appear beside the paw. Close the window and [meow-rs](https://github.com/meow-rs/meow-rs) keeps routing traffic.
-
-The release page also offers a ZIP and `SHA256SUMS.txt`. The app is ad-hoc signed and has yet to be notarized by Apple. If macOS blocks the first launch, verify the source and checksum before looking for **Open Anyway** in System Settings → Privacy & Security.
-
-**Supported share links**
-
-`ss://`, `trojan://`, `vless://`, `vmess://`, `hysteria2://`, `hy2://`, `anytls://`. Meowoo can also read plain text and Base64 subscription lists. Subscription URLs are stored in macOS Keychain.
-
 ## Screenshots
 
-The eight main views use the built-in demo data in v0.10.1 and follow your GitHub color scheme.
+The eight main views use the built-in demo data in v0.10.5 and follow your GitHub color scheme.
 
 ### Proxy chain example
 
@@ -144,7 +157,9 @@ Overview infers the path from the configuration and current selections. Dynamic 
 
 ## App and core updates
 
-Open **Settings → App and core** (设置 → 应用与内核) and choose what to update.
+Manage each update separately in **Settings → App and core** (设置 → 应用与内核). **Stable / Alpha** applies only to the core.
+
+With **自动检查并后台准备更新** enabled, Meowoo checks for app updates after launch and every 12 hours. It verifies the Ed25519 signature for your platform in `meowoo-update-manifest.json`. The signature covers the version, architecture, ZIP filename, size and SHA-256 digest. Meowoo checks the size and digest after downloading the ZIP. You’ll see a restart prompt when the update is ready.
 
 | Action | What to expect |
 | --- | --- |
@@ -157,11 +172,20 @@ When updating from v0.10.0 or earlier, the outgoing app may still stop the core 
 
 ![Separate app and core update controls in Settings](docs/screenshots/update-dark.png)
 
-## Measured memory
+## Performance and memory
 
-Across three isolated runs of the v0.10.1 release on an Apple M1 Pro with macOS 15.6.1, the window process exited each time. Two seconds after closing the window, the resident `meowoo` process had a median physical footprint of **5.14 MiB** (range 4.99–5.17 MiB).
+We alternated v0.10.5 with the pre-refactor [548a371](https://github.com/xxxxzb/meowoo/commit/548a371510eef718fac6f12c0dfa450a324d1537) for 35 rounds on an Apple M1 Pro running macOS 15.6.1. Throughput across 31 local operations ranged from **2.06× to 163.85×** the baseline. Strict parsing saw the smallest gain and handling duplicate subscription names saw the largest. These measurements cover local computation with fixed inputs. Network speed depends on the route and provider.
 
-The [resident audit](.agents/skills/verify-meowoo/scripts/verify-meowoo.sh) disables the menu bar icon and system proxy. This measurement covers the resident process alone and excludes the proxy core and privileged helper.
+| Operation | Throughput vs. baseline |
+| --- | ---: |
+| Aggregate today’s traffic and rule hits for Overview | 10.10× |
+| Parse a subscription and build the runtime configuration | 3.21× |
+| Merge connection snapshots when the queue is full | 3.06× |
+| Build a tray menu snapshot for 512 shuffled nodes | 2.31× |
+
+One second after the 24th window close, the median physical footprint of the resident `meowoo` process fell from **7.47 MiB to 4.53 MiB** across six runs per build. The tests disabled the tray and system proxy and excluded the core, window and privileged helper processes.
+
+See [all 31 results, coverage and reproduction steps](docs/refactoring-measurements.md).
 
 ## Keyboard shortcuts
 
@@ -181,9 +205,8 @@ The [resident audit](.agents/skills/verify-meowoo/scripts/verify-meowoo.sh) disa
 
 ### Prerequisites
 
-- **OS:** macOS 13.0+ (Apple Silicon only)
-- **Toolchain:** Rust `stable` (pinned via [rust-toolchain.toml](rust-toolchain.toml)) and Xcode Command Line Tools
-- **Proxy core:** `meow` (`>= 0.30` from [meow-rs](https://github.com/meow-rs/meow-rs)) on `PATH` or pointed to by `MEOWOO_CORE_BINARY` (falls back to `MEOW_CORE_BINARY` if unset or empty)
+- Use an Apple Silicon Mac with macOS 13 or later. Install Xcode, its command line tools and Rust [stable](rust-toolchain.toml). Checks and packaging also require `uv` and `jq`.
+- The UI demo runs without a core. For the full app, use the verification script below or put `meow` 0.30 or later on `PATH`.
 
 ### Run locally
 
@@ -191,32 +214,30 @@ The [resident audit](.agents/skills/verify-meowoo/scripts/verify-meowoo.sh) disa
 git clone https://github.com/xxxxzb/meowoo.git
 cd meowoo
 
-# Build both sibling binaries first (resident meowoo daemon + on-demand meowoo-window)
-cargo build -p meowoo -p meowoo-window
-
-# Recommended: isolated dev mode (separate single-instance lock, ui.sock, port, and data dir)
-MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev target/debug/meowoo
-
-# Demo UI mode (built-in fixture data in meowoo-window, no resident daemon or core spawned)
+# Preview the UI with demo data, without starting the daemon or core
 MEOWOO_DEMO=1 cargo run -p meowoo-window
 
-# Launch silently in the menu bar (Accessory daemon only, no meowoo-window or Dock icon)
-MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 MEOWOO_DATA_DIR=/tmp/meowoo-dev target/debug/meowoo --background
+# Download and verify the pinned core, then build the daemon and window
+MEOWOO_CORE_BINARY="$(./scripts/verified-core.sh)" && export MEOWOO_CORE_BINARY
+cargo build -p meowoo -p meowoo-window
+
+# Use the development data directory and port with host proxy changes disabled
+MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 target/debug/meowoo
+
+# Start in the menu bar only
+MEOWOO_DEV=1 MEOWOO_NO_SYSPROXY=1 target/debug/meowoo --background
 ```
 
 ### Package macOS `.app`, `.dmg`, and `.zip`
 
-Run [scripts/package-macos.sh](scripts/package-macos.sh) to compile both `meowoo` and `meowoo-window` release binaries, render `AppIcon.icns`, bundle `meow`, ad-hoc sign, and verify the bundle:
+Use [release-macos.sh](scripts/release-macos.sh) with `--prepare` to build and verify a DMG, a ZIP and their `.sha256` files in `dist/`. This step runs locally without installing or uploading the app.
 
 ```bash
-# Build dist/Meowoo.app and install to /Applications/Meowoo.app
-./scripts/package-macos.sh
+./scripts/release-macos.sh --prepare
 
-# Build dist/Meowoo.app plus .dmg, .zip, and .sha256 checksums without installing
+# For custom builds, the lower-level script installs the app unless you pass --no-install
 ./scripts/package-macos.sh --no-install --dmg --zip
-
-# Bundle a specific meow binary and launch immediately
-./scripts/package-macos.sh --core /path/to/meow --open
+./scripts/package-macos.sh --help
 ```
 
 ### Environment variables
@@ -232,11 +253,14 @@ Run [scripts/package-macos.sh](scripts/package-macos.sh) to compile both `meowoo
 | `MEOWOO_NO_WINDOW=1` | Equivalent to `--background`; keeps resident `meowoo` from auto-spawning `meowoo-window` on startup |
 | `MEOWOO_NO_TRAY=1` | Skip registering the native `NSStatusItem` (for headless automated runs so the host menu bar stays untouched) |
 | `MEOWOO_WINDOW_BIN=<path>` | Override the `meowoo-window` binary path spawned by resident `meowoo` (defaults to sibling `meowoo-window`) |
+| `TOKIO_WORKER_THREADS=<n>` | Set the daemon’s async worker count (default 4). The separate core handles proxy traffic. |
 | `MEOWOO_CODESIGN_IDENTITY=<id>` | Signing identity for `scripts/package-macos.sh` (default `-`, ad-hoc) |
 
 ---
 
 ## Architecture
+
+Meowoo takes its name from the [meow-rs](https://github.com/meow-rs/meow-rs) core it manages.
 
 Meowoo uses a **same-bundle dual-binary architecture** (`Meowoo.app/Contents/MacOS/meowoo` + `Meowoo.app/Contents/MacOS/meowoo-window`):
 
@@ -246,7 +270,7 @@ Meowoo.app/Contents/MacOS/
 │   ├── meowoo-tray (pure native macOS NSStatusItem + unified NSMenu)
 │   ├── meowoo-core-manager / meowoo-core-client / meowoo-platform
 │   │   ├── controller.sock (0600 Bearer secret) ──▶ meow proxy core
-│   │   └── helper.sock (versioned IPC)          ──▶ meowoo-helper (privileged TUN daemon)
+│   │   └── /var/run/meowoo-helper.sock (versioned IPC) ──▶ meowoo-helper (privileged TUN daemon)
 │   └── ui.sock (0600 + getpeereid same-UID check + flock single-instance meowoo.lock)
 │         ▲
 │         │ length-prefixed JSON frames (PROTOCOL_VERSION=4)
@@ -264,11 +288,11 @@ The workspace is split into **11 crates** with dependency boundaries enforced by
 | Crate | Responsibility | Boundary rule |
 | :--- | :--- | :--- |
 | [`meowoo`](crates/meowoo) | Resident `Accessory` daemon, Tokio backend actor, `ui.sock` IPC server, and `flock` single-instance lock | Zero direct or transitive `rune` / `meowoo-ui` deps; zero GPU framework linkage |
-| [`meowoo-window`](crates/meowoo-window) | Thin on-demand GPU window binary bridging `meowoo-ui` over `ui.sock` and hosting Rune headless verification | Depends on `meowoo-ui` + `meowoo-ipc`; must not depend on `tokio`, `meowoo-tray`, or core crates |
+| [`meowoo-window`](crates/meowoo-window) | Thin on-demand GPU window binary bridging `meowoo-ui` over `ui.sock` and hosting Rune headless verification | Direct workspace dependencies are `meowoo-ui`, `meowoo-ipc` and `meowoo-model`. No dependencies on `tokio`, `meowoo-tray`, or core crates |
 | [`meowoo-ui`](crates/meowoo-ui) | All 8 pages, Obsidian Slate / Cool Porcelain dual-mode theme, headless menubar preview card, and UI unit & headless Rune regression tests | **Only** crate allowed to depend on `rune`; must not depend on `meowoo-tray` / `tray-icon` / `objc2` |
 | [`meowoo-tray`](crates/meowoo-tray) | Pure native macOS `NSStatusItem` template icon, unified `NSMenu` (with dynamic proxy-group submenus), and `Accessory` AppKit loop | Zero `rune` / `meowoo-ui` deps; hosted strictly by resident `meowoo` |
 | [`meowoo-ipc`](crates/meowoo-ipc) | Versioned `ui.sock` protocol, length-prefixed JSON framing, macOS `sun_path` short-hash resolver, and sync client | Pure protocol + std client (zero `rune`, `tokio`, `meowoo-ui`, or `meowoo-tray` deps) |
-| [`meowoo-model`](crates/meowoo-model) | Pure domain types, lenient API schemas, traffic split/usage engine, and `CoreMachine` supervisor state machine | Depends only on `serde` (no I/O, async, or UI) |
+| [`meowoo-model`](crates/meowoo-model) | Pure domain types, lenient API schemas, traffic split/usage engine, and the `CoreMachine` and `AppUpdateMachine` state machines | Depends only on `serde` (no I/O, async, or UI) |
 | [`meowoo-core-manager`](crates/meowoo-core-manager) | Versioned core storage, config generation, offline URI conversion, process supervisor, and release client | UI-independent |
 | [`meowoo-core-client`](crates/meowoo-core-client) | mihomo-compatible REST and WebSocket client over Unix socket or loopback TCP | UI-independent |
 | [`meowoo-platform`](crates/meowoo-platform) | Safe macOS system proxy, Keychain, login item, offline Ed25519 app updater, physical memory sampling, Finder reveal, and exit IP lookup | Platform abstraction |
@@ -281,20 +305,26 @@ See [docs/meowoo-design.md](docs/meowoo-design.md) for the UI design tokens and 
 
 ## Testing and verification
 
-For same-repository code PRs, the owner runs `./scripts/ci.sh --push --report` on a trusted Apple Silicon Mac. GitHub verifies the result against the merge tree. Run `./scripts/release-macos.sh --prepare` to build and verify a DMG and ZIP locally without installing or uploading them. See the [contribution and release guide](CONTRIBUTING.md).
+For same-repository code PRs, the owner runs `./scripts/ci.sh --push --report` on a trusted Apple Silicon Mac. GitHub checks the result against the commit and merge tree. See the [contribution and release guide](CONTRIBUTING.md).
 
 ```bash
-# Full local CI (fmt, check, clippy -D warnings, workspace tests, resident-audit, 8-page 960x640 chrome audit, dual-binary live-e2e)
+# Check all workspace targets, then run full local CI as needed
+cargo check --workspace --all-targets
 ./scripts/ci.sh
 
-# Exhaustive BFS formal model check of the core supervisor state machine
-cargo test -p meowoo-model --test formal_core_machine -- --nocapture
+# Exhaustively check the core supervisor and app update state machines
+cargo test -p meowoo-model --test formal_core_machine --test formal_app_update_machine -- --nocapture
+
+# Measure production code and hot paths. The benchmark needs the baseline commit and cached dependencies
+uv run scripts/production-lines.py
+uv run scripts/bench-hot-paths.py --rounds 35 --check
 
 # Build both binaries, inspect built-in Rune headless scenes, and render an offscreen snapshot
 cargo build -p meowoo -p meowoo-window
 target/debug/meowoo-window --list-scenes
-target/debug/meowoo-window --scene overview-chain --size 1280x1040 --at 1 --chrome --snap target/overview-dark.png
-target/debug/meowoo-window --scene overview-chain-light --size 1280x1040 --at 1 --chrome --snap target/overview-light.png
+target/debug/meowoo-window --scene overview-chain --size 1280x1160 --at 0.2 --chrome --snap target/overview-dark.png
+target/debug/meowoo-window --scene overview-chain-light --size 1280x1160 --at 0.2 --chrome --snap target/overview-light.png
+target/debug/meowoo-window --scene stats-usage-estimate --size 1280x1056 --at 0.2 --chrome --snap target/stats-dark.png
 target/debug/meowoo-window --scene settings-update-resumed --size 1280x820 --at 1 --crop settings-app-update-section --snap target/update-dark.png
 
 # Run the standalone resident lightweight audit (zero GPU linkage, 0600 ui.sock, zero window residual, footprint <= 20 MB)
