@@ -541,7 +541,7 @@ impl<S: BackendServices> Runtime<S> {
                 } else {
                     RulePlacement::Before { anchor }
                 };
-                overlay.record_move(moved, placement, base);
+                source.record_move(overlay, moved, placement);
             }
             RuleEdit::Add(raw) => {
                 if source.rejects(raw) {

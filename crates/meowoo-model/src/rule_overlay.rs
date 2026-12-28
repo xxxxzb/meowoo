@@ -147,29 +147,21 @@ impl From<StoredMove> for RuleMove {
 /// - Original profile YAML files under `profiles/` are never mutated or corrupted.
 /// - Refreshing a subscription cleanly re-merges user additions, surviving reorders, and disables.
 /// - Switching subscriptions isolates each profile's rules and target proxy groups.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self", default)]
 pub struct RuleOverlay {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub added_rules: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub moves: Vec<RuleMove>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disabled_rules: Vec<RuleRef>,
-    legacy_occurrences: Vec<usize>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "RuleOverlay")]
-struct StoredOverlay {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    added_rules: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    moves: Vec<RuleMove>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    disabled_rules: Vec<RuleRef>,
-    #[serde(
-        default,
-        rename = "stable_occurrences",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    legacy_occurrences: Vec<usize>,
+    #[serde(rename = "stable_occurrences")]
+    #[serde(skip_serializing_if = "<[usize]>::is_empty")]
+    legacy_occurrences: Box<[usize]>,
+    /// Only the trailing edits made while providers are missing may cancel each other.
+    #[serde(skip_serializing_if = "is_zero")]
+    filtered_moves: usize,
 }
 
 impl Serialize for RuleOverlay {
@@ -177,16 +169,16 @@ impl Serialize for RuleOverlay {
         if self.needs_translation() {
             let mut stored = self.clone();
             stored.swap_occurrences();
-            StoredOverlay::serialize(&stored, serializer)
+            RuleOverlay::serialize(&stored, serializer)
         } else {
-            StoredOverlay::serialize(self, serializer)
+            RuleOverlay::serialize(self, serializer)
         }
     }
 }
 
 impl<'de> Deserialize<'de> for RuleOverlay {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut overlay = StoredOverlay::deserialize(deserializer)?;
+        let mut overlay = RuleOverlay::deserialize(deserializer)?;
         if overlay.needs_translation() {
             overlay.swap_occurrences();
         }
@@ -317,14 +309,22 @@ impl RuleOverlay {
         self.has_insertions() && self.legacy_occurrences.is_empty()
     }
 
-    /// Keep the placement used by earlier versions in sync with the current profile.
-    pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
-        self.replay(base, false);
+    pub fn finish_filtered_moves(&mut self) {
+        self.filtered_moves = 0;
     }
 
-    fn replay(&mut self, base: &[String], reorder: bool) {
+    /// Keep the placement used by earlier versions in sync with the current profile.
+    pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
+        self.replay(base, None);
+    }
+
+    fn replay(&mut self, base: &[String], removed: Option<&HashSet<String>>) {
+        let reorder = removed.is_some();
         let last = self.moves.iter().rposition(|m| m.placement.is_insertion());
-        let start = last.map_or(0, |i| i + 1);
+        let mut start = last.map_or(0, |i| i + 1);
+        if removed.is_some_and(|names| !names.is_empty()) {
+            start = start.max(self.moves.len().saturating_sub(self.filtered_moves));
+        }
         if !reorder && last.is_none() {
             return;
         }
@@ -358,7 +358,7 @@ impl RuleOverlay {
                 Some(*count)
             };
             let ids: Option<Vec<_>> = self.insertion_ids().rev().map(legacy).collect();
-            self.legacy_occurrences = ids.unwrap_or_default();
+            self.legacy_occurrences = ids.unwrap_or_default().into();
             self.legacy_occurrences.reverse();
         }
         let disabled = disabled_index(&self.disabled_rules);
@@ -373,40 +373,60 @@ impl RuleOverlay {
                 *anchor = Some(RuleRef::new(raw, occurrence));
             }
         }
-        // An undo can return to any earlier order. Preserve dormant edits and all insertions.
-        if let Some(mut order) = prior {
-            let mut remaining = self.moves.len() - start;
-            let mut restored = false;
-            self.moves
-                .extract_if(start.., |mv| {
-                    remaining -= 1;
-                    let same = order == items;
-                    let active = mv.apply(&mut order, mode, &disabled, |k| *k).is_some();
-                    restored |= same && (remaining == 0 || order != items);
-                    active && restored
-                })
-                .for_each(drop);
+        // Find the most recent matching visible order. Older edits can still affect hidden rows.
+        if let (Some(mut order), Some(hidden)) = (prior, removed) {
+            let visible = |id: &&RuleKey| !rule_references_provider(id.1, hidden);
+            items.retain(|id| visible(&id));
+            let mut undo = None;
+            let mut active = Vec::with_capacity(self.moves.len() - start);
+            for (i, mv) in self.moves[start..].iter().enumerate() {
+                if order.iter().filter(visible).eq(&items) {
+                    undo = Some(i);
+                }
+                active.push(mv.apply(&mut order, mode, &disabled, |k| *k).is_some());
+            }
+            if let Some(i) = undo {
+                let mut active = active.into_iter().skip(i);
+                self.moves
+                    .extract_if(start + i.., |_| active.next().unwrap_or_default())
+                    .for_each(drop);
+            }
+            if !hidden.is_empty() {
+                self.filtered_moves = self.moves.len() - start;
+            }
         }
     }
 
-    /// Records a rule reorder and prunes superseded earlier moves of the same rule.
-    pub fn record_move(&mut self, rule: RuleRef, placement: RulePlacement, base_rules: &[String]) {
+    pub fn record_move(&mut self, rule: RuleRef, placement: RulePlacement, base: &[String]) {
+        self.record_visible_move(rule, placement, base, &HashSet::new());
+    }
+
+    pub fn record_visible_move(
+        &mut self,
+        rule: RuleRef,
+        placement: RulePlacement,
+        base: &[String],
+        removed: &HashSet<String>,
+    ) {
         if rule.rule.is_empty() || placement.anchor() == Some(&rule) {
             return;
         }
-        let barrier = self.moves.iter().rposition(|mv| {
-            (mv.placement.is_insertion() && (mv.rule == rule || rule.is_fallback()))
-                || (mv.rule != rule && mv.placement.anchor() == Some(&rule))
-        });
-        let start = barrier.map_or(0, |i| i + 1);
-        let rules = || lines(base_rules, &self.added_rules);
+        let filtered = !removed.is_empty();
+        let rules = || lines(base, &self.added_rules);
         let present = |id: &RuleRef| id.occurrence < rules().filter(|&r| r == id.rule).count();
-        let superseded =
-            |mv: &mut RuleMove| mv.rule == rule && mv.placement.anchor().is_none_or(present);
-        self.moves.extract_if(start.., superseded).for_each(drop);
-        let reorder = !self.insertion_ids().any(|id| *id == rule);
+        if !filtered
+            && let Some(last) = self.moves.last()
+            && last.rule == rule
+            && !last.placement.is_insertion()
+            && last.placement.anchor().is_none_or(present)
+        {
+            self.moves.pop();
+        }
+        let prior = self.filtered_moves.min(self.moves.len());
+        self.filtered_moves = if filtered { prior + 1 } else { 0 };
+        let reorder = filtered || !self.insertion_ids().any(|id| *id == rule);
         self.moves.push(RuleMove { rule, placement });
-        self.replay(base_rules, reorder);
+        self.replay(base, reorder.then_some(removed));
     }
 
     pub fn set_disabled(&mut self, rule: RuleRef, disabled: bool) {
@@ -469,12 +489,8 @@ impl ResolvedRules {
 
     #[must_use]
     pub fn meow_rule_count(&self) -> usize {
-        self.prefix_rules.len()
-            + self
-                .entries
-                .iter()
-                .filter(|entry| !rule_kind(&entry.id.rule).eq_ignore_ascii_case("final"))
-                .count()
+        let live = |e: &&ResolvedRule| !rule_kind(e.raw()).eq_ignore_ascii_case("final");
+        self.prefix_rules.len() + self.entries.iter().filter(live).count()
     }
 
     #[must_use]
@@ -494,12 +510,9 @@ impl ResolvedRules {
 
     fn managed_indices(&self, live: &[RuleEntry]) -> impl Iterator<Item = Option<usize>> {
         let prefix = self.prefix_rules.len();
+        let mut pairs = self.prefix_rules.iter().zip(live);
         let positional = live.len() == prefix + self.entries.len()
-            && self
-                .prefix_rules
-                .iter()
-                .zip(live)
-                .all(|(raw, rule)| rule_matches_entry(raw, rule));
+            && pairs.all(|(raw, rule)| rule_matches_entry(raw, rule));
         let mut aligned = self.aligned_indices(live);
         (0..live.len()).map(move |i| {
             let index = if positional { i } else { aligned.next()?? };
@@ -515,10 +528,8 @@ impl ResolvedRules {
             if let Some((index, _)) = prefixes.find(|(_, raw)| rule_matches_entry(raw, rule)) {
                 return Some(index);
             }
-            let index = cursor
-                + self.entries[cursor..]
-                    .iter()
-                    .position(|r| rule_matches_entry(r.raw(), rule))?;
+            let mut remaining = self.entries[cursor..].iter();
+            let index = cursor + remaining.position(|r| rule_matches_entry(r.raw(), rule))?;
             cursor = index + 1;
             Some(self.prefix_rules.len() + index)
         })
@@ -1175,7 +1186,7 @@ mod tests {
                 ((2, raw), false)
             ]
         );
-        assert_eq!(overlay.legacy_occurrences, [1, 2]);
+        assert_eq!(*overlay.legacy_occurrences, [1, 2]);
     }
 
     #[test]
@@ -1236,16 +1247,16 @@ mod tests {
         );
         overlay.refresh_fallback_anchors(&strs(&["MATCH,B"]));
         let original = overlay.clone();
-        assert_eq!(overlay.legacy_occurrences, [0, 1]);
+        assert_eq!(*overlay.legacy_occurrences, [0, 1]);
         overlay.swap_occurrences();
-        assert_eq!(overlay.legacy_occurrences, [2, 3]);
+        assert_eq!(*overlay.legacy_occurrences, [2, 3]);
         assert_eq!(overlay.disabled_rules[0].occurrence, 0);
         assert_eq!(overlay.moves[2].rule.occurrence, 2);
         assert_eq!(overlay.moves[2].placement.anchor().unwrap().occurrence, 1);
         overlay.swap_occurrences();
         assert_eq!(overlay, original);
         for invalid in [vec![0], vec![1, 1], vec![0, 1, 2]] {
-            overlay.legacy_occurrences = invalid;
+            overlay.legacy_occurrences = invalid.into();
             overlay.swap_occurrences();
             assert!(overlay.legacy_occurrences.is_empty());
             assert_eq!(overlay.moves, original.moves);

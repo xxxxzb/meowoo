@@ -489,3 +489,48 @@ async fn adoption_never_reenables_foreign_disables_or_patches_an_unstable_list()
         assert_eq!(std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(), yaml);
     }
 }
+
+#[tokio::test]
+async fn rule_undo_history_survives_reload_but_stops_at_a_new_profile_revision() {
+    use meowoo_core_manager::config_gen::RuleSource;
+    use meowoo_model::{RulePlacement, RuleRef};
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, _rx) = test_emitter();
+    let mut settings = AppSettings {
+        active_subscription_id: Some("daily".into()),
+        subscriptions: vec![SubscriptionMeta {
+            id: "daily".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let first = "proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
+rule-providers:
+  feed: {type: file, path: ../disallowed}
+rules: ['DOMAIN,a.test,DIRECT','RULE-SET,feed,REJECT','DOMAIN,b.test,DIRECT','MATCH,DIRECT']
+";
+    let source = RuleSource::parse(Some(first)).unwrap();
+    let b = RuleRef::new("DOMAIN,b.test,DIRECT", 0);
+    source.record_move(settings.active_rule_overlay_mut(), b, RulePlacement::Top);
+    let before = settings.active_rule_overlay().unwrap().moves.clone();
+    settings.active_subscription_id = None;
+    let wire =
+        |s: &AppSettings| serde_json::to_value(s.rule_overlay_for(Some("daily")).unwrap()).unwrap();
+    assert_eq!(wire(&settings)["filtered_moves"], 1);
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    std::fs::write(dirs.profile_path("daily"), first).unwrap();
+    assert!(
+        rt.commit_profile_refresh("daily", first, settings.clone())
+            .await
+    );
+    assert_eq!(wire(&rt.settings)["filtered_moves"], 1);
+    let changed = first.replace("../disallowed", "providers/approved");
+    assert!(rt.commit_profile_refresh("daily", &changed, settings).await);
+    assert!(wire(&rt.settings).get("filtered_moves").is_none());
+    assert_eq!(
+        rt.settings.rule_overlay_for(Some("daily")).unwrap().moves,
+        before
+    );
+}

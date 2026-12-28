@@ -24,7 +24,7 @@ use meowoo_model::rule_overlay::{apply_meow_rule_overlay, rule_references_provid
 use meowoo_model::settings::alias_repeats_credential_field;
 use meowoo_model::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
-    SystemHostsSnapshot, hosts_pattern_matches_domain,
+    RulePlacement, RuleRef, SystemHostsSnapshot, hosts_pattern_matches_domain,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -336,6 +336,10 @@ impl RuleSource {
         rule_references_provider(rule, &self.removed)
     }
 
+    pub fn record_move(&self, overlay: &mut RuleOverlay, rule: RuleRef, placement: RulePlacement) {
+        overlay.record_visible_move(rule, placement, &self.base, &self.removed);
+    }
+
     pub fn project(&self, mut rules: ResolvedRules) -> ResolvedRules {
         if !self.removed.is_empty() {
             rules.entries.retain(|e| !self.rejects(e.raw()));
@@ -385,13 +389,8 @@ pub fn build_runtime_config(
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
 ) -> ConfigResult<String> {
-    build_runtime_config_with_system_hosts(
-        settings,
-        mode,
-        tun_enabled,
-        subscription_yaml,
-        &SystemHostsSnapshot::default(),
-    )
+    let hosts = SystemHostsSnapshot::default();
+    build_runtime_config_with_system_hosts(settings, mode, tun_enabled, subscription_yaml, &hosts)
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings, active `RuleOverlay`, a
@@ -399,22 +398,17 @@ pub fn build_runtime_config(
 pub fn build_runtime_config_with_system_hosts(
     settings: &AppSettings,
     mode: OutboundMode,
-    tun_enabled: bool,
+    tun: bool,
     subscription_yaml: Option<&str>,
-    system_hosts: &SystemHostsSnapshot,
+    hosts: &SystemHostsSnapshot,
 ) -> ConfigResult<String> {
-    render_config(
-        settings,
-        mode,
-        tun_enabled,
-        parse_subscription_map(subscription_yaml)?,
-        settings.active_rule_overlay(),
-        system_hosts,
-        settings
-            .active_subscription_id
-            .as_ref()
-            .and_then(|id| settings.dialer_overrides(id)),
-    )
+    let sub = parse_subscription_map(subscription_yaml)?;
+    let overlay = settings.active_rule_overlay();
+    let dialers = settings
+        .active_subscription_id
+        .as_ref()
+        .and_then(|id| settings.dialer_overrides(id));
+    render_config(settings, mode, tun, sub, overlay, hosts, dialers)
 }
 
 fn build_override_dns_block(settings: &AppSettings) -> Value {
@@ -738,21 +732,14 @@ pub fn build_runtime_config_with_overlay(
 pub fn build_runtime_config_with_overlay_and_system_hosts(
     settings: &AppSettings,
     mode: OutboundMode,
-    tun_enabled: bool,
+    tun: bool,
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
-    system_hosts: &SystemHostsSnapshot,
+    hosts: &SystemHostsSnapshot,
 ) -> ConfigResult<String> {
     // A candidate profile must never inherit the currently active subscription's dialers.
-    render_config(
-        settings,
-        mode,
-        tun_enabled,
-        parse_subscription_map(subscription_yaml)?,
-        overlay,
-        system_hosts,
-        None,
-    )
+    let sub = parse_subscription_map(subscription_yaml)?;
+    render_config(settings, mode, tun, sub, overlay, hosts, None)
 }
 
 #[must_use]
@@ -799,10 +786,7 @@ fn render_config(
     }
     if tun_enabled {
         let tun = json!({
-            "enable": true,
-            "stack": "system",
-            "auto-route": true,
-            "dns-hijack": ["any:53"]
+            "enable": true, "stack": "system", "auto-route": true, "dns-hijack": ["any:53"]
         });
         out.insert("tun", tun);
     }
@@ -848,11 +832,7 @@ fn render_config(
     // Leave malformed non-null groups intact so the core can reject them.
     let mut groups = sub.remove("proxy-groups").unwrap_or_default();
     if groups.is_null() || groups.as_array().is_some_and(Vec::is_empty) {
-        groups = json!([{
-            "name": "节点选择",
-            "type": "select",
-            "proxies": ["DIRECT"]
-        }]);
+        groups = json!([{"name": "节点选择", "type": "select", "proxies": ["DIRECT"]}]);
     } else if let Value::Array(items) = &mut groups {
         for group in items {
             sanitize_group(group, &removed, &removed_providers)?;
@@ -3172,6 +3152,74 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
     }
 
     #[test]
+    fn undo_with_a_missing_provider_restores_the_last_visible_order_after_reload() {
+        use meowoo_model::RulePlacement::*;
+        let news = "RULE-SET,news,REJECT";
+        let [a, b, c, d, e, f] =
+            ["a", "b", "c", "d", "e", "f"].map(|name| format!("DOMAIN,{name}.test,DIRECT"));
+        let rules = [&a[..], &b, &c, &d, &e, &f, "MATCH,DIRECT"];
+        for (index, prior) in [
+            (None, vec![6, 5, 4, 3, 2]),
+            (Some(0), vec![1]),
+            (Some(1), vec![4, 2, 1, 1]),
+        ] {
+            let mut rows = rules.to_vec();
+            if let Some(i) = index {
+                rows.insert(i, news);
+            }
+            let valid = format!(
+                "rule-providers: {{news: {{type: http, url: 'https://example.org/news'}}}}\nrules: {}",
+                serde_json::to_string(&rows).unwrap()
+            );
+            let conflict = valid.replace("type: http", "type: http, Type: file");
+            let full = RuleSource::parse(Some(&valid)).unwrap();
+            let filtered = RuleSource::parse(Some(&conflict)).unwrap();
+            let press = |source: &RuleSource, overlay: &mut RuleOverlay, from: usize, to: usize| {
+                let current = source.resolve(Some(overlay));
+                let anchor = current.entries[to].id.clone();
+                let placement = if from < to {
+                    After { anchor }
+                } else if to == 0 {
+                    Top
+                } else {
+                    Before { anchor }
+                };
+                let mut expected = current.raw_rules();
+                expected.swap(from, to);
+                source.record_move(overlay, current.entries[from].id.clone(), placement);
+                *overlay = serde_json::from_slice(&serde_json::to_vec(overlay).unwrap()).unwrap();
+                assert_eq!(source.resolve(Some(overlay)).raw_rules(), expected);
+            };
+            let mut original = RuleOverlay::default();
+            if index.is_none() {
+                original.insert_user_rule(news, &full.base);
+            }
+            for i in prior {
+                press(&full, &mut original, i, i - 1);
+            }
+            let expected = full.resolve(Some(&original));
+            assert_eq!(
+                expected.entries[if index == Some(1) { 2 } else { 1 }].raw(),
+                news
+            );
+            for i in 1..rules.len() {
+                for (from, to) in [(i, i - 1), (i - 1, i)] {
+                    for (undo_from, undo_to) in [(from, to), (to, from)] {
+                        let mut overlay = original.clone();
+                        press(&filtered, &mut overlay, from, to);
+                        press(&filtered, &mut overlay, undo_from, undo_to);
+                        assert_eq!(
+                            full.resolve(Some(&overlay)),
+                            expected,
+                            "index={index:?}, {from}->{to}, {undo_from}->{undo_to}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rejected_providers_keep_interleaved_priorities_when_visible_moves_cancel() {
         use meowoo_model::{RulePlacement, RuleRef};
         let a = "DOMAIN,local.test,DIRECT";
@@ -3186,17 +3234,17 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
         overlay.set_disabled(RuleRef::new("MATCH,DIRECT", 0), true);
         let expected = resolve_runtime_rules(Some(&valid), Some(&overlay)).unwrap();
         let id = RuleRef::new(b, 0);
-        overlay.record_move(id.clone(), RulePlacement::Top, &source.base);
+        source.record_move(&mut overlay, id.clone(), RulePlacement::Top);
         assert_eq!(
             source.resolve(Some(&overlay)).raw_rules(),
             [b, a, "MATCH,DIRECT"]
         );
-        overlay.record_move(
+        source.record_move(
+            &mut overlay,
             id,
             RulePlacement::After {
                 anchor: RuleRef::new(a, 0),
             },
-            &source.base,
         );
         let saved = serde_json::to_vec(&overlay).unwrap();
         let restored = serde_json::from_slice(&saved).unwrap();
@@ -3233,17 +3281,17 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
         let conflict = valid.replace("type: http", "type: http, Type: file");
         let source = RuleSource::parse(Some(&conflict)).unwrap();
         let id = RuleRef::new(b, 0);
-        overlay.record_move(id.clone(), RulePlacement::Top, &source.base);
+        source.record_move(&mut overlay, id.clone(), RulePlacement::Top);
         assert_eq!(
             source.resolve(Some(&overlay)).raw_rules(),
             [b, a, "MATCH,DIRECT"]
         );
-        overlay.record_move(
+        source.record_move(
+            &mut overlay,
             id,
             RulePlacement::After {
                 anchor: RuleRef::new(a, 0),
             },
-            &source.base,
         );
         let saved = serde_json::to_vec(&overlay).unwrap();
         let restored = serde_json::from_slice(&saved).unwrap();

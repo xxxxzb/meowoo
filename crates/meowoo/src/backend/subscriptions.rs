@@ -1109,15 +1109,6 @@ impl<S: BackendServices> Runtime<S> {
         body: &str,
         mut next: AppSettings,
     ) -> bool {
-        if let Some(overlay) = next
-            .subscription_states
-            .get_mut(id)
-            .and_then(|state| state.rule_overlay.as_mut())
-            && overlay.has_insertions()
-            && let Ok(source) = RuleSource::parse(Some(body))
-        {
-            overlay.refresh_fallback_anchors(&source.base);
-        }
         let path = self.dirs.profile_path(id);
         let previous = match if_present(std::fs::read(&path)) {
             Ok(bytes) => bytes,
@@ -1127,6 +1118,20 @@ impl<S: BackendServices> Runtime<S> {
                 return false;
             }
         };
+        if let Some(overlay) = next
+            .subscription_states
+            .get_mut(id)
+            .and_then(|state| state.rule_overlay.as_mut())
+        {
+            if previous.as_deref() != Some(body.as_bytes()) {
+                overlay.finish_filtered_moves();
+            }
+            if overlay.has_insertions()
+                && let Ok(source) = RuleSource::parse(Some(body))
+            {
+                overlay.refresh_fallback_anchors(&source.base);
+            }
+        }
         if let Err(err) = atomic_write_private(&path, body.as_bytes()) {
             self.emit
                 .error("写入订阅文件失败", format_io_error("写入订阅文件", &err));
