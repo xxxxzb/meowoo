@@ -361,7 +361,7 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
         .with_write_delay(Duration::from_millis(280));
     let svc = Arc::new(SystemProxyService::new(mock));
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
@@ -414,9 +414,11 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
 
     let started = tokio::time::Instant::now();
     cmd_tx
-        .send(UiCommand::ToggleSystemProxy)
+        .try_send(UiCommand::ToggleSystemProxy)
         .expect("send toggle sysproxy");
-    cmd_tx.send(UiCommand::ToggleTun).expect("send toggle tun");
+    cmd_tx
+        .try_send(UiCommand::ToggleTun)
+        .expect("send toggle tun");
 
     let mut tun_elapsed = None;
     let mut sysproxy_ours_elapsed = None;
@@ -449,7 +451,7 @@ async fn backend_sysproxy_toggle_does_not_block_other_ui_commands() {
     );
 
     // Quit must drain barrier and restore system proxy cleanly to Off.
-    cmd_tx.send(UiCommand::Quit).expect("send quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send quit");
     tokio::time::timeout(Duration::from_secs(5), actor)
         .await
         .expect("backend shutdown timed out")
@@ -473,10 +475,11 @@ async fn sysproxy_coordinator_periodic_inspect_drops_stale_result_on_generation_
     // 1. Periodic inspect starts at gen=0, but a UI command is already queued when it finishes -> must drop.
     coord.request_periodic_inspect(17890);
     let (started_gen, observed) =
-        tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+        tokio::time::timeout(Duration::from_secs(2), coord.inspections.join_next())
             .await
             .expect("inspect timed out")
-            .expect("inspect channel closed");
+            .expect("inspection missing")
+            .expect("inspection task failed");
     coord.on_periodic_inspect_done(
         started_gen,
         observed,
@@ -492,10 +495,11 @@ async fn sysproxy_coordinator_periodic_inspect_drops_stale_result_on_generation_
     // 2. Periodic inspect starts at gen=0, user clicks ToggleSystemProxy (gen=1) before inspect completes -> must drop.
     coord.request_periodic_inspect(17890);
     let (started_gen, observed) =
-        tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+        tokio::time::timeout(Duration::from_secs(2), coord.inspections.join_next())
             .await
             .expect("inspect timed out")
-            .expect("inspect channel closed");
+            .expect("inspection missing")
+            .expect("inspection task failed");
     coord.request_toggle(17890);
     coord.on_periodic_inspect_done(
         started_gen,
@@ -519,10 +523,11 @@ async fn sysproxy_coordinator_periodic_inspect_drops_stale_result_on_generation_
     // 3. When idle, generation matches, and no UI commands are queued -> periodic inspect emits cleanly.
     coord.request_periodic_inspect(17890);
     let (started_gen, observed) =
-        tokio::time::timeout(Duration::from_secs(2), coord.inspect_rx.recv())
+        tokio::time::timeout(Duration::from_secs(2), coord.inspections.join_next())
             .await
             .expect("inspect timed out")
-            .expect("inspect channel closed");
+            .expect("inspection missing")
+            .expect("inspection task failed");
     coord.on_periodic_inspect_done(
         started_gen,
         observed,
@@ -683,7 +688,7 @@ async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
     assert_eq!(settings.last_session_sysproxy_enabled, None);
     save_settings(&dirs, &settings).unwrap();
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let sysproxy = Arc::new(SystemProxyService::new(SlowSystemProxy {
         snapshot: Mutex::new(OsProxySnapshot::default()),
@@ -728,7 +733,7 @@ async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
     assert!(started, "backend must report its active port");
 
     cmd_tx
-        .send(UiCommand::ToggleSystemProxy)
+        .try_send(UiCommand::ToggleSystemProxy)
         .expect("toggle system proxy");
 
     // The OS write takes 2s; require the intent on disk well before that.
@@ -750,7 +755,7 @@ async fn toggle_system_proxy_persists_the_intent_before_the_os_write_settles() {
         "toggling must persist the intent immediately, not only after the OS write settles"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(20), actor)
         .await
         .expect("shutdown timeout")
@@ -763,7 +768,7 @@ async fn sysproxy_coordinator_retries_conflict_after_full_channel_under_on_chang
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(1);
     let emit = Arc::new(Emitter {
         tx: ev_tx.clone().into(),
-        waker: Arc::new(Mutex::new(None)),
+        waker: Some(Default::default()),
     });
     let svc = Arc::new(SystemProxyService::new(MockSystemProxy::new(
         OsProxySnapshot::default(),
@@ -1018,7 +1023,11 @@ async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin
         17890,
         UpdateBypassOrigin::SystemHostsSync,
     ));
-    let done = coord_ar.done_rx.recv().await.expect("auto-restore done");
+    let done = coord_ar
+        .writes
+        .join_next()
+        .await
+        .expect("auto-restore done");
     coord_ar.finish_task(done, &mut settings, &dirs, &emit);
     assert!(
         coord_ar.desired_enabled_for_persistence(),
@@ -1052,7 +1061,11 @@ async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin
         17890,
         UpdateBypassOrigin::SystemHostsSync,
     ));
-    let done = coord_conflict.done_rx.recv().await.expect("conflict done");
+    let done = coord_conflict
+        .writes
+        .join_next()
+        .await
+        .expect("conflict done");
     coord_conflict.finish_task(done, &mut settings, &dirs, &emit);
     assert_eq!(
         crate::load_settings_with_env(&dirs, false, None).last_session_sysproxy_enabled,
@@ -1117,4 +1130,90 @@ async fn sysproxy_coordinator_bypass_retry_blocked_enable_port_change_and_origin
             .any(|e| matches!(e, BackendEvent::Toast(t) if t.level == ToastLevel::Error)),
         "SystemHostsSync superseding in-flight User UpdateBypass must still emit User error toast: {events2:?}"
     );
+}
+
+#[tokio::test]
+async fn drain_records_the_completed_bypass_and_discards_the_queued_replacement() {
+    let mock = MockSystemProxy::new(OsProxySnapshot::default(), vec![]);
+    let service = Arc::new(SystemProxyService::new(mock));
+    let mut coord = SysproxyCoordinator::new(Arc::clone(&service), SystemProxyState::Off)
+        .with_effective_bypass(vec!["first.test".into()]);
+    coord.request_toggle(17890);
+    assert!(coord.update_effective_bypass(
+        vec!["queued.test".into()],
+        17890,
+        UpdateBypassOrigin::User
+    ));
+    coord.drain_for_shutdown().await;
+    assert!(!coord.is_busy());
+    assert_eq!(coord.known_state(), &SystemProxyState::Ours { port: 17890 });
+    assert!(!coord.update_effective_bypass(
+        vec!["first.test".into()],
+        17890,
+        UpdateBypassOrigin::User
+    ));
+    assert!(coord.update_effective_bypass(
+        vec!["queued.test".into()],
+        17890,
+        UpdateBypassOrigin::User
+    ));
+    coord.drain_for_shutdown().await;
+    assert_eq!(service.backend().write_calls.load(Ordering::SeqCst), 2);
+    assert!(coord.writes.try_join_next().is_none());
+}
+
+#[tokio::test]
+async fn failed_bypass_refresh_restores_os_state_and_only_notifies_the_user_for_manual_edits() {
+    let proxy = MockSystemProxy::new(OsProxySnapshot::default(), vec![]);
+    let service = Arc::new(SystemProxyService::new(proxy));
+    let (emit, events) = test_emitter();
+    let mut coord = SysproxyCoordinator::new(Arc::clone(&service), SystemProxyState::Off);
+    coord.request_toggle(17890);
+    drive_coord_until_idle(&mut coord, &emit).await;
+    drain_events(&events);
+    *service.backend().fail_writes_only.lock().unwrap() = Some("write failed".into());
+    for origin in [
+        UpdateBypassOrigin::SystemHostsSync,
+        UpdateBypassOrigin::User,
+    ] {
+        assert!(coord.update_effective_bypass(vec!["retry.test".into()], 17890, origin));
+        drive_coord_until_idle(&mut coord, &emit).await;
+        let replies = drain_events(&events);
+        assert!(matches!(
+            replies.first(),
+            Some(BackendEvent::SystemProxy(SystemProxyState::Ours {
+                port: 17890
+            }))
+        ));
+        if origin == UpdateBypassOrigin::User {
+            assert!(
+                matches!(replies.get(1), Some(BackendEvent::Toast(t)) if t.level == ToastLevel::Error && t.title == "更新系统代理绕过列表失败")
+            );
+        } else {
+            assert_eq!(replies.len(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn takeover_requires_a_running_core_and_never_arms_a_deferred_toggle() {
+    let (_temp, mut rt, events) = validated_runtime();
+    rt.machine = CoreMachine::new();
+    rt.handle_command(UiCommand::ForceTakeoverSystemProxy).await;
+    assert!(!rt.sysproxy_coord.is_busy());
+    assert!(!rt.sysproxy_coord.restore_when_ready);
+    assert!(!rt.dirs.settings_json.exists());
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Toast(t))
+        if t.level == ToastLevel::Warning && t.title.contains("请等待内核运行")));
+    for intended in [true, false] {
+        rt.handle_command(UiCommand::ToggleSystemProxy).await;
+        assert!(!rt.sysproxy_coord.is_busy());
+        assert_eq!(rt.sysproxy_coord.restore_when_ready, intended);
+        let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+        assert_eq!(saved.last_session_sysproxy_enabled, Some(intended));
+        assert!(
+            matches!(events.try_recv(), Ok(BackendEvent::Toast(t)) if t.level == ToastLevel::Info)
+        );
+    }
+    assert!(events.try_recv().is_err());
 }

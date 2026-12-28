@@ -30,13 +30,7 @@ pub const fn days_in_month(year: i32, month: u8) -> u8 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap_year(year) {
-                29
-            } else {
-                28
-            }
-        }
+        2 => 28 + is_leap_year(year) as u8,
         _ => 0,
     }
 }
@@ -54,7 +48,7 @@ impl CivilDate {
     #[must_use]
     pub const fn try_new(year: i32, month: u8, day: u8) -> Option<Self> {
         let max_day = days_in_month(year, month);
-        if max_day == 0 || day == 0 || day > max_day {
+        if day == 0 || day > max_day {
             return None;
         }
         Some(Self { year, month, day })
@@ -121,11 +115,7 @@ impl CivilDate {
 
 impl Default for CivilDate {
     fn default() -> Self {
-        Self {
-            year: 1970,
-            month: 1,
-            day: 1,
-        }
+        Self::from_unix_days(0)
     }
 }
 
@@ -139,23 +129,13 @@ impl FromStr for CivilDate {
     type Err = &'static str;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let trimmed = s.trim();
-        let mut parts = trimmed.split('-');
-        let year = parts
-            .next()
-            .ok_or("missing year")?
-            .parse::<i32>()
-            .map_err(|_| "invalid year")?;
-        let month = parts
-            .next()
-            .ok_or("missing month")?
-            .parse::<u8>()
+        let mut parts = s.trim().split('-');
+        let mut next = |missing| parts.next().ok_or(missing);
+        let year = next("missing year")?.parse().map_err(|_| "invalid year")?;
+        let month = next("missing month")?
+            .parse()
             .map_err(|_| "invalid month")?;
-        let day = parts
-            .next()
-            .ok_or("missing day")?
-            .parse::<u8>()
-            .map_err(|_| "invalid day")?;
+        let day = next("missing day")?.parse().map_err(|_| "invalid day")?;
         if parts.next().is_some() {
             return Err("unexpected extra date component");
         }
@@ -174,9 +154,10 @@ pub const fn local_hour_from_unix(unix_secs: i64, tz_offset_secs: i32) -> i64 {
 /// Converts a local hour bucket key back into `(CivilDate, hour_of_day)` where `hour_of_day` is `0..24`.
 #[must_use]
 pub const fn local_date_and_hour(local_hour: i64) -> (CivilDate, u8) {
-    let day = local_hour.div_euclid(24);
-    let hour = local_hour.rem_euclid(24) as u8;
-    (CivilDate::from_unix_days(day), hour)
+    (
+        local_date_from_hour(local_hour),
+        local_hour.rem_euclid(24) as u8,
+    )
 }
 
 /// Converts a local hour bucket key into its local [`CivilDate`].
@@ -185,17 +166,31 @@ pub const fn local_date_from_hour(local_hour: i64) -> CivilDate {
     CivilDate::from_unix_days(local_hour.div_euclid(24))
 }
 
-const MAX_UTC_DATE: CivilDate = CivilDate {
+pub(crate) const MAX_UTC_DAY: u64 = CivilDate {
     year: 9999,
     month: 12,
     day: 31,
-};
+}
+.to_unix_days() as u64;
 
 #[must_use]
 pub(crate) fn utc_date_from_unix_u64(unix_secs: u64) -> CivilDate {
-    let max_secs = MAX_UTC_DATE.start_local_secs() + SECS_PER_DAY - 1;
-    let clamped = i64::try_from(unix_secs).unwrap_or(i64::MAX).min(max_secs);
-    CivilDate::from_unix_secs(clamped, 0)
+    CivilDate::from_unix_days((unix_secs / SECS_PER_DAY as u64).min(MAX_UTC_DAY) as i64)
+}
+
+pub(crate) const fn digits(value: u8) -> [u8; 2] {
+    [b'0' + value / 10, b'0' + value % 10]
+}
+
+pub(crate) fn cycle_key(date: CivilDate) -> String {
+    if !(0..=9999).contains(&date.year) {
+        return date.to_string();
+    }
+    let [a, b] = digits((date.year / 100) as u8);
+    let [c, d] = digits((date.year % 100) as u8);
+    let [m, n] = digits(date.month);
+    let [p, q] = digits(date.day);
+    String::from_utf8(vec![a, b, c, d, b'-', m, n, b'-', p, q]).unwrap_or_default()
 }
 
 /// Four mutually exclusive split-traffic attribution categories.
@@ -208,29 +203,18 @@ pub enum TrafficCategory {
     Unattributed,
 }
 
-#[must_use]
-pub(crate) fn classify_chain_leaf(raw: &str) -> TrafficCategory {
-    let leaf = raw.trim();
-    if leaf.is_empty() {
-        return TrafficCategory::Unattributed;
+pub(crate) fn classify_leaf(leaf: &str) -> TrafficCategory {
+    use TrafficCategory::*;
+    let is = |key: &str| leaf.eq_ignore_ascii_case(key);
+    if is("DIRECT") || is("PASS") || is("PASS-RULE") || is("COMPATIBLE") {
+        Direct
+    } else if is("REJECT") || is("REJECT-DROP") || is("BLOCK") {
+        Reject
+    } else if leaf.is_empty() || is("DNS") || is("GLOBAL") {
+        Unattributed
+    } else {
+        Proxy
     }
-    if leaf.eq_ignore_ascii_case("DIRECT")
-        || leaf.eq_ignore_ascii_case("PASS")
-        || leaf.eq_ignore_ascii_case("PASS-RULE")
-        || leaf.eq_ignore_ascii_case("COMPATIBLE")
-    {
-        return TrafficCategory::Direct;
-    }
-    if leaf.eq_ignore_ascii_case("REJECT")
-        || leaf.eq_ignore_ascii_case("REJECT-DROP")
-        || leaf.eq_ignore_ascii_case("BLOCK")
-    {
-        return TrafficCategory::Reject;
-    }
-    if leaf.eq_ignore_ascii_case("DNS") || leaf.eq_ignore_ascii_case("GLOBAL") {
-        return TrafficCategory::Unattributed;
-    }
-    TrafficCategory::Proxy
 }
 
 /// Classifies a connection's `chains` list following `meow-rs` leaf-first ordering (`chains[0]` is
@@ -240,18 +224,20 @@ pub(crate) fn classify_chain_leaf(raw: &str) -> TrafficCategory {
 /// [`TrafficCategory::Proxy`].
 #[must_use]
 pub fn classify_chains(chains: &[String]) -> (TrafficCategory, Option<&str>) {
-    let Some(leaf) = chains
+    let (category, leaf) = chain_leaf(chains);
+    (
+        category,
+        (category == TrafficCategory::Proxy).then_some(leaf),
+    )
+}
+
+pub(crate) fn chain_leaf(chains: &[String]) -> (TrafficCategory, &str) {
+    let leaf = chains
         .iter()
         .map(|hop| hop.trim())
         .find(|hop| !hop.is_empty())
-    else {
-        return (TrafficCategory::Unattributed, None);
-    };
-
-    match classify_chain_leaf(leaf) {
-        TrafficCategory::Proxy => (TrafficCategory::Proxy, Some(leaf)),
-        other => (other, None),
-    }
+        .unwrap_or_default();
+    (classify_leaf(leaf), leaf)
 }
 
 /// Fixed-point billing multiplier stored in milli-units (`1000` = `1.0x`, `1500` = `1.5x`).
@@ -274,14 +260,8 @@ impl NodeMultiplier {
     /// Converts a finite, non-negative floating-point multiplier into milli-units.
     #[must_use]
     pub fn try_from_f64(value: f64) -> Option<Self> {
-        if !value.is_finite() || value < 0.0 {
-            return None;
-        }
         let scaled = (value * f64::from(MULTIPLIER_SCALE)).round();
-        if scaled > f64::from(u32::MAX) {
-            return None;
-        }
-        Some(Self(scaled as u32))
+        (value >= 0.0 && scaled <= f64::from(u32::MAX)).then_some(Self(scaled as u32))
     }
 
     /// Returns the raw milli-unit representation (`1000` = `1.0x`).
@@ -307,15 +287,13 @@ impl NodeMultiplier {
     }
 
     pub(crate) const fn apply_bytes_with_carry(self, bytes: u64, carry: u32) -> (u64, u32) {
-        let scale = MULTIPLIER_SCALE as u128;
-        let scaled = bytes as u128 * self.0 as u128 + (carry % MULTIPLIER_SCALE) as u128;
-        let whole = scaled / scale;
-        let billed = if whole > u64::MAX as u128 {
-            u64::MAX
-        } else {
-            whole as u64
-        };
-        (billed, (scaled % scale) as u32)
+        let scale = MULTIPLIER_SCALE as u64;
+        let rate = self.0 as u64;
+        let fraction = bytes % scale * rate + (carry % MULTIPLIER_SCALE) as u64;
+        let bytes = (bytes / scale)
+            .saturating_mul(rate)
+            .saturating_add(fraction / scale);
+        (bytes, (fraction % scale) as u32)
     }
 }
 
@@ -329,14 +307,11 @@ impl fmt::Display for NodeMultiplier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let whole = self.0 / MULTIPLIER_SCALE;
         let frac = self.0 % MULTIPLIER_SCALE;
-        if frac == 0 {
-            write!(f, "{whole}x")
-        } else if frac.is_multiple_of(100) {
-            write!(f, "{whole}.{}x", frac / 100)
-        } else if frac.is_multiple_of(10) {
-            write!(f, "{whole}.{:02}x", frac / 10)
-        } else {
-            write!(f, "{whole}.{frac:03}x")
+        match frac {
+            0 => write!(f, "{whole}x"),
+            _ if frac.is_multiple_of(100) => write!(f, "{whole}.{}x", frac / 100),
+            _ if frac.is_multiple_of(10) => write!(f, "{whole}.{:02}x", frac / 10),
+            _ => write!(f, "{whole}.{frac:03}x"),
         }
     }
 }
@@ -354,290 +329,121 @@ impl fmt::Display for NodeMultiplier {
 /// - Airport/region codes and words ending in `X` (`LAX1`, `PHX2`, `TX01`, `box2`)
 /// - Hex literals and ratios (`0x10`, `0xFF`, `4x4`, `16x9`, `1920x1080`)
 #[must_use]
-pub fn parse_node_multiplier(node_name: &str) -> Option<NodeMultiplier> {
-    if let Some(m) = parse_chinese_multiplier(node_name) {
-        return Some(m);
-    }
-    if let Some(m) = parse_times_sign_multiplier(node_name) {
-        return Some(m);
-    }
-    parse_ascii_x_multiplier(node_name)
-}
-
-fn is_ascii_word_or_dot(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '.'
-}
-
-fn prev_char(s: &str, byte_idx: usize) -> Option<char> {
-    s.get(..byte_idx)?.chars().next_back()
-}
-
-fn next_char(s: &str, byte_idx: usize) -> Option<char> {
-    s.get(byte_idx..)?.chars().next()
-}
-
-/// Parses an unsigned decimal multiplier literal (`0`, `0.5`, `1.25`, `2`, `10`, `20.0`) into milli-units.
-///
-/// Rejects multi-digit leading-zero integers (`01`, `02`, `003`) to avoid misclassifying
-/// zero-padded node serial numbers (`X01`, `02x`), and enforces `<= MAX_PARSED_MULTIPLIER_MILLI`.
-fn parse_multiplier_number(raw: &str) -> Option<NodeMultiplier> {
-    if raw.is_empty() {
-        return None;
-    }
-    let (int_part, frac_part) = match raw.split_once('.') {
-        Some((i, f)) => {
-            if i.is_empty() || f.is_empty() || f.contains('.') {
-                return None;
+pub fn parse_node_multiplier(name: &str) -> Option<NodeMultiplier> {
+    let (mut chinese, mut times, mut ascii) = (None, None, None);
+    for (i, mark) in name.match_indices(['倍', '×', 'x', 'X']) {
+        let left = &name[..i];
+        let right = &name[i + mark.len()..];
+        match mark {
+            "倍" => {
+                let suffix = if let Some(rest) = right.strip_prefix('率') {
+                    if let Some(rate) = rate_after_label(left, rest) {
+                        return Some(rate);
+                    }
+                    left
+                } else if right.starts_with('速') {
+                    continue;
+                } else {
+                    left.trim_end_matches([' ', '\t'])
+                };
+                chinese = chinese.or_else(|| suffix_number(suffix));
             }
-            (i, Some(f))
+            "×" if times.is_none() => {
+                times = adjacent_rate(left, right, true);
+            }
+            "x" | "X" if ascii.is_none() => {
+                ascii = adjacent_rate(left, right, false);
+            }
+            _ => {}
         }
-        None => (raw, None),
+    }
+    chinese.or(times).or(ascii)
+}
+
+fn adjacent_rate(left: &str, right: &str, spaced: bool) -> Option<NodeMultiplier> {
+    let (l, r) = if spaced {
+        (
+            left.trim_end_matches([' ', '\t']),
+            right.trim_start_matches([' ', '\t']),
+        )
+    } else {
+        (left, right)
     };
+    if (left.ends_with(digit) || (spaced && !r.starts_with(digit))) && !right.starts_with(word) {
+        suffix_number(l)
+    } else if (right.starts_with(digit) || (spaced && !l.ends_with(digit))) && !left.ends_with(word)
+    {
+        prefix_number(r).map(|(rate, _)| rate)
+    } else {
+        None
+    }
+}
 
-    if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+fn rate_after_label(left: &str, rest: &str) -> Option<NodeMultiplier> {
+    let mut explicit = false;
+    let value = rest.trim_start_matches(|c| {
+        let separator = matches!(c, ':' | '：' | '=');
+        explicit |= separator;
+        separator || matches!(c, ' ' | '\t')
+    });
+    if !explicit && left.ends_with(['低', '高', '无', '免', '零', '双', '多', '超', '特'])
+    {
         return None;
     }
-    if int_part.len() > 1 && int_part.starts_with('0') {
+    let (rate, tail) = prefix_number(value)?;
+    (explicit || !tail.trim_start().starts_with('号')).then_some(rate)
+}
+
+fn digit(c: char) -> bool {
+    c.is_ascii_digit()
+}
+
+fn word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '.'
+}
+
+fn decimal(c: char) -> bool {
+    digit(c) || c == '.'
+}
+
+fn suffix_number(s: &str) -> Option<NodeMultiplier> {
+    let before = s.trim_end_matches(decimal);
+    if before.ends_with(word) {
         return None;
     }
+    parse_multiplier_number(&s[before.len()..])
+}
 
-    let whole = int_part.parse::<u32>().ok()?;
-    let mut milli = whole.checked_mul(MULTIPLIER_SCALE)?;
+fn prefix_number(s: &str) -> Option<(NodeMultiplier, &str)> {
+    let tail = s.trim_start_matches(decimal);
+    if tail.starts_with(word) {
+        return None;
+    }
+    Some((parse_multiplier_number(&s[..s.len() - tail.len()])?, tail))
+}
 
-    if let Some(frac) = frac_part {
-        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+// The scanners only pass ASCII digits and dots. Round half-up in integer milli-units.
+fn parse_multiplier_number(raw: &str) -> Option<NodeMultiplier> {
+    let bytes = raw.as_bytes();
+    let mut value = u32::from(bytes.first()?.checked_sub(b'0')?);
+    let mut rest = &bytes[1..];
+    if let [d @ b'0'..=b'9', tail @ ..] = rest {
+        if value == 0 {
             return None;
         }
-        let mut frac_milli = 0u32;
-        let mut weight = 100u32;
-        for (idx, b) in frac.bytes().enumerate() {
-            let digit = u32::from(b - b'0');
-            if idx < 3 {
-                frac_milli += digit * weight;
-                weight /= 10;
-            } else if idx == 3 && digit >= 5 {
-                frac_milli += 1;
-            }
-        }
-        milli = milli.checked_add(frac_milli)?;
+        value = value * 10 + u32::from(d - b'0');
+        rest = tail;
     }
-
-    if milli > MAX_PARSED_MULTIPLIER_MILLI {
-        return None;
+    let mut milli = value * MULTIPLIER_SCALE;
+    if !rest.is_empty() {
+        let fraction = rest.strip_prefix(b".")?;
+        if fraction.is_empty() || fraction.contains(&b'.') {
+            return None;
+        }
+        let digit = |idx| fraction.get(idx).map_or(0, |d: &u8| u32::from(*d - b'0'));
+        milli += digit(0) * 100 + digit(1) * 10 + digit(2) + u32::from(digit(3) >= 5);
     }
-    Some(NodeMultiplier::from_milli(milli))
-}
-
-fn scan_number_forward(s: &str, start: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    let mut end = start;
-    let mut seen_dot = false;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b.is_ascii_digit() {
-            end += 1;
-        } else if b == b'.' && !seen_dot {
-            seen_dot = true;
-            end += 1;
-        } else {
-            break;
-        }
-    }
-    if end == start {
-        return None;
-    }
-    if bytes[end - 1] == b'.' {
-        end -= 1;
-    }
-    if end == start {
-        return None;
-    }
-    Some((&s[start..end], end))
-}
-
-fn scan_number_backward(s: &str, end: usize) -> Option<(&str, usize)> {
-    let bytes = s.as_bytes();
-    let mut start = end;
-    let mut seen_dot = false;
-    while start > 0 {
-        let b = bytes[start - 1];
-        if b.is_ascii_digit() {
-            start -= 1;
-        } else if b == b'.' && !seen_dot {
-            seen_dot = true;
-            start -= 1;
-        } else {
-            break;
-        }
-    }
-    if start == end || bytes[start] == b'.' {
-        return None;
-    }
-    Some((&s[start..end], start))
-}
-
-/// Parses Chinese notations: `<num>倍`, `<num>倍率`, `倍率[:：= ]<num>`.
-fn parse_chinese_multiplier(name: &str) -> Option<NodeMultiplier> {
-    for (idx, _) in name.match_indices("倍率") {
-        let has_modifier_prefix = prev_char(name, idx).is_some_and(|c| {
-            matches!(
-                c,
-                '低' | '高' | '无' | '免' | '零' | '双' | '多' | '超' | '特'
-            )
-        });
-
-        let mut cursor = idx + "倍率".len();
-        let mut saw_explicit_kv_sep = false;
-        while let Some(ch) = next_char(name, cursor) {
-            if matches!(ch, ':' | '：' | '=') {
-                saw_explicit_kv_sep = true;
-                cursor += ch.len_utf8();
-            } else if ch == ' ' || ch == '\t' {
-                cursor += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        if has_modifier_prefix && !saw_explicit_kv_sep {
-            continue;
-        }
-        if let Some((num_str, end)) = scan_number_forward(name, cursor) {
-            if !saw_explicit_kv_sep && name[end..].trim_start().starts_with('号') {
-                continue;
-            }
-            let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if after_ok && let Some(mult) = parse_multiplier_number(num_str) {
-                return Some(mult);
-            }
-        }
-    }
-
-    for (idx, _) in name.match_indices('倍') {
-        let rest = &name[idx..];
-        if rest.starts_with("倍速") {
-            continue;
-        }
-        let is_beilv_suffix = rest.starts_with("倍率");
-        let mut num_end = idx;
-        if !is_beilv_suffix {
-            while let Some(ch) = prev_char(name, num_end) {
-                if ch == ' ' || ch == '\t' {
-                    num_end -= ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-        }
-        if let Some((num_str, start)) = scan_number_backward(name, num_end) {
-            let before_ok = prev_char(name, start).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if before_ok && let Some(mult) = parse_multiplier_number(num_str) {
-                return Some(mult);
-            }
-        }
-    }
-
-    None
-}
-
-/// Parses Unicode multiplication sign forms: `<num>×` and `×<num>`.
-fn parse_times_sign_multiplier(name: &str) -> Option<NodeMultiplier> {
-    for (idx, _) in name.match_indices('×') {
-        let after_sign = idx + '×'.len_utf8();
-
-        let direct_digit_before = prev_char(name, idx).is_some_and(|c| c.is_ascii_digit());
-        let direct_digit_after = next_char(name, after_sign).is_some_and(|c| c.is_ascii_digit());
-
-        if direct_digit_before && direct_digit_after {
-            continue;
-        }
-
-        let mut left_end = idx;
-        while let Some(ch) = prev_char(name, left_end) {
-            if ch == ' ' || ch == '\t' {
-                left_end -= ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        let mut right_start = after_sign;
-        while let Some(ch) = next_char(name, right_start) {
-            if ch == ' ' || ch == '\t' {
-                right_start += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-
-        let spaced_digit_before = prev_char(name, left_end).is_some_and(|c| c.is_ascii_digit());
-        let spaced_digit_after = next_char(name, right_start).is_some_and(|c| c.is_ascii_digit());
-
-        if !direct_digit_before && !direct_digit_after && spaced_digit_before && spaced_digit_after
-        {
-            continue;
-        }
-
-        let allow_suffix = direct_digit_before
-            || (!direct_digit_after && !spaced_digit_after && spaced_digit_before);
-        if allow_suffix && let Some((num_str, start)) = scan_number_backward(name, left_end) {
-            let before_ok = prev_char(name, start).is_none_or(|c| !is_ascii_word_or_dot(c));
-            let after_ok = next_char(name, after_sign).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if before_ok
-                && after_ok
-                && let Some(mult) = parse_multiplier_number(num_str)
-            {
-                return Some(mult);
-            }
-        }
-
-        let allow_prefix = direct_digit_after
-            || (!direct_digit_before && !spaced_digit_before && spaced_digit_after);
-        if allow_prefix && let Some((num_str, end)) = scan_number_forward(name, right_start) {
-            let before_ok = prev_char(name, idx).is_none_or(|c| !is_ascii_word_or_dot(c));
-            let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if before_ok
-                && after_ok
-                && let Some(mult) = parse_multiplier_number(num_str)
-            {
-                return Some(mult);
-            }
-        }
-    }
-    None
-}
-
-/// Parses ASCII `x` / `X` multiplier forms (`2x`, `1.5X`, `x2`, `X0.5`, `0x`) with strict boundary guards.
-fn parse_ascii_x_multiplier(name: &str) -> Option<NodeMultiplier> {
-    let bytes = name.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b != b'x' && b != b'X' {
-            continue;
-        }
-        let after_x = idx + 1;
-
-        if idx > 0 && bytes[idx - 1].is_ascii_digit() {
-            let after_ok = next_char(name, after_x).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if after_ok && let Some((num_str, start)) = scan_number_backward(name, idx) {
-                let before_ok = prev_char(name, start).is_none_or(|c| !is_ascii_word_or_dot(c));
-                if before_ok && let Some(mult) = parse_multiplier_number(num_str) {
-                    return Some(mult);
-                }
-            }
-            continue;
-        }
-
-        let before_ok = prev_char(name, idx).is_none_or(|c| !is_ascii_word_or_dot(c));
-        if before_ok
-            && after_x < bytes.len()
-            && bytes[after_x].is_ascii_digit()
-            && let Some((num_str, end)) = scan_number_forward(name, after_x)
-        {
-            let after_ok = next_char(name, end).is_none_or(|c| !is_ascii_word_or_dot(c));
-            if after_ok && let Some(mult) = parse_multiplier_number(num_str) {
-                return Some(mult);
-            }
-        }
-    }
-    None
+    (milli <= MAX_PARSED_MULTIPLIER_MILLI).then(|| NodeMultiplier::from_milli(milli))
 }
 
 #[cfg(test)]
@@ -645,6 +451,41 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn multiplier_conversions_keep_nonfinite_and_rounding_boundaries() {
+        for invalid in [
+            f64::NAN,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            -0.0001,
+            f64::MAX,
+        ] {
+            assert_eq!(NodeMultiplier::try_from_f64(invalid), None);
+        }
+        assert_eq!(
+            NodeMultiplier::try_from_f64(-0.0),
+            Some(NodeMultiplier::ZERO)
+        );
+        let max = NodeMultiplier::from_milli(u32::MAX);
+        assert_eq!(NodeMultiplier::try_from_f64(max.as_f64()), Some(max));
+        assert_eq!(max.to_string(), "4294967.295x");
+        for (input, expected) in [
+            ("1 x 2", None),
+            ("× 2", Some(2000)),
+            ("1 × 2", None),
+            ("倍率：1.2345", Some(1235)),
+            ("低倍率 \t1号", None),
+            ("低倍率 \t： =1号", Some(1000)),
+            ("2x 3× 4倍", Some(4000)),
+        ] {
+            assert_eq!(
+                parse_node_multiplier(input).map(NodeMultiplier::milli),
+                expected,
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn civil_date_round_trips_across_leap_and_century_boundaries() {
@@ -748,6 +589,68 @@ mod tests {
             classify_chains(&["新加坡 01".into(), "GLOBAL".into()]),
             (TrafficCategory::Proxy, Some("新加坡 01"))
         );
+    }
+
+    #[test]
+    fn billed_bytes_and_remainders_match_wide_arithmetic_even_at_saturation() {
+        let scale = u128::from(MULTIPLIER_SCALE);
+        for raw in [0, 1, 999, 1000, 1001, 1500, 20_000, u32::MAX] {
+            for bytes in [
+                0,
+                1,
+                499,
+                500,
+                999,
+                1000,
+                1001,
+                u64::from(u32::MAX),
+                u64::MAX / 20,
+                u64::MAX / 2,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
+                for carry in [0, 1, 499, 500, 999, 1000, 1001, u32::MAX] {
+                    let exact = u128::from(bytes) * u128::from(raw) + u128::from(carry) % scale;
+                    let expected = (
+                        (exact / scale).min(u128::from(u64::MAX)) as u64,
+                        (exact % scale) as u32,
+                    );
+                    assert_eq!(
+                        NodeMultiplier::from_milli(raw).apply_bytes_with_carry(bytes, carry),
+                        expected,
+                        "{raw} {bytes} {carry}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multiplier_priority_boundaries_and_fixed_point_rounding() {
+        for (name, expected) in [
+            ("0.1235x", Some(124)),
+            ("20.00049999倍", Some(20_000)),
+            ("1× 2", Some(1_000)),
+            ("1 ×2", Some(2_000)),
+            ("1 × 2", None),
+            ("x1 2× 3倍 倍率：4", Some(4_000)),
+            ("低倍率2", None),
+            ("高倍率=2", Some(2_000)),
+            ("倍率：0.1.2", None),
+            ("2倍速", None),
+            ("x4294967295", None),
+            ("💤 X0.0005🚆", Some(1)),
+            ("倍率:0.9号", Some(900)),
+            ("0.5 倍率 2号", None),
+            ("x1.", None),
+            ("x.5", None),
+        ] {
+            assert_eq!(
+                parse_node_multiplier(name),
+                expected.map(NodeMultiplier::from_milli),
+                "{name}"
+            );
+        }
     }
 
     #[test]

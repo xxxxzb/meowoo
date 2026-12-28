@@ -161,18 +161,8 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
 
-    let (emit, ev_rx) = test_emitter();
-    let shutdown = CancellationToken::new();
-    let mut active: Option<ActiveDelayTest> = None;
-
-    spawn_group_delay_test(
-        None,
-        &mut active,
-        &shutdown,
-        &emit,
-        "Proxy".into(),
-        DelayTestOrigin::Manual,
-    );
+    let (_temp, mut rt, ev_rx) = validated_runtime();
+    rt.start_delay("Proxy".into(), DelayTestOrigin::Manual);
     assert_eq!(
         drain_events(&ev_rx),
         vec![BackendEvent::GroupDelayTesting {
@@ -225,30 +215,16 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
         }
     });
 
-    let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
+    rt.client = Some(CoreClient::new(ControlEndpoint::Tcp(addr), None));
 
-    spawn_group_delay_test(
-        Some(&client),
-        &mut active,
-        &shutdown,
-        &emit,
-        "Proxy".into(),
-        DelayTestOrigin::Manual,
-    );
+    rt.start_delay("Proxy".into(), DelayTestOrigin::Manual);
     let dl = tokio::time::Instant::now() + Duration::from_secs(2);
     while delay_hits.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < dl {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(delay_hits.load(Ordering::SeqCst), 1);
 
-    spawn_group_delay_test(
-        Some(&client),
-        &mut active,
-        &shutdown,
-        &emit,
-        "Proxy".into(),
-        DelayTestOrigin::Manual,
-    );
+    rt.start_delay("Proxy".into(), DelayTestOrigin::Manual);
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
     while delay_hits.load(Ordering::SeqCst) < 2 && tokio::time::Instant::now() < dl2 {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -281,24 +257,10 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
     }
     assert!(saw_done, "test 2 must emit testing=false on completion");
 
-    spawn_group_delay_test(
-        Some(&client),
-        &mut active,
-        &shutdown,
-        &emit,
-        "GroupA".into(),
-        DelayTestOrigin::Manual,
-    );
+    rt.start_delay("GroupA".into(), DelayTestOrigin::Manual);
     tokio::time::sleep(Duration::from_millis(20)).await;
     drain_events(&ev_rx);
-    spawn_group_delay_test(
-        Some(&client),
-        &mut active,
-        &shutdown,
-        &emit,
-        "GroupB".into(),
-        DelayTestOrigin::Manual,
-    );
+    rt.start_delay("GroupB".into(), DelayTestOrigin::Manual);
     tokio::time::sleep(Duration::from_millis(20)).await;
     let switch_events = drain_events(&ev_rx);
     assert!(
@@ -309,7 +271,7 @@ async fn spawn_group_delay_test_resets_without_client_and_cancel_never_clears_ne
         "switching to GroupB must clear GroupA spinner: {switch_events:?}"
     );
 
-    shutdown.cancel();
+    rt.shutdown.cancel();
     srv.abort();
 }
 
@@ -328,10 +290,8 @@ async fn reload_with_same_subscription_and_node_cancels_both_probes() {
         ..Default::default()
     };
     let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
-    let exit = CancellationToken::new();
-    let site = CancellationToken::new();
-    rt.streams.exit_probe = Some(exit.clone());
-    rt.streams.site_probe = Some(site.clone());
+    let exit = rt.streams.begin_exit_probe();
+    let site = rt.streams.begin_site_probe();
     let profile = "proxies:
   - {name: Unchanged, type: http, server: 127.0.0.1, port: 18080}
 rules:

@@ -1,22 +1,55 @@
 use super::*;
 use meowoo_model::{CoreConfigSnapshot, ProxiesSnapshot};
 
+impl Emitter {
+    fn testing_delay(&self, group: String, testing: bool) {
+        self.send(BackendEvent::GroupDelayTesting { group, testing });
+    }
+
+    pub(super) fn mode_config(&self, settings: &AppSettings, port: Port, mode: OutboundMode) {
+        self.send(BackendEvent::Config(CoreConfigSnapshot {
+            mixed_port: port.get(),
+            allow_lan: settings.allow_lan,
+            mode: mode.as_api_str().to_string(),
+            log_level: settings.log_level.as_api_str().to_string(),
+            ..Default::default()
+        }));
+    }
+}
+
+pub(super) struct ActiveDelayTest {
+    group: String,
+    origin: DelayTestOrigin,
+    cancel: tokio_util::sync::DropGuard,
+}
+
+impl ActiveDelayTest {
+    pub(super) fn cancel_chain(active: &mut Option<Self>, emit: &Emitter) {
+        if let Some(test) = active.take_if(|test| test.origin == DelayTestOrigin::Chain) {
+            drop(test.cancel);
+            emit.testing_delay(test.group, false);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DelayTestOrigin {
+    Chain,
+    Manual,
+    Auto,
+}
+
 fn validate_dialer(
     snapshot: Option<&ProxiesSnapshot>,
     exit: &str,
     front: &str,
 ) -> Result<(), &'static str> {
-    let available = snapshot.is_some_and(|snapshot| {
+    let available = |name: &str, as_front| {
         snapshot
-            .proxies
-            .get(exit)
-            .is_some_and(|n| n.is_chain_candidate(false))
-            && snapshot
-                .proxies
-                .get(front)
-                .is_some_and(|n| n.is_chain_candidate(true))
-    });
-    if !available {
+            .and_then(|s| s.proxies.get(name))
+            .is_some_and(|node| node.is_chain_candidate(as_front))
+    };
+    if !available(exit, false) || !available(front, true) {
         return Err("节点不可用，请刷新后重新选择");
     }
     if exit == front || front.trim().is_empty() {
@@ -25,45 +58,21 @@ fn validate_dialer(
     Ok(())
 }
 
-fn mode_snapshot(
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-) -> CoreConfigSnapshot {
-    CoreConfigSnapshot {
-        mixed_port: active_port.get(),
-        allow_lan: settings.allow_lan,
-        mode: mode.as_api_str().to_string(),
-        log_level: settings.log_level.as_api_str().to_string(),
-        ..CoreConfigSnapshot::default()
-    }
-}
-
-impl<
-    B: SystemProxyBackend + 'static,
-    H: HelperServiceInstaller + 'static,
-    K: CredentialStore + 'static,
-> BackendRuntime<B, H, K>
-{
+impl<S: BackendServices> Runtime<S> {
     pub(super) async fn set_mode(&mut self, next_mode: OutboundMode) {
-        let client = self.client.as_ref();
-        let applied = if let Some(core) = client
-            && let Err(err) = core.set_mode(next_mode).await
-        {
-            self.emit
-                .toast_formatted_error("切换出站模式失败", format_client_error(&err));
-            false
-        } else {
-            self.mode = next_mode;
-            persist_session_outbound_mode(&mut self.settings, next_mode, &self.dirs, &self.emit);
-            true
+        let applied = match &self.client {
+            Some(core) => self
+                .emit
+                .command_ok("切换出站模式失败", core.set_mode(next_mode).await),
+            None => true,
         };
-        if !network::publish_live_config(client, &self.emit).await && applied {
-            self.emit.send(BackendEvent::Config(mode_snapshot(
-                &self.settings,
-                self.active_port,
-                next_mode,
-            )));
+        if applied {
+            self.mode = next_mode;
+            LAST_MODE.save(&mut self.settings, &self.dirs, &self.emit, next_mode);
+        }
+        if !self.publish_live_config().await && applied {
+            self.emit
+                .mode_config(&self.settings, self.active_port, next_mode);
         }
         self.invalidate_route(true);
     }
@@ -75,26 +84,21 @@ impl<
         node: String,
     ) {
         if subscription_id != self.settings.active_subscription_id {
-            self.emit
-                .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+            self.emit.warn("订阅已切换，请重新选择节点");
         } else if let Some(c) = self.client.as_ref() {
             ActiveDelayTest::cancel_chain(&mut self.delay_test, &self.emit);
-            let selection = c.select_proxy(&group, &node).await;
-            if let Err(e) = &selection {
-                self.emit
-                    .toast_formatted_error("切换节点失败", format_client_error(e));
-            }
+            let selected = self
+                .emit
+                .command_ok("切换节点失败", c.select_proxy(&group, &node).await);
             if let Ok(snapshot) = c.proxies().await {
-                if selection.is_ok()
+                if selected
                     && snapshot
                         .proxies
                         .get(&node)
                         .is_some_and(meowoo_model::ProxyNode::is_leaf_node)
                     && self.settings.recent_nodes().first() != Some(&node)
                 {
-                    edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                        next.record_recent_node(&node);
-                    });
+                    self.edit_settings(|next| next.record_recent_node(&node));
                 }
                 self.emit.send(BackendEvent::Proxies(snapshot));
             }
@@ -109,8 +113,7 @@ impl<
         front: Option<String>,
     ) {
         if self.settings.active_subscription_id.as_ref() != Some(&subscription_id) {
-            self.emit
-                .toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+            self.emit.warn("订阅已切换，请重新选择节点");
             return;
         }
         if let Some(front) = front.as_deref() {
@@ -119,7 +122,7 @@ impl<
                 None => None,
             };
             if let Err(message) = validate_dialer(current.as_ref(), &exit, front) {
-                self.emit.toast(ToastLevel::Warning, message, None);
+                self.emit.warn(message);
                 return;
             }
         }
@@ -129,13 +132,7 @@ impl<
         } else {
             candidate.remove_dialer_override(&subscription_id, &exit);
         }
-        if self
-            .commit_settings(candidate, SettingsChange::Edit)
-            .await
-            .is_some()
-        {
-            self.emit.toast(ToastLevel::Success, "链式代理已更新", None);
-        }
+        self.apply_edit(candidate, "链式代理已更新").await;
     }
 
     pub(super) fn test_delay(
@@ -145,24 +142,67 @@ impl<
         origin: DelayTestOrigin,
     ) {
         if subscription_id != self.settings.active_subscription_id {
-            self.emit
-                .toast(ToastLevel::Warning, "订阅已切换，请重新测速", None);
+            self.emit.warn("订阅已切换，请重新测速");
             return;
         }
-        spawn_group_delay_test(
-            self.client.as_ref(),
-            &mut self.delay_test,
-            &self.shutdown,
-            &self.emit,
-            group,
+        self.start_delay(group, origin);
+    }
+
+    pub(super) fn start_delay(&mut self, group: String, origin: DelayTestOrigin) {
+        // Latest-wins cancellation for repeated speed-test requests.
+        if let Some(prev) = self.delay_test.take() {
+            drop(prev.cancel);
+            if prev.group != group {
+                self.emit.testing_delay(prev.group, false);
+            }
+        }
+        let Some(c) = self.client.clone() else {
+            return self.emit.testing_delay(group, false);
+        };
+        let token = self.shutdown.child_token();
+        self.delay_test = Some(ActiveDelayTest {
             origin,
-        );
+            group: group.clone(),
+            cancel: token.clone().drop_guard(),
+        });
+        let emit = self.emit.clone();
+        emit.testing_delay(group.clone(), true);
+        tokio::spawn(async move {
+            // Never emit `testing: false` on cancellation: if superseded by a newer test for the same
+            // group, clearing here would race and wipe out the newer test's spinner.
+            let measure = async {
+                if origin == DelayTestOrigin::Chain {
+                    c.proxy_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS)
+                        .await
+                        .map(Some)
+                } else {
+                    c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS)
+                        .await
+                        .map(|_| None)
+                }
+            };
+            let Some(delay_res) = while_current(&token, measure).await else {
+                return;
+            };
+            match delay_res {
+                Ok(Some(0)) => emit.warn("链路测速未收到响应"),
+                Ok(Some(ms)) => emit.success(format!("链路延迟 {ms} ms")),
+                Err(e) if origin != DelayTestOrigin::Auto => emit.error("测速失败", &e),
+                _ => {}
+            }
+            let Some(proxies_res) = while_current(&token, c.proxies()).await else {
+                return;
+            };
+            emit.snapshot(proxies_res.ok(), BackendEvent::Proxies);
+            emit.testing_delay(group, false);
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use meowoo_model::ProxyNode;
 
     #[test]
@@ -173,7 +213,15 @@ mod tests {
             last_session_outbound_mode: Some(OutboundMode::Direct),
             ..Default::default()
         };
-        let config = mode_snapshot(&settings, Port::DEV_MIXED, OutboundMode::Global);
+        let (tx, events) = mpsc::sync_channel(1);
+        Emitter::new(tx, Default::default()).mode_config(
+            &settings,
+            Port::DEV_MIXED,
+            OutboundMode::Global,
+        );
+        let Ok(BackendEvent::Config(config)) = events.try_recv() else {
+            panic!("expected an offline mode snapshot");
+        };
         assert_eq!(config.mixed_port, Port::DEV_MIXED.get());
         assert_eq!(config.mode, "global");
         assert!(config.allow_lan);

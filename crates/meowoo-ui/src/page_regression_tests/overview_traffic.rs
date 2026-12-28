@@ -539,3 +539,34 @@ fn overview_wave_ticks_skip_non_wave_rebuilds_and_compute_today_split_once_per_d
     );
     assert_eq!(crate::shell::sidebar_build_count(), 1);
 }
+
+#[test]
+fn overview_rate_keys_keep_each_value_and_unit_under_their_own_column() {
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let mut app = AppState::demo_fixture(theme, false);
+        app.current_proxy_bps = 1_048_576;
+        app.current_direct_bps = 17;
+        let mut rt = Runtime::new(
+            UiState::new(app, None),
+            shell::view,
+            (960.0, 640.0),
+            Env::new(dark, 2.0),
+        );
+        rt.frame(0.0);
+        for (prefix, label, num, unit) in [
+            ("ov-proxy", "代理", "1.00", "MB/s"),
+            ("ov-direct", "直连", "17", "B/s"),
+        ] {
+            assert_eq!(
+                texts_under_key(&rt, &format!("{prefix}-col")),
+                [label, num, unit]
+            );
+            assert_eq!(texts_under_key(&rt, &format!("{prefix}-rate")), [num, unit]);
+            assert_eq!(texts_under_key(&rt, &format!("{prefix}-num")), [num]);
+            assert_eq!(texts_under_key(&rt, &format!("{prefix}-unit")), [unit]);
+        }
+    }
+}

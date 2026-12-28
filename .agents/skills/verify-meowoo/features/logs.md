@@ -9,6 +9,7 @@ Logs let a user stream core logs, filter by severity (`全部`, `调试`, `信�
 
 - `logs-level-filter`: severity pills `lv-all`, `lv-dbg`, `lv-inf`, `lv-wrn`, `lv-err`, updating `log-count-summary`.
 - `logs-nomatch-reset`: distinguishes truly empty logs (`暂无日志输出`) from filtered no-match (`logs-nomatch`: `log-empty-state` + `log-clear-filter`).
+- Filtering matches timestamps, messages and modules. Only ASCII letters fold case. Search for Chinese text and punctuation as literal text, including a two-byte query beside a Chinese character.
 - `logs-search` / `logs-pause` / `logs-open-folder`: `log-search` (`Cmd+F`), `log-pause`, and `log-open-folder`.
 
 ## How to get to it (user POV)

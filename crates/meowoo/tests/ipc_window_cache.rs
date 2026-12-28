@@ -122,6 +122,40 @@ async fn last_window_releases_tables_until_reconnect_without_interrupting_tray()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_usage_is_omitted_from_each_welcome_without_mutating_the_resident() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, _rx) = mpsc::sync_channel(8);
+    let server = spawn_ipc_server(
+        IpcServerConfig::for_data_dir(dir.path()),
+        AppState::default(),
+        tx,
+        None,
+    )
+    .unwrap();
+    for enabled in [true, false] {
+        let stale = TrafficAccountingSummary {
+            as_of_unix: 1,
+            domain_history_enabled: enabled,
+            subscription_usages: [("stale".to_owned(), Default::default())].into(),
+            unclassified_by_day: vec![(1, 1024); 90],
+            ..Default::default()
+        };
+        server.publish_event(BackendEvent::TrafficAccounting(Box::new(stale.clone())));
+        let client = connect_ui_session(server.socket_path()).unwrap();
+        assert_eq!(
+            client.initial_state.traffic_accounting,
+            TrafficAccountingSummary {
+                domain_history_enabled: enabled,
+                ..Default::default()
+            }
+        );
+        assert_eq!(server.state_snapshot().traffic_accounting, stale);
+        client.disconnect_and_join();
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_traffic_cannot_restore_stale_rates_during_hibernation() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("ui.sock");
@@ -227,4 +261,57 @@ fn both_subscription_switch_events_discard_dns_answers() {
     settings.active_subscription_id = Some("nebula".into());
     state.apply_event(BackendEvent::Settings(Box::new(settings)));
     assert!(state.dns_answer.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn traffic_publication_reports_the_committed_background_rates() {
+    use meowoo_model::TunStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ui.sock");
+    let (tx, rx) = mpsc::sync_channel(8);
+    let mut app = AppState::demo_fixture(ThemePreference::Dark, true);
+    app.tun_status = TunStatus::Off;
+    app.system_proxy = SystemProxyState::Ours { port: 7890 };
+    let server = spawn_ipc_server(IpcServerConfig::new(path.clone()), app, tx, None).unwrap();
+    let tick = || {
+        BackendEvent::Traffic(TrafficSample {
+            up: 111,
+            down: 222,
+            up_total: 1001,
+            down_total: 2002,
+        })
+    };
+    let change = server.publish_with_traffic(tick()).unwrap();
+    assert!(change.was_taking_over && change.taking_over);
+    assert_eq!((change.up, change.down), (111, 222));
+    let session = connect_ui_session(&path).unwrap();
+    session.disconnect_and_join();
+    assert!(matches!(
+        rx.recv_timeout(TIMEOUT),
+        Ok(UiCommand::SetUiVisibility {
+            main_visible: false,
+            ..
+        })
+    ));
+    let change = server
+        .publish_with_traffic(BackendEvent::SystemProxy(SystemProxyState::Off))
+        .unwrap();
+    assert!(change.was_taking_over && !change.taking_over);
+    assert_eq!((change.up, change.down), (0, 0));
+    let change = server.publish_with_traffic(tick()).unwrap();
+    assert_eq!(
+        (change.taking_over, change.up, change.down),
+        server.tray_traffic_snapshot()
+    );
+    assert_eq!(server.tray_traffic_snapshot(), (false, 0, 0));
+    assert_eq!(
+        server.read_state(|s| (s.session_up_bytes, s.session_down_bytes)),
+        Some((1001, 2002))
+    );
+    assert!(
+        server
+            .publish_with_traffic(BackendEvent::Connections(Default::default()))
+            .is_none()
+    );
+    server.shutdown().await;
 }

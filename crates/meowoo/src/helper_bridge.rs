@@ -9,16 +9,15 @@ use std::time::Duration;
 
 use meowoo_core_manager::CoreStore;
 use meowoo_core_manager::paths::AppDirs;
-use meowoo_helper_proto::HelperStatus;
 use meowoo_model::{HelperServiceState, TunStatus};
 use meowoo_platform::helper::{
     HelperClient, HelperClientError, HelperEndpointPolicy, HelperInstallError,
     HelperInstallRequest, HelperServiceInstaller, collect_seed_geodata_files,
     current_effective_uid, locate_helper_binary,
 };
-use tokio::sync::mpsc as async_mpsc;
+use tokio::task::JoinHandle;
 
-const HELPER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const HELPER_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) const HELPER_STARTUP_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug)]
@@ -28,15 +27,31 @@ pub(crate) enum HelperOpError {
     Failed(String),
 }
 
-#[derive(Debug)]
-pub(crate) enum HelperAsyncMsg {
-    InstallFinished {
-        enable_tun_after: bool,
-        result: Result<HelperStatus, HelperOpError>,
-    },
-    UninstallFinished {
-        result: Result<(), HelperOpError>,
-    },
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum HelperAction {
+    Install { enable_tun_after: bool },
+    Uninstall,
+}
+
+type HelperResult = Result<(), HelperOpError>;
+
+impl HelperAction {
+    fn interrupted(self, e: tokio::task::JoinError) -> HelperOpError {
+        let action = match self {
+            Self::Install { .. } => "安装",
+            Self::Uninstall => "卸载",
+        };
+        HelperOpError::Failed(format!("{action}任务异常中断: {e}"))
+    }
+}
+
+impl From<HelperInstallError> for HelperOpError {
+    fn from(err: HelperInstallError) -> Self {
+        match err {
+            HelperInstallError::UserCanceled => Self::UserCanceled,
+            err => Self::Failed(err.to_string()),
+        }
+    }
 }
 
 pub(crate) struct HelperBridge<H: HelperServiceInstaller + 'static> {
@@ -48,10 +63,8 @@ pub(crate) struct HelperBridge<H: HelperServiceInstaller + 'static> {
     pub tun_status: TunStatus,
     pub tun_desired: bool,
     pub core_pid: Option<u32>,
-    pub op_in_flight: bool,
     pub consecutive_probe_failures: u32,
-    pub tx: async_mpsc::Sender<HelperAsyncMsg>,
-    pub rx: async_mpsc::Receiver<HelperAsyncMsg>,
+    pending: Option<(HelperAction, JoinHandle<HelperResult>)>,
 }
 
 impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
@@ -61,7 +74,6 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
         installer: Arc<H>,
         allow_installer_in_override: bool,
     ) -> Self {
-        let (tx, rx) = async_mpsc::channel(8);
         Self {
             policy,
             installer,
@@ -71,16 +83,22 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
             tun_status: TunStatus::Off,
             tun_desired: false,
             core_pid: None,
-            op_in_flight: false,
+            pending: None,
             consecutive_probe_failures: 0,
-            tx,
-            rx,
         }
     }
 
     #[must_use]
     pub fn client(&self) -> Option<HelperClient> {
         HelperClient::for_policy(&self.policy)
+    }
+
+    pub fn installation_probe(&self) -> Option<HelperClient> {
+        let client = self.client()?.with_timeout(HELPER_PROBE_TIMEOUT);
+        if client.socket_path() == Path::new(meowoo_platform::helper::DEFAULT_HELPER_SOCKET_PATH) {
+            return Some(client.with_expected_peer_uid(0));
+        }
+        Some(client)
     }
 
     #[must_use]
@@ -94,7 +112,7 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
 
     #[must_use]
     pub fn should_supervise_under_helper(&self) -> bool {
-        self.service_state == HelperServiceState::Installed && self.client().is_some()
+        self.service_state == HelperServiceState::Installed && self.policy.socket_path().is_some()
     }
 
     #[must_use]
@@ -110,13 +128,10 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
     }
 
     /// Probes the configured helper endpoint on startup or after failed/canceled operations.
-    pub async fn probe(&mut self) -> (HelperServiceState, TunStatus) {
+    pub async fn probe(&mut self) {
         let Some(client) = self.client() else {
-            self.service_state = HelperServiceState::NotInstalled;
-            self.tun_status = TunStatus::Off;
-            self.tun_desired = false;
-            self.core_pid = None;
-            return (self.service_state, self.tun_status.clone());
+            self.reset_service();
+            return;
         };
         match client.with_timeout(HELPER_PROBE_TIMEOUT).ping().await {
             Ok(status) => {
@@ -137,148 +152,149 @@ impl<H: HelperServiceInstaller + 'static> HelperBridge<H> {
                 installed,
                 expected,
             }) => {
-                self.service_state = HelperServiceState::VersionMismatch {
-                    installed,
-                    expected,
-                };
-                self.tun_status = TunStatus::HelperVersionMismatch {
-                    installed,
-                    expected,
-                };
+                self.note_mismatch(installed, expected);
                 self.tun_desired = false;
                 self.core_pid = None;
+            }
+            Err(_) if !matches!(self.tun_status, TunStatus::BlockedByOther { .. }) => {
+                self.reset_service()
             }
             Err(_) => {
                 self.service_state = HelperServiceState::NotInstalled;
-                if !matches!(self.tun_status, TunStatus::BlockedByOther { .. }) {
-                    self.tun_status = TunStatus::Off;
-                }
                 self.tun_desired = false;
                 self.core_pid = None;
             }
         }
-        (self.service_state, self.tun_status.clone())
     }
 
-    /// Spawns the one-time administrator install/upgrade flow off the actor loop so UI/traffic
-    /// events stay live while the macOS authorization dialog is open.
+    pub fn reset_service(&mut self) {
+        self.service_state = HelperServiceState::NotInstalled;
+        self.core_pid = None;
+        self.tun_desired = false;
+        self.tun_status = TunStatus::Off;
+    }
+
+    pub fn wants_tun(&self) -> bool {
+        self.tun_desired || self.tun_status.is_active()
+    }
+
+    pub fn binary(&self) -> Option<PathBuf> {
+        self.helper_binary_override
+            .clone()
+            .or_else(locate_helper_binary)
+    }
+
+    pub fn note_mismatch(&mut self, installed: u32, expected: u32) {
+        self.service_state = HelperServiceState::VersionMismatch {
+            installed,
+            expected,
+        };
+        self.tun_status = TunStatus::HelperVersionMismatch {
+            installed,
+            expected,
+        };
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn start(
+        &mut self,
+        action: HelperAction,
+        task: impl Future<Output = HelperResult> + Send + 'static,
+    ) {
+        self.service_state = match action {
+            HelperAction::Install { enable_tun_after } => {
+                if enable_tun_after
+                    || matches!(self.tun_status, TunStatus::HelperVersionMismatch { .. })
+                {
+                    self.tun_status = TunStatus::InstallingHelper;
+                }
+                HelperServiceState::Installing
+            }
+            HelperAction::Uninstall => HelperServiceState::Uninstalling,
+        };
+        self.pending = Some((action, tokio::spawn(task)));
+    }
+
+    pub async fn next(&mut self) -> (HelperAction, HelperResult) {
+        let Some((action, task)) = &mut self.pending else {
+            return std::future::pending().await;
+        };
+        let result = task
+            .await
+            .unwrap_or_else(|err| Err(action.interrupted(err)));
+        let action = *action;
+        self.pending = None;
+        (action, result)
+    }
+
+    pub fn installation(
+        &self,
+        dirs: &AppDirs,
+        source_helper_binary: PathBuf,
+        source_core_binary: Option<PathBuf>,
+        allow_uid: u32,
+    ) -> impl FnOnce() -> Result<(), HelperInstallError> + Send + 'static + use<H> {
+        let installer = self.installer.clone();
+        let request = HelperInstallRequest {
+            source_helper_binary,
+            source_core_binary,
+            source_geodata_files: collect_seed_geodata_files(&dirs.home_dir),
+            allow_uid,
+            log_file: Some(dirs.logs_dir.join("helper-installer.log")),
+        };
+        move || installer.install(&request)
+    }
+
     pub fn spawn_install(&mut self, dirs: &AppDirs, store: &CoreStore, enable_tun_after: bool) {
-        let Some(socket_path) = self.policy.socket_path().map(PathBuf::from) else {
+        let Some(client) = self.installation_probe() else {
             return;
         };
-        let installer = Arc::clone(&self.installer);
-        let helper_bin = self
-            .helper_binary_override
-            .clone()
-            .or_else(locate_helper_binary);
-        let core_bin = store.resolve_binary().ok();
-        let geodata_files = collect_seed_geodata_files(&dirs.home_dir);
-        let log_file = dirs.logs_dir.join("helper-installer.log");
-        let tx = self.tx.clone();
-
-        self.op_in_flight = true;
-        self.service_state = HelperServiceState::Installing;
-        if enable_tun_after || matches!(self.tun_status, TunStatus::HelperVersionMismatch { .. }) {
-            self.tun_status = TunStatus::InstallingHelper;
-        }
-
-        tokio::spawn(async move {
-            let Some(source_helper_binary) = helper_bin else {
-                let _ = tx
-                    .send(HelperAsyncMsg::InstallFinished {
-                        enable_tun_after,
-                        result: Err(HelperOpError::Failed(
-                            "未找到 meowoo-helper 可执行文件，请重新安装完整 Meowoo 应用包".into(),
-                        )),
-                    })
-                    .await;
-                return;
-            };
-            let allow_uid = match current_effective_uid() {
-                Ok(uid) => uid,
-                Err(e) => {
-                    let _ = tx
-                        .send(HelperAsyncMsg::InstallFinished {
-                            enable_tun_after,
-                            result: Err(HelperOpError::Failed(e.to_string())),
-                        })
-                        .await;
-                    return;
-                }
-            };
-            let req = HelperInstallRequest {
-                source_helper_binary,
-                source_core_binary: core_bin,
-                source_geodata_files: geodata_files,
-                allow_uid,
-                log_file: Some(log_file),
-            };
-            let install_res = tokio::task::spawn_blocking(move || installer.install(&req)).await;
-            let op_res = match install_res {
-                Ok(Ok(())) => {
-                    wait_for_helper_ready(&socket_path, HELPER_STARTUP_WAIT_TIMEOUT).await
-                }
-                Ok(Err(HelperInstallError::UserCanceled)) => Err(HelperOpError::UserCanceled),
-                Ok(Err(e)) => Err(HelperOpError::Failed(e.to_string())),
-                Err(e) => Err(HelperOpError::Failed(format!("安装任务异常中断: {e}"))),
-            };
-            let _ = tx
-                .send(HelperAsyncMsg::InstallFinished {
-                    enable_tun_after,
-                    result: op_res,
+        let install = self
+            .binary()
+            .ok_or_else(|| {
+                HelperOpError::Failed(
+                    "未找到 meowoo-helper 可执行文件，请重新安装完整 Meowoo 应用包".into(),
+                )
+            })
+            .and_then(|binary| {
+                let uid =
+                    current_effective_uid().map_err(|e| HelperOpError::Failed(e.to_string()))?;
+                Ok(self.installation(dirs, binary, store.resolve_binary().ok(), uid))
+            });
+        let action = HelperAction::Install { enable_tun_after };
+        self.start(action, async move {
+            tokio::task::spawn_blocking(install?)
+                .await
+                .map_err(|e| action.interrupted(e))??;
+            client
+                .wait_for_ready(HELPER_STARTUP_WAIT_TIMEOUT)
+                .await
+                .map(|_| ())
+                .map_err(|err| match err {
+                    HelperClientError::VersionMismatch {
+                        installed,
+                        expected,
+                    } => HelperOpError::VersionMismatch {
+                        installed,
+                        expected,
+                    },
+                    other => HelperOpError::Failed(other.to_string()),
                 })
-                .await;
         });
     }
 
-    /// Spawns the one-time administrator uninstall flow off the actor loop.
     pub fn spawn_uninstall(&mut self, dirs: &AppDirs) {
-        let installer = Arc::clone(&self.installer);
+        let installer = self.installer.clone();
         let log_file = dirs.logs_dir.join("helper-installer.log");
-        let tx = self.tx.clone();
-
-        self.op_in_flight = true;
-        self.service_state = HelperServiceState::Uninstalling;
-
-        tokio::spawn(async move {
-            let uninstall_res =
-                tokio::task::spawn_blocking(move || installer.uninstall(Some(&log_file))).await;
-            let op_res = match uninstall_res {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(HelperInstallError::UserCanceled)) => Err(HelperOpError::UserCanceled),
-                Ok(Err(e)) => Err(HelperOpError::Failed(e.to_string())),
-                Err(e) => Err(HelperOpError::Failed(format!("卸载任务异常中断: {e}"))),
-            };
-            let _ = tx
-                .send(HelperAsyncMsg::UninstallFinished { result: op_res })
-                .await;
+        let action = HelperAction::Uninstall;
+        self.start(action, async move {
+            tokio::task::spawn_blocking(move || installer.uninstall(Some(&log_file)))
+                .await
+                .map_err(|e| action.interrupted(e))?
+                .map_err(Into::into)
         });
     }
-}
-
-pub(crate) async fn wait_for_helper_ready(
-    socket_path: &Path,
-    timeout: Duration,
-) -> Result<HelperStatus, HelperOpError> {
-    let mut client =
-        HelperClient::new(socket_path.to_path_buf()).with_timeout(HELPER_PROBE_TIMEOUT);
-    if cfg!(debug_assertions)
-        && socket_path != Path::new(meowoo_platform::helper::DEFAULT_HELPER_SOCKET_PATH)
-        && let Ok(uid) = current_effective_uid()
-    {
-        client = client.with_expected_peer_uid(uid);
-    }
-    client
-        .wait_for_ready(timeout)
-        .await
-        .map_err(|err| match err {
-            HelperClientError::VersionMismatch {
-                installed,
-                expected,
-            } => HelperOpError::VersionMismatch {
-                installed,
-                expected,
-            },
-            other => HelperOpError::Failed(format!("{other}")),
-        })
 }

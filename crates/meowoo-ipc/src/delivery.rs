@@ -77,9 +77,7 @@ impl EventQueue {
             for (index, old) in self.events.iter().enumerate().rev() {
                 match &**old {
                     BackendEvent::Connections(previous) => {
-                        if !next.rates_sampled {
-                            next.measure_rates(&previous.byte_totals());
-                        }
+                        next.measure_rates_from(previous);
                         self.events.remove(index);
                         return true;
                     }
@@ -91,9 +89,20 @@ impl EventQueue {
                 }
             }
         } else {
-            self.events.retain(|old| {
-                discriminant(&**old) != discriminant(event) || delivery(old) != Delivery::Snapshot
-            });
+            let same = |old: &BackendEvent| {
+                discriminant(old) == discriminant(event) && delivery(old) == Delivery::Snapshot
+            };
+            if let Some(index) = self.events.iter().rposition(|old| same(old)) {
+                // Entries at or beyond log_limit were already merged on insertion.
+                if index < self.log_limit {
+                    self.events.retain(|old| !same(old));
+                } else if self.events.len() - index <= 2 {
+                    // Swapping with the back preserves FIFO order for the final two slots.
+                    self.events.swap_remove_back(index);
+                } else {
+                    self.events.remove(index);
+                }
+            }
         }
         true
     }
@@ -102,8 +111,8 @@ impl EventQueue {
         self.events.pop_front()
     }
 
-    pub(crate) fn restore_front(&mut self, event: BackendEvent) {
-        self.events.push_front(Box::new(event));
+    pub(crate) fn restore_front(&mut self, event: Box<BackendEvent>) {
+        self.events.push_front(event);
     }
 }
 
@@ -122,6 +131,83 @@ mod tests {
             }],
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn fast_replacement_only_applies_to_an_already_merged_tail() {
+        let mut queue = EventQueue::new(4, 8);
+        let tick = |down| {
+            BackendEvent::Traffic(meowoo_model::TrafficSample {
+                down,
+                ..Default::default()
+            })
+        };
+        let marker = BackendEvent::ExitChecking(42);
+        for event in [tick(1), marker.clone(), tick(2), tick(3), tick(4), tick(5)] {
+            assert_eq!(queue.push(Box::new(event)), Ok(true));
+        }
+        // Dropping below the threshold allows unmerged samples again.
+        for sample in 6..=10 {
+            assert_eq!(queue.push(Box::new(tick(sample))), Ok(true));
+        }
+        assert_eq!(queue.pop().as_deref(), Some(&marker));
+        assert_eq!(queue.pop().as_deref(), Some(&tick(10)));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn mixed_bursts_and_partial_drains_match_full_snapshot_scans() {
+        for threshold in [0, 1, 4, 16] {
+            let mut expected = EventQueue::new(threshold, 24);
+            let mut actual = EventQueue::new(threshold, 24);
+            let mut seed = 7_u64;
+            for i in 0..5000 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let event = match seed >> 60 {
+                    0 => BackendEvent::Settings(Box::default()),
+                    1 => BackendEvent::LogsBatch(vec![]),
+                    2 => BackendEvent::AppUpdateStatus(AppUpdateStatus::Checking { manual: true }),
+                    3 => BackendEvent::ExitChecking(i),
+                    4 => reading(i),
+                    5..=7 => BackendEvent::AppUpdateStatus(AppUpdateStatus::Downloading {
+                        version: String::new(),
+                        received_bytes: i,
+                        total_bytes: 5000,
+                    }),
+                    8..=10 => BackendEvent::ProcessMemory(Default::default()),
+                    _ => BackendEvent::Traffic(meowoo_model::TrafficSample {
+                        down: i,
+                        ..Default::default()
+                    }),
+                };
+                let got = actual.push(Box::new(event.clone()));
+                let result = if expected.events.len() >= threshold
+                    && delivery(&event) == Delivery::Snapshot
+                    && !matches!(event, BackendEvent::Connections(_))
+                {
+                    expected.events.retain(|old| {
+                        discriminant(&**old) != discriminant(&event)
+                            || delivery(old) != Delivery::Snapshot
+                    });
+                    expected.events.push_back(Box::new(event));
+                    Ok(true)
+                } else {
+                    expected.push(Box::new(event))
+                };
+                assert_eq!(got, result);
+                if seed & 3 == 0 {
+                    assert_eq!(actual.pop(), expected.pop());
+                } else if seed & 7 == 1
+                    && let Some(front) = actual.pop()
+                {
+                    actual.restore_front(front);
+                }
+                assert_eq!(
+                    actual.events, expected.events,
+                    "step {i}, threshold {threshold}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -152,6 +238,48 @@ mod tests {
                 state.apply_event(*event);
             }
             assert_eq!(state.connections.connections[0].down_speed, expected);
+        }
+    }
+
+    #[test]
+    fn coalescing_matches_totals_with_duplicates_resets_and_presampled_rates() {
+        let row = |id: &str, upload, download| ConnectionEntry {
+            id: id.into(),
+            upload,
+            download,
+            ..Default::default()
+        };
+        let previous = ConnectionsSnapshot {
+            connections: vec![row("x", 60, 1), row("a", 88, 200), row("x", 20, 15)],
+            ..Default::default()
+        };
+        let next = ConnectionsSnapshot {
+            connections: vec![
+                row("x", 31, 17),
+                row("a", 9, 201),
+                row("new", 800, 700),
+                row("x", 22, 10),
+            ],
+            ..Default::default()
+        };
+        let mut expected = next.clone();
+        expected.measure_rates(&previous.byte_totals());
+        for mut snapshot in [next, expected.clone()] {
+            if snapshot.rates_sampled {
+                snapshot.connections[0].up_speed = 99;
+                expected.connections[0].up_speed = 99;
+            }
+            let mut queue = EventQueue::new(1, 2);
+            for data in [previous.clone(), snapshot] {
+                queue
+                    .push(Box::new(BackendEvent::Connections(data)))
+                    .unwrap();
+            }
+            assert_eq!(
+                *queue.pop().unwrap(),
+                BackendEvent::Connections(expected.clone())
+            );
+            assert!(queue.is_empty());
         }
     }
 

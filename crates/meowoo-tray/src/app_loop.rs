@@ -81,17 +81,4 @@ mod imp {
     pub fn stop_accessory_app_loop() {}
 }
 
-/// Runs the macOS AppKit main event loop in `Accessory` mode on the OS main thread.
-pub fn run_accessory_app_loop(on_started: impl FnOnce()) -> bool {
-    imp::run_accessory_app_loop(on_started)
-}
-
-/// Dispatches `work` asynchronously onto the AppKit main thread queue.
-pub fn dispatch_to_main(work: impl FnOnce() + Send + 'static) {
-    imp::dispatch_to_main(work);
-}
-
-/// Stops the AppKit `Accessory` main loop cleanly from any thread.
-pub fn stop_accessory_app_loop() {
-    imp::stop_accessory_app_loop();
-}
+pub use imp::{dispatch_to_main, run_accessory_app_loop, stop_accessory_app_loop};

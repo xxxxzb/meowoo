@@ -267,7 +267,7 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         mixed_port: port,
         ..AppSettings::default()
     };
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -319,7 +319,7 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     }
     assert!(user_started, "core should initially start in user mode");
 
-    cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun ON");
+    cmd_tx.try_send(UiCommand::ToggleTun).expect("ToggleTun ON");
     let mut saw_installing = false;
     let mut helper_pid: Option<u32> = None;
     let mut tun_running = false;
@@ -346,7 +346,9 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     assert!(tun_running, "expected TunStatus::Running after install");
     let pid_under_helper = helper_pid.expect("expected Running with under_helper == true");
 
-    cmd_tx.send(UiCommand::ToggleTun).expect("ToggleTun OFF");
+    cmd_tx
+        .try_send(UiCommand::ToggleTun)
+        .expect("ToggleTun OFF");
     let off_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut tun_off = false;
     while tokio::time::Instant::now() < off_deadline {
@@ -410,7 +412,7 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
     );
 
     cmd_tx
-        .send(UiCommand::UninstallHelper)
+        .try_send(UiCommand::UninstallHelper)
         .expect("UninstallHelper");
     let uninst_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut back_to_user = false;
@@ -450,7 +452,7 @@ async fn live_backend_helper_takeover_hot_tun_toggle_disconnect_recovery_and_uni
         "mixed port must remain live after migrating back to user-mode core"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")
@@ -501,7 +503,7 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
     let install_calls = Arc::new(AtomicU32::new(0));
     let uninstall_calls = Arc::new(AtomicU32::new(0));
     let iso_port = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(128);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -562,12 +564,12 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
         "isolated instance should still run user-mode core"
     );
 
-    cmd_tx.send(UiCommand::ToggleTun).expect("toggle tun");
+    cmd_tx.try_send(UiCommand::ToggleTun).expect("toggle tun");
     cmd_tx
-        .send(UiCommand::InstallHelper)
+        .try_send(UiCommand::InstallHelper)
         .expect("install helper");
     cmd_tx
-        .send(UiCommand::UninstallHelper)
+        .try_send(UiCommand::UninstallHelper)
         .expect("uninstall helper");
     let toast_dl = tokio::time::Instant::now() + Duration::from_secs(4);
     let mut isolation_toasts = 0usize;
@@ -588,7 +590,7 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
     assert_eq!(install_calls.load(Ordering::Acquire), 0);
     assert_eq!(uninstall_calls.load(Ordering::Acquire), 0);
 
-    cmd_tx.send(UiCommand::Quit).expect("quit isolated");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit isolated");
     tokio::time::timeout(Duration::from_secs(6), iso_actor)
         .await
         .expect("iso shutdown timeout")
@@ -757,7 +759,7 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
     }
 
     let port2 = pick_free_port();
-    let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx2, cmd_rx2) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(128);
     let waker2: SharedWaker = Arc::new(Mutex::new(None));
     let sysproxy2 = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -834,7 +836,7 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
     );
 
     cmd_tx2
-        .send(UiCommand::InstallHelper)
+        .try_send(UiCommand::InstallHelper)
         .expect("InstallHelper repair");
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut saw_installed = false;
@@ -868,7 +870,7 @@ async fn live_backend_helper_version_mismatch_repair_and_isolation_guard() {
         "expected core supervision transferred under helper after repair"
     );
 
-    cmd_tx2.send(UiCommand::Quit).expect("quit repaired");
+    cmd_tx2.try_send(UiCommand::Quit).expect("quit repaired");
     tokio::time::timeout(Duration::from_secs(6), actor2)
         .await
         .expect("repaired shutdown timeout")

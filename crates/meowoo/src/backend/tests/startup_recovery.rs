@@ -26,7 +26,7 @@ async fn cold_start_tun_recovery_uses_two_phase_hot_switch_and_retries_transient
     };
     save_settings(&dirs, &settings).unwrap();
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_deps(
         BackendDeps {
@@ -102,7 +102,7 @@ async fn cold_start_tun_recovery_uses_two_phase_hot_switch_and_retries_transient
         "recovered cold start must emit zero conflict or TUN failure toasts: {toasts:?}"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("actor shutdown timeout")
@@ -141,7 +141,7 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         .force_takeover(saved_port.get())
         .expect("seed inherited OS proxy");
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_deps(
         BackendDeps {
@@ -195,7 +195,7 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         "startup-inherited active system proxy must be persisted to settings.json"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("actor shutdown timeout")
@@ -254,8 +254,8 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
         .reconcile_core(&machine.status, saved_port.get(), &emit)
         .await;
     let done = coord
-        .done_rx
-        .recv()
+        .writes
+        .join_next()
         .await
         .expect("startup auto-restore completion");
     coord.finish_task(done, &mut fail_settings, &fail_dirs, &emit);
@@ -277,8 +277,12 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
 
     fail_writes.store(false, Ordering::Release);
     let intended = coord.toggle_for_core(true, saved_port.get(), &emit);
-    persist_session_proxy_expectation_value(&mut fail_settings, intended, &fail_dirs, &emit);
-    let done2 = coord.done_rx.recv().await.expect("explicit toggle done");
+    LAST_PROXY.save(&mut fail_settings, &fail_dirs, &emit, intended);
+    let done2 = coord
+        .writes
+        .join_next()
+        .await
+        .expect("explicit toggle done");
     coord.finish_task(done2, &mut fail_settings, &fail_dirs, &emit);
     assert_eq!(
         crate::load_settings_with_env(&fail_dirs, false, None).last_session_sysproxy_enabled,
@@ -286,12 +290,120 @@ async fn legacy_settings_defaults_to_rule_startup_inherits_state_and_preserves_s
     );
     let intended_off = coord.toggle_for_core(true, saved_port.get(), &emit);
     assert!(!intended_off);
-    persist_session_proxy_expectation_value(&mut fail_settings, intended_off, &fail_dirs, &emit);
-    let done3 = coord.done_rx.recv().await.expect("explicit disable done");
+    LAST_PROXY.save(&mut fail_settings, &fail_dirs, &emit, intended_off);
+    let done3 = coord
+        .writes
+        .join_next()
+        .await
+        .expect("explicit disable done");
     coord.finish_task(done3, &mut fail_settings, &fail_dirs, &emit);
     assert_eq!(
         crate::load_settings_with_env(&fail_dirs, false, None).last_session_sysproxy_enabled,
         Some(false)
     );
     assert!(!coord.desired_enabled_for_persistence());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn user_rebind_reaps_candidates_on_health_failure_and_cancellation() {
+    use std::os::unix::fs::PermissionsExt;
+    let (temp, mut rt, events) = validated_runtime();
+    let binary = temp.path().join("fake-core");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+case "$1" in
+-v) echo 'Meow Meta 0.30.5+local' ;;
+-t) test -s "$6" ;;
+*) echo "$$" >> "$0.pids"
+   exec /bin/sleep 30 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    rt.store = CoreStore::new(rt.dirs.clone(), Some(binary.clone()));
+    assert_eq!(rt.store.resolve_binary().unwrap(), binary);
+    let api = RestartMockHelper::start(temp.path()).await;
+    let old = pick_free_port();
+    api.seed_running_core(old, OutboundMode::Rule, false).await;
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let new = Port::try_new(reserved.local_addr().unwrap().port()).unwrap();
+    rt.active_port = old;
+    rt.settings.mixed_port = old;
+    rt.client = Some(CoreClient::new(
+        ControlEndpoint::Unix(api.api_sock.clone()),
+        None,
+    ));
+    let error = rt.restart_core_on_port(new, old).await.unwrap_err();
+    assert!(error.contains(&format!("已恢复原端口 {old}")), "{error}");
+    let pid = rt.managed_core.as_ref().and_then(ManagedCore::pid).unwrap();
+    let wait_for_starts = async |count| {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let text =
+                    std::fs::read_to_string(binary.with_extension("pids")).unwrap_or_default();
+                let pids = text
+                    .lines()
+                    .filter_map(|s| s.parse::<u32>().ok())
+                    .collect::<Vec<_>>();
+                if pids.len() >= count {
+                    break pids;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let pids = wait_for_starts(2).await;
+    assert_eq!(pids.len(), 2);
+    assert!(!ManagedCore::recorded_process_exists(pids[0]));
+    assert_eq!(pids[1], pid);
+    assert_eq!(rt.machine.status.running_pid(), Some(pid));
+    assert_eq!(rt.machine.status.running_version(), Some("0.30.5+local"));
+    assert!(!rt.machine.status.is_under_helper());
+    assert_eq!(
+        rt.client
+            .as_ref()
+            .unwrap()
+            .configs()
+            .await
+            .unwrap()
+            .mixed_port,
+        old.get()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(),
+        rt.render_active(None, false).unwrap()
+    );
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| matches!(e, BackendEvent::CoreStatus(_)))
+            .count(),
+        1
+    );
+    let starts = tokio::select! {
+        result = rt.restart_core_on_port(new, old) => panic!("unexpected completion: {result:?}"),
+        starts = wait_for_starts(3) => starts,
+    };
+    assert!(rt.managed_core.is_none());
+    assert!(!rt.dirs.pid_file.exists());
+    assert!(!ManagedCore::recorded_process_exists(pid));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while ManagedCore::recorded_process_exists(starts[2]) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e, BackendEvent::CoreStatus(_)))
+    );
+    api.shutdown().await;
 }

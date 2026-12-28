@@ -233,7 +233,7 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
         helper: HelperBridge<SessionMockInstaller>,
         enable_tun_and_proxy: bool,
     ) -> (Port, SystemProxyState, bool, OutboundMode, Vec<ToastNotice>) {
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+        let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
         let actor = tokio::spawn(run_backend_with_deps(
             BackendDeps {
@@ -276,10 +276,12 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
                 }
             }
             if !toggled && running {
-                cmd_tx.send(UiCommand::ToggleTun).expect("tun on");
-                cmd_tx.send(UiCommand::ToggleSystemProxy).expect("proxy on");
+                cmd_tx.try_send(UiCommand::ToggleTun).expect("tun on");
                 cmd_tx
-                    .send(UiCommand::SetMode(OutboundMode::Global))
+                    .try_send(UiCommand::ToggleSystemProxy)
+                    .expect("proxy on");
+                cmd_tx
+                    .try_send(UiCommand::SetMode(OutboundMode::Global))
                     .expect("mode global");
                 toggled = true;
             }
@@ -315,7 +317,7 @@ async fn live_backend_session_port_tun_and_sysproxy_survive_open_restart_and_upd
             "session must observe Global outbound mode"
         );
 
-        cmd_tx.send(UiCommand::Quit).expect("quit");
+        cmd_tx.try_send(UiCommand::Quit).expect("quit");
         tokio::time::timeout(Duration::from_secs(20), actor)
             .await
             .expect("session shutdown timeout")

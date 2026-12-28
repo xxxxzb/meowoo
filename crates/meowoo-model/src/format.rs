@@ -1,95 +1,100 @@
 //! Pure display formatters, region classification, Fake-IP checks, and secret redaction.
 
+use std::fmt::Write as _;
+
+use crate::traffic_stats::{CivilDate, MAX_UTC_DAY, utc_date_from_unix_u64};
 use crate::types::RegionCode;
 
 /// Formats a bytes-per-second rate into `(numeric_str, unit)` matching the precision-instrument design.
 #[must_use]
 pub fn format_rate(bps: u64) -> (String, &'static str) {
-    const MIB: f64 = 1_048_576.0;
-    const KIB: f64 = 1_024.0;
-    if bps >= 1_048_576 {
-        let mb = bps as f64 / MIB;
-        if mb >= 10.0 {
-            (format!("{mb:.1}"), "MB/s")
-        } else {
-            (format!("{mb:.2}"), "MB/s")
+    match bps {
+        ..1024 => (bps.to_string(), "B/s"),
+        1024..1_048_576 => (((bps + 512) / 1024).to_string(), "KB/s"),
+        _ => {
+            let mb = bps as f64 / 1_048_576.0;
+            let precision = if mb >= 10.0 { 1 } else { 2 };
+            (format!("{mb:.precision$}"), "MB/s")
         }
-    } else if bps >= 1_024 {
-        let kb = (bps as f64 / KIB).round() as u64;
-        (kb.to_string(), "KB/s")
-    } else {
-        (bps.to_string(), "B/s")
     }
 }
 
 #[must_use]
 pub fn format_rate_inline(bps: u64) -> String {
-    let (v, u) = format_rate(bps);
-    format!("{v} {u}")
+    let (mut value, unit) = format_rate(bps);
+    value.push(' ');
+    value.push_str(unit);
+    value
 }
 
 /// Compact two-line menu bar rate format starting from `K` with at most 3 significant digits
 /// (e.g. `"0K"`, `"826K"`, `"12.4M"`, `"100M"`, `"1.0G"`).
 #[must_use]
 pub fn format_rate_compact(bps: u64) -> String {
-    const KIB: f64 = 1_024.0;
-    const MIB: f64 = 1_048_576.0;
-    const GIB: f64 = 1_073_741_824.0;
-
-    if bps < 1_024 {
+    if bps < 1024 {
         return "0K".into();
     }
-
-    let kb = (bps as f64 / KIB).round() as u64;
-    if kb < 1_000 {
-        return format!("{kb}K");
+    if bps < 1000 * 1024 - 512 {
+        return format!("{}K", (bps + 512) / 1024);
     }
-
-    let mb_tenths = ((bps as f64 / MIB) * 10.0).round() as u64;
-    if mb_tenths < 1_000 {
-        return format!("{}.{}M", mb_tenths / 10, mb_tenths % 10);
-    }
-
-    let mb = (bps as f64 / MIB).round() as u64;
-    if mb < 1_000 {
-        return format!("{mb}M");
-    }
-
-    let gb_tenths = ((bps as f64 / GIB) * 10.0).round() as u64;
-    if gb_tenths < 1_000 {
-        format!("{}.{}G", gb_tenths / 10, gb_tenths % 10)
+    let mb = bps as f64 / 1_048_576.0;
+    let (value, unit) = if mb < 999.5 {
+        (mb, 'M')
     } else {
-        let gb = (bps as f64 / GIB).round() as u64;
-        format!("{gb}G")
+        (mb / 1024.0, 'G')
+    };
+    let tenths = (value * 10.0).round() as u64;
+    if tenths < 1000 {
+        format_tenths(tenths, unit)
+    } else {
+        format!("{}{unit}", value.round() as u64)
     }
 }
 
-/// Formats cumulative byte totals into `(numeric_str, unit)`.
+pub(crate) fn format_tenths(tenths: u64, unit: char) -> String {
+    let mut label = String::with_capacity(5);
+    let _ = write!(label, "{}.", tenths / 10);
+    label.push(char::from(b'0' + (tenths % 10) as u8));
+    label.push(unit);
+    label
+}
+
+fn byte_scale(bytes: u64) -> (f64, usize, &'static str) {
+    match bytes {
+        ..1_048_576 => (bytes as f64 / 1024.0, 0, "KB"),
+        1_048_576..1_073_741_824 => (
+            bytes as f64 / 1_048_576.0,
+            usize::from(bytes < 100 * 1_048_576),
+            "MB",
+        ),
+        _ => (bytes as f64 / 1_073_741_824.0, 2, "GB"),
+    }
+}
+
+/// Formats cumulative byte totals into (numeric string, unit).
 #[must_use]
 pub fn format_bytes_parts(bytes: u64) -> (String, &'static str) {
-    const GIB: f64 = 1_073_741_824.0;
-    const MIB: f64 = 1_048_576.0;
-    const KIB: f64 = 1_024.0;
-    if bytes >= 1_073_741_824 {
-        (format!("{:.2}", bytes as f64 / GIB), "GB")
-    } else if bytes >= 1_048_576 {
-        let mb = bytes as f64 / MIB;
-        if mb >= 100.0 {
-            (format!("{mb:.0}"), "MB")
-        } else {
-            (format!("{mb:.1}"), "MB")
-        }
-    } else if bytes >= 1_024 {
-        (format!("{:.0}", bytes as f64 / KIB), "KB")
-    } else {
-        (bytes.to_string(), "B")
+    if bytes < 1024 {
+        return (bytes.to_string(), "B");
     }
+    let (value, precision, unit) = byte_scale(bytes);
+    (format!("{value:.precision$}"), unit)
+}
+
+pub(crate) fn write_bytes(out: &mut String, bytes: u64) {
+    if bytes < 1024 {
+        let _ = write!(out, "{bytes} B");
+        return;
+    }
+    let (value, precision, unit) = byte_scale(bytes);
+    let _ = write!(out, "{value:.precision$} {unit}");
 }
 
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
-    let (v, u) = format_bytes_parts(bytes);
-    format!("{v} {u}")
+    let mut label = String::with_capacity(16);
+    write_bytes(&mut label, bytes);
+    label
 }
 
 #[must_use]
@@ -114,296 +119,229 @@ pub fn format_duration_short(secs: u64) -> String {
 /// Formats an integer with ASCII thousands separators (`1284` -> `"1,284"`).
 #[must_use]
 pub fn format_count(n: u64) -> String {
-    let raw = n.to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3);
-    for (idx, ch) in raw.chars().rev().enumerate() {
-        if idx > 0 && idx % 3 == 0 {
-            out.push(',');
-        }
-        out.push(ch);
+    let mut raw = n.to_string();
+    let mut pos = raw.len();
+    while pos > 3 {
+        pos -= 3;
+        raw.insert(pos, ',');
     }
-    out.chars().rev().collect()
+    raw
 }
 
 /// Classifies a proxy node name into a region bucket using provider-agnostic keyword matching.
 #[must_use]
 pub fn classify_region(name: &str) -> RegionCode {
-    if name.contains("香港")
-        || name.contains("🇭🇰")
-        || contains_word_ignore_case(name, "HK")
-        || contains_ascii_ignore_case(name, "HONG KONG")
-    {
-        RegionCode::Hk
-    } else if name.contains("日本")
-        || name.contains("东京")
-        || name.contains("大阪")
-        || name.contains("🇯🇵")
-        || contains_word_ignore_case(name, "JP")
-        || contains_ascii_ignore_case(name, "TOKYO")
-        || contains_ascii_ignore_case(name, "JAPAN")
-    {
-        RegionCode::Jp
-    } else if name.contains("新加坡")
-        || name.contains("狮城")
-        || name.contains("🇸🇬")
-        || contains_word_ignore_case(name, "SG")
-        || contains_ascii_ignore_case(name, "SINGAPORE")
-    {
-        RegionCode::Sg
-    } else if name.contains("美国")
-        || name.contains("洛杉矶")
-        || name.contains("圣何塞")
-        || name.contains("纽约")
-        || name.contains("西雅图")
-        || name.contains("🇺🇸")
-        || contains_word_ignore_case(name, "US")
-        || contains_ascii_ignore_case(name, "AMERICA")
-    {
-        RegionCode::Us
-    } else if name.contains("台湾")
-        || name.contains("台北")
-        || name.contains("🇹🇼")
-        || contains_word_ignore_case(name, "TW")
-        || contains_ascii_ignore_case(name, "TAIWAN")
-    {
-        RegionCode::Tw
-    } else if name.contains("英国")
-        || name.contains("伦敦")
-        || name.contains("德国")
-        || name.contains("法兰克福")
-        || name.contains("荷兰")
-        || name.contains("法国")
-        || name.contains("欧洲")
-        || name.contains("🇬🇧")
-        || name.contains("🇩🇪")
-        || contains_word_ignore_case(name, "GB")
-        || contains_word_ignore_case(name, "UK")
-        || contains_word_ignore_case(name, "DE")
-        || contains_word_ignore_case(name, "NL")
-        || contains_word_ignore_case(name, "FR")
-        || contains_word_ignore_case(name, "EU")
-    {
-        RegionCode::Eu
-    } else {
-        RegionCode::Other
-    }
+    node_region(name, false).0
 }
 
-/// Two-letter badge shown on node tiles and exit cards (e.g. `JP`, `HK`, `GB`, `DE`).
 #[must_use]
 pub fn country_badge(name: &str) -> &'static str {
-    if name.contains("伦敦")
-        || name.contains("英国")
-        || name.contains("🇬🇧")
-        || contains_word_ignore_case(name, "GB")
-        || contains_word_ignore_case(name, "UK")
-    {
-        return "GB";
-    }
-    if name.contains("法兰克福")
-        || name.contains("德国")
-        || name.contains("🇩🇪")
-        || contains_word_ignore_case(name, "DE")
-    {
-        return "DE";
-    }
-    if name.contains("荷兰") || name.contains("🇳🇱") || contains_word_ignore_case(name, "NL")
-    {
-        return "NL";
-    }
-    if name.contains("法国") || name.contains("🇫🇷") || contains_word_ignore_case(name, "FR")
-    {
-        return "FR";
-    }
-    classify_region(name).badge()
+    let (region, badge) = node_region(name, true);
+    badge.unwrap_or_else(|| region.badge())
 }
 
-fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
-    let needle_bytes = needle.as_bytes();
-    if needle_bytes.is_empty() {
-        return true;
+fn node_region(name: &str, detailed: bool) -> (RegionCode, Option<&'static str>) {
+    use RegionCode::*;
+    let mut region = Other;
+    let mut country = None;
+    let bytes = name.as_bytes();
+    let alnum = |i| bytes.get(i).is_some_and(u8::is_ascii_alphanumeric);
+    for (i, ch) in name.char_indices() {
+        if ch.is_ascii() && !ch.is_ascii_alphabetic() {
+            continue;
+        }
+        let tail = &name[i..];
+        let starts = |key: &[u8]| {
+            tail.as_bytes()
+                .get(..key.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(key))
+        };
+        let key = match ch.to_ascii_uppercase() {
+            '香' if tail.starts_with("香港") => *b"HK",
+            '日' if tail.starts_with("日本") => *b"JP",
+            '东' if tail.starts_with("东京") => *b"JP",
+            '大' if tail.starts_with("大阪") => *b"JP",
+            '新' if tail.starts_with("新加坡") => *b"SG",
+            '狮' if tail.starts_with("狮城") => *b"SG",
+            '美' if tail.starts_with("美国") => *b"US",
+            '洛' if tail.starts_with("洛杉矶") => *b"US",
+            '圣' if tail.starts_with("圣何塞") => *b"US",
+            '纽' if tail.starts_with("纽约") => *b"US",
+            '西' if tail.starts_with("西雅图") => *b"US",
+            '台' if tail.starts_with("台湾") || tail.starts_with("台北") => *b"TW",
+            '英' if tail.starts_with("英国") => *b"GB",
+            '伦' if tail.starts_with("伦敦") => *b"GB",
+            '德' if tail.starts_with("德国") => *b"DE",
+            '法' if tail.starts_with("法兰克福") => *b"DE",
+            '荷' if tail.starts_with("荷兰") => *b"NL",
+            '法' if tail.starts_with("法国") => *b"FR",
+            '欧' if tail.starts_with("欧洲") => *b"EU",
+            '🇦'..='🇿' => {
+                let Some(next @ '🇦'..='🇿') = tail.chars().nth(1) else {
+                    continue;
+                };
+                let flag = [ch, next].map(|c| b'A' + (c as u32 - '🇦' as u32) as u8);
+                match &flag {
+                    b"HK" | b"JP" | b"SG" | b"US" | b"TW" | b"GB" | b"DE" => flag,
+                    b"NL" | b"FR" if detailed => flag,
+                    _ => continue,
+                }
+            }
+            'H' if starts(b"HONG KONG") => *b"HK",
+            'J' if starts(b"JAPAN") => *b"JP",
+            'T' if starts(b"TOKYO") => *b"JP",
+            'S' if starts(b"SINGAPORE") => *b"SG",
+            'A' if starts(b"AMERICA") => *b"US",
+            'T' if starts(b"TAIWAN") => *b"TW",
+            ch if ch.is_ascii() && (i == 0 || !alnum(i - 1)) && !alnum(i + 2) => {
+                let Some(code) = tail.as_bytes().first_chunk::<2>() else {
+                    continue;
+                };
+                code.map(|b| b.to_ascii_uppercase())
+            }
+            _ => continue,
+        };
+        match &key {
+            b"HK" if !detailed => return (Hk, None),
+            b"HK" => region = Hk,
+            b"JP" => region = region.min(Jp),
+            b"SG" => region = region.min(Sg),
+            b"US" => region = region.min(Us),
+            b"TW" => region = region.min(Tw),
+            b"GB" | b"UK" if detailed => return (Eu, Some("GB")),
+            b"DE" if detailed => country = Some("DE"),
+            b"NL" if detailed && country != Some("DE") => country = Some("NL"),
+            b"FR" if detailed && country.is_none() => country = Some("FR"),
+            b"GB" | b"UK" | b"DE" | b"NL" | b"FR" | b"EU" => region = region.min(Eu),
+            _ => {}
+        }
     }
-    haystack
-        .as_bytes()
-        .windows(needle_bytes.len())
-        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
-}
-
-fn contains_word_ignore_case(haystack: &str, needle: &str) -> bool {
-    haystack
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part.eq_ignore_ascii_case(needle))
+    (region, country)
 }
 
 /// Returns true if an IPv4 string falls in RFC 2544 benchmark range `198.18.0.0/15` (standard Fake-IP pool).
 #[must_use]
 pub fn is_fake_ip(ip: &str) -> bool {
-    let mut octets = ip.trim().split('.');
-    let Some(a) = octets.next().and_then(|s| s.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(b) = octets.next().and_then(|s| s.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(_) = octets.next().and_then(|s| s.parse::<u8>().ok()) else {
-        return false;
-    };
-    let Some(_) = octets.next().and_then(|s| s.parse::<u8>().ok()) else {
-        return false;
-    };
-    octets.next().is_none() && a == 198 && (b == 18 || b == 19)
+    let mut parts = ip.trim().split('.').map(|part| part.parse::<u8>());
+    matches!(parts.next(), Some(Ok(198)))
+        && matches!(parts.next(), Some(Ok(18 | 19)))
+        && matches!(parts.next(), Some(Ok(_)))
+        && matches!(parts.next(), Some(Ok(_)))
+        && parts.next().is_none()
 }
 
 /// Redacts a subscription URL down to `scheme://host` so tokens/paths never leak into UI, logs, or errors.
 #[must_use]
 pub fn redact_subscription_url(url: &str) -> String {
-    let trimmed = url.trim();
-    if let Some((scheme, rest)) = trimmed.split_once("://")
-        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    let url = url.trim();
+    if let Some(scheme @ ("http://" | "https://")) = crate::settings::source_scheme(url)
+        && let Some(host) = subscription_host(&url[scheme.len()..])
     {
-        let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        if !host.is_empty() {
-            return format!("{}://{host}", scheme.to_ascii_lowercase());
-        }
+        return [scheme, host].concat();
     }
     "订阅链接".into()
 }
 
+fn subscription_host(rest: &str) -> Option<&str> {
+    let authority = rest.split(['/', '?', '#', '\\']).next()?;
+    authority.rsplit('@').next().filter(|host| !host.is_empty())
+}
+
 /// Keeps only the host of HTTP(S) URLs and hides node share payloads in diagnostics.
 #[must_use]
-pub fn redact_urls_in_text(input: &str) -> String {
-    let bytes = input.as_bytes();
+pub fn redact_urls_in_text(mut input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut pos = 0usize;
-
-    while pos < bytes.len() {
-        let Some((rel_start, scheme)) = find_url_scheme(&input[pos..]) else {
-            out.push_str(&input[pos..]);
-            break;
-        };
-        let url_start = pos + rel_start;
-        out.push_str(&input[pos..url_start]);
-
-        let url_end = scan_url_end(input, url_start);
-        let raw_url = &input[url_start..url_end];
-        if raw_url.len() == scheme.len() {
-            out.push_str(raw_url);
-        } else if crate::PROXY_URI_SCHEMES.contains(&scheme) {
+    while let Some((start, scheme)) = find_url_scheme(input) {
+        out.push_str(&input[..start]);
+        let (url, tail) = input[start..].split_at(scan_url_end(&input[start..]));
+        input = tail;
+        if url.len() == scheme.len() {
+            out.push_str(url);
+        } else if matches!(scheme, "http://" | "https://") {
+            if let Some(host) = subscription_host(&url[scheme.len()..]) {
+                out.push_str(scheme);
+                out.push_str(host);
+            } else {
+                out.push_str("订阅链接");
+            }
+        } else {
             out.push_str(scheme);
             out.push('…');
-        } else {
-            out.push_str(&redact_subscription_url(raw_url));
         }
-        pos = url_end;
     }
-
+    out.push_str(input);
     out
 }
 
 fn find_url_scheme(text: &str) -> Option<(usize, &'static str)> {
-    for (colon, _) in text.match_indices("://") {
+    text.match_indices("://").find_map(|(colon, _)| {
         let end = colon + 3;
-        let scheme = ["http://", "https://"]
-            .into_iter()
-            .chain(crate::PROXY_URI_SCHEMES.iter().copied())
+        let prefix = &text.as_bytes()[..end];
+        crate::settings::source_schemes()
             .filter(|scheme| {
-                text[..end]
-                    .get(end.saturating_sub(scheme.len())..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(scheme))
+                prefix[end.saturating_sub(scheme.len())..].eq_ignore_ascii_case(scheme.as_bytes())
             })
-            .max_by_key(|scheme| scheme.len());
-        if let Some(scheme) = scheme {
-            return Some((end - scheme.len(), scheme));
-        }
-    }
-    None
+            .max_by_key(|scheme| scheme.len())
+            .map(|scheme| (end - scheme.len(), scheme))
+    })
 }
 
-fn scan_url_end(input: &str, start: usize) -> usize {
-    let mut end = start;
-    let mut open_brackets = 0usize;
-    let mut open_parens = 0usize;
-    for (offset, ch) in input[start..].char_indices() {
-        if ch.is_whitespace()
-            || matches!(
-                ch,
-                '}' | '>'
-                    | '"'
-                    | '\''
-                    | '`'
-                    | '，'
-                    | '。'
-                    | '；'
-                    | '、'
-                    | '：'
-                    | '！'
-                    | '？'
-                    | '（'
-                    | '）'
-                    | '【'
-                    | '】'
-                    | '《'
-                    | '》'
-                    | '「'
-                    | '」'
-                    | '“'
-                    | '”'
-                    | '‘'
-                    | '’'
-            )
-        {
-            break;
-        }
+fn scan_url_end(tail: &str) -> usize {
+    let (mut brackets, mut parens) = (0usize, 0usize);
+    let mut end = tail.len();
+    for (i, ch) in tail.char_indices() {
         match ch {
-            '[' => open_brackets += 1,
-            ']' => {
-                if open_brackets == 0 {
-                    break;
-                }
-                open_brackets -= 1;
-            }
-            '(' => open_parens += 1,
-            ')' => {
-                if open_parens == 0 {
-                    break;
-                }
-                open_parens -= 1;
+            '[' => brackets += 1,
+            '(' => parens += 1,
+            ']' if brackets > 0 => brackets -= 1,
+            ')' if parens > 0 => parens -= 1,
+            _ if ch.is_whitespace()
+                || matches!(ch, ']' | ')' | '}' | '>' | '"' | '\'' | '`')
+                || (!ch.is_ascii() && "，。；、：！？（）【】《》「」“”‘’".contains(ch)) =>
+            {
+                end = i;
+                break;
             }
             _ => {}
         }
-        end = start + offset + ch.len_utf8();
     }
-    // Trim trailing sentence punctuation that is not part of a URL.
-    while end > start {
-        let Some(last) = input[start..end].chars().next_back() else {
-            break;
-        };
-        if matches!(last, '.' | ',' | ';' | ':' | '!') {
-            end -= last.len_utf8();
-        } else {
-            break;
-        }
-    }
-    end
+    tail[..end]
+        .trim_end_matches(['.', ',', ';', ':', '!'])
+        .len()
 }
 
 /// Formats an RFC 3339 timestamp as a compact Chinese relative time label (e.g. `"刚刚"`, `"5 分钟前"`).
 /// Passes through already-formatted display strings, and returns `"—"` for empty or epoch-zero values.
 #[must_use]
 pub fn format_relative_time(raw: &str, now_unix_secs: i64) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_zero_timestamp(trimmed) {
-        return "—".into();
+    timestamp_label(raw, now_unix_secs, "—", "")
+}
+
+fn timestamp_label(raw: &str, now: i64, unknown: &str, action: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.starts_with("0001-") || raw.starts_with("1970-") {
+        return unknown.into();
     }
-    let Some(ts) = parse_rfc3339_unix_secs(trimmed) else {
-        return trimmed.to_string();
+    let Some(ts) = parse_rfc3339_unix_secs(raw) else {
+        return raw.into();
     };
     if ts <= 0 {
-        return "—".into();
+        return unknown.into();
     }
-    relative_within_month(ts, now_unix_secs)
-        .unwrap_or_else(|| trimmed.get(..10).unwrap_or(trimmed).to_string())
+    let label = relative_within_month(ts, now).unwrap_or_else(|| raw[..10].to_owned());
+    if action.is_empty() {
+        label
+    } else {
+        with_action(label, action)
+    }
+}
+
+pub(crate) fn with_action(mut label: String, action: &str) -> String {
+    if label.contains('-') {
+        label.push(' ');
+    }
+    label.push_str(action);
+    label
 }
 
 /// [`format_relative_time`] for a Unix timestamp; older than 30 days shows the UTC date.
@@ -424,106 +362,74 @@ pub(crate) fn format_relative_unix_opt(ts: u64, now_unix_secs: u64) -> Option<St
 
 fn relative_within_month(ts: i64, now_unix_secs: i64) -> Option<String> {
     let delta = now_unix_secs.saturating_sub(ts);
-    Some(if delta < 60 {
-        "刚刚".into()
-    } else if delta < 3_600 {
-        format!("{} 分钟前", delta / 60)
-    } else if delta < 86_400 {
-        format!("{} 小时前", delta / 3_600)
-    } else if delta < 2 * 86_400 {
-        "昨天".into()
-    } else if delta < 30 * 86_400 {
-        format!("{} 天前", delta / 86_400)
-    } else {
-        return None;
+    Some(match delta {
+        ..60 => "刚刚".into(),
+        60..3600 => format!("{} 分钟前", delta / 60),
+        3600..86_400 => format!("{} 小时前", delta / 3600),
+        86_400..172_800 => "昨天".into(),
+        _ if delta < 30 * 86_400 => format!("{} 天前", delta / 86_400),
+        _ => return None,
     })
 }
 
 /// Formats a rule-provider `updated_at` timestamp (e.g. `"2 小时前更新"`).
 #[must_use]
 pub fn format_updated_at(raw: &str, now_unix_secs: i64) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || is_zero_timestamp(trimmed) {
-        return "已加载".into();
-    }
-    if parse_rfc3339_unix_secs(trimmed).is_none() {
-        return trimmed.to_string();
-    }
-    let rel = format_relative_time(trimmed, now_unix_secs);
-    if rel == "—" {
-        "已加载".into()
-    } else if rel.contains('-') {
-        format!("{rel} 更新")
-    } else {
-        format!("{rel}更新")
-    }
-}
-
-fn is_zero_timestamp(s: &str) -> bool {
-    s.starts_with("0001-") || s.starts_with("1970-")
+    timestamp_label(raw, now_unix_secs, "已加载", "更新")
 }
 
 /// Parses RFC 3339 / ISO-8601 timestamps like `2026-12-02T09:51:27Z` or `2026-12-02T17:51:27.123+08:00`.
 #[must_use]
 pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
-    let bytes = s.as_bytes();
-    if bytes.len() < 20 {
-        return None;
-    }
+    let (timestamp, rest) = s.split_at_checked(19)?;
+    let year = timestamp.get(..4)?.parse().ok()?;
+    let bytes = timestamp.as_bytes();
     if bytes[4] != b'-'
         || bytes[7] != b'-'
         || !matches!(bytes[10], b'T' | b't' | b' ')
-        || bytes[13] != b':'
         || bytes[16] != b':'
     {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let minute: i64 = s.get(14..16)?.parse().ok()?;
-    let second: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
+    let month = component(&bytes[5..7], 12)? as u8;
+    let day = component(&bytes[8..10], 31)? as u8;
+    if month == 0 || day == 0 {
         return None;
     }
+    let time = hour_minute_secs(&bytes[11..16])?;
+    let second = component(&bytes[17..19], 60)?;
 
-    let mut rest = s.get(19..)?;
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if frac_len == 0 {
-            return None;
+    let zone = match rest.as_bytes() {
+        [b'.', b'0'..=b'9', digits @ ..] => {
+            let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+            &digits[end..]
         }
-        rest = after_dot.get(frac_len..)?;
-    }
-
-    let offset_secs: i64 = match rest {
-        "Z" | "z" => 0,
-        _ => {
-            let sign: i64 = match rest.as_bytes().first().copied()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
-                return None;
-            }
-            let oh: i64 = rest.get(1..3)?.parse().ok()?;
-            let om: i64 = rest.get(4..6)?.parse().ok()?;
-            if !(0..=23).contains(&oh) || !(0..=59).contains(&om) {
-                return None;
-            }
-            sign * (oh * 3_600 + om * 60)
-        }
+        other => other,
     };
+    let offset = match zone {
+        b"Z" | b"z" => 0,
+        [b'+', time @ ..] => hour_minute_secs(time)?,
+        [b'-', time @ ..] => -hour_minute_secs(time)?,
+        _ => return None,
+    };
+    let days = CivilDate { year, month, day }.to_unix_days();
+    Some(days * 86_400 + time + second.min(59) - offset)
+}
 
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3_600 + minute * 60 + second.min(59) - offset_secs)
+// Preserve signed two-character forms accepted by integer parsing, including "-0".
+fn component(bytes: &[u8], max: u8) -> Option<i64> {
+    let value = match bytes {
+        [a @ b'0'..=b'9', b @ b'0'..=b'9'] => (a - b'0') * 10 + (b - b'0'),
+        [b'+', b @ b'0'..=b'9'] => b - b'0',
+        [b'-', b'0'] => 0,
+        _ => return None,
+    };
+    (value <= max).then_some(i64::from(value))
+}
+
+fn hour_minute_secs(bytes: &[u8]) -> Option<i64> {
+    let (hours, minutes) = bytes.split_at_checked(2)?;
+    Some(component(hours, 23)? * 3600 + component(minutes.strip_prefix(b":")?, 59)? * 60)
 }
 
 /// Formats a positive Unix timestamp (seconds since 1970-01-01 UTC) as `"YYYY-MM-DD"`.
@@ -532,54 +438,68 @@ pub fn parse_rfc3339_unix_secs(s: &str) -> Option<i64> {
 /// past year `9999`.
 #[must_use]
 pub fn format_unix_date_utc(unix_secs: u64) -> Option<String> {
-    // 9999-12-31T23:59:59Z
-    const MAX_VALID_UNIX_SECS: u64 = 253_402_300_799;
-    if unix_secs == 0 || unix_secs > MAX_VALID_UNIX_SECS {
-        return None;
-    }
-    let days = (unix_secs / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
-    Some(format!("{year:04}-{month:02}-{day:02}"))
+    (unix_secs > 0 && unix_secs / 86_400 <= MAX_UTC_DAY)
+        .then(|| utc_date_from_unix_u64(unix_secs).to_string())
 }
 
 /// Formats a UTC day epoch (`unix_secs / 86_400`, including `0` -> `"1970-01-01"`) as `"YYYY-MM-DD"`.
 #[must_use]
 pub fn format_day_epoch_utc(day_epoch: u64) -> String {
-    let clamped = day_epoch.min(2_932_896) as i64; // 9999-12-31
-    let (year, month, day) = civil_from_days(clamped);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-/// Howard Hinnant's civil-from-days algorithm: converts days since 1970-01-01 into `(year, month, day)`.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
-}
-
-/// Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = u64::from(month);
-    let d = u64::from(day);
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
+    CivilDate::from_unix_days(day_epoch.min(MAX_UTC_DAY) as i64).to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relative_labels_preserve_zero_invalid_and_calendar_fallbacks() {
+        for raw in ["", "1970-x", "0001-x", "1969-12-31T23:59:59Z"] {
+            assert_eq!(format_updated_at(raw, i64::MAX), "已加载");
+            assert_eq!(format_relative_time(raw, i64::MAX), "—");
+        }
+        for raw in [
+            "2024-10-01T19:40:00+24:00",
+            "2026-01-02T09:1好:00Z",
+            "已-更新",
+        ] {
+            assert_eq!(format_updated_at(raw, 1), raw);
+        }
+        assert_eq!(
+            parse_rfc3339_unix_secs("1970-+1-+1T+1:-0:+1++1:-0"),
+            Some(1)
+        );
+        assert_eq!(parse_rfc3339_unix_secs("1970-01-01T-1:00:00Z"), None);
+        let raw = "2024-02-29T00:00:60.123+08:00";
+        assert_eq!(
+            parse_rfc3339_unix_secs(raw),
+            parse_rfc3339_unix_secs("2024-02-28T16:00:59Z")
+        );
+        assert_eq!(format_updated_at(raw, i64::MAX), "2024-02-29 更新");
+        assert_eq!(format_relative_time(raw, i64::MAX), "2024-02-29");
+    }
+
+    #[test]
+    fn compact_units_and_redaction_preserve_boundaries() {
+        assert_eq!(format_rate(1536), ("2".into(), "KB/s"));
+        for (threshold, before, after) in [
+            (1000 * 1024 - 512, "999K", "1.0M"),
+            (1000 * 1_048_576 - 524_288, "999M", "1.0G"),
+        ] {
+            assert_eq!(format_rate_compact(threshold - 1), before);
+            assert_eq!(format_rate_compact(threshold), after);
+        }
+        assert_eq!(format_rate_compact(u64::MAX), "17179869184G");
+        assert_eq!(format_rate_inline(u64::MAX), "17592186044416.0 MB/s");
+        assert_eq!(
+            redact_urls_in_text("（HtTpS://u@[::1]/(x)） VLESS://abc!"),
+            "（https://[::1]） vless://…!"
+        );
+        assert_eq!(
+            redact_urls_in_text("HTTP:// URL https:///path"),
+            "HTTP:// URL 订阅链接"
+        );
+    }
 
     #[test]
     fn formats_rates_bytes_and_counts() {
@@ -609,6 +529,35 @@ mod tests {
         assert_eq!(format_rate_compact((99.96 * MIB as f64) as u64), "100M");
         assert_eq!(format_rate_compact((999.4 * MIB as f64) as u64), "999M");
         assert_eq!(format_rate_compact((999.6 * MIB as f64) as u64), "1.0G");
+    }
+
+    #[test]
+    fn node_locations_keep_boundaries_priority_and_flag_fallbacks() {
+        use RegionCode::*;
+        for (n, r, b) in [
+            ("香港 美国 GB 东京", Hk, "GB"),
+            ("SINGAPORE-japan", Jp, "JP"),
+            ("TW.US,sg", Sg, "SG"),
+            ("lonDeN_FraNCE", Other, "--"),
+            ("🇳🇱", Other, "NL"),
+            ("🇫🇷 新加坡", Sg, "FR"),
+            ("台北 🇩🇪 UK", Tw, "GB"),
+            ("🇪🇺", Other, "--"),
+            ("Us99X jp1 euhk", Other, "--"),
+            ("αhK١", Hk, "HK"),
+            ("日本 狮城", Jp, "JP"),
+            ("USwest-TaiwanX", Tw, "TW"),
+            ("🇬🇧🇩🇪🇫🇷", Eu, "GB"),
+            ("HONG KONG / 香港", Hk, "HK"),
+            ("🇩", Other, "--"),
+            ("洛杉矶 德国", Us, "DE"),
+            ("法兰克福 荷兰", Eu, "DE"),
+            ("SG下", Sg, "SG"),
+        ] {
+            assert_eq!((classify_region(n), country_badge(n)), (r, b), "{n}");
+        }
+        assert_eq!(format_count(u64::MAX), "18,446,744,073,709,551,615");
+        assert_eq!(format_count(0), "0");
     }
 
     #[test]
@@ -739,8 +688,55 @@ mod tests {
             (2027, 3, 18),
             (2100, 3, 1),
         ] {
-            let days = days_from_civil(y, m, d);
-            assert_eq!(civil_from_days(days), (y, m, d));
+            let date = CivilDate {
+                year: y,
+                month: m,
+                day: d,
+            };
+            assert_eq!(CivilDate::from_unix_days(date.to_unix_days()), date);
+            assert_eq!(
+                format_day_epoch_utc(date.to_unix_days() as u64),
+                format!("{y:04}-{m:02}-{d:02}")
+            );
+        }
+    }
+
+    #[test]
+    fn detailed_badges_and_region_precedence_survive_punctuation_and_mixed_names() {
+        for (name, region, badge) in [
+            ("-19.5|a12 [hk]_FR.🇳🇱_de", RegionCode::Hk, "DE"),
+            ("🇳🇱.🇫🇷_2HK-Jp1", RegionCode::Other, "NL"),
+            ("42:GB/香港-01", RegionCode::Hk, "GB"),
+            ("香港 1.5× gb", RegionCode::Hk, "GB"),
+            ("[FR]-NL/台湾-13", RegionCode::Tw, "NL"),
+            ("_tokyo9.FRa_7_DE", RegionCode::Jp, "DE"),
+            ("0-US9.🇳🇱-SG", RegionCode::Sg, "NL"),
+        ] {
+            assert_eq!(classify_region(name), region, "{name}");
+            assert_eq!(country_badge(name), badge, "{name}");
+        }
+        for scheme in crate::PROXY_URI_SCHEMES {
+            let text = format!("😺{}private", scheme.to_ascii_uppercase());
+            assert_eq!(redact_urls_in_text(&text), format!("😺{scheme}…"));
+        }
+    }
+
+    #[test]
+    fn timestamp_fractions_need_both_digits_and_an_exact_zone() {
+        for (suffix, expected) in [
+            (".1Z", Some(0)),
+            (".12z", Some(0)),
+            (".000000001+00:01", Some(-60)),
+            (".1-01:02", Some(3720)),
+            (".Z", None),
+            (".1", None),
+            ("+1:00", None),
+            ("+00:000", None),
+            (".1秒Z", None),
+            ("", None),
+        ] {
+            let timestamp = format!("1970-01-01T00:00:00{suffix}");
+            assert_eq!(parse_rfc3339_unix_secs(&timestamp), expected, "{suffix}");
         }
     }
 }

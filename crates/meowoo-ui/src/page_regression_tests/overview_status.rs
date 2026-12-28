@@ -693,3 +693,41 @@ fn delayed_probe_start_and_result_cannot_cross_selection_or_profile_reload() {
             && rt.state.site_report.is_none()
     );
 }
+
+#[test]
+fn exit_card_keeps_hop_separators_and_independent_probe_fields() {
+    let (mut rt, commands) = make_runtime(Page::Overview);
+    let hops = rt.state.app.resolved_exit().route_hops;
+    assert!(hops.len() >= 2);
+    let texts = texts_under_key(&rt, "ov-exit-card");
+    let path = hops.join(" › ");
+    assert!(texts.join(" ").contains(&path));
+    assert_eq!(texts.iter().filter(|t| *t == "›").count(), hops.len() - 1);
+
+    rt.update(|s, _| {
+        s.app.mode = OutboundMode::Direct;
+        s.app.exit_ip = Some("203.0.113.17".into());
+        s.app.exit_location = None;
+        s.app.exit_checked_at = None;
+        s.app.exit_pending = false;
+        s.app.exit_failed = true;
+    });
+    rt.frame(0.2);
+    assert!(
+        !texts_under_key(&rt, "ov-exit-card")
+            .iter()
+            .any(|t| t == "›")
+    );
+    assert_eq!(
+        texts_under_key(&rt, "ov-exit-ip"),
+        ["出口 IP", "203.0.113.17"]
+    );
+    assert_eq!(texts_under_key(&rt, "ov-exit-location"), ["所在地", "—"]);
+    assert_eq!(
+        texts_under_key(&rt, "ov-probe-state"),
+        ["Cloudflare · 检测失败"]
+    );
+    assert_eq!(texts_under_key(&rt, "ov-refresh-exit"), ["重试"]);
+    click_key(&mut rt, "ov-refresh-exit", 0.3);
+    assert_eq!(commands.try_recv().ok(), Some(UiCommand::RefreshExit));
+}

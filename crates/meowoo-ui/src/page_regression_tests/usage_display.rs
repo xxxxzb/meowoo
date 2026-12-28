@@ -808,3 +808,32 @@ fn stats_usage_calibrated_scene_clarity_collapsible_details_active_conn_scope_an
         );
     }
 }
+
+#[test]
+fn stats_low_multiplier_action_follows_active_plan_and_budget() {
+    let (mut rt, _) = make_runtime(Page::Stats);
+    click_key(&mut rt, "stats-tab-usage", 0.1);
+    click_key(&mut rt, "stats-sub-backup-local", 0.2);
+    assert!(rt.find("stats-low-multiplier").is_none());
+    rt.update(|s, _| s.app.settings.active_subscription_id = Some("backup-local".into()));
+    rt.frame(0.4);
+    assert!(rt.find("stats-low-multiplier").is_some());
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("按本周期日均用量，约 4 天用完。")
+    );
+    rt.update(|s, _| {
+        s.app
+            .settings
+            .usage_estimate_mut(Some("backup-local"))
+            .quota_bytes = Some(1_000u64 << 30);
+    });
+    rt.frame(0.6);
+    assert!(rt.find("stats-low-multiplier").is_none());
+    assert!(
+        texts_under_key(&rt, "stats-usage-budget")
+            .join("")
+            .contains("按本周期日均用量，预计够用到重置。")
+    );
+}

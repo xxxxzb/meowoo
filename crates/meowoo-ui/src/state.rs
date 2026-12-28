@@ -7,12 +7,41 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
-    AppSettings, AppState, BackendEvent, CoreStatus, OutboundMode, Page, ResolvedUsageView,
+    AppSettings, AppState, BackendEvent, OutboundMode, Page, ResolvedUsageView, StatsUsageConfig,
     SystemProxyState, ThemePreference, ToastLevel, ToastNotice, TrafficSample, TrafficWindow,
-    USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsagePreferences, UsageSourceState,
-    format_system_proxy_bypass_for_editor,
+    TunStatus, USAGE_ALERT_THRESHOLDS, UiCommand, UsageCalibration, UsagePreferences,
+    UsageSourceState, format_system_proxy_bypass_for_editor,
 };
 use rune::{AppHandle, TextEdit, Tx};
+
+macro_rules! state_fields {
+    ($name:ident { $($fields:tt)* }) => {
+        state_fields! { pub(crate) struct $name() { $($fields)* } }
+        impl Default for $name {
+            fn default() -> Self {
+                Self::init()
+            }
+        }
+    };
+    ($(#[$doc:meta])* $vis:vis struct $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) {
+        $($(#[$meta:meta])* $access:vis $field:ident: $ty:ty $(= $initial:expr)?,)+
+    }) => {
+        $(#[$doc])*
+        $vis struct $name {
+            $($(#[$meta])* $access $field: $ty,)+
+        }
+
+        impl $name {
+            pub(super) fn init($($arg: $arg_ty),*) -> Self {
+                Self {
+                    $($field: state_fields!(@value $($initial)?),)+
+                }
+            }
+        }
+    };
+    (@value) => { Default::default() };
+    (@value $initial:expr) => { $initial };
+}
 
 mod proxies;
 mod subscriptions;
@@ -24,6 +53,47 @@ pub use subscriptions::SubscriptionFormErrorField;
 use subscriptions::SubscriptionState;
 pub(crate) use tables::PendingRule;
 use tables::{ConnectionsState, DnsState, LogsState, RulesState};
+
+pub(crate) fn has_leaf_nodes(app: &AppState) -> bool {
+    app.proxies
+        .proxies
+        .values()
+        .any(meowoo_model::ProxyNode::is_leaf_node)
+}
+
+pub(crate) fn subscription_changed(app: &AppState, event: &BackendEvent) -> bool {
+    let next = match event {
+        BackendEvent::Settings(settings) => &settings.active_subscription_id,
+        BackendEvent::Subscriptions(_, id) => id,
+        _ => return false,
+    };
+    next != &app.settings.active_subscription_id
+}
+
+pub(crate) fn usage_config<'a>(
+    settings: &'a AppSettings,
+    scope: &str,
+) -> std::borrow::Cow<'a, StatsUsageConfig> {
+    settings
+        .usage_estimate(scope)
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_default()
+}
+
+pub(crate) const BYTES_PER_GB: f64 = 1_073_741_824.0;
+
+pub(crate) fn quota_gb_label(bytes: u64, integer_tolerance: f64) -> String {
+    let gb = bytes as f64 / BYTES_PER_GB;
+    if (gb - gb.round()).abs() < integer_tolerance {
+        format!("{:.0}", gb.round())
+    } else {
+        format!("{gb:.1}")
+    }
+}
+
+pub(crate) fn quota_label(used: u64, total: u64) -> String {
+    format!("{} / {}", format_bytes(used), format_bytes(total))
+}
 
 const TOAST_AUTO_DISMISS: Duration = Duration::from_millis(4500);
 
@@ -50,11 +120,6 @@ pub enum WindowControl {
     ShutdownWindow,
 }
 
-/// Thin single-window host handle used by `meowoo-window` (tray & backend live in resident `meowoo`).
-pub(crate) struct WindowHost {
-    pub main_handle: AppHandle<UiState>,
-}
-
 /// Deterministic traffic tick used solely by headless verification scenes (`overview-5m-*live`).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SceneRateTick {
@@ -76,91 +141,136 @@ pub(crate) fn next_request_id() -> u64 {
         | u64::from(NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
+type UsageReceipt = (u64, u8, meowoo_model::BillingOffset);
+
+enum UsageAmount {
+    Quota,
+    Calibration,
+}
+
+fn usage_bytes(input: &str, amount: UsageAmount) -> Result<u64, &'static str> {
+    let quota = matches!(amount, UsageAmount::Quota);
+    let gb = match input.trim().parse::<f64>() {
+        Err(_) if quota => return Err("请输入有效的套餐总额（数字，单位 GB）"),
+        Err(_) => return Err("请输入有效的当前已用流量（数字，单位 GB）"),
+        Ok(gb) if (0.0..=100_000.0).contains(&gb) && (!quota || gb > 0.0) => gb,
+        Ok(_) if quota => return Err("套餐总额需大于 0 且不超过 100,000 GB"),
+        Ok(_) => return Err("已用流量需在 0 到 100,000 GB 之间"),
+    };
+    Ok((gb * BYTES_PER_GB).round() as u64)
+}
+
+fn take_reply(pending: &mut Option<(u64, String)>, request: u64, target: &str) -> bool {
+    pending
+        .take_if(|(id, name)| *id == request && name == target)
+        .is_some()
+}
+
 struct PendingUsageSave {
     request_id: u64,
     subscription_id: String,
-    preferences: Option<UsagePreferences>,
+    receipt: Option<UsageReceipt>,
 }
 
-/// Top-level Rune window state for `meowoo-window`.
-pub struct UiState {
-    pub app: AppState,
-    pub(crate) exit_stability: crate::exit_stability::ExitStability,
-    pub bridge: Option<UiBridge>,
-    pub(crate) window_host: Option<WindowHost>,
-    pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
-    /// Set on window close or daemon `Shutdown` so `on_quit` never sends `UiCommand::Quit`.
-    pub(crate) exiting_window_only: bool,
-    /// Prevents sending duplicate `UiCommand::Quit` frames on `Cmd+Q` followed by `on_quit`.
-    pub(crate) quit_command_sent: bool,
-    /// Renders the headless-only macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
-    pub menubar_only: bool,
-    /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
-    pub toast_shown_at: Option<Instant>,
-    /// Deterministic headless scene traffic ticks (`overview-5m-live`).
-    pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
-    /// Set when the backend has spawned the detached updater helper and requests clean window exit.
-    pub(crate) pending_quit_for_update: bool,
-    pub(crate) backend_disconnected: bool,
-    visibility_sync: VisibilitySync,
-    page_sync_pending: bool,
-    pub(crate) overview_data_rev: u64,
-    pub(crate) chain_target: Option<String>,
-    pub(crate) chain_expanded: bool,
-    pub(crate) chain_editor: Option<crate::pages::chains::ChainEditor>,
-    pub(crate) chain_search: TextEdit,
+state_fields! {
+    /// Top-level Rune window state for `meowoo-window`.
+    pub struct UiState(
+        app: AppState,
+        bridge: Option<UiBridge>,
+        proxy: ProxyState,
+        port_edit: TextEdit,
+        sysproxy_bypass_edit: TextEdit,
+        wave: [f32; 2],
+    ) {
+        pub app: AppState = app,
+        pub(crate) exit_stability: crate::exit_stability::ExitStability,
+        pub bridge: Option<UiBridge> = bridge,
+        pub(crate) window_host: Option<AppHandle<UiState>>,
+        pub(crate) window_control_rx: Option<Receiver<WindowControl>>,
+        /// Set on window close or daemon `Shutdown` so `on_quit` never sends `UiCommand::Quit`.
+        pub(crate) exiting_window_only: bool,
+        /// Prevents sending duplicate `UiCommand::Quit` frames on `Cmd+Q` followed by `on_quit`.
+        pub(crate) quit_command_sent: bool,
+        /// Renders the headless-only macOS menubar flyout scene when enabled (e.g. `--scene menubar`).
+        pub menubar_only: bool,
+        /// Timestamp when the current toast appeared, used to auto-dismiss `Info`/`Success` notices.
+        pub toast_shown_at: Option<Instant>,
+        /// Deterministic headless scene traffic ticks (`overview-5m-live`).
+        pub(crate) scene_rate_ticks: VecDeque<SceneRateTick>,
+        /// Set when the backend has spawned the detached updater helper and requests clean window exit.
+        pub(crate) pending_quit_for_update: bool,
+        pub(crate) backend_disconnected: bool,
+        visibility_sync: VisibilitySync = VisibilitySync::Idle,
+        page_sync_pending: bool,
+        pub(crate) overview_data_rev: u64,
+        pub(crate) chain_target: Option<String>,
+        pub(crate) chain_expanded: bool,
+        pub(crate) chain_editor: Option<crate::pages::chains::ChainEditor>,
+        pub(crate) chain_search: TextEdit = TextEdit::new(""),
 
-    pub(crate) proxy: ProxyState,
-    pub(crate) connections: ConnectionsState,
-    pub(crate) logs: LogsState,
-    pub(crate) dns: DnsState,
-    pub(crate) rules: RulesState,
-    pub(crate) subscriptions: SubscriptionState,
-    pub traffic_window: TrafficWindow,
-    pub toast_details_open: bool,
-    pub site_request: Option<(u64, String)>,
-    pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
-    pub privacy_unconfirmed: bool,
-    pending_selections: usize,
-    last_selection: Instant,
-    pub port_edit: TextEdit,
-    /// Inline validation error for the Settings mixed-port input (`set-port-in`).
-    pub port_error: Option<String>,
-    pub sysproxy_bypass_open: bool,
-    pub sysproxy_bypass_edit: TextEdit,
-    /// Inline validation error for the Settings system-proxy bypass form (`set-sysproxy-bypass-form`).
-    pub sysproxy_bypass_error: Option<String>,
+        pub(crate) proxy: ProxyState = proxy,
+        pub(crate) connections: ConnectionsState,
+        pub(crate) logs: LogsState,
+        pub(crate) dns: DnsState,
+        pub(crate) rules: RulesState,
+        pub(crate) subscriptions: SubscriptionState,
+        pub traffic_window: TrafficWindow = TrafficWindow::Wave,
+        pub toast_details_open: bool,
+        pub site_request: Option<(u64, String)>,
+        pub site_report: Option<meowoo_model::diagnosis::SiteDiagnosis>,
+        pub privacy_unconfirmed: bool,
+        pending_selections: usize,
+        last_selection: Instant = Instant::now(),
+        pub port_edit: TextEdit = port_edit,
+        /// Inline validation error for the Settings mixed-port input (`set-port-in`).
+        pub port_error: Option<String>,
+        pub sysproxy_bypass_open: bool,
+        pub sysproxy_bypass_edit: TextEdit = sysproxy_bypass_edit,
+        /// Inline validation error for the Settings system-proxy bypass form (`set-sysproxy-bypass-form`).
+        pub sysproxy_bypass_error: Option<String>,
 
-    pub stats_config_modal_open: bool,
-    /// Pinned target subscription ID captured when opening the modal so background deletions cannot redirect saves.
-    pub stats_modal_target_sub_id: Option<String>,
-    pub stats_modal_quota_edit: TextEdit,
-    pub stats_modal_reset_edit: TextEdit,
-    pub stats_modal_zone_edit: TextEdit,
-    pub stats_modal_auto_mult: bool,
-    pub stats_modal_alerts_enabled: bool,
-    pub stats_modal_system_notifications: bool,
-    pub stats_modal_thresholds: Vec<u8>,
-    pub stats_modal_error: Option<String>,
-    pub stats_calibrate_edit: TextEdit,
-    pub stats_calibrate_error: Option<String>,
-    /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
-    pub(crate) usage_sync: Option<(u64, String)>,
-    pending_usage_save: Option<PendingUsageSave>,
-    pub stats_usage_details_expanded: bool,
+        pub stats_config_modal_open: bool,
+        /// Pinned target subscription ID captured when opening the modal so background deletions cannot redirect saves.
+        pub stats_modal_target_sub_id: Option<String>,
+        pub stats_modal_quota_edit: TextEdit = TextEdit::new("200"),
+        pub stats_modal_reset_edit: TextEdit = TextEdit::new("1"),
+        pub stats_modal_zone_edit: TextEdit = TextEdit::new("+00:00"),
+        pub stats_modal_auto_mult: bool = true,
+        pub stats_modal_alerts_enabled: bool = true,
+        pub stats_modal_system_notifications: bool,
+        pub stats_modal_thresholds: Vec<u8> = USAGE_ALERT_THRESHOLDS.to_vec(),
+        pub stats_modal_error: Option<String>,
+        pub stats_calibrate_edit: TextEdit = TextEdit::new(""),
+        pub stats_calibrate_error: Option<String>,
+        /// Subscription ID currently undergoing a real remote `SyncSubscriptionUsage` probe.
+        pub(crate) usage_sync: Option<(u64, String)>,
+        pending_usage_save: Option<PendingUsageSave>,
+        pub stats_usage_details_expanded: bool,
 
-    pub(crate) traffic_wave_phase: f32,
-    pub(crate) traffic_wave_proxy_amp: f32,
-    pub(crate) traffic_wave_direct_amp: f32,
-    pub(crate) traffic_wave_last_clock: Option<f64>,
+        pub(crate) traffic_wave_phase: f32 = 1.25,
+        pub(crate) traffic_wave_proxy_amp: f32 = wave[0],
+        pub(crate) traffic_wave_direct_amp: f32 = wave[1],
+        pub(crate) traffic_wave_last_clock: Option<f64>,
+    }
 }
 
-fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
+pub(crate) fn wave_targets(app: &AppState) -> [f32; 2] {
+    let active = app.core_is_serving();
+    [(app.current_proxy_bps, 7.0), (app.current_direct_bps, 2.5)]
+        .map(|(bps, floor)| crate::chart::target_traffic_wave_amplitude(bps, active, floor))
+}
+
+fn apply_optimistic_command(app: &mut AppState, cmd: UiCommand) {
+    use UiCommand::*;
+    let settings = &mut app.settings;
+    let rules = &mut app.rules.rules;
+    let editable = app.system_hosts_rule_count..rules.len();
+    let connections = &mut app.connections.connections;
     match cmd {
-        UiCommand::SetMode(m) => app.mode = *m,
-        UiCommand::ToggleSystemProxy => {
+        SetMode(m) => app.mode = m,
+        ToggleSystemProxy | ForceTakeoverSystemProxy => {
             app.sysproxy_takeover = None;
-            app.system_proxy = if app.system_proxy.is_ours() {
+            app.system_proxy = if matches!(cmd, ToggleSystemProxy) && app.system_proxy.is_ours() {
                 SystemProxyState::Off
             } else {
                 SystemProxyState::Ours {
@@ -168,149 +278,93 @@ fn apply_optimistic_command(app: &mut AppState, cmd: &UiCommand) {
                 }
             };
         }
-        UiCommand::ForceTakeoverSystemProxy => {
-            app.sysproxy_takeover = None;
-            app.system_proxy = SystemProxyState::Ours {
-                port: app.active_mixed_port().get(),
-            };
-        }
-        UiCommand::SelectProxy { group, node, .. } => {
-            if let Some(g) = app.proxies.proxies.get_mut(group) {
-                g.now = Some(node.clone());
+        SelectProxy { group, node, .. } => {
+            if let Some(g) = app.proxies.proxies.get_mut(&group) {
+                g.now = Some(node);
             }
         }
-        UiCommand::ToggleRule {
+        ToggleRule {
             index, disabled, ..
-        } => {
-            if *index >= app.system_hosts_rule_count
-                && let Some(r) = app.rules.rules.get_mut(*index)
-            {
-                r.extra.disabled = *disabled;
+        } if editable.contains(&index) => {
+            rules[index].extra.disabled = disabled;
+        }
+        ReorderRule { from, to, .. }
+            if from != to && editable.contains(&from) && editable.contains(&to) =>
+        {
+            let item = rules.remove(from);
+            rules.insert(to, item);
+            for (i, rule) in rules.iter_mut().enumerate() {
+                rule.index = i;
             }
         }
-        UiCommand::ReorderRule { from, to, .. } => {
-            let len = app.rules.rules.len();
-            if *from >= app.system_hosts_rule_count
-                && *to >= app.system_hosts_rule_count
-                && *from < len
-                && *to < len
-                && from != to
-            {
-                let item = app.rules.rules.remove(*from);
-                app.rules.rules.insert(*to, item);
-                for (i, r) in app.rules.rules.iter_mut().enumerate() {
-                    r.index = i;
-                }
-            }
-        }
-        UiCommand::CloseConnection(id) => {
-            app.connections.connections.retain(|c| &c.id != id);
-        }
-        UiCommand::CloseConnections(ids) => {
+        CloseConnection(id) => connections.retain(|c| c.id != id),
+        CloseConnections(ids) => {
             let closing: std::collections::HashSet<_> = ids.iter().collect();
-            app.connections
-                .connections
-                .retain(|c| !closing.contains(&c.id));
+            connections.retain(|c| !closing.contains(&c.id));
         }
-        UiCommand::RefreshExit => {
+        RefreshExit => {
             app.invalidate_exit();
             app.exit_pending = true;
         }
-        UiCommand::CloseAllConnections => {
-            app.connections.connections.clear();
-        }
-        UiCommand::SetAllowLan(v) => app.settings.allow_lan = *v,
-        UiCommand::SetSystemProxyBypass(entries) => {
-            app.settings.system_proxy_bypass = entries.clone();
-        }
-        UiCommand::SetDnsStrategy(strategy) => app.settings.dns_strategy = *strategy,
-        UiCommand::SetIpv6(v) => app.settings.ipv6 = *v,
-        UiCommand::SetDnsMode(m) => app.settings.dns_mode = *m,
-        UiCommand::SetDnsUpstream(u) => app.settings.dns_upstream = u.clone(),
-        UiCommand::SetLogLevel(l) => app.settings.log_level = *l,
-        UiCommand::SetLaunchAtLogin(v) => app.settings.launch_at_login = *v,
-        UiCommand::SetAutoCheckAppUpdate(v) => app.settings.auto_check_app_update = *v,
-        UiCommand::SetUpdateChannel(ch) => app.select_update_channel(*ch),
-        UiCommand::SwitchSubscription(id) => {
-            app.settings.active_subscription_id = Some(id.clone());
-        }
-        UiCommand::EditSubscription {
+        CloseAllConnections => connections.clear(),
+        SetAllowLan(v) => settings.allow_lan = v,
+        SetSystemProxyBypass(entries) => settings.system_proxy_bypass = entries,
+        SetDnsStrategy(strategy) => settings.dns_strategy = strategy,
+        SetIpv6(v) => settings.ipv6 = v,
+        SetDnsMode(m) => settings.dns_mode = m,
+        SetDnsUpstream(u) => settings.dns_upstream = u,
+        SetLogLevel(l) => settings.log_level = l,
+        SetLaunchAtLogin(v) => settings.launch_at_login = v,
+        SetAutoCheckAppUpdate(v) => settings.auto_check_app_update = v,
+        SetUpdateChannel(ch) => app.select_update_channel(ch),
+        SwitchSubscription(id) => settings.active_subscription_id = Some(id),
+        EditSubscription {
             id,
             name,
             source: None,
         } => {
-            app.settings.rename_subscription(id, name.clone());
+            settings.rename_subscription(&id, name);
         }
-        UiCommand::SetPrivacyMode(enabled) => app.settings.privacy_mode = *enabled,
-        UiCommand::SetTheme(theme) => app.settings.theme = *theme,
-        UiCommand::SetWindowMaterial(material) => app.settings.window_material = *material,
-        UiCommand::SetManualExitCheck(manual) => app.settings.manual_exit_check = *manual,
-        UiCommand::SetProxyGroupOrder {
+        SetTheme(theme) => settings.theme = theme,
+        SetWindowMaterial(material) => settings.window_material = material,
+        SetManualExitCheck(manual) => settings.manual_exit_check = manual,
+        SetProxyGroupOrder {
             subscription_id,
             order,
-        } if *subscription_id == app.settings.active_subscription_id => {
-            app.settings.set_proxy_group_order(order.clone())
+        } if subscription_id == settings.active_subscription_id => {
+            settings.set_proxy_group_order(order)
         }
-        UiCommand::ToggleFavoriteNode {
+        ToggleFavoriteNode {
             subscription_id,
             node,
-        } if *subscription_id == app.settings.active_subscription_id => {
-            app.settings.toggle_favorite_node(node)
+        } if subscription_id == settings.active_subscription_id => {
+            settings.toggle_favorite_node(&node)
         }
-        UiCommand::DeleteSubscription(id) => app.settings.delete_subscription(id),
+        DeleteSubscription(id) => settings.delete_subscription(&id),
         _ => {}
     }
 }
 
-fn event_affects_overview_panels(ev: &BackendEvent) -> bool {
-    match ev {
-        BackendEvent::CoreStatus(_)
-        | BackendEvent::CoreUpgradeStage(_)
-        | BackendEvent::TrafficAccounting(_)
-        | BackendEvent::ProcessMemory(_)
-        | BackendEvent::Statistics(_)
-        | BackendEvent::ProxyDialers(_)
-        | BackendEvent::Proxies(_)
-        | BackendEvent::Connections(_)
-        | BackendEvent::Rules(_)
-        | BackendEvent::GroupDelayTesting { .. }
-        | BackendEvent::LogsBatch(_)
-        | BackendEvent::Config(_)
-        | BackendEvent::Settings(_)
-        | BackendEvent::ActivePort(_)
-        | BackendEvent::PrivacyMode { .. }
-        | BackendEvent::RouteChanged { .. }
-        | BackendEvent::ExitChecking(_)
-        | BackendEvent::ExitIp { .. }
-        | BackendEvent::Subscriptions(..) => true,
-        BackendEvent::SiteDiagnosis(_)
-        | BackendEvent::RuleSaved { .. }
-        | BackendEvent::Capabilities { .. }
-        | BackendEvent::Traffic(_)
-        | BackendEvent::RuleProviders(_)
-        | BackendEvent::DnsResults(_)
-        | BackendEvent::DnsQueryAnswer(_)
-        | BackendEvent::SystemProxy(_)
-        | BackendEvent::SystemProxyTakeoverRequired(_)
-        | BackendEvent::Tun(_)
-        | BackendEvent::HelperService(_)
-        | BackendEvent::CoreUpdateChecked(_)
-        | BackendEvent::CoreUpdateChecking(_)
-        | BackendEvent::CoreUpgradeProgress { .. }
-        | BackendEvent::AppUpdateStatus(_)
-        | BackendEvent::UpdateRestore(_)
-        | BackendEvent::RequestAppQuitForUpdate
-        | BackendEvent::SubscriptionPreview { .. }
-        | BackendEvent::UsagePreferencesSaved { .. }
-        | BackendEvent::SubscriptionUsageSyncFinished { .. }
-        | BackendEvent::SubscriptionImportResult { .. }
-        | BackendEvent::SubscriptionImportFinished { .. }
-        | BackendEvent::SubscriptionSourceLoaded { .. }
-        | BackendEvent::SubscriptionEditFinished { .. }
-        | BackendEvent::ConfigPath(_)
-        | BackendEvent::SystemHostsRuleCount(_)
-        | BackendEvent::Toast(_) => false,
+fn drain<T>(rx: Option<&Receiver<T>>) -> (Vec<T>, bool) {
+    let mut batch = Vec::new();
+    let Some(rx) = rx else { return (batch, false) };
+    loop {
+        match rx.try_recv() {
+            Ok(message) => batch.push(message),
+            Err(error) => return (batch, error == TryRecvError::Disconnected),
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EventImpact {
+    /// No model reconciliation. The flag requests a redraw for a matched reply.
+    Consumed(bool),
+    WindowOnly,
+    Overview,
+    Route,
+    Port,
+    Subscriptions,
 }
 
 pub(crate) fn unix_now() -> u64 {
@@ -324,7 +378,7 @@ impl UiState {
     #[must_use]
     pub fn new(app: AppState, bridge: Option<UiBridge>) -> Self {
         let proxy = if bridge.is_some() {
-            ProxyState::new(app.default_proxy_group())
+            ProxyState::init(app.default_proxy_group())
         } else {
             ProxyState::demo(&app)
         };
@@ -332,74 +386,13 @@ impl UiState {
         let sysproxy_bypass_edit = TextEdit::new(format_system_proxy_bypass_for_editor(
             &app.settings.system_proxy_bypass,
         ));
-        let wave_active = app.core_is_serving();
-        let traffic_wave_proxy_amp =
-            crate::chart::target_traffic_wave_amplitude(app.current_proxy_bps, wave_active, 7.0);
-        let traffic_wave_direct_amp =
-            crate::chart::target_traffic_wave_amplitude(app.current_direct_bps, wave_active, 2.5);
-        Self {
-            app,
-            exit_stability: Default::default(),
-            bridge,
-            window_host: None,
-            window_control_rx: None,
-            exiting_window_only: false,
-            quit_command_sent: false,
-            menubar_only: false,
-            toast_shown_at: None,
-            scene_rate_ticks: VecDeque::new(),
-            pending_quit_for_update: false,
-            backend_disconnected: false,
-            visibility_sync: VisibilitySync::Idle,
-            page_sync_pending: false,
-            overview_data_rev: 0,
-            chain_target: None,
-            chain_expanded: false,
-            chain_editor: None,
-            chain_search: TextEdit::new(""),
-            proxy,
-            connections: ConnectionsState::default(),
-            logs: LogsState::default(),
-            dns: DnsState::default(),
-            rules: RulesState::default(),
-            subscriptions: SubscriptionState::default(),
-            traffic_window: TrafficWindow::Wave,
-            toast_details_open: false,
-            site_request: None,
-            site_report: None,
-            privacy_unconfirmed: false,
-            pending_selections: 0,
-            last_selection: Instant::now(),
-            port_edit,
-            port_error: None,
-            sysproxy_bypass_open: false,
-            sysproxy_bypass_edit,
-            sysproxy_bypass_error: None,
-            stats_config_modal_open: false,
-            stats_modal_target_sub_id: None,
-            stats_modal_quota_edit: TextEdit::new("200"),
-            stats_modal_reset_edit: TextEdit::new("1"),
-            stats_modal_zone_edit: TextEdit::new("+00:00"),
-            stats_modal_auto_mult: true,
-            stats_modal_alerts_enabled: true,
-            stats_modal_system_notifications: false,
-            stats_modal_thresholds: USAGE_ALERT_THRESHOLDS.to_vec(),
-            stats_modal_error: None,
-            stats_calibrate_edit: TextEdit::new(""),
-            stats_calibrate_error: None,
-            usage_sync: None,
-            pending_usage_save: None,
-            stats_usage_details_expanded: false,
-            traffic_wave_phase: 1.25,
-            traffic_wave_proxy_amp,
-            traffic_wave_direct_amp,
-            traffic_wave_last_clock: None,
-        }
+        let wave = wave_targets(&app);
+        Self::init(app, bridge, proxy, port_edit, sysproxy_bypass_edit, wave)
     }
 
     pub(crate) fn with_window_host(
         mut self,
-        host: WindowHost,
+        host: AppHandle<UiState>,
         control_rx: Option<Receiver<WindowControl>>,
     ) -> Self {
         self.window_host = Some(host);
@@ -416,10 +409,13 @@ impl UiState {
         self.overview_data_rev = self.overview_data_rev.wrapping_add(1);
     }
 
+    pub(crate) fn subscription(&self, id: &str) -> Option<&meowoo_model::SubscriptionMeta> {
+        self.app.settings.subscription(id)
+    }
+
     fn resolve_usage_for_target(&self, target_id: Option<&str>) -> ResolvedUsageView {
-        let sub =
-            target_id.and_then(|id| self.app.settings.subscriptions.iter().find(|s| s.id == id));
-        self.app.resolve_subscription_usage_view(sub)
+        self.app
+            .resolve_subscription_usage_view(target_id.and_then(|id| self.subscription(id)))
     }
 
     /// Sends `UiCommand::Quit` at most once (Option 2B: `Cmd+Q` / Dock Quit exits whole Meowoo).
@@ -435,22 +431,13 @@ impl UiState {
         if self.quit_command_sent {
             return true;
         }
-        let Some(bridge) = &self.bridge else {
-            self.quit_command_sent = true;
-            return true;
-        };
-        let tries = attempts.max(1);
-        for attempt in 0..tries {
-            match bridge.command_tx.try_send(UiCommand::Quit) {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => {
-                    self.quit_command_sent = true;
-                    return true;
-                }
-                Err(TrySendError::Full(_)) => {
-                    if attempt + 1 < tries && !backoff.is_zero() {
-                        std::thread::sleep(backoff);
-                    }
-                }
+        for attempt in 1..=attempts.max(1) {
+            if !self.report_needs_retry(UiCommand::Quit) {
+                self.quit_command_sent = true;
+                return true;
+            }
+            if attempt < attempts && !backoff.is_zero() {
+                std::thread::sleep(backoff);
             }
         }
         false
@@ -460,22 +447,9 @@ impl UiState {
     ///
     /// Returns `(changed, should_quit_window)`.
     pub(crate) fn drain_window_control(&mut self) -> (bool, bool) {
-        let mut msgs = Vec::new();
-        let mut disconnected = false;
-        if let Some(rx) = &self.window_control_rx {
-            loop {
-                match rx.try_recv() {
-                    Ok(msg) => msgs.push(msg),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        let mut changed = false;
-        let mut should_quit = false;
+        let (msgs, disconnected) = drain(self.window_control_rx.as_ref());
+        let mut changed = disconnected;
+        let mut should_quit = disconnected;
         for msg in msgs {
             match msg {
                 WindowControl::FocusMain { page } => {
@@ -483,22 +457,15 @@ impl UiState {
                         self.go(target_page);
                     }
                     if let Some(host) = &self.window_host {
-                        host.main_handle.open();
-                        host.main_handle.wake();
+                        host.open();
+                        host.wake();
                     }
                     changed = true;
                 }
-                WindowControl::ShutdownWindow => {
-                    self.exiting_window_only = true;
-                    should_quit = true;
-                }
+                WindowControl::ShutdownWindow => should_quit = true,
             }
         }
-        if disconnected {
-            self.exiting_window_only = true;
-            should_quit = true;
-            changed = true;
-        }
+        self.exiting_window_only |= should_quit;
         (changed, should_quit)
     }
 
@@ -510,56 +477,66 @@ impl UiState {
     }
 
     pub fn dispatch(&mut self, cmd: UiCommand) -> bool {
-        if let UiCommand::SelectProxy {
-            subscription_id, ..
-        }
-        | UiCommand::TestChainDelay {
-            subscription_id, ..
-        }
-        | UiCommand::TestGroupDelay {
-            subscription_id, ..
-        } = &cmd
-            && subscription_id != &self.app.settings.active_subscription_id
-        {
-            self.show_toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
-            return false;
-        }
-        if let UiCommand::SetPrivacyMode(enabled) = &cmd {
+        use UiCommand::*;
+        let active = &self.app.settings.active_subscription_id;
+        let changing_subscription = match &cmd {
+            SelectProxy {
+                subscription_id, ..
+            }
+            | TestChainDelay {
+                subscription_id, ..
+            }
+            | TestGroupDelay {
+                subscription_id, ..
+            } if subscription_id != active => {
+                self.show_toast(ToastLevel::Warning, "订阅已切换，请重新选择节点", None);
+                return false;
+            }
+            SwitchSubscription(id) => active.as_ref() != Some(id),
+            DeleteSubscription(id) => active.as_ref() == Some(id),
+            _ => false,
+        };
+        if let SetPrivacyMode(enabled) = &cmd {
             self.app.settings.privacy_mode = *enabled;
             self.privacy_unconfirmed = *enabled && self.bridge.is_some();
         }
-        let changing_subscription = matches!(&cmd, UiCommand::SwitchSubscription(id)
-            if self.app.settings.active_subscription_id.as_ref() != Some(id))
-            || matches!(&cmd, UiCommand::DeleteSubscription(id)
-                if self.app.settings.active_subscription_id.as_ref() == Some(id));
         let has_bridge = self.bridge.is_some();
-        let optimistic = if let Some(bridge) = &self.bridge {
-            let optimistic = cmd.clone();
-            match bridge.command_tx.try_send(cmd) {
-                Ok(()) => optimistic,
-                Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => return false,
+        if let Some(bridge) = &self.bridge {
+            // No optimistic copy of credentials or request payloads is needed.
+            if matches!(
+                cmd,
+                AddRemoteSubscription { .. }
+                    | AddLocalProfile { .. }
+                    | AddProxyLinks { .. }
+                    | PreviewSubscription { .. }
+                    | ConfirmSubscription { .. }
+                    | EditSubscription {
+                        source: Some(_),
+                        ..
+                    }
+                    | SaveUsagePreferences { .. }
+                    | SyncSubscriptionUsage { .. }
+                    | CalibrateSubscriptionUsage { .. }
+            ) {
+                if bridge.command_tx.try_send(cmd).is_err() {
+                    return false;
+                }
+                self.bump_overview_rev();
+                return true;
             }
-        } else {
-            cmd
-        };
-
-        if has_bridge
-            && matches!(
-                optimistic,
-                UiCommand::SelectProxy { .. } | UiCommand::SetMode(_)
-            )
-        {
+            if bridge.command_tx.try_send(cmd.clone()).is_err() {
+                return false;
+            }
+        }
+        let selecting = matches!(cmd, SelectProxy { .. } | SetMode(_));
+        if has_bridge && selecting {
             self.pending_selections = self.pending_selections.saturating_add(1);
             self.last_selection = Instant::now();
         }
         if changing_subscription
-            || matches!(
-                &optimistic,
-                UiCommand::SelectProxy { .. }
-                    | UiCommand::SetMode(_)
-                    | UiCommand::SetDialerProxy { .. }
-            )
-            || matches!(&optimistic,UiCommand::SetManualExitCheck(manual) if *manual != self.app.settings.manual_exit_check)
+            || selecting
+            || matches!(cmd, SetDialerProxy { .. })
+            || matches!(&cmd, SetManualExitCheck(manual) if *manual != self.app.settings.manual_exit_check)
         {
             self.app.invalidate_exit();
             self.site_request = None;
@@ -569,9 +546,9 @@ impl UiState {
             self.exit_stability.reset(unix_now(), has_bridge);
         }
         if has_bridge && self.subscriptions.imported_id.is_some() {
-            match &optimistic {
-                UiCommand::SwitchSubscription(_) => self.subscriptions.switch_pending = true,
-                UiCommand::ToggleSystemProxy | UiCommand::ForceTakeoverSystemProxy => {
+            match &cmd {
+                SwitchSubscription(_) => self.subscriptions.switch_pending = true,
+                ToggleSystemProxy | ForceTakeoverSystemProxy => {
                     self.subscriptions.proxy_pending = self.app.core_status.is_running();
                 }
                 _ => {}
@@ -579,9 +556,10 @@ impl UiState {
         }
         if !has_bridge || !changing_subscription {
             let previous = self.app.mode;
-            apply_optimistic_command(&mut self.app, &optimistic);
+            let closing = matches!(cmd, CloseConnections(_));
+            apply_optimistic_command(&mut self.app, cmd);
             self.proxy.mode_changed(&self.app, previous);
-            if matches!(optimistic, UiCommand::CloseConnections(_)) {
+            if closing {
                 self.connections.reconcile(&self.app);
             }
         }
@@ -592,24 +570,22 @@ impl UiState {
     /// Notifies the resident daemon that `meowoo-window` is visible so it upgrades telemetry
     /// streams from `Hibernate` to `StreamProfile::Full` (retrying in `on_poll` if full).
     pub(crate) fn report_main_visible(&mut self) {
-        if self.visibility_sync == VisibilitySync::Sent {
-            return;
-        }
-        if let Some(bridge) = &self.bridge {
-            match bridge.command_tx.try_send(UiCommand::SetUiVisibility {
+        if self.visibility_sync != VisibilitySync::Sent {
+            self.visibility_sync = if self.report_needs_retry(UiCommand::SetUiVisibility {
                 main_visible: true,
                 popover_visible: false,
             }) {
-                Ok(()) | Err(TrySendError::Disconnected(_)) => {
-                    self.visibility_sync = VisibilitySync::Sent;
-                }
-                Err(TrySendError::Full(_)) => {
-                    self.visibility_sync = VisibilitySync::PendingRetry;
-                }
-            }
-        } else {
-            self.visibility_sync = VisibilitySync::Sent;
+                VisibilitySync::PendingRetry
+            } else {
+                VisibilitySync::Sent
+            };
         }
+    }
+
+    fn report_needs_retry(&self, cmd: UiCommand) -> bool {
+        self.bridge.as_ref().is_some_and(|bridge| {
+            matches!(bridge.command_tx.try_send(cmd), Err(TrySendError::Full(_)))
+        })
     }
 
     #[must_use]
@@ -627,33 +603,23 @@ impl UiState {
     }
 
     fn report_page(&mut self) {
-        self.page_sync_pending = self.bridge.as_ref().is_some_and(|bridge| {
-            matches!(
-                bridge
-                    .command_tx
-                    .try_send(UiCommand::WindowPage(self.app.page)),
-                Err(TrySendError::Full(_))
-            )
-        });
+        self.page_sync_pending = self.report_needs_retry(UiCommand::WindowPage(self.app.page));
     }
 
     #[must_use]
     pub(crate) fn apply_scene_rate_ticks(&mut self, clock: f64, tx: &mut Tx) -> bool {
         let mut changed = false;
-        while self
+        while let Some(tick) = self
             .scene_rate_ticks
-            .front()
-            .is_some_and(|tick| tick.at_secs <= clock + 1e-6)
+            .pop_front_if(|tick| tick.at_secs <= clock + 1e-6)
         {
-            if let Some(tick) = self.scene_rate_ticks.pop_front() {
-                self.app.apply_event(BackendEvent::Traffic(TrafficSample {
-                    down: tick.down_bps,
-                    up: tick.up_bps,
-                    down_total: self.app.session_down_bytes.saturating_add(tick.down_bps),
-                    up_total: self.app.session_up_bytes.saturating_add(tick.up_bps),
-                }));
-                changed = true;
-            }
+            self.app.apply_event(BackendEvent::Traffic(TrafficSample {
+                down: tick.down_bps,
+                up: tick.up_bps,
+                down_total: self.app.session_down_bytes.saturating_add(tick.down_bps),
+                up_total: self.app.session_up_bytes.saturating_add(tick.up_bps),
+            }));
+            changed = true;
         }
         if let Some(next) = self.scene_rate_ticks.front() {
             let wait_secs = (next.at_secs - clock).max(0.01);
@@ -673,12 +639,7 @@ impl UiState {
             && !self.app.is_taking_over_traffic()
             && self.app.session_down_bytes == 0
             && self.app.session_up_bytes == 0
-            && !self
-                .app
-                .proxies
-                .proxies
-                .values()
-                .any(|node| node.is_leaf_node())
+            && !has_leaf_nodes(&self.app)
     }
 
     /// Returns true while the live main window is viewing Overview in `TrafficWindow::Wave` mode
@@ -698,16 +659,11 @@ impl UiState {
     /// toward real-time throughput using Rune's logical clock.
     pub fn advance_traffic_wave(&mut self, clock: f64) -> bool {
         let active = self.app.core_is_serving();
-        let target_proxy =
-            crate::chart::target_traffic_wave_amplitude(self.app.current_proxy_bps, active, 7.0);
-        let target_direct =
-            crate::chart::target_traffic_wave_amplitude(self.app.current_direct_bps, active, 2.5);
-
+        let [target_proxy, target_direct] = wave_targets(&self.app);
         let dt = self
             .traffic_wave_last_clock
-            .map(|prev| (clock - prev).clamp(0.0, 0.1) as f32)
-            .unwrap_or(1.0 / 60.0);
-        self.traffic_wave_last_clock = Some(clock);
+            .replace(clock)
+            .map_or(1.0 / 60.0, |prev| (clock - prev).clamp(0.0, 0.1) as f32);
 
         if active {
             let energy = (target_proxy.max(target_direct) / 64.0).clamp(0.0, 1.0);
@@ -761,23 +717,31 @@ impl UiState {
         summary: Option<String>,
         detail: Option<String>,
     ) {
-        self.app.toast = Some(ToastNotice::new(level, title, summary, detail));
+        self.receive_toast(ToastNotice::new(level, title, summary, detail));
+    }
+
+    fn receive_toast(&mut self, notice: ToastNotice) {
+        self.app.toast = Some(notice);
         self.toast_details_open = false;
         self.toast_shown_at = Some(Instant::now());
     }
 
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.app.toast = None;
+        self.toast_details_open = false;
+        self.toast_shown_at = None;
+    }
+
     pub fn maybe_auto_dismiss_toast(&mut self) -> bool {
-        let Some(toast) = &self.app.toast else {
+        if self.app.toast.is_none() {
             self.toast_shown_at = None;
-            return false;
-        };
-        if toast.level == ToastLevel::Error || self.toast_details_open {
+        }
+        if !self.has_auto_dismissing_toast() {
             return false;
         }
         let shown = *self.toast_shown_at.get_or_insert_with(Instant::now);
         if shown.elapsed() >= TOAST_AUTO_DISMISS {
-            self.app.toast = None;
-            self.toast_shown_at = None;
+            self.dismiss_toast();
             return true;
         }
         false
@@ -790,219 +754,188 @@ impl UiState {
             .is_some_and(|t| t.level != ToastLevel::Error && !self.toast_details_open)
     }
 
-    fn apply_window_event(&mut self, event: BackendEvent) {
+    fn apply_window_event(&mut self, event: BackendEvent) -> EventImpact {
+        use BackendEvent::*;
+        use EventImpact::{Consumed, Overview, Port, Route, WindowOnly};
         match event {
-            BackendEvent::Connections(_) if self.connections.paused => {
-                self.app.reset_connection_baseline()
+            Connections(_) if self.connections.paused => {
+                self.app.reset_connection_baseline();
+                return Overview;
             }
-            BackendEvent::Connections(_)
-            | BackendEvent::CoreStatus(_)
-            | BackendEvent::CoreUpgradeStage(_) => {
+            Connections(_) | CoreStatus(_) | CoreUpgradeStage(_) => {
+                let running = matches!(event, CoreStatus(meowoo_model::CoreStatus::Running { .. }));
+                let status_changed = !matches!(event, Connections(_));
                 self.app.apply_event(event);
                 self.connections.reconcile(&self.app);
+                if status_changed && !self.app.core_is_serving() {
+                    self.subscriptions.proxy_pending = false;
+                    self.app.testing_group = None;
+                }
+                if running {
+                    self.sync_live_uptime();
+                }
+                return Overview;
             }
-            BackendEvent::Proxies(_) => {
+            Proxies(_) => {
                 let had_global = self.app.global_proxy_group().is_some();
                 self.app.apply_event(event);
                 self.proxy.reconcile(&self.app, had_global);
+                return Route;
             }
-            BackendEvent::Config(_) => {
+            Config(_) => {
                 let previous = self.app.mode;
                 self.app.apply_event(event);
                 self.proxy.mode_changed(&self.app, previous);
+                return Port;
             }
-            BackendEvent::Settings(ref settings)
-                if self.app.settings.active_subscription_id != settings.active_subscription_id =>
+            Settings(_) | Subscriptions(..) => {
+                if matches!(event, Subscriptions(..)) {
+                    self.subscriptions.switch_pending = false;
+                }
+                if subscription_changed(&self.app, &event) {
+                    self.proxy.selected_group = None;
+                }
+                return self.project(event, EventImpact::Subscriptions);
+            }
+            SiteDiagnosis(report) => {
+                if take_reply(&mut self.site_request, report.request, &report.domain) {
+                    self.site_report = Some(report);
+                }
+            }
+            RuleSaved { request_id, index } => self.rules.acknowledge(&self.app, request_id, index),
+            RequestAppQuitForUpdate => self.pending_quit_for_update = true,
+            DnsQueryAnswer(ref answer)
+                if !answer
+                    .name
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case(self.dns.submitted.trim_end_matches('.')) =>
             {
-                self.proxy.selected_group = None;
-                self.app.apply_event(event);
+                return Consumed(false);
             }
-            BackendEvent::Subscriptions(_, ref id)
-                if &self.app.settings.active_subscription_id != id =>
-            {
-                self.proxy.selected_group = None;
-                self.app.apply_event(event);
+            PrivacyMode { enabled, persisted } => {
+                if enabled != self.app.settings.privacy_mode {
+                    return Consumed(false);
+                }
+                self.privacy_unconfirmed = enabled && !persisted;
+                return self.project(event, Overview);
             }
-            BackendEvent::SubscriptionImportFinished { ok, error } => self
-                .subscriptions
-                .finish_legacy_import(&self.app, ok, error),
-            BackendEvent::SubscriptionSourceLoaded { id, source } => {
-                self.subscriptions.load_source(&id, source)
+            RouteChanged { selection_complete } => {
+                if selection_complete {
+                    self.pending_selections = self.pending_selections.saturating_sub(1);
+                }
+                return self.project(event, Route);
             }
-            BackendEvent::SubscriptionEditFinished { id, ok, error } => {
+            ExitChecking(_) | ExitIp { .. } if self.pending_selections != 0 => {
+                return Consumed(false);
+            }
+            SubscriptionUsageSyncFinished {
+                request_id,
+                subscription_id,
+            } => {
+                let matched = take_reply(&mut self.usage_sync, request_id, &subscription_id);
+                return Consumed(matched);
+            }
+            UsagePreferencesSaved {
+                request_id,
+                subscription_id,
+                result,
+            } => {
+                if let Some(pending) = self
+                    .pending_usage_save
+                    .take_if(|p| p.request_id == request_id && p.subscription_id == subscription_id)
+                    && self.stats_config_modal_open
+                {
+                    match result {
+                        Ok(()) => self.finish_usage_save(pending.receipt),
+                        Err(error) => self.stats_modal_error = Some(error),
+                    }
+                    return Consumed(true);
+                }
+                return Consumed(false);
+            }
+            SubscriptionPreview { request_id, result } => {
+                return Consumed(self.subscriptions.finish_preview(request_id, result));
+            }
+            SubscriptionImportResult { request_id, result } => {
+                return Consumed(self.finish_subscription_import(request_id, result));
+            }
+            SubscriptionImportFinished { .. } if self.subscriptions.request.is_some() => {
+                return Consumed(false);
+            }
+            SubscriptionImportFinished { ok, error } => {
+                self.subscriptions
+                    .finish_legacy_import(&self.app, ok, error);
+            }
+            SubscriptionSourceLoaded { id, source } => self.subscriptions.load_source(&id, source),
+            SubscriptionEditFinished { id, ok, error } => {
                 self.subscriptions.finish_edit(&id, ok, error)
             }
-            BackendEvent::Toast(_) => {
-                self.toast_details_open = false;
-                self.toast_shown_at = Some(Instant::now());
+            Toast(notice) => self.receive_toast(notice),
+            SystemProxy(_) | SystemProxyTakeoverRequired(_) => {
+                self.subscriptions.proxy_pending = false;
                 self.app.apply_event(event);
             }
-            _ => self.app.apply_event(event),
+            ActivePort(_) => return self.project(event, Port),
+            ProxyDialers(_) => return self.project(event, Route),
+            TrafficAccounting(_)
+            | ProcessMemory(_)
+            | Statistics(_)
+            | Rules(_)
+            | GroupDelayTesting { .. }
+            | LogsBatch(_)
+            | ExitChecking(_)
+            | ExitIp { .. } => return self.project(event, Overview),
+            Capabilities { .. }
+            | Traffic(_)
+            | RuleProviders(_)
+            | DnsResults(_)
+            | DnsQueryAnswer(_)
+            | Tun(_)
+            | HelperService(_)
+            | CoreUpdateChecked(_)
+            | CoreUpdateChecking(_)
+            | CoreUpgradeProgress { .. }
+            | AppUpdateStatus(_)
+            | UpdateRestore(_)
+            | ConfigPath(_)
+            | SystemHostsRuleCount(_) => self.app.apply_event(event),
         }
+        WindowOnly
+    }
+
+    fn project(&mut self, event: BackendEvent, impact: EventImpact) -> EventImpact {
+        self.app.apply_event(event);
+        impact
     }
 
     pub fn drain_backend_events(&mut self) -> bool {
-        let mut changed = false;
-        let mut events = Vec::new();
-        let mut disconnected = false;
-        if let Some(bridge) = &self.bridge {
-            loop {
-                match bridge.event_rx.try_recv() {
-                    Ok(ev) => events.push(ev),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
+        use EventImpact::*;
+        let (events, disconnected) = drain(self.bridge.as_ref().map(|b| &b.event_rx));
+        let mut changed = disconnected;
         let latest_stats = events
             .iter()
             .rposition(|event| matches!(event, BackendEvent::Statistics(_)));
         let mut overview_changed = false;
         let mut route_snapshot = false;
         for (index, ev) in events.into_iter().enumerate() {
-            match &ev {
-                BackendEvent::DnsQueryAnswer(answer)
-                    if !answer
-                        .name
-                        .trim_end_matches('.')
-                        .eq_ignore_ascii_case(self.dns.submitted.trim_end_matches('.')) =>
-                {
-                    continue;
-                }
-                BackendEvent::PrivacyMode { enabled, persisted } => {
-                    if *enabled != self.app.settings.privacy_mode {
-                        continue;
-                    }
-                    self.privacy_unconfirmed = *enabled && !persisted;
-                }
-                BackendEvent::RouteChanged { selection_complete } => {
-                    if *selection_complete {
-                        self.pending_selections = self.pending_selections.saturating_sub(1);
-                    }
-                    route_snapshot = true;
-                }
-                BackendEvent::ExitChecking(_) | BackendEvent::ExitIp { .. }
-                    if self.pending_selections != 0 =>
-                {
-                    continue;
-                }
-                _ => {}
-            }
-            if event_affects_overview_panels(&ev) {
-                overview_changed = true;
-            }
-            let sync_port = matches!(&ev, BackendEvent::Config(_) | BackendEvent::ActivePort(_));
-            let is_running_status =
-                matches!(&ev, BackendEvent::CoreStatus(CoreStatus::Running { .. }));
-            let status_changed = matches!(
-                &ev,
-                BackendEvent::CoreStatus(_) | BackendEvent::CoreUpgradeStage(_)
-            );
-            let subscriptions_changed = matches!(
-                &ev,
-                BackendEvent::Settings(_) | BackendEvent::Subscriptions(..)
-            );
-            match ev {
-                BackendEvent::SubscriptionUsageSyncFinished {
-                    request_id,
-                    subscription_id,
-                } => {
-                    if self
-                        .usage_sync
-                        .as_ref()
-                        .is_some_and(|(req, id)| *req == request_id && *id == subscription_id)
-                    {
-                        self.usage_sync = None;
-                        changed = true;
-                    }
-                    continue;
-                }
-                BackendEvent::UsagePreferencesSaved {
-                    request_id,
-                    subscription_id,
-                    result,
-                } => {
-                    if self.pending_usage_save.as_ref().is_some_and(|p| {
-                        p.request_id == request_id && p.subscription_id == subscription_id
-                    }) && let Some(pending) = self.pending_usage_save.take()
-                        && self.stats_config_modal_open
-                    {
-                        match result {
-                            Ok(()) => self.finish_usage_save(pending.preferences.as_ref()),
-                            Err(error) => self.stats_modal_error = Some(error),
-                        }
-                        changed = true;
-                    }
-                    continue;
-                }
-                BackendEvent::SubscriptionPreview { request_id, result } => {
-                    changed |= self.subscriptions.finish_preview(request_id, result);
-                    continue;
-                }
-                BackendEvent::SubscriptionImportResult { request_id, result } => {
-                    changed |= self.finish_subscription_import(request_id, result);
-                    continue;
-                }
-                BackendEvent::SubscriptionImportFinished { .. }
-                    if self.subscriptions.request.is_some() =>
-                {
-                    continue;
-                }
-                BackendEvent::Subscriptions(..) => self.subscriptions.switch_pending = false,
-                BackendEvent::SystemProxy(_) | BackendEvent::SystemProxyTakeoverRequired(_) => {
-                    self.subscriptions.proxy_pending = false;
-                }
-                _ => {}
-            }
-            if matches!(&ev, BackendEvent::RequestAppQuitForUpdate) {
-                self.pending_quit_for_update = true;
-            }
-            if !matches!(&ev, BackendEvent::Statistics(_)) || latest_stats == Some(index) {
+            if !matches!(ev, BackendEvent::Statistics(_)) || latest_stats == Some(index) {
                 self.exit_stability.observe(&self.app, &ev, unix_now());
             }
-            match &ev {
-                BackendEvent::SiteDiagnosis(report)
-                    if self.site_request.as_ref().is_some_and(|(request, domain)| {
-                        *request == report.request && *domain == report.domain
-                    }) =>
-                {
-                    self.site_request = None;
-                    self.site_report = Some(report.clone());
-                }
-                BackendEvent::RuleSaved { request_id, index } => {
-                    self.rules.acknowledge(&self.app, *request_id, *index);
-                }
-                BackendEvent::CoreStatus(status) if !status.is_running() => {
-                    self.site_request = None;
-                    self.site_report = None;
-                }
-                BackendEvent::Proxies(_)
-                | BackendEvent::Config(_)
-                | BackendEvent::Settings(_)
-                | BackendEvent::Subscriptions(..)
-                | BackendEvent::ActivePort(_)
-                | BackendEvent::ProxyDialers(_) => route_snapshot = true,
-                _ => {}
-            }
             let previous_route = self.app.route_revision;
-            self.apply_window_event(ev);
+            let impact = self.apply_window_event(ev);
+            if let Consumed(redraw) = impact {
+                changed |= redraw;
+                continue;
+            }
+            overview_changed |= impact != WindowOnly;
+            route_snapshot |= matches!(impact, Route | Port | Subscriptions);
             if self.app.route_revision != previous_route {
                 self.site_request = None;
                 self.site_report = None;
             }
             self.subscriptions
-                .reconcile(&self.app.settings.subscriptions, subscriptions_changed);
-            if status_changed && !self.app.core_is_serving() {
-                self.subscriptions.proxy_pending = false;
-                self.app.testing_group = None;
-            }
-            if is_running_status {
-                self.sync_live_uptime();
-            }
-            if sync_port && !self.port_edit.focused {
+                .reconcile(&self.app.settings.subscriptions, impact == Subscriptions);
+            if impact == Port && !self.port_edit.focused {
                 self.port_edit
                     .replace_text(self.app.active_mixed_port().to_string());
                 self.port_error = None;
@@ -1042,15 +975,12 @@ impl UiState {
         if overview_changed {
             self.bump_overview_rev();
         }
-        if disconnected {
-            self.backend_disconnected = true;
-            self.exiting_window_only = true;
-            changed = true;
-        }
+        self.backend_disconnected |= disconnected;
+        self.exiting_window_only |= disconnected;
         // A snapshot that empties the list or drops the held row unmounts it mid-drag, so its
         // release never arrives.
         if self.proxy.drag.is_some_and(|d| {
-            self.app.proxies.leaf_node_count() == 0 || d.from >= self.app.ordered_groups().len()
+            !has_leaf_nodes(&self.app) || d.from >= self.app.proxies.visible_groups().len()
         }) {
             self.proxy.drag = None;
         }
@@ -1096,10 +1026,7 @@ impl UiState {
             self.subscriptions.close_edit();
         }
         if page != Page::Stats {
-            self.pending_usage_save = None;
-            self.stats_config_modal_open = false;
-            self.stats_modal_target_sub_id = None;
-            self.stats_modal_error = None;
+            self.close_stats_usage_modal();
             self.stats_calibrate_error = None;
         }
     }
@@ -1118,38 +1045,37 @@ impl UiState {
         self.sysproxy_bypass_error = None;
     }
 
-    fn preview_usage_alert(&mut self, usage: &ResolvedUsageView) -> Option<ToastNotice> {
-        if self.bridge.is_some() {
-            return None;
+    fn usage_success(
+        &mut self,
+        target: Option<&str>,
+        title: &str,
+        summary: impl FnOnce(&str) -> String,
+    ) {
+        let usage = self.resolve_usage_for_target(target);
+        if self.bridge.is_none() {
+            let id = usage.subscription_id.as_str();
+            let cfg = self.app.settings.usage_estimate_mut(Some(id));
+            if let Some((_, toast)) = usage.take_usage_alert(cfg) {
+                return self.show_toast(toast.level, toast.title, toast.summary);
+            }
         }
-        let cfg = self
-            .app
-            .settings
-            .usage_estimate_mut(Some(&usage.subscription_id));
-        usage.take_usage_alert(cfg).map(|(_, toast)| toast)
+        let message = summary(&usage.subscription_name);
+        self.show_toast(ToastLevel::Success, title, Some(message));
     }
 
     pub fn open_stats_usage_modal(&mut self) {
         self.pending_usage_save = None;
         let sub = self.app.stats_target_subscription();
-        let sub_id_owned = sub.map(|s| s.id.clone());
-        let sub_id = sub_id_owned.as_deref();
-        let cfg = self.app.settings.usage_estimate_for(sub_id);
+        let scope = AppSettings::rule_scope_key(sub.map(|s| s.id.as_str()));
+        let cfg = usage_config(&self.app.settings, scope);
         let quota_gb_str = cfg
             .quota_bytes
             .or_else(|| sub.and_then(|s| s.total_bytes))
             .filter(|&b| b > 0)
-            .map(|b| {
-                let gb = b as f64 / 1_073_741_824.0;
-                if (gb - gb.round()).abs() < 0.01 {
-                    format!("{:.0}", gb.round())
-                } else {
-                    format!("{gb:.1}")
-                }
-            })
+            .map(|bytes| quota_gb_label(bytes, 0.01))
             .unwrap_or_default();
-        self.stats_modal_target_sub_id = sub_id_owned;
-        self.stats_modal_quota_edit.replace_text(&quota_gb_str);
+        self.stats_modal_target_sub_id = sub.map(|s| s.id.clone());
+        self.stats_modal_quota_edit.replace_text(quota_gb_str);
         self.stats_modal_reset_edit
             .replace_text(cfg.reset_day.clamp(1, 31).to_string());
         self.stats_modal_zone_edit
@@ -1157,11 +1083,11 @@ impl UiState {
         self.stats_modal_auto_mult = cfg.auto_parse_multiplier;
         self.stats_modal_alerts_enabled = cfg.alerts_enabled;
         self.stats_modal_system_notifications = cfg.system_notifications_enabled;
-        self.stats_modal_thresholds = if cfg.alert_thresholds_pct.is_empty() {
-            USAGE_ALERT_THRESHOLDS.to_vec()
-        } else {
-            cfg.alert_thresholds_pct
-        };
+        self.stats_modal_thresholds
+            .clone_from(&cfg.alert_thresholds_pct);
+        if self.stats_modal_thresholds.is_empty() {
+            self.stats_modal_thresholds.extend(USAGE_ALERT_THRESHOLDS);
+        }
         self.stats_modal_error = None;
         self.stats_config_modal_open = true;
     }
@@ -1174,160 +1100,132 @@ impl UiState {
     }
 
     pub fn toggle_stats_modal_threshold(&mut self, threshold: u8) {
-        if let Some(pos) = self
-            .stats_modal_thresholds
-            .iter()
-            .position(|&t| t == threshold)
-        {
-            if self.stats_modal_thresholds.len() > 1 {
-                self.stats_modal_thresholds.remove(pos);
+        let thresholds = &mut self.stats_modal_thresholds;
+        if let Some(pos) = thresholds.iter().position(|&t| t == threshold) {
+            if thresholds.len() > 1 {
+                thresholds.remove(pos);
             }
         } else {
-            self.stats_modal_thresholds.push(threshold);
-            self.stats_modal_thresholds.sort_unstable();
-            self.stats_modal_thresholds.dedup();
+            thresholds.push(threshold);
+            thresholds.sort_unstable();
+            thresholds.dedup();
         }
         self.stats_modal_error = None;
     }
 
-    fn resolve_pinned_modal_target(&mut self) -> Result<Option<String>, ()> {
-        if let Some(pinned) = &self.stats_modal_target_sub_id {
-            if self
-                .app
-                .settings
-                .subscriptions
-                .iter()
-                .any(|s| &s.id == pinned)
-            {
-                return Ok(Some(pinned.clone()));
-            }
-            self.close_stats_usage_modal();
-            self.show_toast(
-                ToastLevel::Info,
-                "目标订阅已删除",
-                Some("已取消保存用量预估设置，未修改其他订阅配置".into()),
-            );
-            return Err(());
-        }
-        Ok(None)
-    }
-
     pub fn save_stats_usage_modal(&mut self) {
-        let Ok(target_id) = self.resolve_pinned_modal_target() else {
-            return;
-        };
-        let quota_raw = self.stats_modal_quota_edit.text.trim();
-        let Ok(quota_gb) = quota_raw.parse::<f64>() else {
-            self.stats_modal_error = Some("请输入有效的套餐总额（数字，单位 GB）".into());
-            return;
-        };
-        if !quota_gb.is_finite() || quota_gb <= 0.0 || quota_gb > 100_000.0 {
-            self.stats_modal_error = Some("套餐总额需大于 0 且不超过 100,000 GB".into());
-            return;
-        }
-        let reset_raw = self.stats_modal_reset_edit.text.trim();
-        let Ok(reset_day) = reset_raw.parse::<u8>() else {
-            self.stats_modal_error = Some("每月重置日需为 1 到 31 之间的整数".into());
-            return;
-        };
-        if !(1..=31).contains(&reset_day) {
-            self.stats_modal_error = Some("每月重置日需在 1 到 31 之间".into());
-            return;
-        }
-        let zone = match self
-            .stats_modal_zone_edit
-            .text
-            .parse::<meowoo_model::BillingOffset>()
-        {
-            Ok(offset) => offset,
-            Err(message) => {
-                self.stats_modal_error = Some(message.into());
-                return;
-            }
-        };
-
-        let quota_bytes = (quota_gb * 1_073_741_824.0).round() as u64;
-        self.submit_usage_save(
-            target_id.as_deref(),
-            Some(UsagePreferences {
-                quota_bytes,
-                reset_day,
-                reset_offset: zone,
-                auto_parse_multiplier: self.stats_modal_auto_mult,
-                alerts_enabled: self.stats_modal_alerts_enabled,
-                system_notifications_enabled: self.stats_modal_system_notifications,
-                alert_thresholds_pct: self.stats_modal_thresholds.clone(),
-            }),
-        );
+        self.submit_usage_save(self.usage_preferences().map(Some));
     }
 
     pub fn clear_stats_usage_config(&mut self) {
-        if let Ok(target) = self.resolve_pinned_modal_target() {
-            self.submit_usage_save(target.as_deref(), None);
+        self.submit_usage_save(Ok(None));
+    }
+
+    fn usage_preferences(&self) -> Result<UsagePreferences, &'static str> {
+        let quota_bytes = usage_bytes(&self.stats_modal_quota_edit.text, UsageAmount::Quota)?;
+        let reset = self.stats_modal_reset_edit.text.trim();
+        let reset_day = reset
+            .parse::<u8>()
+            .map_err(|_| "每月重置日需为 1 到 31 之间的整数")?;
+        if !(1..=31).contains(&reset_day) {
+            return Err("每月重置日需在 1 到 31 之间");
         }
+        Ok(UsagePreferences {
+            quota_bytes,
+            reset_day,
+            reset_offset: self.stats_modal_zone_edit.text.parse()?,
+            auto_parse_multiplier: self.stats_modal_auto_mult,
+            alerts_enabled: self.stats_modal_alerts_enabled,
+            system_notifications_enabled: self.stats_modal_system_notifications,
+            alert_thresholds_pct: self.stats_modal_thresholds.clone(),
+        })
     }
 
     pub(crate) fn saving_usage(&self) -> bool {
         self.pending_usage_save.is_some()
     }
 
-    fn submit_usage_save(&mut self, sub_id: Option<&str>, preferences: Option<UsagePreferences>) {
-        if self.saving_usage() {
+    fn submit_usage_save(&mut self, input: Result<Option<UsagePreferences>, &'static str>) {
+        if let Some(id) = &self.stats_modal_target_sub_id
+            && self.subscription(id).is_none()
+        {
+            self.close_stats_usage_modal();
+            self.show_toast(
+                ToastLevel::Info,
+                "目标订阅已删除",
+                Some("已取消保存用量预估设置，未修改其他订阅配置".into()),
+            );
             return;
         }
+        if let Err(error) = input.and_then(|prefs| self.commit_usage(prefs)) {
+            self.stats_modal_error = Some(error.into());
+        }
+    }
+
+    fn commit_usage(&mut self, preferences: Option<UsagePreferences>) -> Result<(), &'static str> {
+        if self.saving_usage() {
+            return Ok(());
+        }
+        let sub_id = self.stats_modal_target_sub_id.as_deref();
+        let scope = AppSettings::rule_scope_key(sub_id);
         self.stats_modal_error = None;
+        let receipt = preferences
+            .as_ref()
+            .map(|p| (p.quota_bytes, p.reset_day, p.reset_offset));
         if self.bridge.is_some() {
             let request_id = next_request_id();
-            let subscription_id = AppSettings::rule_scope_key(sub_id).to_owned();
-            if self.dispatch(UiCommand::SaveUsagePreferences {
+            let subscription_id = scope.to_owned();
+            if !self.dispatch(UiCommand::SaveUsagePreferences {
                 request_id,
                 subscription_id: subscription_id.clone(),
-                preferences: preferences.clone(),
+                preferences,
             }) {
-                self.pending_usage_save = Some(PendingUsageSave {
-                    request_id,
-                    subscription_id,
-                    preferences,
-                });
-            } else {
-                self.stats_modal_error = Some("用量设置未能提交，请重试".into());
+                return Err("用量设置未能提交，请重试");
             }
-            return;
+            self.pending_usage_save = Some(PendingUsageSave {
+                request_id,
+                subscription_id,
+                receipt,
+            });
+            return Ok(());
         }
 
-        let before = self.resolve_usage_for_target(sub_id);
-        let cfg = self.app.settings.usage_estimate_mut(sub_id);
-        if let Some(prefs) = &preferences {
-            let changed = cfg.auto_parse_multiplier != prefs.auto_parse_multiplier;
-            if let Err(error) = prefs.apply_to(cfg, self.app.traffic_accounting.as_of_unix) {
-                self.stats_modal_error = Some(error.into());
-                return;
-            }
-            if changed {
-                let after = self.resolve_usage_for_target(sub_id);
-                let cfg = self.app.settings.usage_estimate_mut(sub_id);
-                if let Some(cal) = cfg
-                    .calibration
-                    .as_mut()
-                    .filter(|c| c.cycle_key == before.cycle_key)
+        if let Some(prefs) = preferences {
+            let reweight = self.app.settings.usage_estimate(scope).is_some_and(|cfg| {
+                cfg.calibration.is_some()
+                    && cfg.auto_parse_multiplier != prefs.auto_parse_multiplier
+            });
+            let before = reweight.then(|| {
+                let usage = self.resolve_usage_for_target(sub_id);
+                (usage.cycle_key, usage.used_bytes)
+            });
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
+            prefs.apply_to(cfg, self.app.traffic_accounting.as_of_unix)?;
+            if let Some((cycle, used)) = before {
+                let weighted = self.resolve_usage_for_target(sub_id).weighted_proxy_bytes;
+                let cfg = self.app.settings.existing_usage_estimate_mut(scope);
+                if let Some(cal) = cfg.and_then(|cfg| cfg.calibration.as_mut())
+                    && cal.cycle_key == cycle
                 {
-                    cal.calibrated_used_bytes = before.used_bytes;
-                    cal.baseline_weighted_bytes = after.weighted_proxy_bytes;
+                    cal.calibrated_used_bytes = used;
+                    cal.baseline_weighted_bytes = weighted;
                 }
             }
         } else {
+            let cfg = self.app.settings.usage_estimate_mut(sub_id);
             cfg.quota_bytes = None;
             cfg.calibration = None;
             self.app.settings.prune_default_usage_estimate(sub_id);
         }
-        self.finish_usage_save(preferences.as_ref());
+        self.finish_usage_save(receipt);
+        Ok(())
     }
 
-    fn finish_usage_save(&mut self, preferences: Option<&UsagePreferences>) {
-        let resolved = self.resolve_usage_for_target(self.stats_modal_target_sub_id.as_deref());
+    fn finish_usage_save(&mut self, receipt: Option<UsageReceipt>) {
+        let target = self.stats_modal_target_sub_id.take();
         self.close_stats_usage_modal();
         self.stats_calibrate_error = None;
-        let Some(prefs) = preferences else {
+        let Some((quota, day, offset)) = receipt else {
             self.stats_calibrate_edit.clear();
             self.show_toast(
                 ToastLevel::Info,
@@ -1336,28 +1234,26 @@ impl UiState {
             );
             return;
         };
-        if let Some(toast) = self.preview_usage_alert(&resolved) {
-            self.show_toast(toast.level, toast.title, toast.summary);
-        } else {
-            self.show_toast(
-                ToastLevel::Success,
-                "已保存用量预估设置",
-                Some(format!(
-                    "{} · 套餐 {} · 每月 {} 日重置（{}）",
-                    resolved.subscription_name,
-                    format_bytes(prefs.quota_bytes),
-                    prefs.reset_day,
-                    prefs.reset_offset
-                )),
-            );
-        }
+        self.usage_success(target.as_deref(), "已保存用量预估设置", |name| {
+            let quota = format_bytes(quota);
+            format!("{name} · 套餐 {quota} · 每月 {day} 日重置（{offset}）")
+        });
     }
 
     pub(crate) fn syncing_subscription(&self) -> Option<&str> {
         self.usage_sync.as_ref().map(|(_, id)| id.as_str())
     }
 
-    fn request_usage_sync(&mut self, subscription_id: String) {
+    /// Triggers a real remote sync for a provider subscription.
+    pub fn retry_stats_provider_sync(&mut self) {
+        if self.usage_sync.is_some() {
+            return;
+        }
+        self.stats_calibrate_error = None;
+        let Some(target) = self.app.stats_target_subscription() else {
+            return;
+        };
+        let subscription_id = target.id.clone();
         let request_id = next_request_id();
         if self.dispatch(UiCommand::SyncSubscriptionUsage {
             request_id,
@@ -1374,97 +1270,56 @@ impl UiState {
     ///   backend (never fakes local success).
     /// - In `LocalEstimate` / `Unconfigured` mode, pins the local baseline to the user-entered GB.
     pub fn submit_stats_calibration(&mut self) {
-        let target_id = self.app.stats_target_subscription().map(|s| s.id.clone());
-        let sub_id = target_id.as_deref();
-        let resolved_before = self.resolve_usage_for_target(sub_id);
-
-        if resolved_before.source_state == UsageSourceState::ProviderData {
-            if self.usage_sync.is_some() {
-                return;
-            }
-            self.stats_calibrate_error = None;
-            if let Some(id) = target_id {
-                self.request_usage_sync(id);
-            }
-            return;
+        let target = self.app.stats_target_subscription();
+        let before = self.app.resolve_subscription_usage_view(target);
+        if before.source_state == UsageSourceState::ProviderData {
+            return self.retry_stats_provider_sync();
         }
-
-        let raw = self.stats_calibrate_edit.text.trim();
-        let Ok(gb) = raw.parse::<f64>() else {
-            self.stats_calibrate_error = Some("请输入有效的当前已用流量（数字，单位 GB）".into());
-            return;
-        };
-        if !gb.is_finite() || !(0.0..=100_000.0).contains(&gb) {
-            self.stats_calibrate_error = Some("已用流量需在 0 到 100,000 GB 之间".into());
-            return;
-        }
-        let calibrated_bytes = (gb * 1_073_741_824.0).round() as u64;
+        let sub_id = target.map(|_| before.subscription_id.as_str());
         let scope = AppSettings::rule_scope_key(sub_id);
-        if self.bridge.is_some() {
-            if self.dispatch(UiCommand::CalibrateSubscriptionUsage {
+        let calibrated_used_bytes =
+            match usage_bytes(&self.stats_calibrate_edit.text, UsageAmount::Calibration) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.stats_calibrate_error = Some(error.into());
+                    return;
+                }
+            };
+        let live = self.bridge.is_some();
+        if live
+            && !self.dispatch(UiCommand::CalibrateSubscriptionUsage {
                 subscription_id: scope.into(),
-                used_bytes: calibrated_bytes,
-            }) {
-                self.stats_calibrate_error = None;
-                self.stats_calibrate_edit.clear();
-                self.show_toast(ToastLevel::Info, "校准请求已提交", None);
-            } else {
-                self.stats_calibrate_error = Some("校准未能提交，请重试".into());
-            }
+                used_bytes: calibrated_used_bytes,
+            })
+        {
+            self.stats_calibrate_error = Some("校准未能提交，请重试".into());
             return;
         }
-        let ledger_ts = self
-            .app
-            .traffic_accounting
+        self.stats_calibrate_error = None;
+        self.stats_calibrate_edit.clear();
+        if live {
+            return self.show_toast(ToastLevel::Info, "校准请求已提交", None);
+        }
+        let accounting = &self.app.traffic_accounting;
+        let ledger_ts = accounting
             .subscription_usages
             .get(scope)
             .map_or(0, |s| s.calibration.calibrated_at_unix);
-        let anchored_at_unix = self
-            .app
-            .traffic_accounting
-            .as_of_unix
-            .max(ledger_ts)
-            .saturating_add(1);
+        let anchored_at_unix = accounting.as_of_unix.max(ledger_ts).saturating_add(1);
+        self.app.settings.usage_estimate_mut(sub_id).calibration = Some(UsageCalibration {
+            cycle_key: before.cycle_key,
+            calibrated_used_bytes,
+            baseline_weighted_bytes: before.weighted_proxy_bytes,
+            updated_label: "刚刚".into(),
+            anchored_at_unix,
+        });
 
-        {
-            let cfg = self.app.settings.usage_estimate_mut(sub_id);
-            cfg.calibration = Some(UsageCalibration {
-                cycle_key: resolved_before.cycle_key.clone(),
-                calibrated_used_bytes: calibrated_bytes,
-                baseline_weighted_bytes: resolved_before.weighted_proxy_bytes,
-                updated_label: "刚刚".to_string(),
-                anchored_at_unix,
-            });
-        }
-
-        let resolved_after = self.resolve_usage_for_target(sub_id);
-        self.stats_calibrate_error = None;
-        self.stats_calibrate_edit.clear();
-
-        if let Some(toast) = self.preview_usage_alert(&resolved_after) {
-            self.show_toast(toast.level, toast.title, toast.summary);
-        } else {
-            self.show_toast(
-                ToastLevel::Success,
-                "已校准本周期已用流量",
-                Some(format!(
-                    "{} 当前基准已设为 {}",
-                    resolved_after.subscription_name,
-                    format_bytes(calibrated_bytes)
-                )),
-            );
-        }
-    }
-
-    /// Triggers a real remote `SyncSubscriptionUsage` retry for a degraded remote subscription.
-    pub fn retry_stats_provider_sync(&mut self) {
-        if self.usage_sync.is_some() {
-            return;
-        }
-        self.stats_calibrate_error = None;
-        if let Some(id) = self.app.stats_target_subscription().map(|s| s.id.clone()) {
-            self.request_usage_sync(id);
-        }
+        self.usage_success(sub_id, "已校准本周期已用流量", |name| {
+            format!(
+                "{name} 当前基准已设为 {}",
+                format_bytes(calibrated_used_bytes)
+            )
+        });
     }
 
     pub fn toggle_theme(&mut self, currently_dark: bool) {
@@ -1474,6 +1329,27 @@ impl UiState {
             ThemePreference::Dark
         };
         self.dispatch(UiCommand::SetTheme(theme));
+    }
+
+    pub(crate) fn toggle_system_proxy(&mut self) {
+        self.dispatch(UiCommand::ToggleSystemProxy);
+    }
+
+    pub(crate) fn tun_busy(&self) -> bool {
+        self.app.tun_status.is_busy() || self.app.helper_service.is_busy()
+    }
+
+    pub(crate) fn tun_warning(&self) -> bool {
+        matches!(
+            self.app.tun_status,
+            TunStatus::BlockedByOther { .. } | TunStatus::HelperVersionMismatch { .. }
+        )
+    }
+
+    pub(crate) fn toggle_tun(&mut self) {
+        if !self.tun_busy() {
+            self.dispatch(UiCommand::ToggleTun);
+        }
     }
 
     pub fn set_mode(&mut self, mode: OutboundMode) {
@@ -1487,9 +1363,169 @@ mod tests {
 
     use std::sync::mpsc;
 
-    use meowoo_model::{SubscriptionMeta, ThemePreference};
+    use meowoo_model::{CoreStatus, SubscriptionMeta, ThemePreference};
 
     use super::*;
+
+    #[test]
+    fn new_window_preserves_editor_modes_carets_and_table_defaults() {
+        let ui = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        for edit in [
+            &ui.chain_search,
+            &ui.proxy.search,
+            &ui.logs.search,
+            &ui.connections.search,
+            &ui.dns.search,
+            &ui.rules.search,
+            &ui.rules.draft,
+            &ui.stats_calibrate_edit,
+            &ui.subscriptions.name_edit,
+            &ui.subscriptions.edit_name,
+        ] {
+            assert!(*edit == TextEdit::new(""));
+        }
+        for edit in [&ui.subscriptions.source_edit, &ui.subscriptions.edit_source] {
+            assert!(*edit == TextEdit::new("").secure());
+        }
+        assert!(ui.port_edit == TextEdit::new(ui.app.active_mixed_port().to_string()));
+        assert!(
+            ui.sysproxy_bypass_edit
+                == TextEdit::new(format_system_proxy_bypass_for_editor(
+                    &ui.app.settings.system_proxy_bypass
+                ))
+        );
+        assert!(ui.dns.query == TextEdit::new("chatgpt.com"));
+        assert_eq!(ui.dns.submitted, ui.dns.query.text);
+        assert_eq!(ui.dns.limit, crate::pages::dns::RECORD_PAGE_SIZE);
+        assert_eq!(
+            (ui.connections.limit, ui.logs.limit, ui.rules.limit),
+            (120, 150, 150)
+        );
+        assert_eq!(ui.logs.level, Some(meowoo_model::LogLevel::Info));
+        assert!(ui.stats_modal_quota_edit == TextEdit::new("200"));
+        assert!(ui.stats_modal_reset_edit == TextEdit::new("1"));
+        assert!(ui.stats_modal_zone_edit == TextEdit::new("+00:00"));
+        assert!(ui.stats_modal_auto_mult && ui.stats_modal_alerts_enabled);
+        assert!(!ui.stats_modal_system_notifications);
+        assert_eq!(ui.stats_modal_thresholds, USAGE_ALERT_THRESHOLDS);
+    }
+
+    #[test]
+    fn focused_drafts_survive_port_refresh_and_switch_until_target_removal() {
+        let (command_tx, _commands) = mpsc::sync_channel(8);
+        let (events, event_rx) = mpsc::sync_channel(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.go(Page::Settings);
+        let id = ui.app.active_subscription().unwrap().id.clone();
+        let mut subs = ui.app.settings.subscriptions.clone();
+        let other = subs.iter().find(|s| s.id != id).unwrap().id.clone();
+        ui.open_subscription_edit(&id, "draft", false);
+        ui.port_edit.replace_text("7");
+        ui.port_edit.focused = true;
+        ui.port_error = Some("editing".into());
+        let edit = &mut ui.subscriptions.edit_source;
+        edit.replace_text("edited");
+        edit.set_selection(2, 4);
+        edit.focused = true;
+        edit.set_revealed(true);
+        let draft = edit.clone();
+        ui.subscriptions.edit_source_dirty = true;
+        events
+            .send(BackendEvent::ActivePort(
+                meowoo_model::Port::try_new(8123).unwrap(),
+            ))
+            .unwrap();
+        events
+            .send(BackendEvent::Subscriptions(
+                subs.clone(),
+                Some(other.clone()),
+            ))
+            .unwrap();
+        events
+            .send(BackendEvent::SubscriptionSourceLoaded {
+                id: id.clone(),
+                source: Some("late".into()),
+            })
+            .unwrap();
+        assert!(ui.drain_backend_events());
+        assert_eq!(ui.port_edit.text, "7");
+        assert_eq!(ui.port_error.as_deref(), Some("editing"));
+        assert!(ui.subscriptions.edit_source == draft);
+        assert_eq!(ui.subscriptions.editing_id.as_ref(), Some(&id));
+        assert!(ui.proxy.selected_group.is_none());
+        subs.retain(|sub| sub.id != id);
+        ui.port_edit.focused = false;
+        events
+            .send(BackendEvent::Subscriptions(subs, Some(other)))
+            .unwrap();
+        events
+            .send(BackendEvent::ActivePort(
+                meowoo_model::Port::try_new(8124).unwrap(),
+            ))
+            .unwrap();
+        assert!(ui.drain_backend_events());
+        assert_eq!(ui.port_edit.text, "8124");
+        assert!(ui.port_error.is_none());
+        assert!(ui.subscriptions.editing_id.is_none());
+        assert!(ui.subscriptions.edit_source.text.is_empty());
+        assert!(!ui.subscriptions.edit_source.is_revealed());
+        assert!(ui.subscriptions.edit_source.is_secure());
+    }
+
+    #[test]
+    fn save_receipt_uses_submitted_amount_and_cycle_even_after_draft_changes() {
+        let (command_tx, commands) = mpsc::sync_channel(4);
+        let (events, event_rx) = mpsc::sync_channel(4);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Light, false),
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.open_stats_usage_modal();
+        ui.stats_modal_quota_edit.replace_text("24");
+        ui.stats_modal_reset_edit.replace_text("9");
+        ui.stats_modal_zone_edit.replace_text("+05:30");
+        ui.save_stats_usage_modal();
+        let UiCommand::SaveUsagePreferences {
+            request_id,
+            subscription_id,
+            ..
+        } = commands.try_recv().unwrap()
+        else {
+            panic!("expected usage settings");
+        };
+        ui.stats_modal_quota_edit.replace_text("99");
+        ui.stats_modal_reset_edit.replace_text("13");
+        ui.stats_modal_zone_edit.replace_text("-03:00");
+        for id in ["unrelated", subscription_id.as_str()] {
+            events
+                .send(BackendEvent::UsagePreferencesSaved {
+                    request_id,
+                    subscription_id: id.into(),
+                    result: Ok(()),
+                })
+                .unwrap();
+            assert_eq!(ui.drain_backend_events(), id == subscription_id);
+            assert_eq!(ui.saving_usage(), id != subscription_id);
+        }
+        let message = ui.app.toast.unwrap().summary.unwrap();
+        assert!(message.contains(&format_bytes(24 << 30)));
+        assert!(message.ends_with("每月 9 日重置（UTC+05:30）"));
+    }
 
     #[test]
     fn connection_pause_resume_rebaselines_without_multi_second_speed_spike() {
@@ -1794,11 +1830,11 @@ mod tests {
                 .subscription_label(state.settings.subscriptions.last().unwrap())
         };
         assert_eq!(label(&app), "测试 · 3");
-        apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription("a".into()));
+        apply_optimistic_command(&mut app, UiCommand::DeleteSubscription("a".into()));
         assert_eq!(label(&app), "测试 · 3");
         apply_optimistic_command(
             &mut app,
-            &UiCommand::EditSubscription {
+            UiCommand::EditSubscription {
                 id: "b".into(),
                 name: "备份".into(),
                 source: None,
@@ -1826,7 +1862,7 @@ mod tests {
         state.node_recents = Some(vec!["日本 01".into()]);
         state.dialer_overrides = Some([("出口".into(), "前置".into())].into());
 
-        apply_optimistic_command(&mut app, &UiCommand::DeleteSubscription(target_id.clone()));
+        apply_optimistic_command(&mut app, UiCommand::DeleteSubscription(target_id.clone()));
 
         assert!(!app.settings.subscription_states.contains_key(&target_id));
     }
@@ -2006,5 +2042,191 @@ mod tests {
         drop(ctrl_tx);
         assert_eq!(ui_ctrl.drain_window_control(), (true, true));
         assert!(ui_ctrl.exiting_window_only);
+    }
+
+    #[test]
+    fn stale_replies_do_not_reconcile_an_edit_or_invalidate_the_overview() {
+        let (command_tx, _commands) = mpsc::sync_channel(2);
+        let (events, event_rx) = mpsc::sync_channel(8);
+        let mut ui = UiState::new(
+            AppState::default(),
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        let revision = ui.overview_data_rev();
+        ui.subscriptions.editing_id = Some("removed".into());
+        ui.subscriptions.request = Some(12);
+        ui.pending_selections = 1;
+        for stale in [
+            BackendEvent::SubscriptionImportFinished {
+                ok: true,
+                error: None,
+            },
+            BackendEvent::PrivacyMode {
+                enabled: true,
+                persisted: false,
+            },
+            BackendEvent::ExitChecking(7),
+        ] {
+            events.send(stale).unwrap();
+        }
+        assert!(!ui.drain_backend_events());
+        assert!(!ui.privacy_unconfirmed);
+        assert!(!ui.app.exit_pending);
+        assert_eq!(ui.subscriptions.request, Some(12));
+        assert_eq!(ui.subscriptions.editing_id.as_deref(), Some("removed"));
+        assert_eq!(ui.overview_data_rev(), revision);
+        events
+            .send(BackendEvent::RouteChanged {
+                selection_complete: true,
+            })
+            .unwrap();
+        events.send(BackendEvent::ExitChecking(8)).unwrap();
+        assert!(ui.drain_backend_events());
+        assert!(ui.app.exit_pending);
+        assert!(ui.subscriptions.editing_id.is_none());
+        assert_ne!(ui.overview_data_rev(), revision);
+    }
+
+    #[test]
+    fn pending_events_are_matched_and_applied_in_order_before_disconnect() {
+        let (command_tx, commands) = mpsc::sync_channel(2);
+        let (events, event_rx) = mpsc::sync_channel(8);
+        let mut ui = UiState::new(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        let report = |request, domain: &str| {
+            BackendEvent::SiteDiagnosis(meowoo_model::diagnosis::SiteDiagnosis {
+                request,
+                domain: domain.into(),
+                ..Default::default()
+            })
+        };
+        let ack = |request_id, id: &str| BackendEvent::SubscriptionUsageSyncFinished {
+            request_id,
+            subscription_id: id.into(),
+        };
+        ui.usage_sync = Some((42, "nebula".into()));
+        ui.site_request = Some((7, "example.test".into()));
+        events.send(ack(41, "nebula")).unwrap();
+        events.send(ack(42, "other")).unwrap();
+        assert!(!ui.drain_backend_events());
+        assert_eq!(ui.syncing_subscription(), Some("nebula"));
+        events.send(report(6, "example.test")).unwrap();
+        events.send(report(7, "wrong.test")).unwrap();
+        ui.drain_backend_events();
+        assert!(ui.site_request.is_some() && ui.site_report.is_none());
+        events.send(report(7, "example.test")).unwrap();
+        assert!(ui.drain_backend_events());
+        assert!(ui.site_request.is_none());
+        assert_eq!(ui.site_report.as_ref().unwrap().domain, "example.test");
+        events
+            .send(BackendEvent::RouteChanged {
+                selection_complete: false,
+            })
+            .unwrap();
+        events.send(report(7, "example.test")).unwrap();
+        events.send(ack(42, "nebula")).unwrap();
+        drop(events);
+        assert!(ui.drain_backend_events());
+        assert!(ui.site_report.is_none());
+        assert!(ui.syncing_subscription().is_none());
+        assert!(ui.backend_disconnected && ui.exiting_window_only);
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn usage_input_errors_keep_their_priority_and_reject_nonfinite_quotas() {
+        let mut ui = UiState::new(AppState::demo_fixture(ThemePreference::Dark, false), None);
+        ui.open_stats_usage_modal();
+        ui.stats_modal_zone_edit.replace_text("+14:01");
+        for (quota, reset, expected) in [
+            ("bad", "bad", "请输入有效的套餐总额（数字，单位 GB）"),
+            ("NaN", "bad", "套餐总额需大于 0 且不超过 100,000 GB"),
+            ("inf", "bad", "套餐总额需大于 0 且不超过 100,000 GB"),
+            ("100000", "bad", "每月重置日需为 1 到 31 之间的整数"),
+            ("0.5", "32", "每月重置日需在 1 到 31 之间"),
+            (
+                "0.5",
+                "31",
+                "重置时区请输入 −12:00 至 +14:00 的 UTC 偏移，如 +08:00 或 +05:30",
+            ),
+        ] {
+            ui.stats_modal_quota_edit.replace_text(quota);
+            ui.stats_modal_reset_edit.replace_text(reset);
+            ui.save_stats_usage_modal();
+            assert_eq!(ui.stats_modal_error.as_deref(), Some(expected));
+            assert!(ui.stats_config_modal_open && !ui.saving_usage());
+        }
+        ui.stats_modal_zone_edit.replace_text("+14:00");
+        let prefs = ui.usage_preferences().unwrap();
+        assert_eq!(prefs.quota_bytes, 1 << 29);
+        assert_eq!(prefs.reset_day, 31);
+        assert_eq!(prefs.reset_offset.to_string(), "UTC+14:00");
+    }
+
+    #[test]
+    fn full_import_channel_keeps_masking_and_allows_retries_of_both_steps() {
+        let (command_tx, rx) = mpsc::sync_channel(1);
+        let (_events, event_rx) = mpsc::sync_channel(1);
+        command_tx.try_send(UiCommand::ReloadConfig).unwrap();
+        let mut ui = UiState::new(
+            AppState::default(),
+            Some(UiBridge {
+                command_tx,
+                event_rx,
+                on_waker_ready: None,
+                on_ready: None,
+                on_quit: None,
+            }),
+        );
+        ui.set_import_source("https://example.invalid/sub");
+        ui.subscriptions.source_edit.set_revealed(true);
+        ui.preview_subscription();
+        assert!(ui.subscriptions.source_edit.is_secure());
+        assert!(!ui.subscriptions.source_edit.is_revealed());
+        assert_eq!(
+            ui.subscriptions.import_error.as_deref(),
+            Some("无法连接后台，请重试。")
+        );
+        assert!(ui.subscriptions.request.is_none() && !ui.subscriptions.importing);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::ReloadConfig);
+        ui.preview_subscription();
+        let id = ui.subscriptions.request.unwrap();
+        assert!(ui.subscriptions.import_error.is_none());
+        assert!(ui.subscriptions.finish_preview(
+            id,
+            Ok(meowoo_model::SubscriptionPreview {
+                kind: meowoo_model::SubscriptionSourceInputKind::RemoteUrl,
+                source_label: "example.invalid".into(),
+                suggested_name: "Example".into(),
+                node_count: 1,
+            })
+        ));
+        ui.confirm_subscription(true);
+        assert_eq!(ui.subscriptions.request, Some(id));
+        assert!(!ui.saving_subscription());
+        assert!(ui.subscriptions.preview.is_some());
+        assert!(
+            matches!(rx.try_recv(),Ok(UiCommand::PreviewSubscription{request_id,..}) if request_id==id)
+        );
+        ui.confirm_subscription(true);
+        assert!(ui.saving_subscription());
+        assert!(ui.subscriptions.import_error.is_none());
+        assert!(
+            matches!(rx.try_recv(),Ok(UiCommand::ConfirmSubscription{request_id,activate:true,..}) if request_id==id)
+        );
     }
 }

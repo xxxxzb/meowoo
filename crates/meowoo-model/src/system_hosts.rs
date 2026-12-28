@@ -3,7 +3,7 @@
 //! Zero filesystem or OS dependencies: production callers read `/etc/hosts` and pass its text
 //! here, while unit tests inject synthetic hosts content directly.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 /// Maximum custom hostnames extracted from `/etc/hosts` for top-of-rules `DOMAIN,<host>,DIRECT`
@@ -39,6 +39,12 @@ const SYSTEM_DEFAULT_HOSTS: &[&str] = &[
     "ip6-allhosts",
 ];
 
+// Every non-default routing domain fits in entries, so the map also deduplicates the prefix.
+const _: () = assert!(
+    MAX_SYSTEM_HOSTS_PARSED_ENTRIES
+        >= MAX_SYSTEM_HOSTS_ROUTING_DOMAINS + SYSTEM_DEFAULT_HOSTS.len()
+);
+
 /// Parsed view of `/etc/hosts` split into:
 /// - `entries`: non-unspecified IP mappings used to override colliding/wildcard-shadowed keys in
 ///   a subscription's YAML `hosts:` mapping.
@@ -68,34 +74,23 @@ impl SystemHostsSnapshot {
 
 #[must_use]
 pub fn is_system_default_host(host: &str) -> bool {
-    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    SYSTEM_DEFAULT_HOSTS.contains(&lower.as_str())
+    let host = host.trim().trim_end_matches('.');
+    SYSTEM_DEFAULT_HOSTS
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(name))
 }
 
-#[must_use]
-fn is_valid_hosts_label(label: &str) -> bool {
-    let bytes = label.as_bytes();
-    (1..=63).contains(&bytes.len())
-        && bytes[0] != b'-'
-        && bytes[bytes.len() - 1] != b'-'
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-}
-
-#[must_use]
-fn normalize_system_hosts_domain(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty() || trimmed.len() > MAX_HOSTNAME_LEN || trimmed.starts_with('-') {
-        return None;
-    }
-    if trimmed.parse::<IpAddr>().is_ok() {
-        return None;
-    }
-    if !trimmed.split('.').all(is_valid_hosts_label) {
-        return None;
-    }
-    Some(trimmed.to_ascii_lowercase())
+pub(crate) fn valid_host(host: &str, allow_underscore: bool) -> bool {
+    host.len() <= MAX_HOSTNAME_LEN
+        && host.parse::<IpAddr>().is_err()
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || b == b'-' || (allow_underscore && b == b'_')
+                })
+        })
 }
 
 /// Parses `/etc/hosts` text into a bounded [`SystemHostsSnapshot`].
@@ -105,50 +100,49 @@ fn normalize_system_hosts_domain(raw: &str) -> Option<String> {
 /// runtime rules, `networksetup` CLI arguments, or starve real entries later in the file.
 #[must_use]
 pub fn parse_system_hosts(content: &str) -> SystemHostsSnapshot {
-    let mut entries: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut routing_domains: Vec<String> = Vec::new();
-    let mut routing_seen: HashSet<String> = HashSet::new();
+    use std::collections::btree_map::Entry;
 
-    for raw_line in content.lines() {
-        let without_comment = raw_line.split('#').next().unwrap_or("");
-        let mut tokens = without_comment.split_whitespace();
-        let Some(ip_token) = tokens.next() else {
+    let mut hosts = SystemHostsSnapshot::default();
+    for line in content.lines() {
+        let Some((address, aliases)) = line.trim_start().split_once(char::is_whitespace) else {
             continue;
         };
-        let Ok(ip) = ip_token.parse::<IpAddr>() else {
+        if matches!(address, "0.0.0.0" | "::") {
+            continue;
+        }
+        let Ok(ip) = address.parse::<IpAddr>() else {
             continue;
         };
         if ip.is_unspecified() {
             continue;
         }
-        let ip_canonical = ip.to_string();
-
-        for host_token in tokens {
-            let Some(host) = normalize_system_hosts_domain(host_token) else {
-                continue;
-            };
-
-            if let Some(ips) = entries.get_mut(&host) {
-                if ips.len() < MAX_SYSTEM_HOSTS_IPS_PER_HOST && !ips.contains(&ip_canonical) {
-                    ips.push(ip_canonical.clone());
+        let aliases = aliases.split('#').next().unwrap_or_default();
+        let ip = ip.to_string();
+        for host in aliases
+            .split_whitespace()
+            .map(|v| v.trim_end_matches('.'))
+            .filter(|v| valid_host(v, true))
+        {
+            let full = hosts.entries.len() >= MAX_SYSTEM_HOSTS_PARSED_ENTRIES;
+            let ips = match hosts.entries.entry(host.to_ascii_lowercase()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(_) if full => continue,
+                Entry::Vacant(entry) => {
+                    let domain = entry.key();
+                    if hosts.routing_domains.len() < MAX_SYSTEM_HOSTS_ROUTING_DOMAINS
+                        && !SYSTEM_DEFAULT_HOSTS.contains(&domain.as_str())
+                    {
+                        hosts.routing_domains.push(domain.clone());
+                    }
+                    entry.insert(Vec::with_capacity(1))
                 }
-            } else if entries.len() < MAX_SYSTEM_HOSTS_PARSED_ENTRIES {
-                entries.insert(host.clone(), vec![ip_canonical.clone()]);
-            }
-
-            if routing_domains.len() < MAX_SYSTEM_HOSTS_ROUTING_DOMAINS
-                && !is_system_default_host(&host)
-                && routing_seen.insert(host.clone())
-            {
-                routing_domains.push(host);
+            };
+            if ips.len() < MAX_SYSTEM_HOSTS_IPS_PER_HOST && !ips.contains(&ip) {
+                ips.push(ip.clone());
             }
         }
     }
-
-    SystemHostsSnapshot {
-        entries,
-        routing_domains,
-    }
+    hosts
 }
 
 /// Merges user-configured `system_proxy_bypass` entries with valid custom `/etc/hosts` domains
@@ -159,24 +153,20 @@ pub fn merge_effective_system_proxy_bypass(
     user_bypass: &[String],
     hosts_domains: &[String],
 ) -> Vec<String> {
-    let mut out = Vec::with_capacity(user_bypass.len() + hosts_domains.len());
-    let mut seen = HashSet::with_capacity(user_bypass.len() + hosts_domains.len());
-    for entry in user_bypass.iter().chain(hosts_domains.iter()) {
-        let trimmed = entry.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('-')
-            || trimmed.eq_ignore_ascii_case("empty")
-            || trimmed
-                .chars()
-                .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
-        {
-            continue;
-        }
-        if seen.insert(trimmed.to_ascii_lowercase()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
+    let entries = user_bypass
+        .iter()
+        .chain(hosts_domains)
+        .map(|entry| entry.trim());
+    crate::settings::bypass_entries(entries, None)
+        .filter_map(Result::ok)
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn is_subdomain(host: &str, suffix: &str) -> bool {
+    host.len() > suffix.len()
+        && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+        && host.as_bytes()[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Returns `true` when a subscription YAML `hosts:` key pattern matches (or would shadow) `domain`.
@@ -185,67 +175,89 @@ pub fn merge_effective_system_proxy_bypass(
 /// `*.suffix` (subdomains), and general `*` glob patterns in linear time.
 #[must_use]
 pub fn hosts_pattern_matches_domain(pattern: &str, domain: &str) -> bool {
-    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
-    let dom = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let pat = pattern.trim().trim_end_matches('.');
+    let dom = domain.trim().trim_end_matches('.');
     if pat.is_empty() || dom.is_empty() {
         return false;
     }
-    if pat == dom {
+    if pat.eq_ignore_ascii_case(dom) {
         return true;
     }
     if let Some(suffix) = pat.strip_prefix("+.") {
-        return dom == suffix
-            || (dom.len() > suffix.len()
-                && dom.ends_with(suffix)
-                && dom.as_bytes()[dom.len() - suffix.len() - 1] == b'.');
+        return dom.eq_ignore_ascii_case(suffix) || is_subdomain(dom, suffix);
     }
-    if let Some(suffix) = pat.strip_prefix("*.") {
-        return dom.len() > suffix.len()
-            && dom.ends_with(suffix)
-            && dom.as_bytes()[dom.len() - suffix.len() - 1] == b'.';
+    if let Some(suffix) = pat.strip_prefix("*.").or_else(|| pat.strip_prefix('.')) {
+        return is_subdomain(dom, suffix);
     }
-    if let Some(suffix) = pat.strip_prefix('.') {
-        return dom.len() > suffix.len()
-            && dom.ends_with(suffix)
-            && dom.as_bytes()[dom.len() - suffix.len() - 1] == b'.';
-    }
-    if pat.contains('*') {
-        return wildcard_match_ascii(pat.as_bytes(), dom.as_bytes());
-    }
-    false
+    pat.contains('*') && wildcard_match_ascii(pat.as_bytes(), dom.as_bytes())
 }
 
 /// Linear-time two-pointer wildcard matcher (`*` matches 0+ bytes).
-fn wildcard_match_ascii(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut match_ti = 0usize;
-
-    while ti < text.len() {
-        if pi < pat.len() && pat[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == b'*' {
-            star_pi = Some(pi);
-            match_ti = ti;
-            pi += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp + 1;
-            match_ti += 1;
-            ti = match_ti;
-        } else {
-            return false;
+fn wildcard_match_ascii(mut pat: &[u8], mut text: &[u8]) -> bool {
+    let mut retry = None;
+    while let Some((&byte, tail)) = text.split_first() {
+        match pat.split_first() {
+            Some((p, rest)) if p.eq_ignore_ascii_case(&byte) => {
+                pat = rest;
+                text = tail;
+            }
+            Some((b'*', rest)) => {
+                pat = rest;
+                retry = Some((rest, tail));
+            }
+            _ => {
+                let Some(next) = retry else { return false };
+                (pat, text) = next;
+                retry = text.get(1..).map(|tail| (pat, tail));
+            }
         }
     }
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
+    pat.iter().all(|&byte| byte == b'*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_aliases_are_exact_after_normalization_and_never_get_direct_rules() {
+        for alias in [" LoCaLhOsT. ", "IP6-LoopBack..", "LocalHost6.LocalDomain6."] {
+            assert!(is_system_default_host(alias), "{alias}");
+        }
+        for custom in ["localhost.dev", "dev.localhost", "ip6-loopback-test"] {
+            assert!(!is_system_default_host(custom), "{custom}");
+        }
+        let hosts = parse_system_hosts(
+            "::1 LoCaLhOsT. IP6-LoopBack.. LocalHost6.LocalDomain6. dev.localhost",
+        );
+        assert_eq!(hosts.entries.len(), 4);
+        assert_eq!(hosts.direct_rules(), ["DOMAIN,dev.localhost,DIRECT"]);
+    }
+
+    #[test]
+    fn empty_normalized_names_never_shadow_hosts_even_with_a_catch_all() {
+        for (pattern, domain) in [(" . ", "..."), ("  ", "dev.test"), ("*", " .. ")] {
+            assert!(!hosts_pattern_matches_domain(pattern, domain));
+        }
+        assert!(hosts_pattern_matches_domain("*", " dev.test. "));
+    }
+
+    #[test]
+    fn full_host_table_still_updates_existing_aliases_without_admitting_new_ones() {
+        use std::fmt::Write;
+        let mut input = String::from(
+            "  ::\tignored\n0.0.0.0 a\n0:0:0:0:0:0:0:0 a\n192.0.2.1#comment ignored\n",
+        );
+        for i in 0..MAX_SYSTEM_HOSTS_PARSED_ENTRIES {
+            writeln!(input, "192.0.2.1\u{3000}h{i}.test").expect("string");
+        }
+        input.push_str("2001:db8::1 H0.TEST. new.test#comment\n2001:db8::1 h0.test\n");
+        let hosts = parse_system_hosts(&input);
+        assert_eq!(hosts.entries.len(), MAX_SYSTEM_HOSTS_PARSED_ENTRIES);
+        assert!(!hosts.entries.contains_key("new.test"));
+        assert_eq!(hosts.entries["h0.test"], ["192.0.2.1", "2001:db8::1"]);
+        assert_eq!(hosts.routing_domains[0], "h0.test");
+    }
 
     #[test]
     fn parse_system_hosts_filters_defaults_blackholes_and_preserves_custom_entries() {
@@ -362,6 +374,25 @@ not-an-ip   ignored.test
     }
 
     #[test]
+    fn hosts_and_diagnostic_names_have_different_label_and_dot_policies() {
+        let hosts =
+            parse_system_hosts("::1 _svc.test... _SVC.TEST 0x.example single\n::2 _svc.test.");
+        assert_eq!(hosts.routing_domains, ["_svc.test", "0x.example", "single"]);
+        assert_eq!(hosts.entries["_svc.test"], ["::1", "::2"]);
+        for bad in ["_svc.test", "single", "host.test..", "host.0Xbeef"] {
+            assert_eq!(crate::diagnosis::hostname(bad), None);
+        }
+        assert!(hosts_pattern_matches_domain("+.Foo", "x.Ｆ.FOO"));
+        assert!(!hosts_pattern_matches_domain(".Foo", "Ｆfoo"));
+        assert!(hosts_pattern_matches_domain("Api.*.TeSt.", "API.中文.test"));
+        let long = "x".repeat(254);
+        assert_eq!(
+            merge_effective_system_proxy_bypass(std::slice::from_ref(&long), &[]),
+            [long]
+        );
+    }
+
+    #[test]
     fn hosts_pattern_matching_covers_exact_wildcards_and_globs() {
         assert!(hosts_pattern_matches_domain(
             "Api.Example.Test",
@@ -405,5 +436,31 @@ not-an-ip   ignored.test
         ));
         assert!(hosts_pattern_matches_domain("api.*.test", "api.dev.test"));
         assert!(!hosts_pattern_matches_domain("api.*.test", "web.dev.test"));
+    }
+
+    #[test]
+    fn wildcard_retry_agrees_with_exhaustive_short_globs() {
+        fn matches(pattern: &[u8], text: &[u8]) -> bool {
+            match pattern {
+                [] => text.is_empty(),
+                [b'*', rest @ ..] => (0..=text.len()).any(|n| matches(rest, &text[n..])),
+                [first, rest @ ..] => text.split_first().is_some_and(|(byte, tail)| {
+                    first.eq_ignore_ascii_case(byte) && matches(rest, tail)
+                }),
+            }
+        }
+        for n in 0..3usize.pow(5) {
+            let pattern = [1, 3, 9, 27, 81].map(|div| b"ab*"[n / div % 3]);
+            for mask in 0..32 {
+                let text = [1, 2, 4, 8, 16].map(|bit| if mask & bit == 0 { b'A' } else { b'b' });
+                for end in 0..=text.len() {
+                    assert_eq!(
+                        wildcard_match_ascii(&pattern, &text[..end]),
+                        matches(&pattern, &text[..end])
+                    );
+                }
+            }
+        }
+        assert!(!wildcard_match_ascii(b"*a", b"*ba"));
     }
 }

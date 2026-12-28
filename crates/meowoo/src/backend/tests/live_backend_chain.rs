@@ -96,7 +96,7 @@ rules:
         }],
         ..Default::default()
     };
-    let (tx, cmds) = mpsc::sync_channel(16);
+    let (tx, cmds) = async_mpsc::channel::<UiCommand>(16);
     let (events, rx) = mpsc::sync_channel(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
@@ -142,7 +142,7 @@ rules:
         front: front.map(str::to_owned),
     };
     for (exit, front) in [("Removed", "Front"), ("Exit", "Removed")] {
-        tx.send(UiCommand::SetDialerProxy {
+        tx.try_send(UiCommand::SetDialerProxy {
             subscription_id: "demo".into(),
             exit: exit.into(),
             front: Some(front.into()),
@@ -159,7 +159,7 @@ rules:
             }
         }).await.expect("a stale selection must not be saved");
     }
-    tx.send(update(Some("Transit"))).unwrap();
+    tx.try_send(update(Some("Transit"))).unwrap();
     wait_for_front(&rx, "Transit").await;
     let saved = || {
         serde_json::from_slice::<AppSettings>(&std::fs::read(&dirs.settings_json).unwrap()).unwrap()
@@ -169,7 +169,7 @@ rules:
         std::fs::read_to_string(dirs.profile_path("demo")).unwrap(),
         profile
     );
-    tx.send(UiCommand::TestChainDelay {
+    tx.try_send(UiCommand::TestChainDelay {
         subscription_id: Some("demo".into()),
         exit: "Exit".into(),
     })
@@ -198,7 +198,7 @@ rules:
     })
     .await
     .expect("chain probe must pass through both proxies");
-    tx.send(update(None)).unwrap();
+    tx.try_send(update(None)).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut cleared = false;
         loop {
@@ -232,7 +232,7 @@ rules:
             .values()
             .all(|state| state.dialer_overrides.is_none())
     );
-    tx.send(UiCommand::Quit).unwrap();
+    tx.try_send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .unwrap()

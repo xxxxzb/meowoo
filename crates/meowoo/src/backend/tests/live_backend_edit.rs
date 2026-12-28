@@ -88,7 +88,7 @@ rules:
     std::fs::write(&local_file_path, local_yaml).expect("write local yaml");
 
     let mixed_port = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
         &SystemProxyPolicy::DisabledForIsolation {
@@ -140,7 +140,7 @@ rules:
 
     let url_v1 = format!("http://127.0.0.1:{sub_port}/v1?token=secret-v1");
     cmd_tx
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "初始机场".into(),
             url: url_v1.clone(),
         })
@@ -162,7 +162,7 @@ rules:
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::LoadSubscriptionSource(sub_id.clone()))
+        .try_send(UiCommand::LoadSubscriptionSource(sub_id.clone()))
         .expect("load source");
     let mut loaded = None;
     let dl_load = tokio::time::Instant::now() + Duration::from_secs(4);
@@ -183,7 +183,7 @@ rules:
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::EditSubscription {
+        .try_send(UiCommand::EditSubscription {
             id: sub_id.clone(),
             name: "改名机场".into(),
             source: None,
@@ -216,7 +216,7 @@ rules:
     let _ = drain_events(&ev_rx);
     let bad_url = format!("http://127.0.0.1:{sub_port}/bad?token=secret-bad");
     cmd_tx
-        .send(UiCommand::EditSubscription {
+        .try_send(UiCommand::EditSubscription {
             id: sub_id.clone(),
             name: "不应该生效".into(),
             source: Some(bad_url),
@@ -262,7 +262,7 @@ rules:
     let _ = drain_events(&ev_rx);
     let url_v2 = format!("http://127.0.0.1:{sub_port}/v2?token=secret-v2");
     cmd_tx
-        .send(UiCommand::EditSubscription {
+        .try_send(UiCommand::EditSubscription {
             id: sub_id.clone(),
             name: "新机场V2".into(),
             source: Some(url_v2.clone()),
@@ -308,7 +308,7 @@ rules:
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::EditSubscription {
+        .try_send(UiCommand::EditSubscription {
             id: sub_id.clone(),
             name: "本地覆盖".into(),
             source: Some(local_file_path.to_string_lossy().into_owned()),
@@ -369,7 +369,7 @@ rules:
 
     server_cancel.cancel();
     let _ = srv.await;
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")
@@ -524,7 +524,7 @@ rules:
         }
     });
     let mixed_port = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
         &SystemProxyPolicy::DisabledForIsolation {
@@ -579,7 +579,7 @@ rules:
     assert!(running);
     std::fs::create_dir_all(dirs.settings_json.join("keep")).expect("force settings save failure");
     cmd_tx
-        .send(UiCommand::EditSubscription {
+        .try_send(UiCommand::EditSubscription {
             id: "sub-1".into(),
             name: "Sub1New".into(),
             source: Some(format!("http://127.0.0.1:{port}/v2?token=leaked-new")),
@@ -602,7 +602,7 @@ rules:
     assert_eq!(finished, Some(false));
     cancel.cancel();
     let _ = srv.await;
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     let _ = actor.await;
     assert_eq!(
         std::fs::read_to_string(dirs.profile_path("sub-1")).unwrap(),

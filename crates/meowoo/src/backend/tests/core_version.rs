@@ -188,8 +188,7 @@ async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades()
         mode: OutboundMode::Rule,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None)),
         streams: StreamSupervisor::new(),
@@ -200,7 +199,7 @@ async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades()
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit,
     };
@@ -232,27 +231,31 @@ async fn core_upgrade_flow_supports_consecutive_semver_build_metadata_upgrades()
             target_version: ver_str.to_string(),
         });
         rt.run_upgrade_flow(core_update::PreparedCore {
-            channel: UpdateChannel::Alpha,
-            version: ver_str.to_string(),
-            actual_version: parsed.clone(),
-            sha: sha.clone(),
+            release: CoreRelease {
+                channel: UpdateChannel::Alpha,
+                version: ver_str.to_string(),
+                actual_version: parsed.clone(),
+                sha: sha.clone(),
+            },
             binary: staged_bin.clone(),
         })
         .await;
 
         let ev = internal_rx.recv().await.expect("upgrade result event");
         match ev {
-            CoreEvent::UpgradeSucceeded { version, .. } => {
+            CoreEvent::UpgradeSucceeded(version, _) => {
                 assert_eq!(version, ver_str);
                 let api_parsed = CoreVersion::parse_api_version(&version)
                     .expect("parse /version response with +build");
                 assert_eq!(api_parsed, parsed);
-                let _ = rt.machine.step(CoreEvent::UpgradeSucceeded {
+                let _ = rt.machine.step(CoreEvent::UpgradeSucceeded(
                     version,
-                    pid: rt.managed_core.as_ref().and_then(ManagedCore::pid),
-                    started_at_unix: unix_now(),
-                    under_helper: false,
-                });
+                    CoreSession {
+                        pid: rt.managed_core.as_ref().and_then(ManagedCore::pid),
+                        started_at_unix: unix_now(),
+                        under_helper: false,
+                    },
+                ));
             }
             other => panic!("expected UpgradeSucceeded for {ver_str}, got {other:?}"),
         }
@@ -373,8 +376,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         mode: OutboundMode::Rule,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None)),
         streams: StreamSupervisor::new(),
@@ -385,7 +387,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit,
     };
@@ -401,10 +403,12 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         .expect("enqueue queued pre-swap stage before upgrade flow");
 
     rt.run_upgrade_flow(core_update::PreparedCore {
-        channel: UpdateChannel::Alpha,
-        version: "Prerelease-Alpha".into(),
-        actual_version: alpha_parsed.clone(),
-        sha: alpha_sha.clone(),
+        release: CoreRelease {
+            channel: UpdateChannel::Alpha,
+            version: "Prerelease-Alpha".into(),
+            actual_version: alpha_parsed.clone(),
+            sha: alpha_sha.clone(),
+        },
         binary: staged_bin.clone(),
     })
     .await;
@@ -414,11 +418,13 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     while let Ok(ev) = internal_rx.try_recv() {
         match &ev {
             CoreEvent::UpgradeStageChanged(UpgradeStage::Validating) => saw_validating = true,
-            CoreEvent::UpgradeSucceeded {
+            CoreEvent::UpgradeSucceeded(
                 version,
-                under_helper: false,
-                ..
-            } if version == alpha_full => saw_succeeded = true,
+                CoreSession {
+                    under_helper: false,
+                    ..
+                },
+            ) if version == alpha_full => saw_succeeded = true,
             _ => {}
         }
         rt.handle_core_event(ev).await;
@@ -464,11 +470,17 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     );
 
     assert_eq!(
-        core_update::resolve_active_core_sha256(&store, alpha_full, true).await,
+        core_update::resolve_active_core_sha256(
+            &store,
+            alpha_full,
+            true,
+            CoreStore::env_override_binary().as_deref()
+        )
+        .await,
         Some(alpha_sha.clone())
     );
     assert_eq!(
-        core_update::resolve_active_core_sha256_with_env_override(
+        core_update::resolve_active_core_sha256(
             &store,
             alpha_full,
             false,
@@ -478,12 +490,11 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         None
     );
     assert_eq!(
-        core_update::resolve_active_core_sha256_with_env_override(&store, alpha_full, false, None)
-            .await,
+        core_update::resolve_active_core_sha256(&store, alpha_full, false, None).await,
         Some(alpha_sha.clone())
     );
     assert_eq!(
-        core_update::resolve_active_core_sha256_with_env_override(
+        core_update::resolve_active_core_sha256(
             &store,
             alpha_full,
             true,
@@ -493,11 +504,23 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         Some(alpha_sha.clone())
     );
     assert_eq!(
-        core_update::resolve_active_core_sha256(&store, "0.31.3", true).await,
+        core_update::resolve_active_core_sha256(
+            &store,
+            "0.31.3",
+            true,
+            CoreStore::env_override_binary().as_deref()
+        )
+        .await,
         None
     );
     assert_eq!(
-        core_update::resolve_active_core_sha256(&store, "0.31.3-alpha+fffffff", true).await,
+        core_update::resolve_active_core_sha256(
+            &store,
+            "0.31.3-alpha+fffffff",
+            true,
+            CoreStore::env_override_binary().as_deref()
+        )
+        .await,
         None
     );
 
@@ -511,7 +534,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     );
 
     let spawn_meta = rt
-        .prepare_and_spawn_core(&settings)
+        .prepare_and_spawn_core()
         .await
         .expect("user-mode prepare_and_spawn_core");
     assert_eq!(
@@ -521,8 +544,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
             binary_version: Some(alpha_parsed.clone()),
         }
     );
-    rt.pending_under_helper = spawn_meta.under_helper;
-    rt.pending_core_version = spawn_meta.binary_version;
+    rt.pending_core = spawn_meta;
     rt.client = Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None));
     rt.execute_effects(vec![CoreEffect::StartHealthCheck]).await;
     let hc_ev = tokio::time::timeout(Duration::from_secs(3), internal_rx.recv())
@@ -532,7 +554,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     assert!(
         matches!(
             &hc_ev,
-            CoreEvent::HealthCheckPassed { version, .. } if version == alpha_full
+            CoreEvent::HealthCheckPassed(version, _) if version == alpha_full
         ),
         "cold start health check must reconcile to {alpha_full}, got {hc_ev:?}"
     );
@@ -623,7 +645,10 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
 
     struct NoopHelperInstaller;
     impl HelperServiceInstaller for NoopHelperInstaller {
-        fn install(&self, _req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
+        fn install(
+            &self,
+            _req: &meowoo_platform::helper::HelperInstallRequest,
+        ) -> Result<(), HelperInstallError> {
             Ok(())
         }
         fn uninstall(&self, _log_file: Option<&Path>) -> Result<(), HelperInstallError> {
@@ -653,8 +678,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         mode: OutboundMode::Rule,
         machine: CoreMachine::new(),
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: {
             let mut h = HelperBridge::new(
                 HelperEndpointPolicy::IsolatedOverride(helper_sock.clone()),
@@ -662,6 +686,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
                 true,
             );
             h.service_state = HelperServiceState::Installed;
+            h.helper_binary_override = Some(helper_bin);
             h
         },
         client: Some(CoreClient::new(ControlEndpoint::Tcp(ctrl_addr), None)),
@@ -673,7 +698,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &rt.emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&rt.emit),
     };
@@ -693,27 +718,15 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
         .expect("enqueue queued pre-swap stage before helper sync");
 
     helper_rt
-        .sync_verified_core_to_helper(
-            &settings,
-            HelperCoreSyncRequest {
+        .run_upgrade_flow(PreparedCore {
+            release: CoreRelease {
                 channel: UpdateChannel::Alpha,
                 version: "Prerelease-Alpha".into(),
                 actual_version: alpha_parsed.clone(),
-                expected_sha: alpha_sha.clone(),
-                staged_bin: staged_bin.clone(),
-                runtime_yaml: meowoo_core_manager::build_runtime_config(
-                    &settings,
-                    helper_rt.mode,
-                    helper_rt.helper.tun_desired,
-                    None,
-                )
-                .unwrap(),
-                profile: None,
-                source_helper_binary: helper_bin,
-                socket_path: helper_sock,
-                allow_uid: 501,
+                sha: alpha_sha.clone(),
             },
-        )
+            binary: staged_bin.clone(),
+        })
         .await;
 
     let mut saw_helper_validating = false;
@@ -723,12 +736,14 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
             CoreEvent::UpgradeStageChanged(UpgradeStage::Validating) => {
                 saw_helper_validating = true
             }
-            CoreEvent::UpgradeSucceeded {
+            CoreEvent::UpgradeSucceeded(
                 version,
-                pid: Some(5151),
-                under_helper: true,
-                ..
-            } if version == alpha_full => saw_helper_succeeded = true,
+                CoreSession {
+                    pid: Some(5151),
+                    under_helper: true,
+                    ..
+                },
+            ) if version == alpha_full => saw_helper_succeeded = true,
             _ => {}
         }
         helper_rt.handle_core_event(ev).await;
@@ -766,11 +781,7 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     assert!(
         matches!(
             &rb_ev,
-            CoreEvent::RollbackSucceeded {
-                version,
-                under_helper: true,
-                ..
-            } if version == alpha_full
+            CoreEvent::RollbackSucceeded(version, CoreSession {  under_helper: true, .. }) if version == alpha_full
         ),
         "rollback must reconcile stripped v0.31.3 to {alpha_full}, got {rb_ev:?}"
     );
@@ -781,12 +792,14 @@ async fn core_upgrade_and_cold_start_reconcile_alpha_version_and_sync_up_to_date
     rt.core_updates.pending_upgrade_channel = Some(UpdateChannel::Alpha);
     rt.settings.update_channel = UpdateChannel::Stable;
     let _ = drain_events(&ev_rx);
-    rt.handle_core_event(CoreEvent::UpgradeSucceeded {
-        version: alpha_full.into(),
-        pid: Some(6161),
-        started_at_unix: unix_now(),
-        under_helper: false,
-    })
+    rt.handle_core_event(CoreEvent::UpgradeSucceeded(
+        alpha_full.into(),
+        CoreSession {
+            pid: Some(6161),
+            started_at_unix: unix_now(),
+            under_helper: false,
+        },
+    ))
     .await;
     let switched_events = drain_events(&ev_rx);
     assert!(

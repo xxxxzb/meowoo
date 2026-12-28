@@ -9,16 +9,17 @@
 //!   plist output is validated via `/usr/bin/plutil -lint`, and install/uninstall actions are logged.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read as _, Write as _};
+use std::fmt::{Display, Write as _};
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::process::Command;
+use std::time::Duration;
 
+use crate::util;
+use HelperInstallError::InvalidInput;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use sha2::{Digest as _, Sha256};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -53,7 +54,8 @@ const FORBIDDEN_REMOVAL_ROOTS: &[&str] = &[
 ];
 
 const UID_LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
-static CACHED_EFFECTIVE_UID: OnceLock<u32> = OnceLock::new();
+
+type InstallResult<T> = Result<T, HelperInstallError>;
 
 #[derive(Debug, Error)]
 pub enum HelperInstallError {
@@ -91,8 +93,9 @@ impl HelperEndpointPolicy {
     #[must_use]
     pub fn socket_path(&self) -> Option<&Path> {
         match self {
-            Self::IsolatedOverride(p) => Some(p.as_path()),
-            Self::Production { socket_path, .. } => Some(socket_path.as_path()),
+            Self::IsolatedOverride(socket_path) | Self::Production { socket_path, .. } => {
+                Some(socket_path)
+            }
             Self::DisabledForIsolation { .. } => None,
         }
     }
@@ -122,30 +125,22 @@ pub fn resolve_helper_endpoint(
     headless_or_live_headless: bool,
     isolated_data_dir: bool,
 ) -> HelperEndpointPolicy {
-    if let Some(raw) = env_socket
-        && !raw.to_string_lossy().trim().is_empty()
-    {
-        return HelperEndpointPolicy::IsolatedOverride(PathBuf::from(raw));
+    if let Some(path) = override_path(env_socket) {
+        return HelperEndpointPolicy::IsolatedOverride(path);
     }
-    if dev_mode {
-        return HelperEndpointPolicy::DisabledForIsolation {
-            reason: "MEOWOO_DEV 模式默认隔离宿主机特权助手",
+    let reason = if dev_mode {
+        "MEOWOO_DEV 模式默认隔离宿主机特权助手"
+    } else if headless_or_live_headless {
+        "无头验证模式默认隔离宿主机特权助手"
+    } else if isolated_data_dir {
+        "自定义隔离数据目录模式默认不连接宿主机特权助手"
+    } else {
+        return HelperEndpointPolicy::Production {
+            socket_path: DEFAULT_HELPER_SOCKET_PATH.into(),
+            plist_path: DEFAULT_HELPER_PLIST_PATH.into(),
         };
-    }
-    if headless_or_live_headless {
-        return HelperEndpointPolicy::DisabledForIsolation {
-            reason: "无头验证模式默认隔离宿主机特权助手",
-        };
-    }
-    if isolated_data_dir {
-        return HelperEndpointPolicy::DisabledForIsolation {
-            reason: "自定义隔离数据目录模式默认不连接宿主机特权助手",
-        };
-    }
-    HelperEndpointPolicy::Production {
-        socket_path: PathBuf::from(DEFAULT_HELPER_SOCKET_PATH),
-        plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
-    }
+    };
+    HelperEndpointPolicy::DisabledForIsolation { reason }
 }
 
 /// Resolves the helper endpoint from the current process environment.
@@ -166,11 +161,13 @@ pub fn resolve_helper_endpoint_from_env(
     )
 }
 
-#[must_use]
-fn is_non_symlink_regular_file(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+fn override_path(raw: Option<&OsStr>) -> Option<PathBuf> {
+    raw.filter(|s| !s.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn regular_candidate(path: PathBuf) -> Option<PathBuf> {
+    util::regular_file_id(&path).ok()?.map(|_| path)
 }
 
 #[must_use]
@@ -179,22 +176,13 @@ fn locate_helper_binary_with_policy(
     current_exe: Option<&Path>,
     allow_env_override: bool,
 ) -> Option<PathBuf> {
-    if allow_env_override
-        && let Some(raw) = env_bin
-        && !raw.to_string_lossy().trim().is_empty()
-    {
-        let p = PathBuf::from(raw);
-        return is_non_symlink_regular_file(&p).then_some(p);
+    if allow_env_override && let Some(path) = override_path(env_bin) {
+        return regular_candidate(path);
     }
-    let exe = current_exe?;
-    if let Some(contents) = exe.parent().and_then(Path::parent) {
-        let bundled = contents.join("Resources/helper/meowoo-helper");
-        if is_non_symlink_regular_file(&bundled) {
-            return Some(bundled);
-        }
-    }
-    let sibling = exe.parent()?.join("meowoo-helper");
-    is_non_symlink_regular_file(&sibling).then_some(sibling)
+    let dir = current_exe?.parent()?;
+    dir.parent()
+        .and_then(|p| regular_candidate(p.join("Resources/helper/meowoo-helper")))
+        .or_else(|| regular_candidate(dir.join("meowoo-helper")))
 }
 
 /// Locates the `meowoo-helper` binary to install:
@@ -202,97 +190,42 @@ fn locate_helper_binary_with_policy(
 /// -> sibling of `current_exe`, rejecting symlinks on every candidate.
 #[must_use]
 pub fn locate_helper_binary() -> Option<PathBuf> {
-    let env_bin = if cfg!(debug_assertions) {
-        std::env::var_os(ENV_HELPER_BINARY)
-    } else {
-        None
-    };
+    let env_bin = cfg!(debug_assertions)
+        .then(|| std::env::var_os(ENV_HELPER_BINARY))
+        .flatten();
     let exe = std::env::current_exe().ok();
     locate_helper_binary_with_policy(env_bin.as_deref(), exe.as_deref(), cfg!(debug_assertions))
 }
 
 /// Returns the current process's effective UID without `unsafe` code, caching the resolved UID
-/// in a process-wide [`OnceLock`] after a bounded subprocess lookup.
+/// in a process-wide [`std::sync::OnceLock`] after a bounded subprocess lookup.
 ///
 /// # Errors
 /// Returns [`HelperInstallError::UidLookupFailed`] if `/usr/bin/id -u` fails, times out, or
 /// returns non-numeric output.
-pub fn current_effective_uid() -> Result<u32, HelperInstallError> {
-    if let Some(&uid) = CACHED_EFFECTIVE_UID.get() {
-        return Ok(uid);
-    }
-    let id_bin = if is_non_symlink_regular_file(Path::new("/usr/bin/id")) {
-        "/usr/bin/id"
-    } else {
-        "id"
-    };
-    let uid = lookup_uid_with_timeout(id_bin, UID_LOOKUP_TIMEOUT)?;
-    let _ = CACHED_EFFECTIVE_UID.set(uid);
-    Ok(uid)
+pub fn current_effective_uid() -> InstallResult<u32> {
+    util::current_effective_uid(UID_LOOKUP_TIMEOUT)
+        .map_err(|e| HelperInstallError::UidLookupFailed(e.to_string()))
 }
 
-fn lookup_uid_with_timeout(id_bin: &str, timeout: Duration) -> Result<u32, HelperInstallError> {
-    let mut child = Command::new(id_bin)
-        .arg("-u")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| HelperInstallError::UidLookupFailed(e.to_string()))?;
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(HelperInstallError::UidLookupFailed(format!(
-                        "{id_bin} -u timed out after {timeout:?}"
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HelperInstallError::UidLookupFailed(e.to_string()));
-            }
-        }
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| HelperInstallError::UidLookupFailed(e.to_string()))?;
-    if !out.status.success() {
-        return Err(HelperInstallError::UidLookupFailed(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    let raw = String::from_utf8_lossy(&out.stdout);
-    raw.trim().parse::<u32>().map_err(|e| {
-        HelperInstallError::UidLookupFailed(format!("invalid uid '{}': {e}", raw.trim()))
-    })
+fn require_input(valid: bool, message: impl Display) -> InstallResult<()> {
+    valid
+        .then_some(())
+        .ok_or_else(|| InvalidInput(message.to_string()))
 }
 
 /// Strictly single-quotes a string for POSIX `/bin/sh`, rejecting embedded NUL bytes.
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if `input` contains a NUL byte (`\0`).
-pub fn shell_single_quote(input: &str) -> Result<String, HelperInstallError> {
-    if input.contains('\0') {
-        return Err(HelperInstallError::InvalidInput(
-            "shell argument contains NUL byte".into(),
-        ));
-    }
+pub fn shell_single_quote(input: &str) -> InstallResult<String> {
+    require_input(!input.contains('\0'), "shell argument contains NUL byte")?;
     let mut out = String::with_capacity(input.len() + 2);
     out.push('\'');
-    for ch in input.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
+    for part in input.split_inclusive('\'') {
+        out.push_str(part);
+        if part.ends_with('\'') {
+            out.push_str("\\''");
         }
     }
     out.push('\'');
@@ -303,74 +236,28 @@ pub fn shell_single_quote(input: &str) -> Result<String, HelperInstallError> {
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if `input` contains NUL or invalid XML control bytes.
-pub fn xml_escape(input: &str) -> Result<String, HelperInstallError> {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '\t' | '\n' | '\r' => out.push(ch),
-            c if c.is_control() => {
-                return Err(HelperInstallError::InvalidInput(format!(
-                    "XML text contains disallowed control character U+{:04X}",
-                    u32::from(c)
-                )));
-            }
-            c => out.push(c),
-        }
-    }
-    Ok(out)
+pub fn xml_escape(input: &str) -> InstallResult<String> {
+    util::xml_escape(input).map_err(|e| InvalidInput(e.to_string()))
 }
 
 /// Encodes an arbitrary UTF-8 string into an AppleScript string expression safe inside `osascript -e`.
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if `input` contains a NUL byte.
-pub fn applescript_quote(input: &str) -> Result<String, HelperInstallError> {
-    if input.contains('\0') {
-        return Err(HelperInstallError::InvalidInput(
-            "AppleScript string contains NUL byte".into(),
-        ));
-    }
-    let mut parts = Vec::new();
-    let mut buf = String::new();
-    for ch in input.chars() {
-        match ch {
-            '\\' => buf.push_str("\\\\"),
-            '"' => buf.push_str("\\\""),
-            '\n' => {
-                parts.push(format!("\"{buf}\""));
-                buf.clear();
-                parts.push("linefeed".into());
-            }
-            '\r' => {
-                parts.push(format!("\"{buf}\""));
-                buf.clear();
-                parts.push("return".into());
-            }
-            c => buf.push(c),
-        }
-    }
-    parts.push(format!("\"{buf}\""));
-    Ok(parts.join(" & "))
+pub fn applescript_quote(input: &str) -> InstallResult<String> {
+    require_input(
+        !input.contains('\0'),
+        "AppleScript string contains NUL byte",
+    )?;
+    Ok(util::double_quoted(input))
 }
 
 /// Constructs the exact AppleScript source for one-time macOS administrator authorization.
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if `shell_script` or `prompt` contains NUL bytes.
-pub fn build_osascript_admin_source(
-    shell_script: &str,
-    prompt: &str,
-) -> Result<String, HelperInstallError> {
-    if shell_script.trim().is_empty() {
-        return Err(HelperInstallError::InvalidInput(
-            "empty shell script".into(),
-        ));
-    }
+pub fn build_osascript_admin_source(shell_script: &str, prompt: &str) -> InstallResult<String> {
+    require_input(!shell_script.trim().is_empty(), "empty shell script")?;
     let script_expr = applescript_quote(shell_script)?;
     let prompt_expr = applescript_quote(prompt)?;
     Ok(format!(
@@ -415,14 +302,7 @@ pub const ALLOWED_SEED_GEODATA_FILES: &[&str] =
 pub fn collect_seed_geodata_files(home_dir: &Path) -> Vec<PathBuf> {
     ALLOWED_SEED_GEODATA_FILES
         .iter()
-        .filter_map(|name| {
-            let path = home_dir.join(name);
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                return None;
-            }
-            Some(path)
-        })
+        .filter_map(|name| regular_candidate(home_dir.join(name)))
         .collect()
 }
 
@@ -465,95 +345,69 @@ impl Default for HelperUninstallSpec {
     }
 }
 
-fn validate_label(label: &str) -> Result<(), HelperInstallError> {
-    if label.is_empty()
-        || !label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "invalid LaunchDaemon label '{label}'"
-        )));
-    }
-    Ok(())
+fn validate_label(label: &str) -> InstallResult<()> {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
+    require_input(
+        !label.is_empty() && label.chars().all(allowed),
+        format_args!("invalid LaunchDaemon label '{label}'"),
+    )
 }
 
-fn validate_abs_path<'a>(path: &'a Path, field: &str) -> Result<&'a str, HelperInstallError> {
-    if !path.is_absolute() {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "{field} must be an absolute path: {}",
-            path.display()
-        )));
-    }
-    for comp in path.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(HelperInstallError::InvalidInput(format!(
-                "{field} must not contain '..': {}",
-                path.display()
-            )));
-        }
-    }
+fn validate_abs_path<'a>(path: &'a Path, field: &str) -> InstallResult<&'a str> {
+    util::validate_absolute_path(path, field)
+        .map_err(|reason| InvalidInput(format!("{reason}: {}", path.display())))?;
     let s = path
         .to_str()
-        .ok_or_else(|| HelperInstallError::InvalidInput(format!("{field} must be valid UTF-8")))?;
-    if s.contains('\0') {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "{field} contains NUL byte"
-        )));
-    }
+        .ok_or_else(|| InvalidInput(format!("{field} must be valid UTF-8")))?;
+    require_input(!s.contains('\0'), format_args!("{field} contains NUL byte"))?;
     Ok(s)
 }
 
-fn validate_sha256_hex(raw: &str, field: &str) -> Result<String, HelperInstallError> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "{field} must be a 64-character hex SHA-256 digest"
-        )));
-    }
-    Ok(trimmed.to_ascii_lowercase())
+fn quote_path(path: &Path, field: &str) -> InstallResult<String> {
+    shell_single_quote(validate_abs_path(path, field)?)
 }
 
-fn hash_regular_non_symlink_file(path: &Path, field: &str) -> Result<String, HelperInstallError> {
-    let _ = validate_abs_path(path, field)?;
-    let lstat = fs::symlink_metadata(path).map_err(|e| {
-        HelperInstallError::InvalidInput(format!("failed to stat {field} {}: {e}", path.display()))
-    })?;
-    if lstat.file_type().is_symlink() || !lstat.file_type().is_file() {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "refusing symlink or non-regular file for {field}: {}",
-            path.display()
-        )));
-    }
-    let mut file = File::open(path)?;
-    let fstat = file.metadata()?;
-    if !fstat.is_file() {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "refusing non-regular open file for {field}: {}",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if fstat.dev() != lstat.dev() || fstat.ino() != lstat.ino() {
-            return Err(HelperInstallError::InvalidInput(format!(
-                "concurrent file replacement detected while hashing {field}: {}",
-                path.display()
-            )));
-        }
-    }
+fn quote_sha256(raw: &str, field: &str) -> InstallResult<String> {
+    let trimmed = raw.trim();
+    require_input(
+        util::valid_sha256(trimmed),
+        format_args!("{field}.expected_sha256 must be a 64-character hex SHA-256 digest"),
+    )?;
+    let mut quoted = shell_single_quote(trimmed)?;
+    quoted.make_ascii_lowercase();
+    Ok(quoted)
+}
 
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
+fn stage_source(path: &Path, field: &str) -> InstallResult<StagedInstallFile> {
+    let display = validate_abs_path(path, field)?;
+    let expected_id = util::regular_file_id(path)
+        .map_err(|e| InvalidInput(format!("failed to stat {field} {display}: {e}")))?
+        .ok_or_else(|| {
+            InvalidInput(format!(
+                "refusing symlink or non-regular file for {field}: {display}"
+            ))
+        })?;
+    let (mut file, opened_id) = util::open_file_no_follow(path)?;
+    require_input(
+        opened_id == expected_id,
+        format_args!("concurrent file replacement detected while hashing {field}: {display}"),
+    )?;
+
+    Ok(StagedInstallFile {
+        source_path: path.to_owned(),
+        expected_sha256: util::sha256_file(&mut file)?.1,
+    })
+}
+
+fn geodata_name(path: &Path) -> InstallResult<&str> {
+    let display = path.display();
+    let name = util::file_name(path)
+        .ok_or_else(|| InvalidInput(format!("source_geodata_file missing filename: {display}")))?;
+    require_input(
+        ALLOWED_SEED_GEODATA_FILES.contains(&name),
+        format_args!("disallowed geodata seed filename '{name}'"),
+    )?;
+    Ok(name)
 }
 
 /// Rejects symlinks and pre-computes SHA-256 digests for the helper binary, optional core binary,
@@ -562,93 +416,41 @@ fn hash_regular_non_symlink_file(path: &Path, field: &str) -> Result<String, Hel
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] or [`HelperInstallError::Io`] if any source file
 /// is missing, is a symlink/non-regular file, or has a disallowed geodata filename.
-pub fn prepare_install_spec(
-    req: &HelperInstallRequest,
-) -> Result<HelperInstallSpec, HelperInstallError> {
-    let helper_sha =
-        hash_regular_non_symlink_file(&req.source_helper_binary, "source_helper_binary")?;
-    let source_helper_binary = StagedInstallFile {
-        source_path: req.source_helper_binary.clone(),
-        expected_sha256: helper_sha,
-    };
-
-    let source_core_binary = match req.source_core_binary.as_deref() {
-        Some(core_path) => {
-            let core_sha = hash_regular_non_symlink_file(core_path, "source_core_binary")?;
-            Some(StagedInstallFile {
-                source_path: core_path.to_path_buf(),
-                expected_sha256: core_sha,
-            })
-        }
-        None => None,
-    };
-
+pub fn prepare_install_spec(req: &HelperInstallRequest) -> InstallResult<HelperInstallSpec> {
+    let source_helper_binary = stage_source(&req.source_helper_binary, "source_helper_binary")?;
+    let source_core_binary = req
+        .source_core_binary
+        .as_deref()
+        .map(|path| stage_source(path, "source_core_binary"))
+        .transpose()?;
     let mut source_geodata_files = Vec::with_capacity(req.source_geodata_files.len());
-    for geo_path in &req.source_geodata_files {
-        let file_name = geo_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| {
-                HelperInstallError::InvalidInput(format!(
-                    "source_geodata_file missing filename: {}",
-                    geo_path.display()
-                ))
-            })?;
-        if !ALLOWED_SEED_GEODATA_FILES.contains(&file_name) {
-            return Err(HelperInstallError::InvalidInput(format!(
-                "disallowed geodata seed filename '{file_name}'"
-            )));
-        }
-        let geo_sha = hash_regular_non_symlink_file(geo_path, "source_geodata_file")?;
-        source_geodata_files.push(StagedInstallFile {
-            source_path: geo_path.clone(),
-            expected_sha256: geo_sha,
-        });
+    for path in &req.source_geodata_files {
+        geodata_name(path)?;
+        source_geodata_files.push(stage_source(path, "source_geodata_file")?);
     }
-
     Ok(HelperInstallSpec {
+        launchd: HelperLaunchdSpec::production(req.allow_uid, source_core_binary.is_some()),
         source_helper_binary,
-        source_core_binary: source_core_binary.clone(),
+        source_core_binary,
         source_geodata_files,
         plist_path: PathBuf::from(DEFAULT_HELPER_PLIST_PATH),
-        launchd: HelperLaunchdSpec::production(req.allow_uid, source_core_binary.is_some()),
     })
 }
 
-fn ensure_safe_removal_target<'a>(
-    path: &'a Path,
-    field: &str,
-) -> Result<&'a str, HelperInstallError> {
+fn ensure_safe_removal_target<'a>(path: &'a Path, field: &str) -> InstallResult<&'a str> {
     let s = validate_abs_path(path, field)?;
-    let mut segments = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::RootDir | Component::CurDir => {}
-            Component::Normal(seg) => {
-                if let Some(seg_str) = seg.to_str()
-                    && !seg_str.is_empty()
-                {
-                    segments.push(seg_str);
-                }
-            }
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(HelperInstallError::InvalidInput(format!(
-                    "{field} contains forbidden path component: {}",
-                    path.display()
-                )));
-            }
-        }
-    }
-    let canonical = if segments.is_empty() {
-        "/".into()
-    } else {
-        format!("/{}", segments.join("/"))
-    };
-    if FORBIDDEN_REMOVAL_ROOTS.contains(&canonical.to_ascii_lowercase().as_str()) {
-        return Err(HelperInstallError::InvalidInput(format!(
-            "refusing unsafe removal target for {field}: {s}"
-        )));
-    }
+    require_input(
+        !matches!(path.components().next(), Some(Component::Prefix(_))),
+        format_args!("{field} contains forbidden path component: {s}"),
+    )?;
+    let canonical = s.to_ascii_lowercase();
+    let forbidden = FORBIDDEN_REMOVAL_ROOTS
+        .iter()
+        .any(|root| Path::new(&canonical) == Path::new(root));
+    require_input(
+        !forbidden,
+        format_args!("refusing unsafe removal target for {field}: {s}"),
+    )?;
     Ok(s)
 }
 
@@ -656,55 +458,30 @@ fn ensure_safe_removal_target<'a>(
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if any path or label fails validation.
-pub fn render_launchd_plist(spec: &HelperLaunchdSpec) -> Result<String, HelperInstallError> {
+pub fn render_launchd_plist(spec: &HelperLaunchdSpec) -> InstallResult<String> {
     validate_label(&spec.label)?;
-    let bin = validate_abs_path(&spec.binary_path, "binary_path")?;
-    let sock = validate_abs_path(&spec.socket_path, "socket_path")?;
-    let root = validate_abs_path(&spec.root_dir, "root_dir")?;
+    render_plist(spec, daemon_paths(spec)?)
+}
 
-    let stdout_log = spec.root_dir.join("helper.stdout.log");
-    let stderr_log = spec.root_dir.join("helper.stderr.log");
-    let stdout_str = validate_abs_path(&stdout_log, "stdout_log")?;
-    let stderr_str = validate_abs_path(&stderr_log, "stderr_log")?;
+fn daemon_paths(spec: &HelperLaunchdSpec) -> InstallResult<[&str; 3]> {
+    Ok([
+        validate_abs_path(&spec.binary_path, "binary_path")?,
+        validate_abs_path(&spec.socket_path, "socket_path")?,
+        validate_abs_path(&spec.root_dir, "root_dir")?,
+    ])
+}
 
-    let mut args = vec![
-        bin.to_string(),
-        "--socket".into(),
-        sock.to_string(),
-        "--root".into(),
-        root.to_string(),
-        "--allow-uid".into(),
-        spec.allow_uid.to_string(),
-    ];
-    if let Some(core_path) = &spec.bundled_core_path {
-        let core_str = validate_abs_path(core_path, "bundled_core_path")?;
-        args.push("--core".into());
-        args.push(core_str.to_string());
+fn render_plist(spec: &HelperLaunchdSpec, [bin, sock, root]: [&str; 3]) -> InstallResult<String> {
+    let uid = spec.allow_uid.to_string();
+    let mut args = vec![bin, "--socket", sock, "--root", root, "--allow-uid", &uid];
+    if let Some(core) = &spec.bundled_core_path {
+        args.extend(["--core", validate_abs_path(core, "bundled_core_path")?]);
     }
-
-    let mut arg_lines = String::new();
-    for arg in &args {
-        let escaped = xml_escape(arg)?;
-        arg_lines.push_str(&format!("    <string>{escaped}</string>\n"));
-    }
-
-    let label_xml = xml_escape(&spec.label)?;
-    let stdout_xml = xml_escape(stdout_str)?;
-    let stderr_xml = xml_escape(stderr_str)?;
-
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>{label_xml}</string>
-  <key>ProgramArguments</key>
-  <array>
-{arg_lines}  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
+    let log = |name, field| xml_escape(validate_abs_path(&spec.root_dir.join(name), field)?);
+    let stdout_xml = log("helper.stdout.log", "stdout_log")?;
+    let stderr_xml = log("helper.stderr.log", "stderr_log")?;
+    let extra = format!(
+        r#"  <key>KeepAlive</key>
   <true/>
   <key>ExitTimeOut</key>
   <integer>10</integer>
@@ -712,52 +489,99 @@ pub fn render_launchd_plist(spec: &HelperLaunchdSpec) -> Result<String, HelperIn
   <string>{stdout_xml}</string>
   <key>StandardErrorPath</key>
   <string>{stderr_xml}</string>
-</dict>
-</plist>
 "#
-    ))
+    );
+    util::launchd_plist(&spec.label, &args, &extra).map_err(|e| InvalidInput(e.to_string()))
 }
 
-fn push_verified_stage_copy_lines(
-    lines: &mut Vec<String>,
-    src: &str,
-    expected_sha: &str,
-    stage_name: &str,
-    dst: &str,
-    mode: &str,
-) -> Result<String, HelperInstallError> {
-    let q_src = shell_single_quote(src)?;
-    let q_sha = shell_single_quote(expected_sha)?;
-    let q_dst = shell_single_quote(dst)?;
-    let stage_file = format!("\"$STAGE_DIR/{stage_name}\"");
-    lines.push(format!("[ ! -L {q_src} ] && [ -f {q_src} ]"));
-    lines.push(format!("/bin/cp -P {q_src} {stage_file}"));
-    lines.push(format!("[ ! -L {stage_file} ] && [ -f {stage_file} ]"));
-    lines.push(format!(
-        "ACTUAL_SHA=$(/usr/bin/shasum -a 256 {stage_file} | /usr/bin/awk '{{print $1}}')"
-    ));
-    lines.push(format!("[ \"$ACTUAL_SHA\" = {q_sha} ]"));
-    lines.push(format!("/usr/sbin/chown root:wheel {stage_file}"));
-    lines.push(format!("/bin/chmod {mode} {stage_file}"));
-    Ok(format!("/bin/mv -f {stage_file} {q_dst}"))
+#[derive(Default)]
+struct InstallPlan {
+    prepare: String,
+    install: String,
+    restore: String,
 }
 
-fn backup_install_file(
-    prepare: &mut Vec<String>,
-    restore: &mut Vec<String>,
-    path: &str,
-    name: &str,
-) -> Result<(), HelperInstallError> {
-    let dst = shell_single_quote(path)?;
-    let backup = format!(r#""$STAGE_DIR/old-{name}""#);
-    prepare.push(format!(r#"[ ! -L {dst} ]"#));
-    prepare.push(format!(
-        r#"if [ -e {dst} ]; then [ -f {dst} ]; /bin/cp -pP {dst} {backup}; fi"#
-    ));
-    restore.push(format!(
-        r#"if [ -f {backup} ]; then /bin/mv -f {backup} {dst}; else /bin/rm -f {dst}; fi"#
-    ));
-    Ok(())
+enum Artifact<'a> {
+    Helper(&'a StagedInstallFile),
+    Core(&'a StagedInstallFile),
+    Geodata(usize, &'a StagedInstallFile),
+}
+
+impl InstallPlan {
+    fn backup(&mut self, path: &str, name: impl Display) -> InstallResult<String> {
+        let dst = shell_single_quote(path)?;
+        let backup = format_args!(r#""$STAGE_DIR/old-{name}""#);
+        let _ = write!(
+            self.prepare,
+            r#"[ ! -L {dst} ]
+if [ -e {dst} ]; then [ -f {dst} ]; /bin/cp -pP {dst} {backup}; fi
+"#
+        );
+        replace_or_remove(&mut self.restore, backup, &dst);
+        Ok(dst)
+    }
+
+    fn keep_previous(&mut self, path: &str, name: &str) -> InstallResult<()> {
+        let dst = self.backup(path, format_args!("prev-{name}"))?;
+        let old = format_args!(r#""$STAGE_DIR/old-{name}""#);
+        let previous = format_args!(r#""$STAGE_DIR/prev-{name}""#);
+        let _ = writeln!(
+            self.prepare,
+            "if [ -f {old} ]; then /bin/ln {old} {previous}; fi"
+        );
+        replace_or_remove(&mut self.install, previous, &dst);
+        Ok(())
+    }
+
+    fn private_dir(&mut self, path: &Path, field: &str) -> InstallResult<()> {
+        let dir = quote_path(path, field)?;
+        let _ = writeln!(
+            self.prepare,
+            "/usr/bin/install -d -m 0700 -o root -g wheel {dir}"
+        );
+        Ok(())
+    }
+
+    fn stage(&mut self, artifact: Artifact<'_>, dst: &str) -> InstallResult<()> {
+        let geo_name;
+        let (source, field, name, mode) = match artifact {
+            Artifact::Helper(src) => (src, "source_helper_binary", "helper.bin", "0755"),
+            Artifact::Core(src) => (src, "source_core_binary", "core.bin", "0755"),
+            Artifact::Geodata(index, src) => {
+                geo_name = format!("geo-{index}.dat");
+                (src, "source_geodata_file", geo_name.as_str(), "0644")
+            }
+        };
+        let src = quote_path(&source.source_path, field)?;
+        let sha = quote_sha256(&source.expected_sha256, field)?;
+        let file = format_args!(r#""$STAGE_DIR/{name}""#);
+        let _ = write!(
+            self.prepare,
+            r#"[ ! -L {src} ] && [ -f {src} ] || exit 1
+/bin/cp -P {src} {file}
+[ ! -L {file} ] && [ -f {file} ] || exit 1
+ACTUAL_SHA=$(/usr/bin/shasum -a 256 {file} | /usr/bin/awk '{{print $1}}')
+[ "$ACTUAL_SHA" = {sha} ]
+/usr/sbin/chown root:wheel {file}
+/bin/chmod {mode} {file}
+"#
+        );
+        let _ = writeln!(self.install, "/bin/mv -f {file} {dst}");
+        Ok(())
+    }
+}
+
+fn replace_or_remove(script: &mut String, file: impl Display, dst: &str) {
+    let _ = writeln!(
+        script,
+        "if [ -f {file} ]; then /bin/mv -f {file} {dst}; else /bin/rm -f {dst}; fi"
+    );
+}
+
+fn bootout(service: &str, plist: &str) -> String {
+    format!(
+        "/bin/launchctl bootout {service} >/dev/null 2>&1 || /bin/launchctl bootout system {plist} >/dev/null 2>&1 || true"
+    )
 }
 
 /// Builds a strictly single-quoted POSIX shell script to install or upgrade `meowoo-helper`
@@ -766,208 +590,113 @@ fn backup_install_file(
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if any path, digest, or label is invalid.
-pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperInstallError> {
-    validate_label(&spec.launchd.label)?;
-    let src_helper = validate_abs_path(
-        &spec.source_helper_binary.source_path,
-        "source_helper_binary",
-    )?;
-    let helper_sha = validate_sha256_hex(
-        &spec.source_helper_binary.expected_sha256,
-        "source_helper_binary.expected_sha256",
-    )?;
+pub fn build_install_script(spec: &HelperInstallSpec) -> InstallResult<String> {
+    let daemon = &spec.launchd;
+    validate_label(&daemon.label)?;
     let plist_path = validate_abs_path(&spec.plist_path, "plist_path")?;
-    let dst_bin = validate_abs_path(&spec.launchd.binary_path, "binary_path")?;
-    let sock_path = validate_abs_path(&spec.launchd.socket_path, "socket_path")?;
-    let root_dir = validate_abs_path(&spec.launchd.root_dir, "root_dir")?;
+    let paths @ [dst_bin, socket, root_dir] = daemon_paths(daemon)?;
+    let sock = shell_single_quote(socket)?;
+    let root = shell_single_quote(root_dir)?;
+    fn parent<'a>(path: &'a Path, field: &str) -> InstallResult<&'a Path> {
+        path.parent()
+            .ok_or_else(|| InvalidInput(format!("{field} missing parent")))
+    }
+    let quote_parent = |path: &Path, field| quote_path(parent(path, field)?, field);
+    let bin_parent = quote_parent(&daemon.binary_path, "binary_path")?;
+    let plist_parent = quote_parent(&spec.plist_path, "plist_path")?;
+    let plist_xml = render_plist(daemon, paths)?;
+    let plist_b64 = shell_single_quote(&STANDARD.encode(plist_xml))?;
+    let service = shell_single_quote(&format!("system/{}", daemon.label))?;
+    let template = shell_single_quote(&format!("{root_dir}/.install-stage.XXXXXX"))?;
 
-    let bin_parent = spec
-        .launchd
-        .binary_path
-        .parent()
-        .ok_or_else(|| HelperInstallError::InvalidInput("binary_path missing parent".into()))?;
-    let bin_parent_str = validate_abs_path(bin_parent, "binary_parent")?;
+    let mut plan = InstallPlan::default();
+    let bin = plan.backup(dst_bin, "helper")?;
+    let plist = plan.backup(plist_path, "plist")?;
+    plan.stage(Artifact::Helper(&spec.source_helper_binary), &bin)?;
 
-    let plist_parent = spec
-        .plist_path
-        .parent()
-        .ok_or_else(|| HelperInstallError::InvalidInput("plist_path missing parent".into()))?;
-    let plist_parent_str = validate_abs_path(plist_parent, "plist_parent")?;
+    if let (Some(src), Some(dst)) = (&spec.source_core_binary, &daemon.bundled_core_path) {
+        let core_path = validate_abs_path(dst, "bundled_core_path")?;
+        let dir = parent(dst, "bundled_core_path")?;
+        plan.private_dir(dir, "bundled_core_parent")?;
+        let core = plan.backup(core_path, "core")?;
+        let pointer = plan.backup(&format!("{root_dir}/current.json"), "pointer")?;
+        plan.keep_previous(&format!("{core_path}.previous"), "core")?;
+        plan.keep_previous(
+            &format!("{}/current.previous.json", dir.display()),
+            "pointer",
+        )?;
+        let _ = writeln!(plan.install, "/bin/rm -f {pointer}");
+        plan.stage(Artifact::Core(src), &core)?;
+    }
 
-    let plist_xml = render_launchd_plist(&spec.launchd)?;
-    let plist_b64 = STANDARD.encode(plist_xml.as_bytes());
-
-    let service_target = format!("system/{}", spec.launchd.label);
-    let q_service = shell_single_quote(&service_target)?;
-    let q_bin_parent = shell_single_quote(bin_parent_str)?;
-    let q_plist_parent = shell_single_quote(plist_parent_str)?;
-    let q_plist = shell_single_quote(plist_path)?;
-    let q_sock = shell_single_quote(sock_path)?;
-    let q_bin = shell_single_quote(dst_bin)?;
-    let q_root = shell_single_quote(root_dir)?;
-    let q_plist_b64 = shell_single_quote(&plist_b64)?;
-    let stage_template = format!("{root_dir}/.install-stage.XXXXXX");
-    let q_stage_template = shell_single_quote(&stage_template)?;
-
-    let mut lines = vec![
-        "set -eu".to_string(),
-        "umask 077".to_string(),
-        "STAGE_DIR=''".to_string(),
-        "SWAPPING=0".into(),
-        r#"cleanup_tmp() {
+    if !spec.source_geodata_files.is_empty() {
+        let home = daemon.root_dir.join("home");
+        plan.private_dir(&home, "helper_home_dir")?;
+        for (idx, src) in spec.source_geodata_files.iter().enumerate() {
+            let path = home.join(geodata_name(&src.source_path)?);
+            let path = validate_abs_path(&path, "dest_geodata_file")?;
+            let dst = plan.backup(path, format_args!("geo-{idx}"))?;
+            plan.stage(Artifact::Geodata(idx, src), &dst)?;
+        }
+    }
+    let stop = bootout(&service, &plist);
+    // Quick probes for a clean exit, with 13s total for launchd's 10s ExitTimeOut.
+    Ok(format!(
+        r#"set -eu
+umask 077
+STAGE_DIR=''
+SWAPPING=0
+cleanup_tmp() {{
     rc=$?
     trap - EXIT
     set +e
     if [ "$SWAPPING" = 1 ]; then restore_install; fi
     if [ -n "$STAGE_DIR" ]; then /bin/rm -rf "$STAGE_DIR"; fi
     exit "$rc"
-}"#
-        .into(),
-        "trap cleanup_tmp EXIT".to_string(),
-        format!(
-            "/usr/bin/install -d -m 0755 -o root -g wheel {q_bin_parent} {q_plist_parent} {q_root}"
-        ),
-        format!("STAGE_DIR=$(/usr/bin/mktemp -d {q_stage_template})"),
-        "/usr/sbin/chown root:wheel \"$STAGE_DIR\"".to_string(),
-        "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
-    ];
-
-    let mut restore = Vec::new();
-    backup_install_file(&mut lines, &mut restore, dst_bin, "helper")?;
-    backup_install_file(&mut lines, &mut restore, plist_path, "plist")?;
-    let mut install = vec![push_verified_stage_copy_lines(
-        &mut lines,
-        src_helper,
-        &helper_sha,
-        "helper.bin",
-        dst_bin,
-        "0755",
-    )?];
-
-    if let (Some(src_core), Some(dst_core)) = (
-        spec.source_core_binary.as_ref(),
-        spec.launchd.bundled_core_path.as_deref(),
-    ) {
-        let src_core_str = validate_abs_path(&src_core.source_path, "source_core_binary")?;
-        let core_sha = validate_sha256_hex(
-            &src_core.expected_sha256,
-            "source_core_binary.expected_sha256",
-        )?;
-        let dst_core_str = validate_abs_path(dst_core, "bundled_core_path")?;
-        let core_parent = dst_core.parent().ok_or_else(|| {
-            HelperInstallError::InvalidInput("bundled_core_path missing parent".into())
-        })?;
-        let core_parent_str = validate_abs_path(core_parent, "bundled_core_parent")?;
-        let q_core_parent = shell_single_quote(core_parent_str)?;
-        lines.push(format!(
-            "/usr/bin/install -d -m 0700 -o root -g wheel {q_core_parent}"
-        ));
-        let pointer = format!("{root_dir}/current.json");
-        let old_pointer = format!("{core_parent_str}/current.previous.json");
-        let previous = format!("{dst_core_str}.previous");
-        backup_install_file(&mut lines, &mut restore, dst_core_str, "core")?;
-        backup_install_file(&mut lines, &mut restore, &pointer, "pointer")?;
-        let pointer = shell_single_quote(&pointer)?;
-        for (name, target) in [("core", &previous), ("pointer", &old_pointer)] {
-            backup_install_file(&mut lines, &mut restore, target, &format!("prev-{name}"))?;
-            let target = shell_single_quote(target)?;
-            lines.push(format!(
-                r#"if [ -f "$STAGE_DIR/old-{name}" ]; then /bin/ln "$STAGE_DIR/old-{name}" "$STAGE_DIR/prev-{name}"; fi"#
-            ));
-            install.push(format!(
-                r#"if [ -f "$STAGE_DIR/prev-{name}" ]; then /bin/mv -f "$STAGE_DIR/prev-{name}" {target}; else /bin/rm -f {target}; fi"#
-            ));
-        }
-        install.push(format!("/bin/rm -f {pointer}"));
-        install.push(push_verified_stage_copy_lines(
-            &mut lines,
-            src_core_str,
-            &core_sha,
-            "core.bin",
-            dst_core_str,
-            "0755",
-        )?);
-    }
-
-    if !spec.source_geodata_files.is_empty() {
-        let helper_home = spec.launchd.root_dir.join("home");
-        let helper_home_str = validate_abs_path(&helper_home, "helper_home_dir")?;
-        let q_helper_home = shell_single_quote(helper_home_str)?;
-        lines.push(format!(
-            "/usr/bin/install -d -m 0700 -o root -g wheel {q_helper_home}"
-        ));
-        for (idx, src_geo) in spec.source_geodata_files.iter().enumerate() {
-            let src_geo_str = validate_abs_path(&src_geo.source_path, "source_geodata_file")?;
-            let geo_sha = validate_sha256_hex(
-                &src_geo.expected_sha256,
-                "source_geodata_file.expected_sha256",
-            )?;
-            let file_name = src_geo
-                .source_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| {
-                    HelperInstallError::InvalidInput(format!(
-                        "source_geodata_file missing filename: {}",
-                        src_geo.source_path.display()
-                    ))
-                })?;
-            if !ALLOWED_SEED_GEODATA_FILES.contains(&file_name) {
-                return Err(HelperInstallError::InvalidInput(format!(
-                    "disallowed geodata seed filename '{file_name}'"
-                )));
-            }
-            let dst_geo = helper_home.join(file_name);
-            let dst_geo_str = validate_abs_path(&dst_geo, "dest_geodata_file")?;
-            backup_install_file(&mut lines, &mut restore, dst_geo_str, &format!("geo-{idx}"))?;
-            install.push(push_verified_stage_copy_lines(
-                &mut lines,
-                src_geo_str,
-                &geo_sha,
-                &format!("geo-{idx}.dat"),
-                dst_geo_str,
-                "0644",
-            )?);
-        }
-    }
-
-    lines.extend([
-        format!("printf '%s' {q_plist_b64} | /usr/bin/base64 -D > \"$STAGE_DIR/launchd.plist\""),
-        "/usr/bin/plutil -lint \"$STAGE_DIR/launchd.plist\" >/dev/null".to_string(),
-        "/usr/sbin/chown root:wheel \"$STAGE_DIR/launchd.plist\"".to_string(),
-        "/bin/chmod 0644 \"$STAGE_DIR/launchd.plist\"".to_string(),
-        "stop_service() {".into(),
-        format!(
-            "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
-        ),
-        // Quick probes for a clean exit, with 13s total for launchd's 10s ExitTimeOut.
-        format!(
-            "for delay in 0.05 0.10 0.15 0.20; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep \"$delay\"; done"
-        ),
-        format!(
-            "i=0; while [ \"$i\" -lt 25 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || return 0; /bin/sleep 0.5; i=$((i + 1)); done; return 1"
-        ),
-        "}".into(),
-        "restore_install() {".into(),
-        "stop_service".into(),
-        restore.join("\n"),
-        format!("if [ -f {q_plist} ]; then /bin/launchctl bootstrap system {q_plist}; fi"),
-        "}".into(),
-        "stop_service".into(),
-        "SWAPPING=1".into(),
-    ]);
-    lines.extend(install);
-    lines.extend([
-        format!("/bin/mv -f \"$STAGE_DIR/launchd.plist\" {q_plist}"),
-        format!("/bin/rm -f {q_sock}"),
-        format!("/bin/launchctl enable {q_service} >/dev/null 2>&1 || true"),
-        format!("/bin/launchctl bootstrap system {q_plist}"),
-        format!("{q_bin} --wait-ready --socket {q_sock}"),
-        "SWAPPING=0".into(),
-        "printf '%s\\n' 'meowoo-helper installed'".to_string(),
-    ]);
-
-    Ok(lines.join("\n"))
+}}
+trap cleanup_tmp EXIT
+/usr/bin/install -d -m 0755 -o root -g wheel {bin_parent} {plist_parent} {root}
+STAGE_DIR=$(/usr/bin/mktemp -d {template})
+/usr/sbin/chown root:wheel "$STAGE_DIR"
+/bin/chmod 0700 "$STAGE_DIR"
+{prepare}
+printf '%s' {plist_b64} | /usr/bin/base64 -D > "$STAGE_DIR/launchd.plist"
+/usr/bin/plutil -lint "$STAGE_DIR/launchd.plist" >/dev/null
+/usr/sbin/chown root:wheel "$STAGE_DIR/launchd.plist"
+/bin/chmod 0644 "$STAGE_DIR/launchd.plist"
+stop_service() {{
+{stop}
+    for delay in 0.05 0.10 0.15 0.20; do
+        /bin/launchctl print {service} >/dev/null 2>&1 || return 0
+        /bin/sleep "$delay"
+    done
+    i=0
+    while [ "$i" -lt 25 ]; do
+        /bin/launchctl print {service} >/dev/null 2>&1 || return 0
+        /bin/sleep 0.5
+        i=$((i + 1))
+    done
+    return 1
+}}
+restore_install() {{
+stop_service
+{restore}
+if [ -f {plist} ]; then /bin/launchctl bootstrap system {plist}; fi
+}}
+stop_service
+SWAPPING=1
+{install}
+/bin/mv -f "$STAGE_DIR/launchd.plist" {plist}
+/bin/rm -f {sock}
+/bin/launchctl enable {service} >/dev/null 2>&1 || true
+/bin/launchctl bootstrap system {plist}
+{bin} --wait-ready --socket {sock}
+SWAPPING=0
+printf '%s\n' 'meowoo-helper installed'"#,
+        prepare = plan.prepare,
+        restore = plan.restore,
+        install = plan.install
+    ))
 }
 
 /// Builds a strictly single-quoted POSIX shell script to `launchctl bootout` and remove the
@@ -975,35 +704,29 @@ pub fn build_install_script(spec: &HelperInstallSpec) -> Result<String, HelperIn
 ///
 /// # Errors
 /// Returns [`HelperInstallError::InvalidInput`] if any path is invalid or points to a system root.
-pub fn build_uninstall_script(spec: &HelperUninstallSpec) -> Result<String, HelperInstallError> {
+pub fn build_uninstall_script(spec: &HelperUninstallSpec) -> InstallResult<String> {
     validate_label(&spec.label)?;
-    let plist_path = ensure_safe_removal_target(&spec.plist_path, "plist_path")?;
-    let bin_path = ensure_safe_removal_target(&spec.binary_path, "binary_path")?;
-    let sock_path = ensure_safe_removal_target(&spec.socket_path, "socket_path")?;
-    let root_dir = ensure_safe_removal_target(&spec.root_dir, "root_dir")?;
-
-    let service_target = format!("system/{}", spec.label);
-    let q_service = shell_single_quote(&service_target)?;
-    let q_plist = shell_single_quote(plist_path)?;
-    let q_bin = shell_single_quote(bin_path)?;
-    let q_sock = shell_single_quote(sock_path)?;
-    let q_root = shell_single_quote(root_dir)?;
-
-    let lines = [
-        "set -eu".to_string(),
-        format!(
-            "/bin/launchctl bootout {q_service} >/dev/null 2>&1 || /bin/launchctl bootout system {q_plist} >/dev/null 2>&1 || true"
-        ),
-        format!(
-            "i=0; while [ \"$i\" -lt 26 ]; do /bin/launchctl print {q_service} >/dev/null 2>&1 || break; /bin/sleep 0.5; i=$((i + 1)); done"
-        ),
-        format!("/bin/launchctl disable {q_service} >/dev/null 2>&1 || true"),
-        format!("/bin/rm -f {q_plist} {q_bin} {q_sock}"),
-        format!("/bin/rm -rf {q_root}"),
-        "printf '%s\\n' 'meowoo-helper uninstalled'".to_string(),
-    ];
-
-    Ok(lines.join("\n"))
+    let target = |path: &Path, field| shell_single_quote(ensure_safe_removal_target(path, field)?);
+    let plist = target(&spec.plist_path, "plist_path")?;
+    let bin = target(&spec.binary_path, "binary_path")?;
+    let sock = target(&spec.socket_path, "socket_path")?;
+    let root = target(&spec.root_dir, "root_dir")?;
+    let service = shell_single_quote(&format!("system/{}", spec.label))?;
+    let stop = bootout(&service, &plist);
+    Ok(format!(
+        r#"set -eu
+{stop}
+i=0
+while [ "$i" -lt 26 ]; do
+    /bin/launchctl print {service} >/dev/null 2>&1 || break
+    /bin/sleep 0.5
+    i=$((i + 1))
+done
+/bin/launchctl disable {service} >/dev/null 2>&1 || true
+/bin/rm -f {plist} {bin} {sock}
+/bin/rm -rf {root}
+printf '%s\n' 'meowoo-helper uninstalled'"#
+    ))
 }
 
 /// Executes a controlled shell script via macOS native administrator authorization (`osascript`),
@@ -1017,74 +740,59 @@ pub fn run_authorized_shell_script(
     shell_script: &str,
     prompt: &str,
     log_file: Option<&Path>,
-) -> Result<String, HelperInstallError> {
+) -> InstallResult<String> {
     if !cfg!(target_os = "macos") {
         return Err(HelperInstallError::UnsupportedPlatform);
     }
 
-    let osascript_source = build_osascript_admin_source(shell_script, prompt)?;
+    let source = build_osascript_admin_source(shell_script, prompt)?;
+    let script_bytes = shell_script.len();
     info!(
         action,
-        script_bytes = shell_script.len(),
-        "requesting one-time macOS administrator authorization for meowoo-helper"
+        script_bytes, "requesting one-time macOS administrator authorization for meowoo-helper"
     );
-    append_install_log(
-        log_file,
-        &format!("START action={action} script_bytes={}", shell_script.len()),
-    );
+    let log = install_log(log_file);
+    log(format_args!(
+        "START action={action} script_bytes={script_bytes}"
+    ));
 
     let out = Command::new("/usr/bin/osascript")
         .arg("-e")
-        .arg(&osascript_source)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .arg(source)
         .output()?;
+    let bytes = util::checked_stdout(out, "osascript exited with status").map_err(|stderr| {
+        if is_osascript_user_cancel(&stderr) {
+            info!(action, "user canceled macOS administrator authorization");
+            log(format_args!("CANCELED action={action}"));
+            return HelperInstallError::UserCanceled;
+        }
+        warn!(action, %stderr, "macOS administrator authorization failed");
+        log(format_args!("ERR action={action} stderr={stderr}"));
+        HelperInstallError::AuthorizationFailed(stderr)
+    })?;
+    let stdout = String::from_utf8_lossy(&bytes).trim().to_owned();
+    info!(action, "macOS administrator authorization succeeded");
+    log(format_args!("OK action={action} stdout={stdout}"));
+    Ok(stdout)
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-
-    if out.status.success() {
-        info!(action, "macOS administrator authorization succeeded");
-        append_install_log(log_file, &format!("OK action={action} stdout={stdout}"));
-        return Ok(stdout);
+fn install_log(log_file: Option<&Path>) -> impl Fn(std::fmt::Arguments<'_>) + '_ {
+    move |line| {
+        let Some(path) = log_file else { return };
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let ts = util::unix_time().as_secs();
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+            let record = format!("[{ts}] {line}\n");
+            let _ = f.write_all(record.as_bytes());
+        }
     }
-
-    if is_osascript_user_cancel(&stderr) {
-        info!(action, "user canceled macOS administrator authorization");
-        append_install_log(log_file, &format!("CANCELED action={action}"));
-        return Err(HelperInstallError::UserCanceled);
-    }
-
-    warn!(action, stderr = %stderr, "macOS administrator authorization failed");
-    append_install_log(log_file, &format!("ERR action={action} stderr={stderr}"));
-    let detail = if stderr.is_empty() {
-        format!("osascript exited with status {}", out.status)
-    } else {
-        stderr
-    };
-    Err(HelperInstallError::AuthorizationFailed(detail))
 }
 
 fn is_osascript_user_cancel(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("user canceled") || lower.contains("(-128)") || stderr.contains("用户已取消")
-}
-
-fn append_install_log(log_file: Option<&Path>, line: &str) {
-    let Some(path) = log_file else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "[{ts}] {line}");
-    }
 }
 
 /// Request payload for installing or upgrading `meowoo-helper`.
@@ -1099,8 +807,8 @@ pub struct HelperInstallRequest {
 
 /// Platform abstraction for installing and uninstalling the privileged LaunchDaemon.
 pub trait HelperServiceInstaller: Send + Sync {
-    fn install(&self, req: &HelperInstallRequest) -> Result<(), HelperInstallError>;
-    fn uninstall(&self, log_file: Option<&Path>) -> Result<(), HelperInstallError>;
+    fn install(&self, req: &HelperInstallRequest) -> InstallResult<()>;
+    fn uninstall(&self, log_file: Option<&Path>) -> InstallResult<()>;
 }
 
 /// Production macOS installer using one-time native `osascript` administrator authorization.
@@ -1108,36 +816,118 @@ pub trait HelperServiceInstaller: Send + Sync {
 pub struct MacHelperInstaller;
 
 impl HelperServiceInstaller for MacHelperInstaller {
-    fn install(&self, req: &HelperInstallRequest) -> Result<(), HelperInstallError> {
-        let spec = prepare_install_spec(req)?;
-        let script = build_install_script(&spec)?;
+    fn install(&self, req: &HelperInstallRequest) -> InstallResult<()> {
+        let script = build_install_script(&prepare_install_spec(req)?)?;
         run_authorized_shell_script(
             "install_helper",
             &script,
             "Meowoo 需要一次管理员授权以安装特权助手（meowoo-helper），用于托管 TUN 模式虚拟网卡与内核。",
             req.log_file.as_deref(),
-        )?;
-        Ok(())
+        ).map(drop)
     }
 
-    fn uninstall(&self, log_file: Option<&Path>) -> Result<(), HelperInstallError> {
-        let spec = HelperUninstallSpec::default();
-        let script = build_uninstall_script(&spec)?;
+    fn uninstall(&self, log_file: Option<&Path>) -> InstallResult<()> {
+        let script = build_uninstall_script(&HelperUninstallSpec::default())?;
         run_authorized_shell_script(
             "uninstall_helper",
             &script,
             "Meowoo 需要一次管理员授权以停止并移除特权助手（meowoo-helper）及其系统配置。",
             log_file,
-        )?;
-        Ok(())
+        )
+        .map(drop)
     }
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use sha2::{Digest as _, Sha256};
 
     use super::*;
+
+    #[test]
+    fn install_log_appends_timestamped_results_only_when_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("nested/install.log");
+        let log = install_log(Some(&file));
+        install_log(None)(format_args!("SKIP"));
+        assert!(!file.exists());
+        let messages = [
+            "START action=repair script_bytes=66",
+            "ERR action=repair stderr=拒绝",
+        ];
+        for message in messages {
+            log(format_args!("{message}"));
+        }
+        let text = fs::read_to_string(file.as_path()).unwrap();
+        assert!(text.ends_with('\n'));
+        let entries: Vec<_> = text
+            .lines()
+            .map(|line| {
+                let (time, message) = line.strip_prefix('[').unwrap().split_once("] ").unwrap();
+                assert!(time.parse::<u64>().is_ok());
+                message
+            })
+            .collect();
+        assert_eq!(entries, messages);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overrides_preserve_original_bytes_and_never_override_isolation_when_blank() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let raw = OsStr::from_bytes(b" /mock/\xff ");
+        let policy = resolve_helper_endpoint(Some(raw), true, true, true);
+        assert_eq!(policy.socket_path().unwrap().as_os_str(), raw);
+        assert!(!policy.allows_system_launchd_install());
+        let blank = OsStr::new(" \t\n");
+        assert!(
+            resolve_helper_endpoint(Some(blank), false, true, false)
+                .socket_path()
+                .is_none()
+        );
+        assert_eq!(override_path(Some(blank)), None);
+    }
+
+    #[test]
+    fn script_embeds_exact_validated_daemon_and_rejects_bad_destination_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("A&B's <helper>");
+        let mut spec = HelperInstallSpec {
+            source_helper_binary: StagedInstallFile {
+                source_path: dir.path().join("input"),
+                expected_sha256: "a".repeat(64),
+            },
+            source_core_binary: None,
+            source_geodata_files: vec![],
+            plist_path: dir.path().join("helper.plist"),
+            launchd: HelperLaunchdSpec {
+                binary_path: root.join("helper"),
+                socket_path: root.join("api.sock"),
+                root_dir: root,
+                ..HelperLaunchdSpec::production(501, false)
+            },
+        };
+        let xml = render_launchd_plist(&spec.launchd).unwrap();
+        let script = build_install_script(&spec).unwrap();
+        assert!(xml.contains("A&amp;B&apos;s &lt;helper&gt;"));
+        assert!(script.contains(&format!("'{}'", STANDARD.encode(xml))));
+        for path in [
+            &spec.launchd.binary_path,
+            &spec.launchd.socket_path,
+            &spec.launchd.root_dir,
+        ] {
+            assert!(script.contains(&shell_single_quote(path.to_str().unwrap()).unwrap()));
+        }
+        for bad in ["relative", "/a/../b", "/a\0b", "/a\x01b"] {
+            spec.launchd.socket_path = bad.into();
+            assert!(matches!(
+                render_launchd_plist(&spec.launchd),
+                Err(InvalidInput(_))
+            ));
+            assert!(matches!(build_install_script(&spec), Err(InvalidInput(_))));
+        }
+    }
 
     #[test]
     fn shell_single_quote_neutralizes_metacharacters_and_rejects_nul() {
@@ -1147,6 +937,48 @@ mod tests {
             "'/Applications/Meowoo'\\''s App/$(rm -rf /) `id` \"x\"'"
         );
         assert!(shell_single_quote("bad\0path").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installation_input_errors_keep_the_rejected_field_and_reason() {
+        for (result, reason) in [
+            (validate_label("a/b"), "invalid LaunchDaemon label 'a/b'"),
+            (
+                validate_abs_path(Path::new("/a\0b"), "binary_path").map(drop),
+                "binary_path contains NUL byte",
+            ),
+            (
+                ensure_safe_removal_target(Path::new("/LiBrArY/"), "root_dir").map(drop),
+                "refusing unsafe removal target for root_dir: /LiBrArY/",
+            ),
+            (
+                geodata_name(Path::new("other.dat")).map(drop),
+                "disallowed geodata seed filename 'other.dat'",
+            ),
+            (
+                quote_sha256("bad", "core").map(drop),
+                "core.expected_sha256 must be a 64-character hex SHA-256 digest",
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(InvalidInput(ref msg)) if msg == reason),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_quotes_round_trip_adjacent_quotes_and_multiline_paths() {
+        for value in ["", "'", "a''b'", "中\n文'目录", "a; '$HOME' && *"] {
+            let quoted = shell_single_quote(value).unwrap();
+            let output = Command::new("/bin/sh")
+                .args(["-c", &format!("printf '%s' {quoted}")])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert_eq!(output.stdout, value.as_bytes());
+        }
     }
 
     #[test]
@@ -1476,6 +1308,70 @@ mod tests {
     }
 
     #[test]
+    fn helper_candidates_fall_back_only_when_no_override_is_selected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("MacOS");
+        let resource = tmp.path().join("Resources/helper/meowoo-helper");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir_all(&resource).unwrap();
+        let sibling = bin.join("meowoo-helper");
+        fs::write(&sibling, "sibling").unwrap();
+        let exe = bin.join("meowoo");
+        let locate = |env| locate_helper_binary_with_policy(env, Some(&exe), true);
+        assert_eq!(locate(None).as_deref(), Some(sibling.as_path()));
+        assert_eq!(
+            locate(Some(OsStr::new("  "))).as_deref(),
+            Some(sibling.as_path())
+        );
+        assert_eq!(locate(Some(resource.as_os_str())), None);
+        fs::remove_dir(&resource).unwrap();
+        fs::write(&resource, "bundled").unwrap();
+        assert_eq!(locate(None).as_deref(), Some(resource.as_path()));
+        assert_eq!(
+            locate(Some(sibling.as_os_str())).as_deref(),
+            Some(sibling.as_path())
+        );
+    }
+
+    #[test]
+    fn script_normalizes_each_digest_without_changing_artifact_order_or_mode() {
+        let source = |name, hex: &str| StagedInstallFile {
+            source_path: Path::new("/example").join(name),
+            expected_sha256: format!(" \t{}\n", hex.repeat(64)),
+        };
+        let spec = HelperInstallSpec {
+            source_helper_binary: source("helper", "A"),
+            source_core_binary: Some(source("meow", "B")),
+            source_geodata_files: vec![source("ASN.mmdb", "C"), source("geoip.dat", "D")],
+            plist_path: DEFAULT_HELPER_PLIST_PATH.into(),
+            launchd: HelperLaunchdSpec::production(501, true),
+        };
+        let script = build_install_script(&spec).unwrap();
+        let (prepare, swap) = script.split_once("\nSWAPPING=1\n").unwrap();
+        let mut remaining = prepare;
+        let mut moves = swap;
+        for (name, digest, mode) in [
+            ("helper.bin", "a", "0755"),
+            ("core.bin", "b", "0755"),
+            ("geo-0.dat", "c", "0644"),
+            ("geo-1.dat", "d", "0644"),
+        ] {
+            let file = format!("\"$STAGE_DIR/{name}\"");
+            remaining = remaining
+                .split_once(&format!("[ \"$ACTUAL_SHA\" = '{}' ]", digest.repeat(64)))
+                .unwrap()
+                .1;
+            remaining = remaining
+                .split_once(&format!(
+                    "/usr/sbin/chown root:wheel {file}\n/bin/chmod {mode} {file}"
+                ))
+                .unwrap()
+                .1;
+            moves = moves.split_once(&format!("/bin/mv -f {file} ")).unwrap().1;
+        }
+    }
+
+    #[test]
     fn locate_helper_binary_disables_env_in_release_and_rejects_symlinks() {
         let dir = tempfile::tempdir().expect("tempdir");
         let app_contents = dir.path().join("Meowoo.app/Contents");
@@ -1518,6 +1414,36 @@ mod tests {
                 "symlink bundled helper must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn install_sources_keep_stat_and_file_type_errors_separate_and_check_geodata_names_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let helper = tmp.path().join("helper");
+        let mut request = HelperInstallRequest {
+            source_helper_binary: helper.clone(),
+            source_core_binary: Some(tmp.path().to_owned()),
+            source_geodata_files: vec![tmp.path().join("unknown.dat")],
+            allow_uid: 501,
+            log_file: None,
+        };
+        let failure = |req: &HelperInstallRequest| match prepare_install_spec(req) {
+            Err(InvalidInput(reason)) => reason,
+            result => panic!("unexpected result: {result:?}"),
+        };
+        assert!(failure(&request).starts_with("failed to stat source_helper_binary "));
+        fs::write(&helper, "test").unwrap();
+        assert!(
+            failure(&request)
+                .starts_with("refusing symlink or non-regular file for source_core_binary: ")
+        );
+        request.source_core_binary = None;
+        assert_eq!(
+            failure(&request),
+            "disallowed geodata seed filename 'unknown.dat'"
+        );
+        request.source_geodata_files = vec![tmp.path().join("ASN.mmdb")];
+        assert!(failure(&request).starts_with("failed to stat source_geodata_file "));
     }
 
     #[test]
@@ -1611,23 +1537,22 @@ mod tests {
                 "trap '/bin/rm -rf \"$STAGE_DIR\"' EXIT".to_string(),
                 "/bin/chmod 0700 \"$STAGE_DIR\"".to_string(),
             ];
-            let mut copy_lines = Vec::new();
-            let install = push_verified_stage_copy_lines(
-                &mut copy_lines,
-                &source.to_string_lossy(),
-                sha,
-                "item",
-                &dest.to_string_lossy(),
-                "0755",
+            let mut plan = InstallPlan::default();
+            plan.stage(
+                Artifact::Helper(&StagedInstallFile {
+                    source_path: source.to_owned(),
+                    expected_sha256: sha.into(),
+                }),
+                &shell_single_quote(&dest.to_string_lossy()).unwrap(),
             )
             .unwrap();
-            copy_lines.push(install);
-            for line in copy_lines {
+            for line in plan.prepare.lines().chain(plan.install.lines()) {
                 if !line.starts_with("/usr/sbin/chown ") {
-                    lines.push(line);
+                    lines.push(line.to_owned());
                 }
             }
             Command::new("/bin/sh")
+                .current_dir(dir.path())
                 .arg("-c")
                 .arg(lines.join("\n"))
                 .status()
@@ -1644,6 +1569,10 @@ mod tests {
         let sym = dir.path().join("sym.bin");
         std::os::unix::fs::symlink(&src, &sym).unwrap();
         assert!(!run_snippet(&sym, &expected_sha, &dst).success());
+        fs::write(&src, b"original-helper").unwrap();
+        assert!(!run_snippet(&sym, &expected_sha, &dst).success());
+        assert!(!dst.is_symlink());
+        assert_eq!(fs::read(&dst).unwrap(), b"original-helper");
     }
 
     #[test]
@@ -1675,5 +1604,20 @@ mod tests {
 
         let collected = collect_seed_geodata_files(dir.path());
         assert_eq!(collected, vec![mmdb]);
+    }
+
+    #[test]
+    fn removal_roots_reject_repeated_separators_dot_and_case_variants() {
+        for root in FORBIDDEN_REMOVAL_ROOTS {
+            let alias = format!("{}/./", root.to_ascii_uppercase().replace('/', "//"));
+            assert!(
+                ensure_safe_removal_target(Path::new(&alias), "root").is_err(),
+                "{alias}"
+            );
+        }
+        assert!(
+            ensure_safe_removal_target(Path::new("/Library/Example/../System"), "root").is_err()
+        );
+        assert!(ensure_safe_removal_target(Path::new(DEFAULT_HELPER_ROOT_DIR), "root").is_ok());
     }
 }

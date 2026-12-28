@@ -3,9 +3,11 @@
 #[cfg(test)]
 use std::cell::Cell;
 
+use crate::layout::{ElementExt, card_row, stack, styled_text};
 use meowoo_model::format::{format_bytes_parts, format_rate};
 use meowoo_model::{SplitBucket, UsageCurveSeries};
-use rune::{Color, El, LineCap, MotionIntent, Shape, Transition, canvas, col, el, row, text};
+use rune::{Color, El, LineCap, Shape, Transition, canvas, col, el, row};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use crate::theme::{Palette, mono, motion, sans};
 
@@ -44,6 +46,22 @@ pub(crate) fn traffic_chart_build_count() -> usize {
     TRAFFIC_CHART_BUILDS.with(Cell::get)
 }
 
+pub(crate) fn history_tail<'a>(
+    history: &'a std::collections::VecDeque<u64>,
+    buf: &'a mut [u64],
+) -> &'a [u64] {
+    let len = history.len().min(buf.len());
+    let (first, second) = history.as_slices();
+    let tail = if second.is_empty() { first } else { second };
+    if len <= tail.len() {
+        return &tail[tail.len() - len..];
+    }
+    let prefix = len - second.len();
+    buf[..prefix].copy_from_slice(&first[first.len() - prefix..]);
+    buf[prefix..len].copy_from_slice(second);
+    &buf[..len]
+}
+
 /// Full 176pt Overview real-time traffic chart (Proxy base + Direct stacked area + grid + axis labels).
 pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: &Palette) -> El {
     #[cfg(test)]
@@ -51,173 +69,166 @@ pub fn proxy_direct_stacked_chart(proxy: &[u64], direct: &[u64], p: &Palette) ->
 
     let (shape, nice_step) = build_proxy_direct_stacked_shape(proxy, direct, p);
 
-    let axis_labels: Vec<El> = (0..=3)
-        .rev()
-        .map(|k| {
-            let label = if k == 0 {
-                "0".into()
-            } else {
-                let (v, u) = format_rate((nice_step * k as f64) as u64);
-                let short_u = match u {
-                    "MB/s" => "M",
-                    "KB/s" => "K",
-                    _ => "B",
-                };
-                format!("{v}{short_u}")
-            };
-            text(label).font(mono(10.0, 400.0)).color(p.ink3)
-        })
-        .collect();
+    Axis::Rate.row(shape, nice_step, p).instant_changes()
+}
 
-    row()
-        .w_full()
-        .h(176.0)
-        .gap(8.0)
-        .items_stretch()
-        .instant_changes()
-        .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
-        .child(
-            col()
-                .w(42.0)
-                .h_full()
-                .py(6.0)
-                .justify_between()
-                .items_end()
-                .children(axis_labels),
-        )
+enum Axis {
+    Rate,
+    Buckets,
+    Projection,
+}
+
+impl Axis {
+    fn row(&self, shape: Shape, step: f64, p: &Palette) -> El {
+        let (height, width, pad) = match self {
+            Self::Rate => (176.0, 42.0, 6.0),
+            Self::Buckets => (BAR_PLOT.height, 42.0, 4.0),
+            Self::Projection => (LINE_PLOT.height, 46.0, 6.0),
+        };
+        let labels = (0..=3).rev().map(|k| {
+            let value = (step * k as f64) as u64;
+            styled_text(self.label(value), mono(10.0, 400.0), p.ink3)
+        });
+        let axis = col()
+            .w(width)
+            .h_full()
+            .py(pad)
+            .justify_between()
+            .items_end()
+            .children(labels);
+        let chart = match self {
+            Self::Projection => animated_canvas(shape),
+            _ => canvas(shape),
+        };
+        card_row(8.0)
+            .h(height)
+            .child(chart.flexible().h_full())
+            .child(axis)
+    }
+
+    fn label(&self, value: u64) -> String {
+        if value == 0 {
+            return "0".into();
+        }
+        let (mut number, unit) = match self {
+            Self::Rate => format_rate(value),
+            Self::Buckets | Self::Projection => format_bytes_parts(value),
+        };
+        if !matches!(self, Self::Rate)
+            && let Some(short) = number
+                .strip_suffix(".00")
+                .or_else(|| number.strip_suffix(".0"))
+        {
+            number.truncate(short.len());
+        }
+        number.push(unit.chars().next().unwrap_or('B'));
+        number
+    }
+}
+
+struct Plot {
+    width: f32,
+    height: f32,
+    pad_top: f32,
+    baseline: f32,
+}
+
+const LINE_PLOT: Plot = Plot {
+    width: 640.0,
+    height: 148.0,
+    pad_top: 12.0,
+    baseline: 140.0,
+};
+const BAR_PLOT: Plot = Plot {
+    width: 560.0,
+    height: 168.0,
+    pad_top: 10.0,
+    baseline: 162.0,
+};
+
+impl Plot {
+    fn y(&self, v: u64, top: f64) -> f32 {
+        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
+        self.baseline - ratio * (self.baseline - self.pad_top)
+    }
+
+    fn grid(&self, step: f64, top: f64, p: &Palette) -> Shape {
+        let mut shape = Shape::new().view_box(self.width, self.height);
+        for k in 0..=3 {
+            let y = self.y((step * k as f64) as u64, top);
+            let c = if k == 0 { p.line2 } else { p.line };
+            shape = shape.line([0.0, y], [self.width, y], 1.0, LineCap::Butt, c);
+        }
+        shape
+    }
 }
 
 fn build_proxy_direct_stacked_shape(proxy: &[u64], direct: &[u64], p: &Palette) -> (Shape, f64) {
     let n = proxy.len().max(direct.len()).max(2);
-    let max_val = (0..n)
-        .map(|i| {
-            proxy
-                .get(i)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(direct.get(i).copied().unwrap_or(0))
-        })
-        .max()
-        .unwrap_or(0)
-        .max(1024);
+    let sample = |series: &[u64], i: usize| series.get(i).copied().unwrap_or(0);
+    let total = |i| sample(proxy, i).saturating_add(sample(direct, i));
+    let max_val = (0..n).map(total).max().unwrap_or(0).max(1024);
 
     let raw_step = (max_val as f64 * 1.15) / 3.0;
     let mag = 10f64.powf(raw_step.log10().floor());
     let nice_step = (raw_step / mag).ceil() * mag;
     let top = (nice_step * 3.0).max(3.0);
 
-    let vb_w = 640.0_f32;
-    let vb_h = 148.0_f32;
-    let pad_top = 12.0_f32;
-    let pad_bot = 8.0_f32;
-    let plot_h = vb_h - pad_top - pad_bot;
-    let baseline = vb_h - pad_bot;
-
-    let px = |i: usize| -> f32 { (i as f32 / (n - 1) as f32) * vb_w };
-    let py = |v: u64| -> f32 {
-        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
-        baseline - ratio * plot_h
-    };
-
-    let proxy_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| [px(i), py(proxy.get(i).copied().unwrap_or(0))])
-        .collect();
-    let total_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| {
-            let sum = proxy
-                .get(i)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(direct.get(i).copied().unwrap_or(0));
-            [px(i), py(sum)]
-        })
-        .collect();
-
-    let mut shape = Shape::new().view_box(vb_w, vb_h);
-
-    for k in 0..=3 {
-        let y = py((nice_step * k as f64) as u64);
-        let c = if k == 0 { p.line2 } else { p.line };
-        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
-    }
-
-    let steps = adaptive_steps_per_seg(n, OVERVIEW_STROKE_TARGET_PTS);
-    let mut curve_proxy = sample_smooth_pts(&proxy_pts, steps);
-    let mut curve_total = sample_smooth_pts(&total_pts, steps);
-    for (p_pt, t_pt) in curve_proxy.iter_mut().zip(curve_total.iter_mut()) {
-        p_pt[1] = p_pt[1].clamp(pad_top, baseline);
-        // Prevent spline overshoot from dipping the stacked total curve below the proxy curve.
-        t_pt[1] = t_pt[1].clamp(pad_top, p_pt[1]);
-    }
+    let baseline = LINE_PLOT.baseline;
+    let pad_top = LINE_PLOT.pad_top;
+    let mut shape = LINE_PLOT.grid(nice_step, top, p);
+    let samples = (0..n).map(|i| {
+        let x = (i as f32 / (n - 1) as f32) * LINE_PLOT.width;
+        [
+            x,
+            LINE_PLOT.y(sample(proxy, i), top),
+            LINE_PLOT.y(total(i), top),
+        ]
+    });
+    let [curve_proxy, curve_total] =
+        smooth_curves(samples, OVERVIEW_STROKE_TARGET_PTS, |proxy, total| {
+            let proxy = proxy.clamp(pad_top, baseline);
+            [proxy, total.clamp(pad_top, proxy)]
+        });
+    let last_p = curve_proxy[curve_proxy.len() - 1];
+    let last_t = curve_total[curve_total.len() - 1];
 
     let fill_proxy = simplify_fill_curve(
         &curve_proxy,
         OVERVIEW_FILL_RDP_EPSILON,
         OVERVIEW_FILL_MAX_PTS,
     );
-    let (band_total, band_proxy) =
-        simplify_paired_curves(&curve_total, &curve_proxy, OVERVIEW_FILL_MAX_PTS);
-
     let direct_fill = p.up.alpha(if p.dark { 0.08 } else { 0.10 });
-    shape = push_stacked_band_fills(shape, &band_total, &band_proxy, direct_fill);
+    shape = push_stacked_band_fills(shape, &curve_total, &curve_proxy, direct_fill);
+    let fill = p.accent_fill.alpha(if p.dark { 0.012 } else { 0.018 });
+    shape = fade(shape, &fill_proxy, baseline, OVERVIEW_SINGLE_V_SLICES, fill);
+    shape = shape.stroke(curve_total, 1.35, p.up.alpha(0.92));
+    shape = shape.stroke(curve_proxy, 1.85, p.accent_fill);
 
-    let y_min = fill_proxy.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-    let slice_alpha = if p.dark { 0.012 } else { 0.018 };
-    let fill_color = p.accent_fill.alpha(slice_alpha);
-    for s in 1..=OVERVIEW_SINGLE_V_SLICES {
-        let t = s as f32 / OVERVIEW_SINGLE_V_SLICES as f32;
-        let y_cut = y_min + t * (baseline - y_min);
-        shape = push_fade_band_fills(shape, &fill_proxy, y_cut, fill_color);
+    shape = hairline(shape, last_t, p.accent.alpha(0.35));
+    if (last_p[1] - last_t[1]) >= 2.0 {
+        shape = shape.fill(circle_poly(last_t, 2.8, 12), p.up);
     }
-    shape = shape.stroke_with(curve_total, false, 1.35, LineCap::Round, p.up.alpha(0.92));
-    shape = shape.stroke_with(curve_proxy, false, 1.85, LineCap::Round, p.accent_fill);
-
-    if let (Some(&last_p), Some(&last_t)) = (proxy_pts.last(), total_pts.last()) {
-        let (dot_core, dot_halo, hairline) =
-            (p.accent_2, p.accent.alpha(0.18), p.accent.alpha(0.35));
-        let top_y = last_t[1].min(last_p[1]);
-        shape = shape.line(
-            [last_p[0], top_y],
-            [last_p[0], baseline],
-            1.0,
-            LineCap::Butt,
-            hairline,
-        );
-        if (last_p[1] - last_t[1]) >= 2.0 {
-            shape = shape.fill(circle_poly(last_t, 2.8, 12), p.up);
-        }
-        shape = shape
-            .fill(circle_poly(last_p, 6.2, 16), dot_halo)
-            .fill(circle_poly(last_p, 3.2, 16), dot_core);
-    }
+    shape = shape
+        .fill(circle_poly(last_p, 6.2, 16), p.accent.alpha(0.18))
+        .fill(circle_poly(last_p, 3.2, 16), p.accent_2);
 
     (shape, nice_step)
 }
 
-/// Samples a matched `(upper, lower)` curve pair down to at most `max_pts` aligned vertices,
-/// preserving endpoints so stacked area polygons stay strictly simple and bounded.
-fn simplify_paired_curves(
-    upper: &[[f32; 2]],
-    lower: &[[f32; 2]],
-    max_pts: usize,
-) -> (Vec<[f32; 2]>, Vec<[f32; 2]>) {
-    let len = upper.len().min(lower.len());
-    if len <= max_pts || max_pts < 2 {
-        return (upper[..len].to_vec(), lower[..len].to_vec());
-    }
-    let last_idx = len - 1;
-    let mut u_out = Vec::with_capacity(max_pts);
-    let mut l_out = Vec::with_capacity(max_pts);
-    for i in 0..max_pts {
-        let idx = (i * last_idx) / (max_pts - 1);
-        u_out.push(upper[idx]);
-        l_out.push(lower[idx]);
-    }
-    (u_out, l_out)
+fn active_runs(
+    len: usize,
+    active: impl Fn(usize) -> bool,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut indices = 0..len;
+    std::iter::from_fn(move || {
+        let start = indices.find(|&i| active(i))?;
+        let end = indices.find(|&i| !active(i)).unwrap_or(len);
+        Some(start..end)
+    })
 }
 
-/// Emits strictly simple closed polygons for contiguous regions where `lower[i][1] - upper[i][1]`
-/// exceeds `MIN_BAND_HEIGHT`, avoiding self-touching pinch vertices in ear-clipping triangulation.
+/// Sample both curves at the same indices and split at pinches before triangulating.
 fn push_stacked_band_fills(
     mut shape: Shape,
     upper: &[[f32; 2]],
@@ -228,66 +239,25 @@ fn push_stacked_band_fills(
     if len < 2 {
         return shape;
     }
-
-    let mut run_start: Option<usize> = None;
-    for i in 0..len {
-        let gap = lower[i][1] - upper[i][1];
-        let active = gap >= MIN_BAND_HEIGHT;
-        match (run_start, active) {
-            (None, true) => run_start = Some(i),
-            (Some(start), false) => {
-                shape = emit_stacked_run(shape, upper, lower, start, i - 1, color);
-                run_start = None;
+    let count = len.min(OVERVIEW_FILL_MAX_PTS);
+    let index = |i: usize| i * (len - 1) / (count - 1);
+    let active = |i| lower[index(i)][1] - upper[index(i)][1] >= MIN_BAND_HEIGHT;
+    for run in active_runs(count, active) {
+        let lo = run.start.saturating_sub(1);
+        let hi = run.end.min(count - 1);
+        let mut poly = Vec::with_capacity((hi - lo + 1) * 2);
+        poly.extend((lo..=hi).map(|i| upper[index(i)]));
+        for i in (lo..=hi).rev() {
+            let pt = lower[index(i)];
+            let same =
+                |prev: &[f32; 2]| (prev[0] - pt[0]).abs() < 1e-3 && (prev[1] - pt[1]).abs() < 1e-3;
+            if !(poly.last().is_some_and(same) || i == lo && same(&poly[0])) {
+                poly.push(pt);
             }
-            _ => {}
         }
-    }
-    if let Some(start) = run_start {
-        shape = emit_stacked_run(shape, upper, lower, start, len - 1, color);
+        shape = shape.fill(poly, color);
     }
     shape
-}
-
-fn emit_stacked_run(
-    shape: Shape,
-    upper: &[[f32; 2]],
-    lower: &[[f32; 2]],
-    start: usize,
-    end: usize,
-    color: Color,
-) -> Shape {
-    let lo = start.saturating_sub(1);
-    let hi = (end + 1).min(upper.len().min(lower.len()) - 1);
-    if hi <= lo {
-        return shape;
-    }
-    let mut poly = Vec::with_capacity((hi - lo + 1) * 2);
-    for pt in &upper[lo..=hi] {
-        poly.push(*pt);
-    }
-    for idx in (lo..=hi).rev() {
-        let pt = lower[idx];
-        // Skip duplicate pinch vertex if `upper` and `lower` meet at the run boundary.
-        if poly
-            .last()
-            .is_some_and(|&prev| (prev[0] - pt[0]).abs() < 1e-3 && (prev[1] - pt[1]).abs() < 1e-3)
-        {
-            continue;
-        }
-        if idx == lo
-            && poly.first().is_some_and(|&first| {
-                (first[0] - pt[0]).abs() < 1e-3 && (first[1] - pt[1]).abs() < 1e-3
-            })
-        {
-            continue;
-        }
-        poly.push(pt);
-    }
-    if poly.len() >= 3 {
-        shape.fill(poly, color)
-    } else {
-        shape
-    }
 }
 
 /// Compact 84pt Rune vector usage ring used on the Overview Subscription Usage card.
@@ -298,137 +268,44 @@ pub fn usage_ring_chart(
     sub_label: &str,
     p: &Palette,
 ) -> El {
-    let size = 84.0_f32;
-    let center = [size * 0.5, size * 0.5];
-    let outer_r = 38.0_f32;
-    let inner_r = 28.5_f32;
-
-    let mut shape = Shape::new().view_box(size, size);
-    shape = shape
-        .fill(
-            annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 28),
-            p.bar_track,
-        )
-        .fill(
-            annular_arc_poly(
-                center,
-                inner_r,
-                outer_r,
-                std::f32::consts::PI,
-                std::f32::consts::TAU,
-                28,
-            ),
-            p.bar_track,
-        );
-
+    let ring = Ring {
+        size: 84.0,
+        inner: 28.5,
+        outer: 38.0,
+    };
+    let mut shape = ring.track(28, p);
     if let Some(pct) = usage_pct {
         let ratio = (pct / 100.0).clamp(0.0, 1.0) as f32;
         if ratio >= 0.995 {
-            shape = shape
-                .fill(
-                    annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
-                    ring_color,
-                )
-                .fill(
-                    annular_arc_poly(
-                        center,
-                        inner_r,
-                        outer_r,
-                        std::f32::consts::PI,
-                        std::f32::consts::TAU,
-                        32,
-                    ),
-                    ring_color,
-                );
+            shape = ring.full(shape, 32, ring_color);
         } else if ratio > 0.005 {
-            let start = -std::f32::consts::FRAC_PI_2;
-            let sweep = ratio * std::f32::consts::TAU;
             let steps = ((ratio * 64.0).ceil() as usize).max(6);
             shape = shape.fill(
-                annular_arc_poly(center, inner_r, outer_r, start, start + sweep, steps),
+                ring.arc(-FRAC_PI_2, -FRAC_PI_2 + ratio * TAU, steps),
                 ring_color,
             );
         }
     }
-
-    el().key("ov-usage-ring")
-        .size(size, size)
-        .child(
-            canvas(shape)
-                .size(size, size)
-                .transition(Transition::draw().springs(motion::CHART_DRAW)),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(
-                    col()
-                        .items_center()
-                        .gap(1.0)
-                        .child(text(center_label).font(mono(15.0, 600.0)).color(p.ink))
-                        .child(text(sub_label).font(sans(9.5, 400.0)).color(p.ink3)),
-                ),
-        )
+    ring.view(shape, center_label, sub_label, (15.0, 9.5), p)
+        .key("ov-usage-ring")
 }
 
 /// Compact 34pt sparkline used in the menubar flyout hero card.
 pub fn mini_sparkline(down: &[u64], up: &[u64], p: &Palette) -> El {
-    let take_n = 40;
-    let d_slice = if down.len() > take_n {
-        &down[down.len() - take_n..]
-    } else {
-        down
+    let [down, up] = [down, up].map(|samples| &samples[samples.len().saturating_sub(40)..]);
+    let n = down.len().max(2);
+    let top = down.iter().chain(up).copied().max().unwrap_or(0).max(1024) as f64 * 1.15;
+    let y = |samples: &[u64], i: usize| {
+        let value = samples.get(i).copied().unwrap_or(0);
+        32.0 - (value as f64 / top) as f32 * 28.0
     };
-    let u_slice = if up.len() > take_n {
-        &up[up.len() - take_n..]
-    } else {
-        up
-    };
-    let n = d_slice.len().max(2);
-    let max_val = d_slice
-        .iter()
-        .chain(u_slice.iter())
-        .copied()
-        .max()
-        .unwrap_or(0)
-        .max(1024);
-    let top = max_val as f64 * 1.15;
-
-    let vb_w = 284.0_f32;
-    let vb_h = 34.0_f32;
-    let pad_top = 4.0_f32;
-    let pad_bot = 2.0_f32;
-    let plot_h = vb_h - pad_top - pad_bot;
-    let baseline = vb_h - pad_bot;
-    let px = |i: usize| (i as f32 / (n - 1) as f32) * vb_w;
-    let py = |v: u64| baseline - ((v as f64 / top).clamp(0.0, 1.0) as f32) * plot_h;
-
-    let d_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| [px(i), py(*d_slice.get(i).unwrap_or(&0))])
-        .collect();
-    let u_pts: Vec<[f32; 2]> = (0..n)
-        .map(|i| [px(i), py(*u_slice.get(i).unwrap_or(&0))])
-        .collect();
-
-    let steps = adaptive_steps_per_seg(n, 100);
-    let dense_d = sample_clamped_smooth_pts(&d_pts, steps, pad_top, baseline);
-    let dense_u = sample_clamped_smooth_pts(&u_pts, steps, pad_top, baseline);
+    let samples = (0..n).map(|i| [(i as f32 / (n - 1) as f32) * 284.0, y(down, i), y(up, i)]);
+    let [dense_d, dense_u] = smooth_curves(samples, 100, clamp_sparkline);
     let fill_d = simplify_fill_curve(&dense_d, 0.5, 64);
-    let fill_baseline = vb_h - 1.0;
-    let y_min = fill_d.iter().map(|pt| pt[1]).fold(fill_baseline, f32::min);
-    let mut shape = Shape::new().view_box(vb_w, vb_h);
-
-    let slices = 6usize;
-    let slice_alpha = if p.dark { 0.020 } else { 0.032 };
-    let fill_color = p.accent_fill.alpha(slice_alpha);
-    for s in 1..=slices {
-        let t = s as f32 / slices as f32;
-        let y_cut = y_min + t * (fill_baseline - y_min);
-        shape = push_fade_band_fills(shape, &fill_d, y_cut, fill_color);
-    }
-    shape = shape
-        .stroke_with(dense_u, false, 1.1, LineCap::Round, p.up.alpha(0.8))
-        .stroke_with(dense_d, false, 1.5, LineCap::Round, p.accent_fill);
+    let fill = p.accent_fill.alpha(if p.dark { 0.020 } else { 0.032 });
+    let shape = fade(Shape::new().view_box(284.0, 34.0), &fill_d, 33.0, 6, fill)
+        .stroke(dense_u, 1.1, p.up.alpha(0.8))
+        .stroke(dense_d, 1.5, p.accent_fill);
 
     el().w_full().h(34.0).child(canvas(shape).w_full().h_full())
 }
@@ -461,8 +338,7 @@ pub fn traffic_live_waveform(
     let shape = build_traffic_live_waveform_shape(phase, proxy_amp, direct_amp, active, p);
     el().w_full()
         .h(176.0)
-        .instant_changes()
-        .motion_intent(MotionIntent::STEP)
+        .live_value()
         .child(canvas(shape).w_full().h_full())
 }
 
@@ -477,25 +353,22 @@ fn build_traffic_live_waveform_shape(
     const VB_H: f32 = 176.0;
     const SAMPLES: usize = 96;
     let mid_y = VB_H * 0.52;
-    let p_amp = if proxy_amp.is_finite() {
-        proxy_amp.clamp(0.5, 66.0)
-    } else {
-        7.0
+    let amplitude = |value: f32, max, fallback| {
+        if value.is_finite() {
+            value.clamp(0.5, max)
+        } else {
+            fallback
+        }
     };
-    let d_amp = if direct_amp.is_finite() {
-        direct_amp.clamp(0.5, 58.0)
-    } else {
-        2.0
-    };
-
-    let mut proxy_pts = Vec::with_capacity(SAMPLES + 1);
-    let mut proxy_echo_pts = Vec::with_capacity(SAMPLES + 1);
-    let mut direct_pts = Vec::with_capacity(SAMPLES + 1);
+    let p_amp = amplitude(proxy_amp, 66.0, 7.0);
+    let d_amp = amplitude(direct_amp, 58.0, 2.0);
+    let [mut proxy_pts, mut proxy_echo_pts, mut direct_pts] =
+        std::array::from_fn(|_| Vec::with_capacity(SAMPLES + 1));
 
     for i in 0..=SAMPLES {
         let norm = i as f32 / SAMPLES as f32;
         let x = norm * VB_W;
-        let sin_env = (norm * std::f32::consts::PI).sin().max(0.0);
+        let sin_env = (norm * PI).sin().max(0.0);
         let env_p = sin_env.powf(0.85);
         let env_d = sin_env.powf(0.95);
 
@@ -523,23 +396,11 @@ fn build_traffic_live_waveform_shape(
     }
 
     let guide_color = p.line.alpha(if p.dark { 0.45 } else { 0.55 });
-    let mut shape = Shape::new()
-        .view_box(VB_W, VB_H)
-        .line(
-            [0.0, mid_y - 46.0],
-            [VB_W, mid_y - 46.0],
-            1.0,
-            LineCap::Butt,
-            guide_color,
-        )
-        .line(
-            [0.0, mid_y + 46.0],
-            [VB_W, mid_y + 46.0],
-            1.0,
-            LineCap::Butt,
-            guide_color,
-        )
-        .line([0.0, mid_y], [VB_W, mid_y], 1.0, LineCap::Butt, p.line);
+    let mut shape = Shape::new().view_box(VB_W, VB_H);
+    for y in [mid_y - 46.0, mid_y + 46.0] {
+        shape = shape.line([0.0, y], [VB_W, y], 1.0, LineCap::Butt, guide_color);
+    }
+    shape = shape.line([0.0, mid_y], [VB_W, mid_y], 1.0, LineCap::Butt, p.line);
 
     if active && d_amp > 2.0 {
         let direct_wash = p.up.alpha(if p.dark { 0.10 } else { 0.08 });
@@ -551,174 +412,118 @@ fn build_traffic_live_waveform_shape(
         shape = push_wave_lobe_fills(shape, &proxy_pts, mid_y, proxy_wash);
     }
 
-    let direct_color = if active {
-        p.up.alpha(if p.dark { 0.78 } else { 0.82 })
-    } else {
-        p.ink3.alpha(0.24)
-    };
-    let echo_color = if active {
-        p.accent_fill.alpha(if p.dark { 0.30 } else { 0.26 })
-    } else {
-        p.ink3.alpha(0.16)
-    };
-    let proxy_color = if active {
-        p.accent_fill
-    } else {
-        p.ink3.alpha(0.45)
-    };
-
+    let ink = |live, stopped| if active { live } else { p.ink3.alpha(stopped) };
+    let direct = p.up.alpha(if p.dark { 0.78 } else { 0.82 });
+    let echo = p.accent_fill.alpha(if p.dark { 0.30 } else { 0.26 });
     shape
-        .stroke_with(direct_pts, false, 1.4, LineCap::Round, direct_color)
-        .stroke_with(proxy_echo_pts, false, 1.0, LineCap::Round, echo_color)
-        .stroke_with(proxy_pts, false, 2.0, LineCap::Round, proxy_color)
+        .stroke(direct_pts, 1.4, ink(direct, 0.24))
+        .stroke(proxy_echo_pts, 1.0, ink(echo, 0.16))
+        .stroke(proxy_pts, 2.0, ink(p.accent_fill, 0.45))
 }
 
 /// Splits a wave polyline at `mid_y` crossings so each filled lobe is a strictly simple polygon.
 fn push_wave_lobe_fills(mut shape: Shape, pts: &[[f32; 2]], mid_y: f32, color: Color) -> Shape {
-    if pts.len() < 2 {
+    // Between the two crossings the vertices are a contiguous slice of the stroke.
+    let fill =
+        |shape: Shape, points: &[[f32; 2]], left: Option<[f32; 2]>, right: Option<[f32; 2]>| {
+            if let (Some(a), [pt], Some(b)) = (left, points, right) {
+                return shape.fill(vec![a, *pt, b], color);
+            }
+            if points.len() + left.as_slice().len() + right.as_slice().len() < 3 {
+                return shape;
+            }
+            let project = |pt: [f32; 2]| ((pt[1] - mid_y).abs() > 1e-3).then_some([pt[0], mid_y]);
+            let left = left.or_else(|| project(points[0]));
+            let right = right.or_else(|| project(points[points.len() - 1]));
+            shape.fill([left.as_slice(), points, right.as_slice()].concat(), color)
+        };
+    let mut active = pts.iter().enumerate().filter_map(|(i, pt)| {
+        let dy = pt[1] - mid_y;
+        if dy.abs() < 0.05 {
+            None
+        } else {
+            Some((i, dy > 0.0))
+        }
+    });
+    let Some((mut last, mut positive)) = active.next() else {
         return shape;
-    }
-    let mut lobe: Vec<[f32; 2]> = Vec::new();
-    let mut lobe_sign: i8 = 0;
-
-    let flush_lobe = |shape: Shape, lobe: &mut Vec<[f32; 2]>| -> Shape {
-        if lobe.len() >= 3 {
-            let first = lobe[0];
-            let last = lobe[lobe.len() - 1];
-            let mut poly = Vec::with_capacity(lobe.len() + 2);
-            if (first[1] - mid_y).abs() > 1e-3 {
-                poly.push([first[0], mid_y]);
-            }
-            poly.extend(lobe.iter().copied());
-            if (last[1] - mid_y).abs() > 1e-3 {
-                poly.push([last[0], mid_y]);
-            }
-            lobe.clear();
-            shape.fill(poly, color)
-        } else {
-            lobe.clear();
-            shape
-        }
     };
-
-    for pair in pts.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let da = a[1] - mid_y;
-        let db = b[1] - mid_y;
-        let sa: i8 = if da.abs() < 0.05 {
-            0
-        } else if da > 0.0 {
-            1
-        } else {
-            -1
-        };
-        let sb: i8 = if db.abs() < 0.05 {
-            0
-        } else if db > 0.0 {
-            1
-        } else {
-            -1
-        };
-
-        if sa != 0 && sb != 0 && sa != sb {
-            let t = da / (da - db);
-            let cross = [a[0] + t * (b[0] - a[0]), mid_y];
-            if lobe.is_empty() {
-                lobe.push(a);
-            }
-            lobe.push(cross);
-            shape = flush_lobe(shape, &mut lobe);
-            lobe.push(cross);
-            lobe.push(b);
-            lobe_sign = sb;
-        } else {
-            let active_s = if sa != 0 { sa } else { sb };
-            if active_s == 0 {
-                shape = flush_lobe(shape, &mut lobe);
-                lobe_sign = 0;
-                continue;
-            }
-            if lobe_sign != 0 && lobe_sign != active_s {
-                shape = flush_lobe(shape, &mut lobe);
-            }
-            if lobe.is_empty() {
-                lobe.push(a);
-            }
-            lobe.push(b);
-            lobe_sign = active_s;
+    let mut start = last.saturating_sub(1);
+    let mut left = None;
+    // One near-axis point can join two samples. A flat edge always breaks the lobe.
+    for (i, next_positive) in active {
+        if positive != next_positive || i > last + 2 {
+            let (end, next, cross) = if i == last + 1 {
+                (last, i, Some(intersect_y(pts[last], pts[i], mid_y)))
+            } else {
+                (last + 1, i - 1, None)
+            };
+            shape = fill(shape, &pts[start..=end], left, cross);
+            start = next;
+            left = cross;
+            positive = next_positive;
         }
+        last = i;
     }
-
-    flush_lobe(shape, &mut lobe)
+    fill(shape, &pts[start..pts.len().min(last + 2)], left, None)
 }
 
 /// Computes cubic subdivision steps per input segment to stay near `target_pts` without
 /// oversampling already-dense series (such as 300-point 5-minute histories).
 fn adaptive_steps_per_seg(point_count: usize, target_pts: usize) -> usize {
-    let segs = point_count.saturating_sub(1);
-    if segs == 0 {
-        return 1;
-    }
-    (target_pts / segs).clamp(1, 4)
+    target_pts
+        .checked_div(point_count.saturating_sub(1))
+        .unwrap_or(1)
+        .clamp(1, 4)
 }
 
-/// Samples a Catmull-Rom-style cubic spline through `pts`.
-/// When `steps_per_seg <= 1`, returns `pts` directly with zero extra subdivision.
-fn sample_smooth_pts(pts: &[[f32; 2]], steps_per_seg: usize) -> Vec<[f32; 2]> {
-    if pts.len() < 2 || steps_per_seg <= 1 {
-        return pts.to_vec();
+fn clamp_sparkline(down: f32, up: f32) -> [f32; 2] {
+    [down.clamp(4.0, 32.0), up.clamp(4.0, 32.0)]
+}
+
+/// Interpolate both curves together, reusing the tangent at each shared endpoint.
+fn smooth_curves(
+    mut samples: impl ExactSizeIterator<Item = [f32; 3]>,
+    target: usize,
+    clamp: impl Fn(f32, f32) -> [f32; 2],
+) -> [Vec<[f32; 2]>; 2] {
+    let steps_per_seg = adaptive_steps_per_seg(samples.len(), target);
+    let Some(mut p1) = samples.next() else {
+        return [Vec::new(), Vec::new()];
+    };
+    let mut curves = std::array::from_fn(|_| Vec::with_capacity(samples.len() * steps_per_seg + 1));
+    let mut emit = |[x, a, b]: [f32; 3]| {
+        let [a, b] = clamp(a, b);
+        curves[0].push([x, a]);
+        curves[1].push([x, b]);
+    };
+    if steps_per_seg == 1 {
+        emit(p1);
+        samples.for_each(emit);
+        return curves;
     }
-    let mut out = Vec::with_capacity((pts.len() - 1) * steps_per_seg + 1);
-    let tension = 0.18_f32;
-    for i in 0..pts.len() - 1 {
-        let p0 = if i == 0 { pts[0] } else { pts[i - 1] };
-        let p1 = pts[i];
-        let p2 = pts[i + 1];
-        let p3 = if i + 2 < pts.len() {
-            pts[i + 2]
-        } else {
-            pts[i + 1]
-        };
-        let c1 = [
-            p1[0] + (p2[0] - p0[0]) * tension,
-            p1[1] + (p2[1] - p0[1]) * tension,
-        ];
-        let c2 = [
-            p2[0] - (p3[0] - p1[0]) * tension,
-            p2[1] - (p3[1] - p1[1]) * tension,
-        ];
+    let mut samples = samples.peekable();
+    let tangent = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|k| (b[k] - a[k]) * 0.18);
+    let mut slope = tangent(p1, samples.peek().copied().unwrap_or(p1));
+    while let Some(p2) = samples.next() {
+        let p3 = samples.peek().copied().unwrap_or(p2);
+        let c1 = [0, 1, 2].map(|k| p1[k] + slope[k]);
+        slope = tangent(p1, p3);
+        let c2 = [0, 1, 2].map(|k| p2[k] - slope[k]);
         for s in 0..steps_per_seg {
             let t = s as f32 / steps_per_seg as f32;
             let u = 1.0 - t;
-            let x = u * u * u * p1[0]
-                + 3.0 * u * u * t * c1[0]
-                + 3.0 * u * t * t * c2[0]
-                + t * t * t * p2[0];
-            let y = u * u * u * p1[1]
-                + 3.0 * u * u * t * c1[1]
-                + 3.0 * u * t * t * c2[1]
-                + t * t * t * p2[1];
-            out.push([x, y]);
+            emit(std::array::from_fn(|k| {
+                u * u * u * p1[k]
+                    + 3.0 * u * u * t * c1[k]
+                    + 3.0 * u * t * t * c2[k]
+                    + t * t * t * p2[k]
+            }));
         }
+        p1 = p2;
     }
-    if let Some(&last) = pts.last() {
-        out.push(last);
-    }
-    out
-}
-
-fn sample_clamped_smooth_pts(
-    pts: &[[f32; 2]],
-    steps_per_seg: usize,
-    min_y: f32,
-    max_y: f32,
-) -> Vec<[f32; 2]> {
-    let mut out = sample_smooth_pts(pts, steps_per_seg);
-    for pt in &mut out {
-        pt[1] = pt[1].clamp(min_y, max_y);
-    }
-    out
+    emit(p1);
+    curves
 }
 
 /// Simplifies an x-monotone curve for translucent area fills using peak-preserving
@@ -728,61 +533,76 @@ fn simplify_fill_curve(pts: &[[f32; 2]], base_epsilon: f32, max_pts: usize) -> V
         return pts.to_vec();
     }
     let mut eps = base_epsilon.max(0.1);
-    let mut simplified = rdp_simplify(pts, eps);
-    while simplified.len() > max_pts && eps < 32.0 {
-        eps *= 1.5;
-        simplified = rdp_simplify(pts, eps);
-    }
-    if simplified.len() <= max_pts {
-        return simplified;
-    }
-    // Worst-case fallback for extreme high-frequency oscillation: uniform stride keeping endpoints.
-    let mut out = Vec::with_capacity(max_pts);
-    let last_idx = simplified.len() - 1;
-    for i in 0..max_pts {
-        let idx = (i * last_idx) / (max_pts - 1);
-        out.push(simplified[idx]);
-    }
-    out
-}
-
-fn rdp_simplify(pts: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
-    let n = pts.len();
-    if n <= 2 {
-        return pts.to_vec();
-    }
-    let eps_sq = epsilon * epsilon;
-    let mut keep = vec![false; n];
-    keep[0] = true;
-    keep[n - 1] = true;
-
-    let mut stack = vec![(0usize, n - 1)];
-    while let Some((start, end)) = stack.pop() {
-        if end <= start + 1 {
-            continue;
-        }
-        let a = pts[start];
-        let b = pts[end];
-        let mut best_idx = start;
-        let mut best_dist_sq = 0.0_f32;
-        for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
-            let d_sq = point_segment_dist_sq(p, a, b);
-            if d_sq > best_dist_sq {
-                best_dist_sq = d_sq;
-                best_idx = i;
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    loop {
+        let mut smallest_split = f32::INFINITY;
+        out.clear();
+        out.push(pts[0]);
+        // Left-first traversal means the next segment always starts at the last emitted point.
+        let mut start = 0;
+        let mut end = pts.len() - 1;
+        let threshold = eps * eps;
+        loop {
+            let mut best = threshold;
+            let mut split = None;
+            let distance = |pt| point_segment_dist_sq(pt, pts[start], pts[end]);
+            // Seed the maximum with the short prefix, then scan full blocks in point order.
+            let (prefix, blocks) = pts[start + 1..end].as_rchunks::<4>();
+            for (i, &pt) in prefix.iter().enumerate() {
+                let d = distance(pt);
+                if d > best {
+                    best = d;
+                    split = Some(start + 1 + i);
+                }
+            }
+            for (index, block) in blocks.iter().enumerate() {
+                let distances: [f32; 4] = std::array::from_fn(|i| distance(block[i]));
+                if !distances.iter().any(|&d| d > best) {
+                    continue;
+                }
+                for (i, d) in distances.into_iter().enumerate() {
+                    if d > best {
+                        best = d;
+                        split = Some(start + 1 + prefix.len() + index * 4 + i);
+                    }
+                }
+            }
+            if let Some(mid) = split {
+                stack.push(end);
+                end = mid;
+                smallest_split = smallest_split.min(best);
+                // Every pending segment contributes at least one more endpoint.
+                if eps < 32.0 && out.len() + stack.len() >= max_pts {
+                    break;
+                }
+            } else {
+                out.push(pts[end]);
+                start = end;
+                let Some(next) = stack.pop() else {
+                    break;
+                };
+                end = next;
             }
         }
-        if best_dist_sq > eps_sq {
-            keep[best_idx] = true;
-            stack.push((start, best_idx));
-            stack.push((best_idx, end));
+        if stack.is_empty() && out.len() <= max_pts {
+            return out;
+        }
+        if eps >= 32.0 {
+            break;
+        }
+        stack.clear();
+        // Lower tolerances retain every split seen so far and cannot meet the cap.
+        while eps < 32.0 && eps * eps < smallest_split {
+            eps *= 1.5;
         }
     }
-
-    pts.iter()
-        .enumerate()
-        .filter_map(|(i, &pt)| keep[i].then_some(pt))
-        .collect()
+    let last = out.len() - 1;
+    for i in 0..max_pts {
+        out[i] = out[i * last / (max_pts - 1)];
+    }
+    out.truncate(max_pts);
+    out
 }
 
 fn point_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
@@ -802,72 +622,43 @@ fn point_segment_dist_sq(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     ex * ex + ey * ey
 }
 
-/// Emits strictly simple, collinear-free polygons bounded above by `pts` (where `y < y_cut`) and
-/// below by horizontal line `y_cut`.
-///
-/// Splitting at exact `y == y_cut` crossings skips zero-height regions and prevents collinear
-/// boundary runs or self-touching pinch vertices from triggering Rune's worst-case ear-clipping
-/// fallback.
+fn fade(mut shape: Shape, pts: &[[f32; 2]], baseline: f32, slices: usize, color: Color) -> Shape {
+    let min = pts.iter().map(|pt| pt[1]).fold(baseline, f32::min);
+    for s in 1..=slices {
+        let cut = min + (s as f32 / slices as f32) * (baseline - min);
+        shape = push_fade_band_fills(shape, pts, cut, color);
+    }
+    shape
+}
+
 fn push_fade_band_fills(mut shape: Shape, pts: &[[f32; 2]], y_cut: f32, color: Color) -> Shape {
     if pts.len() < 2 {
         return shape;
     }
-    let mut poly: Vec<[f32; 2]> = Vec::new();
-    let mut above_max_depth = 0.0_f32;
-
-    let flush = |shape: Shape, poly: &mut Vec<[f32; 2]>, max_depth: &mut f32| -> Shape {
-        let out = if poly.len() >= 3 && *max_depth >= MIN_BAND_HEIGHT {
-            shape.fill(std::mem::take(poly), color)
-        } else {
-            poly.clear();
-            shape
-        };
-        *max_depth = 0.0;
-        out
-    };
-
-    let first = pts[0];
-    let mut prev = first;
-    let mut prev_above = first[1] < y_cut;
-    if prev_above {
-        poly.push([first[0], y_cut]);
-        poly.push(first);
-        above_max_depth = y_cut - first[1];
-    }
-
-    for &cur in &pts[1..] {
-        let cur_above = cur[1] < y_cut;
-        match (prev_above, cur_above) {
-            (true, true) => {
-                poly.push(cur);
-                above_max_depth = above_max_depth.max(y_cut - cur[1]);
-            }
-            (true, false) => {
-                let cross = intersect_y(prev, cur, y_cut);
-                if poly.last().is_none_or(|&p| {
-                    (p[0] - cross[0]).abs() > 1e-3 || (p[1] - cross[1]).abs() > 1e-3
-                }) {
-                    poly.push(cross);
-                }
-                shape = flush(shape, &mut poly, &mut above_max_depth);
-            }
-            (false, true) => {
-                let cross = intersect_y(prev, cur, y_cut);
-                poly.push(cross);
-                poly.push(cur);
-                above_max_depth = y_cut - cur[1];
-            }
-            (false, false) => {}
+    for run in active_runs(pts.len(), |i| pts[i][1] < y_cut) {
+        let band = &pts[run.clone()];
+        if !band.iter().any(|pt| y_cut - pt[1] >= MIN_BAND_HEIGHT) {
+            continue;
         }
-        prev = cur;
-        prev_above = cur_above;
+        let first = pts[run.start];
+        let last = pts[run.end - 1];
+        let mut poly = Vec::with_capacity(run.len() + 2);
+        poly.push(if run.start == 0 {
+            [first[0], y_cut]
+        } else {
+            intersect_y(pts[run.start - 1], first, y_cut)
+        });
+        poly.extend_from_slice(band);
+        if let Some(&next) = pts.get(run.end) {
+            let cross = intersect_y(last, next, y_cut);
+            if (last[0] - cross[0]).abs() > 1e-3 || (last[1] - cross[1]).abs() > 1e-3 {
+                poly.push(cross);
+            }
+        } else {
+            poly.push([last[0], y_cut]);
+        }
+        shape = shape.fill(poly, color);
     }
-
-    if prev_above {
-        poly.push([prev[0], y_cut]);
-        shape = flush(shape, &mut poly, &mut above_max_depth);
-    }
-
     shape
 }
 
@@ -880,32 +671,18 @@ fn intersect_y(a: [f32; 2], b: [f32; 2], y_cut: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, y_cut]
 }
 
+fn hairline(shape: Shape, point: [f32; 2], color: Color) -> Shape {
+    let foot = [point[0], LINE_PLOT.baseline];
+    shape.line(point, foot, 1.0, LineCap::Butt, color)
+}
+
 fn circle_poly(center: [f32; 2], radius: f32, steps: usize) -> Vec<[f32; 2]> {
     (0..steps)
         .map(|i| {
-            let a = (i as f32 / steps as f32) * std::f32::consts::TAU;
+            let a = (i as f32 / steps as f32) * TAU;
             [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
         })
         .collect()
-}
-
-/// Formats a byte axis tick compactly (`0`, `512M`, `20G`, `1.5G`).
-fn format_bytes_axis(bytes: u64) -> String {
-    if bytes == 0 {
-        return "0".into();
-    }
-    let (v, u) = format_bytes_parts(bytes);
-    let short_u = match u {
-        "GB" => "G",
-        "MB" => "M",
-        "KB" => "K",
-        _ => "B",
-    };
-    let clean_v = v
-        .strip_suffix(".00")
-        .or_else(|| v.strip_suffix(".0"))
-        .unwrap_or(&v);
-    format!("{clean_v}{short_u}")
 }
 
 fn nice_three_step_top(max_val: u64, min_floor: u64) -> (f64, f64) {
@@ -914,71 +691,52 @@ fn nice_three_step_top(max_val: u64, min_floor: u64) -> (f64, f64) {
     const KIB: f64 = 1_024.0;
 
     let raw_max = max_val.max(min_floor) as f64;
-    let unit = if raw_max >= GIB {
-        GIB
-    } else if raw_max >= MIB {
-        MIB
-    } else if raw_max >= KIB {
-        KIB
-    } else {
-        1.0
-    };
+    let unit = [GIB, MIB, KIB]
+        .into_iter()
+        .find(|&unit| raw_max >= unit)
+        .unwrap_or(1.0);
 
     let raw_step_units = (raw_max / unit * 1.10) / 3.0;
     let mag = 10f64.powf(raw_step_units.max(1e-6).log10().floor());
     let norm = raw_step_units / mag;
-    let nice_norm = if norm <= 1.0 {
-        1.0
-    } else if norm <= 1.5 {
-        1.5
-    } else if norm <= 2.0 {
-        2.0
-    } else if norm <= 2.5 {
-        2.5
-    } else if norm <= 4.0 {
-        4.0
-    } else if norm <= 5.0 {
-        5.0
-    } else {
-        10.0
-    };
+    let nice_norm = [1.0, 1.5, 2.0, 2.5, 4.0, 5.0]
+        .into_iter()
+        .find(|&step| norm <= step)
+        .unwrap_or(10.0);
     let nice_step = (nice_norm * mag) * unit;
     let top = (nice_step * 3.0).max(3.0);
     (nice_step, top)
 }
 
-#[derive(Clone, Copy)]
-struct DashStyle {
-    dash: f32,
-    gap: f32,
-    width: f32,
-    cap: LineCap,
-    color: Color,
+enum Guide {
+    Quota,
+    Forecast,
+    Anchor,
 }
 
-fn draw_dashed_line(mut shape: Shape, a: [f32; 2], b: [f32; 2], style: DashStyle) -> Shape {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist < 0.5 || style.dash <= 0.0 {
-        return shape;
+impl Guide {
+    fn draw(self, mut shape: Shape, a: [f32; 2], b: [f32; 2], color: Color) -> Shape {
+        let (dash, gap, width, cap) = match self {
+            Self::Quota => (7.0, 4.5, 1.35, LineCap::Butt),
+            Self::Forecast => (6.0, 4.5, 1.75, LineCap::Round),
+            Self::Anchor => (3.0, 3.0, 1.0, LineCap::Butt),
+        };
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist < 0.5 {
+            return shape;
+        }
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let at = |pos| [a[0] + ux * pos, a[1] + uy * pos];
+        let mut pos = 0.0;
+        while pos < dist {
+            shape = shape.line(at(pos), at((pos + dash).min(dist)), width, cap, color);
+            pos += dash + gap;
+        }
+        shape
     }
-    let ux = dx / dist;
-    let uy = dy / dist;
-    let stride = style.dash + style.gap.max(0.5);
-    let mut pos = 0.0_f32;
-    while pos < dist {
-        let end = (pos + style.dash).min(dist);
-        shape = shape.line(
-            [a[0] + ux * pos, a[1] + uy * pos],
-            [a[0] + ux * end, a[1] + uy * end],
-            style.width,
-            style.cap,
-            style.color,
-        );
-        pos += stride;
-    }
-    shape
 }
 
 /// Builds a rectangle polygon with optional subtle rounded top corners.
@@ -1016,27 +774,10 @@ pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: &Palette) -> El {
         .unwrap_or(0);
     let (nice_step, top) = nice_three_step_top(max_bucket, 1_048_576);
 
-    let vb_w = 560.0_f32;
-    let vb_h = 168.0_f32;
-    let pad_top = 10.0_f32;
-    let pad_bot = 6.0_f32;
-    let plot_h = vb_h - pad_top - pad_bot;
-    let baseline = vb_h - pad_bot;
-
-    let py = |v: u64| -> f32 {
-        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
-        baseline - ratio * plot_h
-    };
-
-    let mut shape = Shape::new().view_box(vb_w, vb_h);
-
-    for k in 0..=3 {
-        let y = py((nice_step * k as f64) as u64);
-        let c = if k == 0 { p.line2 } else { p.line };
-        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
-    }
-
-    let slot_w = vb_w / n as f32;
+    let py = |v| BAR_PLOT.y(v, top);
+    let baseline = BAR_PLOT.baseline;
+    let mut shape = BAR_PLOT.grid(nice_step, top, p);
+    let slot_w = BAR_PLOT.width / n as f32;
     let bar_w = (slot_w * 0.44).clamp(10.0, 34.0);
     for (idx, b) in buckets.iter().enumerate() {
         let cx = (idx as f32 + 0.5) * slot_w;
@@ -1045,192 +786,115 @@ pub fn split_stacked_bar_chart(buckets: &[SplitBucket], p: &Palette) -> El {
         let proxy_top = py(b.proxy_bytes);
         let total_top = py(b.proxy_bytes.saturating_add(b.direct_bytes));
 
-        let proxy_color = p.accent_fill;
-
+        let rect = |top, bottom, round| bar_rect_poly(x0, top, x1, bottom, round);
         let has_direct = b.direct_bytes > 0 && (proxy_top - total_top) >= 0.8;
         if b.proxy_bytes > 0 && (baseline - proxy_top) >= 0.8 {
-            shape = shape.fill(
-                bar_rect_poly(x0, proxy_top, x1, baseline, !has_direct),
-                proxy_color,
-            );
+            shape = shape.fill(rect(proxy_top, baseline, !has_direct), p.accent_fill);
         }
         if has_direct {
             let gap = if b.proxy_bytes > 0 { 1.2_f32 } else { 0.0 };
             let direct_bot = (proxy_top - gap).max(total_top + 0.5);
-            shape = shape.fill(bar_rect_poly(x0, total_top, x1, direct_bot, true), p.up);
+            shape = shape.fill(rect(total_top, direct_bot, true), p.up);
         }
     }
 
-    let axis_labels: Vec<El> = (0..=3)
-        .rev()
-        .map(|k| {
-            let lbl = format_bytes_axis((nice_step * k as f64) as u64);
-            text(lbl).font(mono(10.0, 400.0)).color(p.ink3)
-        })
-        .collect();
-
-    let x_labels: Vec<El> = buckets
-        .iter()
-        .map(|b| {
-            el().grow(1.0).min_w(0.0).center().child(
-                text(&b.label)
-                    .font(mono(10.0, 400.0))
-                    .color(p.ink3)
-                    .truncate(),
-            )
-        })
-        .collect();
-
-    col()
+    let x_labels = buckets.iter().map(|b| {
+        el().flexible()
+            .center()
+            .child(styled_text(&b.label, mono(10.0, 400.0), p.ink3).truncate())
+    });
+    stack(6.0)
         .key("stats-split-bar-chart")
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .h(168.0)
-                .gap(8.0)
-                .items_stretch()
-                .child(canvas(shape).grow(1.0).h_full().min_w(0.0))
-                .child(
-                    col()
-                        .w(42.0)
-                        .h_full()
-                        .py(4.0)
-                        .justify_between()
-                        .items_end()
-                        .children(axis_labels),
-                ),
-        )
+        .child(Axis::Buckets.row(shape, nice_step, p))
         .child(row().w_full().pr(50.0).children(x_labels))
 }
 
 /// Rune native vector donut ring showing proxy, direct, and unclassified traffic shares.
-pub fn split_donut_chart(
-    proxy_bytes: u64,
-    direct_bytes: u64,
-    unclassified_bytes: u64,
-    total_label: String,
-    p: &Palette,
-) -> El {
-    let size = 136.0_f32;
-    let center = [size * 0.5, size * 0.5];
-    let outer_r = 59.5_f32;
-    let inner_r = 44.5_f32;
+pub fn split_donut_chart(segments: [(u64, Color); 3], total_label: String, p: &Palette) -> El {
+    let ring = Ring {
+        size: 136.0,
+        inner: 44.5,
+        outer: 59.5,
+    };
+    let mut shape = ring.track(32, p);
 
-    let mut shape = Shape::new().view_box(size, size);
-
-    shape = shape
-        .fill(
-            annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 32),
-            p.bar_track,
-        )
-        .fill(
-            annular_arc_poly(
-                center,
-                inner_r,
-                outer_r,
-                std::f32::consts::PI,
-                std::f32::consts::TAU,
-                32,
-            ),
-            p.bar_track,
-        );
-
-    let segments = [
-        (proxy_bytes, p.accent_fill),
-        (direct_bytes, p.up),
-        (unclassified_bytes, p.warn),
-    ];
     let sum: u64 = segments
         .iter()
         .fold(0u64, |acc, (v, _)| acc.saturating_add(*v));
-    let non_zero_count = segments.iter().filter(|(v, _)| *v > 0).count();
-
-    if sum > 0 {
-        if non_zero_count == 1 {
-            if let Some((_, color)) = segments.into_iter().find(|(v, _)| *v > 0) {
-                shape = shape
-                    .fill(
-                        annular_arc_poly(center, inner_r, outer_r, 0.0, std::f32::consts::PI, 36),
-                        color,
-                    )
-                    .fill(
-                        annular_arc_poly(
-                            center,
-                            inner_r,
-                            outer_r,
-                            std::f32::consts::PI,
-                            std::f32::consts::TAU,
-                            36,
-                        ),
-                        color,
-                    );
-            }
+    let visible = segments.into_iter().filter(|(value, _)| *value > 0);
+    let single = visible.clone().count() == 1;
+    let mut angle = -FRAC_PI_2;
+    for (value, color) in visible {
+        if single {
+            shape = ring.full(shape, 36, color);
         } else {
-            let gap_rad = 0.045_f32;
-            let mut angle = -std::f32::consts::FRAC_PI_2;
-            for (val, color) in segments {
-                if val == 0 {
-                    continue;
-                }
-                let sweep = (val as f64 / sum as f64) as f32 * std::f32::consts::TAU;
-                let half_gap = (gap_rad * 0.5).min(sweep * 0.25);
-                let seg_start = angle + half_gap;
-                let seg_end = (angle + sweep - half_gap).max(seg_start + 0.008);
-                let draw_sweep = seg_end - seg_start;
-                let steps = ((draw_sweep / std::f32::consts::TAU) * 72.0).ceil() as usize;
-                shape = shape.fill(
-                    annular_arc_poly(center, inner_r, outer_r, seg_start, seg_end, steps.max(6)),
-                    color,
-                );
-                angle += sweep;
-            }
+            let sweep = (value as f64 / sum as f64) as f32 * TAU;
+            let half_gap = 0.0225_f32.min(sweep * 0.25);
+            let start = angle + half_gap;
+            let end = (angle + sweep - half_gap).max(start + 0.008);
+            let steps = (((end - start) / TAU) * 72.0).ceil() as usize;
+            shape = shape.fill(ring.arc(start, end, steps.max(6)), color);
+            angle += sweep;
         }
     }
-
-    el().key("stats-split-donut-chart")
-        .size(size, size)
-        .child(
-            canvas(shape)
-                .size(size, size)
-                .transition(Transition::draw().springs(motion::CHART_DRAW)),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .center()
-                .child(
-                    col()
-                        .items_center()
-                        .gap(1.0)
-                        .child(text(total_label).font(mono(14.0, 600.0)).color(p.ink))
-                        .child(text("总流量").font(sans(10.5, 400.0)).color(p.ink3)),
-                ),
-        )
+    ring.view(shape, total_label, "总流量", (14.0, 10.5), p)
+        .key("stats-split-donut-chart")
 }
 
-/// Builds a closed seam-free annular ring sector polygon (outer arc clockwise + inner arc reversed).
-fn annular_arc_poly(
-    center: [f32; 2],
-    inner_r: f32,
-    outer_r: f32,
-    start_rad: f32,
-    end_rad: f32,
-    steps: usize,
-) -> Vec<[f32; 2]> {
-    let steps = steps.max(2);
-    let mut pts = Vec::with_capacity((steps + 1) * 2);
-    for i in 0..=steps {
-        let t = i as f32 / steps as f32;
-        let a = start_rad + (end_rad - start_rad) * t;
-        pts.push([center[0] + outer_r * a.cos(), center[1] + outer_r * a.sin()]);
+struct Ring {
+    size: f32,
+    inner: f32,
+    outer: f32,
+}
+
+impl Ring {
+    fn track(&self, steps: usize, p: &Palette) -> Shape {
+        self.full(
+            Shape::new().view_box(self.size, self.size),
+            steps,
+            p.bar_track,
+        )
     }
-    for i in (0..=steps).rev() {
-        let t = i as f32 / steps as f32;
-        let a = start_rad + (end_rad - start_rad) * t;
-        pts.push([center[0] + inner_r * a.cos(), center[1] + inner_r * a.sin()]);
+
+    fn full(&self, shape: Shape, steps: usize, color: Color) -> Shape {
+        shape
+            .fill(self.arc(0.0, PI, steps), color)
+            .fill(self.arc(PI, TAU, steps), color)
     }
-    pts
+
+    fn arc(&self, start: f32, end: f32, steps: usize) -> Vec<[f32; 2]> {
+        let center = self.size * 0.5;
+        let mut pts = vec![[0.0; 2]; (steps + 1) * 2];
+        for i in 0..=steps {
+            let a = start + (end - start) * (i as f32 / steps as f32);
+            let point = |r: f32| [center + r * a.cos(), center + r * a.sin()];
+            pts[i] = point(self.outer);
+            pts[2 * steps + 1 - i] = point(self.inner);
+        }
+        pts
+    }
+
+    fn view(
+        &self,
+        shape: Shape,
+        label: String,
+        sub: &str,
+        (main_size, sub_size): (f32, f32),
+        p: &Palette,
+    ) -> El {
+        let size = self.size;
+        let labels = col()
+            .items_center()
+            .gap(1.0)
+            .child(styled_text(label, mono(main_size, 600.0), p.ink))
+            .child(styled_text(sub, sans(sub_size, 400.0), p.ink3));
+        let overlay = el()
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .center();
+        el().size(size, size)
+            .child(animated_canvas(shape).size(size, size))
+            .child(overlay.child(labels))
+    }
 }
 
 pub fn usage_projection_chart(
@@ -1241,83 +905,40 @@ pub fn usage_projection_chart(
     p: &Palette,
 ) -> El {
     let cycle_days = cycle_days.max(2);
-    let actual_max = curve
+    let max_val = curve
         .points
         .iter()
         .flatten()
         .copied()
-        .max()
-        .unwrap_or(0)
-        .max(curve.anchor_baseline_bytes.unwrap_or(0));
-    let max_val = actual_max.max(projected_end).max(quota_bytes.unwrap_or(0));
+        .chain(curve.anchor_baseline_bytes)
+        .chain(quota_bytes)
+        .fold(projected_end, u64::max);
     let (nice_step, top) = nice_three_step_top(max_val, 10_737_418_240);
 
-    let vb_w = 640.0_f32;
-    let vb_h = 148.0_f32;
-    let pad_top = 12.0_f32;
-    let pad_bot = 8.0_f32;
-    let plot_h = vb_h - pad_top - pad_bot;
-    let baseline = vb_h - pad_bot;
-
-    let px_day = |day_idx: usize| -> f32 {
-        let denom = (cycle_days as usize - 1).max(1) as f32;
-        ((day_idx as f32 / denom) * vb_w).clamp(0.0, vb_w)
-    };
-    let py = |v: u64| -> f32 {
-        let ratio = (v as f64 / top).clamp(0.0, 1.0) as f32;
-        baseline - ratio * plot_h
-    };
-
-    let mut shape = Shape::new().view_box(vb_w, vb_h);
-
-    for k in 0..=3 {
-        let y = py((nice_step * k as f64) as u64);
-        let c = if k == 0 { p.line2 } else { p.line };
-        shape = shape.line([0.0, y], [vb_w, y], 1.0, LineCap::Butt, c);
-    }
+    let vb_w = LINE_PLOT.width;
+    let baseline = LINE_PLOT.baseline;
+    let px_day = |i: usize| ((i as f32 / (cycle_days - 1) as f32) * vb_w).clamp(0.0, vb_w);
+    let py = |v| LINE_PLOT.y(v, top);
+    let mut shape = LINE_PLOT.grid(nice_step, top, p);
 
     if let Some(q) = quota_bytes.filter(|&q| q > 0) {
-        let y_cap = py(q);
-        shape = draw_dashed_line(
-            shape,
-            [0.0, y_cap],
-            [vb_w, y_cap],
-            DashStyle {
-                dash: 7.0,
-                gap: 4.5,
-                width: 1.35,
-                cap: LineCap::Butt,
-                color: p.bad.alpha(0.78),
-            },
-        );
+        let y = py(q);
+        shape = Guide::Quota.draw(shape, [0.0, y], [vb_w, y], p.bad.alpha(0.78));
     }
 
-    let known_pts: Vec<(usize, [f32; 2])> = curve
-        .points
-        .iter()
-        .enumerate()
-        .filter_map(|(i, v)| v.map(|bytes| (i, [px_day(i), py(bytes)])))
-        .collect();
-
-    let stroke_pts: Vec<[f32; 2]> = known_pts.iter().map(|(_, pt)| *pt).collect();
-    if stroke_pts.len() >= 2 {
-        let y_min = stroke_pts.iter().map(|pt| pt[1]).fold(baseline, f32::min);
-        let slices = 14usize;
-        let slice_alpha = if p.dark { 0.010 } else { 0.016 };
-        for s in 1..=slices {
-            let t = s as f32 / slices as f32;
-            let y_cut = y_min + t * (baseline - y_min);
-            shape =
-                push_fade_band_fills(shape, &stroke_pts, y_cut, p.accent_fill.alpha(slice_alpha));
+    let mut last_known = None;
+    let mut stroke_pts = Vec::new();
+    for (i, value) in curve.points.iter().enumerate() {
+        if let Some(bytes) = value {
+            let pt = [px_day(i), py(*bytes)];
+            last_known = Some((i, pt));
+            stroke_pts.push(pt);
         }
-        shape = shape.stroke(stroke_pts, 2.0, p.accent_fill);
     }
-
-    let last_known = known_pts.last().copied();
-    let anchor_marker = match (curve.anchor_day_index, curve.anchor_baseline_bytes) {
-        (Some(a_idx), Some(base)) => Some((a_idx, [px_day(a_idx), py(base)])),
-        _ => None,
-    };
+    if stroke_pts.len() >= 2 {
+        let fill = p.accent_fill.alpha(if p.dark { 0.010 } else { 0.016 });
+        shape = fade(shape, &stroke_pts, baseline, 14, fill).stroke(stroke_pts, 2.0, p.accent_fill);
+    }
 
     if let Some((_, last_actual)) = last_known {
         let end_pt = [vb_w, py(projected_end)];
@@ -1327,48 +948,21 @@ pub fn usage_projection_chart(
                 Some(q) if q > 0 && (projected_end as f64 / q as f64) >= 0.85 => p.warn,
                 _ => p.accent_fill.alpha(0.85),
             };
-            shape = draw_dashed_line(
-                shape,
-                last_actual,
-                end_pt,
-                DashStyle {
-                    dash: 6.0,
-                    gap: 4.5,
-                    width: 1.75,
-                    cap: LineCap::Round,
-                    color: proj_color,
-                },
-            );
+            shape = Guide::Forecast.draw(shape, last_actual, end_pt, proj_color);
             shape = shape.fill(
                 circle_poly([end_pt[0] - 2.0, end_pt[1]], 3.0, 14),
                 proj_color,
             );
         }
 
-        shape = shape.line(
-            last_actual,
-            [last_actual[0], baseline],
-            1.0,
-            LineCap::Butt,
-            p.accent.alpha(0.32),
-        );
+        shape = hairline(shape, last_actual, p.accent.alpha(0.32));
     }
 
-    if let Some((a_idx, anchor_pt)) = anchor_marker {
-        let same_day_as_today = last_known.is_some_and(|(t_idx, _)| t_idx == a_idx);
-        if !same_day_as_today {
-            shape = draw_dashed_line(
-                shape,
-                anchor_pt,
-                [anchor_pt[0], baseline],
-                DashStyle {
-                    dash: 3.0,
-                    gap: 3.0,
-                    width: 1.0,
-                    cap: LineCap::Butt,
-                    color: p.good.alpha(0.50),
-                },
-            );
+    if let Some((a_idx, bytes)) = curve.anchor_day_index.zip(curve.anchor_baseline_bytes) {
+        let anchor_pt = [px_day(a_idx), py(bytes)];
+        if last_known.is_none_or(|(day, _)| day != a_idx) {
+            let foot = [anchor_pt[0], baseline];
+            shape = Guide::Anchor.draw(shape, anchor_pt, foot, p.good.alpha(0.50));
         }
         shape = shape
             .fill(circle_poly(anchor_pt, 6.8, 16), p.good.alpha(0.24))
@@ -1382,41 +976,136 @@ pub fn usage_projection_chart(
             .fill(circle_poly(last_actual, 3.0, 16), p.accent_2);
     }
 
-    let axis_labels: Vec<El> = (0..=3)
-        .rev()
-        .map(|k| {
-            let lbl = format_bytes_axis((nice_step * k as f64) as u64);
-            text(lbl).font(mono(10.0, 400.0)).color(p.ink3)
-        })
-        .collect();
-
-    row()
+    Axis::Projection
+        .row(shape, nice_step, p)
         .key("stats-usage-projection-chart")
-        .w_full()
-        .h(148.0)
-        .gap(8.0)
-        .items_stretch()
-        .child(
-            canvas(shape)
-                .grow(1.0)
-                .h_full()
-                .min_w(0.0)
-                .transition(Transition::draw().springs(motion::CHART_DRAW)),
-        )
-        .child(
-            col()
-                .w(46.0)
-                .h_full()
-                .py(6.0)
-                .justify_between()
-                .items_end()
-                .children(axis_labels),
-        )
+}
+
+fn animated_canvas(shape: Shape) -> El {
+    canvas(shape).transition(Transition::draw().springs(motion::CHART_DRAW))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_windows_borrow_contiguous_tails_and_copy_only_when_split() {
+        let mut history = std::collections::VecDeque::with_capacity(8);
+        let mut scratch = [0; 10];
+        assert!(history_tail(&history, &mut scratch).is_empty());
+        history.extend(0..8);
+        let first = history.as_slices().0;
+        assert!(std::ptr::eq(
+            history_tail(&history, &mut scratch[..3]),
+            &first[5..]
+        ));
+        history.drain(..3);
+        history.extend(8..11);
+        let second = history.as_slices().1;
+        assert!(!second.is_empty());
+        assert!(std::ptr::eq(
+            history_tail(&history, &mut scratch[..second.len()]),
+            second
+        ));
+        for width in 0..=scratch.len() {
+            let expected: Vec<_> = (3..11).skip(8usize.saturating_sub(width)).collect();
+            assert_eq!(history_tail(&history, &mut scratch[..width]), expected);
+        }
+    }
+
+    #[test]
+    fn simplification_preserves_vertices_across_tolerance_changes() {
+        for (count, cap, expected) in [
+            (60, 12, &[0, 5, 18, 23, 39, 42, 59][..]),
+            (17, 4, &[0, 5, 16]),
+        ] {
+            let pts: Vec<_> = (0..count)
+                .map(|i| [i as f32 * 2.0, ((i * 17 + i * i) % 37) as f32])
+                .collect();
+            let reduced = simplify_fill_curve(&pts, 0.75, cap);
+            assert_eq!(
+                reduced,
+                expected.iter().map(|&i| pts[i]).collect::<Vec<_>>()
+            );
+        }
+        let pts: Vec<_> = (0..300)
+            .map(|i| [i as f32 * 2.0, if i % 2 == 0 { 20.0 } else { 150.0 }])
+            .collect();
+        for cap in [3, 16, 64, 96, 270, 299] {
+            let mut epsilon = 0.75;
+            let expected = loop {
+                let full = simplify_fill_curve(&pts, epsilon, pts.len());
+                if full.len() <= cap {
+                    break full;
+                }
+                if epsilon >= 32.0 {
+                    break (0..cap)
+                        .map(|i| full[i * (full.len() - 1) / (cap - 1)])
+                        .collect();
+                }
+                epsilon *= 1.5;
+            };
+            assert_eq!(simplify_fill_curve(&pts, 0.75, cap), expected);
+        }
+    }
+
+    #[test]
+    fn batched_rdp_matches_scalar_splits_and_first_maximum_ties() {
+        fn visit(pts: &[[f32; 2]], threshold: f32, out: &mut Vec<[f32; 2]>) {
+            let last = pts.len() - 1;
+            let mut best = threshold;
+            let mut split = None;
+            for i in 1..last {
+                let d = point_segment_dist_sq(pts[i], pts[0], pts[last]);
+                if d > best {
+                    best = d;
+                    split = Some(i);
+                }
+            }
+            if let Some(i) = split {
+                visit(&pts[..=i], threshold, out);
+                visit(&pts[i..], threshold, out);
+            } else {
+                out.push(pts[last]);
+            }
+        }
+        for size in 4..=65 {
+            let curve =
+                |f: fn(usize) -> f32| (0..size).map(|i| [i as f32, f(i)]).collect::<Vec<_>>();
+            for pts in [
+                vec![[1., 1.]; size],
+                curve(|i| if i % 2 == 0 { 0. } else { 200. }),
+                curve(|i| ((i * i + 17 * i) % 53) as f32),
+                curve(|i| if i == 2 || i == 6 { 4. } else { 0. }),
+            ] {
+                for cap in [3, 9, 32, size] {
+                    let mut eps = 0.75;
+                    let mut expected = Vec::new();
+                    loop {
+                        expected.clear();
+                        expected.push(pts[0]);
+                        visit(&pts, eps * eps, &mut expected);
+                        if expected.len() <= cap {
+                            break;
+                        }
+                        if eps >= 32.0 {
+                            expected = (0..cap)
+                                .map(|i| expected[i * (expected.len() - 1) / (cap - 1)])
+                                .collect();
+                            break;
+                        }
+                        eps *= 1.5;
+                    }
+                    assert_eq!(
+                        simplify_fill_curve(&pts, 0.75, cap),
+                        expected,
+                        "size {size} cap {cap}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn adaptive_sampling_and_rdp_bound_300_point_geometry() {
@@ -1547,6 +1236,61 @@ mod tests {
     }
 
     #[test]
+    fn wave_lobes_share_crossings_and_project_only_exposed_ends() {
+        let pts = [0.0, 1.0, 0.01, -1.0, 1.0, -1.0, 0.0, 0.0, 0.05, 0.0, 0.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, y)| [i as f32, y])
+            .collect::<Vec<_>>();
+        let color = Color::WHITE;
+        let projection = [2.0, 0.0];
+        let a = [3.5, 0.0];
+        let b = [4.5, 0.0];
+        let expected = Shape::new()
+            .fill(vec![pts[0], pts[1], pts[2], projection], color)
+            .fill(vec![projection, pts[2], pts[3], a], color)
+            .fill(vec![a, pts[4], b], color)
+            .fill(vec![b, pts[5], pts[6]], color)
+            .fill(vec![pts[7], pts[8], pts[9]], color);
+        assert_eq!(
+            push_wave_lobe_fills(Shape::new(), &pts, 0.0, color),
+            expected
+        );
+    }
+
+    #[test]
+    fn rdp_ties_across_the_prefix_and_first_block_keep_the_first_peak() {
+        for prefix in 1..=3 {
+            let last = prefix + 5;
+            let mut pts = vec![[-0.0, -0.0]];
+            for i in 1..=last {
+                pts.push([i as f32, ((last - i) as f32 / 4.0).min(1.0)]);
+            }
+            let reduced = simplify_fill_curve(&pts, 0.5, 64);
+            let bits = |pt: [f32; 2]| pt.map(f32::to_bits);
+            assert_eq!(
+                reduced.into_iter().map(bits).collect::<Vec<_>>(),
+                [pts[0], pts[1], pts[last]].map(bits)
+            );
+        }
+    }
+
+    #[test]
+    fn wave_lobes_require_three_vertices_and_split_at_flat_runs() {
+        let filled = |y: &[f32]| {
+            let points: Vec<_> = y.iter().enumerate().map(|(i, &y)| [i as f32, y]).collect();
+            !push_wave_lobe_fills(Shape::new(), &points, 0.0, Color::WHITE).is_empty()
+        };
+        assert!(!filled(&[]));
+        assert!(!filled(&[1.0]));
+        assert!(!filled(&[1.0, -1.0]));
+        assert!(!filled(&[1.0, 0.01, -0.01, 1.0]));
+        assert!(filled(&[1.0, 0.01, 1.0]));
+        assert!(filled(&[1.0, -1.0, 1.0]));
+        assert!(filled(&[0.0, 1.0, 0.0]));
+    }
+
+    #[test]
     fn traffic_live_waveform_scales_with_throughput_and_handles_edge_inputs() {
         let dark = Palette::dark();
         let light = Palette::light();
@@ -1589,13 +1333,16 @@ mod tests {
             [160.0, baseline],
             [200.0, baseline],
         ];
-        let raw = sample_smooth_pts(&step_pts, 4);
+        let samples = step_pts.map(|[x, y]| [x, y, y]);
+        let [raw, _] = smooth_curves(samples.into_iter(), 20, |a, b| [a, b]);
         assert!(
             raw.iter().any(|pt| pt[1] < pad_top || pt[1] > baseline),
             "raw spline on steep step should exhibit vertical overshoot"
         );
 
-        let clamped = sample_clamped_smooth_pts(&step_pts, 4, pad_top, baseline);
+        let [clamped, up] = smooth_curves(samples.into_iter(), 20, clamp_sparkline);
+        assert_eq!(up, clamped);
+        assert_eq!(raw.len(), 21);
         assert_eq!(clamped.len(), raw.len());
         for pt in &clamped {
             assert!(
@@ -1622,6 +1369,141 @@ mod tests {
             250_000_000_000,
             Some(200_000_000_000),
             &dark,
+        );
+    }
+
+    #[test]
+    fn active_runs_split_at_pinches_and_keep_edge_samples() {
+        let runs = |mask: &[bool]| active_runs(mask.len(), |i| mask[i]).collect::<Vec<_>>();
+        assert!(runs(&[]).is_empty());
+        assert!(runs(&[false, false]).is_empty());
+        assert_eq!(
+            runs(&[true, false, false, true, true, false, true]),
+            [0..1, 3..5, 6..7]
+        );
+        assert_eq!(runs(&[false, true, false]), vec![1..2]);
+    }
+
+    #[test]
+    fn ring_sector_traces_outer_and_inner_edges_in_opposite_directions() {
+        let ring = Ring {
+            size: 20.0,
+            inner: 4.0,
+            outer: 9.0,
+        };
+        let arc = ring.arc(-FRAC_PI_2, FRAC_PI_2, 8);
+        assert_eq!(arc.len(), 18);
+        for (i, [x, y]) in arc.into_iter().enumerate() {
+            let radius = if i < 9 { 9.0 } else { 4.0 };
+            assert!(((x - 10.0).hypot(y - 10.0) - radius).abs() < 1e-5);
+            assert!(x >= 10.0 - 1e-5);
+            if i == 0 || i == 17 {
+                assert!(y < 10.0);
+            }
+            if i == 8 || i == 9 {
+                assert!(y > 10.0);
+            }
+        }
+    }
+
+    #[test]
+    fn paired_splines_match_independent_coordinates_at_every_subdivision() {
+        let empty = smooth_curves(std::iter::empty(), 100, clamp_sparkline);
+        assert!(empty.iter().all(Vec::is_empty));
+        let single = smooth_curves(std::iter::once([0.0, 1.0, 40.0]), 100, clamp_sparkline);
+        assert_eq!(single, [vec![[0.0, 4.0]], vec![[0.0, 32.0]]]);
+        let regular = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| {
+                    [
+                        i as f32 / (n - 1) as f32 * 640.0,
+                        (i * 79 % 129) as f32 + 12.0,
+                        (i * 31 % 109) as f32 + 12.0,
+                    ]
+                })
+                .collect()
+        };
+        let uneven = vec![
+            [0.0, -0.0, 32.0],
+            [0.1, 31.1, 0.0],
+            [7.5, 0.0, 19.3],
+            [8.0, 2.1, -0.0],
+        ];
+        for (points, target, steps) in [
+            (regular(2), 100, 4),
+            (regular(40), 100, 2),
+            (regular(60), 180, 3),
+            (regular(300), 180, 1),
+            (uneven, 12, 4),
+        ] {
+            let n = points.len();
+            let curves = smooth_curves(points.iter().copied(), target, |a, b| [a, b]);
+            for (channel, curve) in curves.iter().enumerate() {
+                assert_eq!(curve.len(), (n - 1) * steps + 1);
+                for (j, point) in curve.iter().enumerate() {
+                    let i = j / steps;
+                    let scalar = |axis: usize| {
+                        let start = points[i][axis];
+                        if steps == 1 || i == n - 1 {
+                            return start;
+                        }
+                        let end = points[i + 1][axis];
+                        let before = points[i.saturating_sub(1)][axis];
+                        let after = points[(i + 2).min(n - 1)][axis];
+                        let t = (j % steps) as f32 / steps as f32;
+                        let u = 1.0 - t;
+                        u * u * u * start
+                            + 3.0 * u * u * t * (start + (end - before) * 0.18)
+                            + 3.0 * u * t * t * (end - (after - start) * 0.18)
+                            + t * t * t * end
+                    };
+                    assert_eq!(
+                        point.map(f32::to_bits),
+                        [scalar(0), scalar(channel + 1)].map(f32::to_bits),
+                        "n={n}, {channel}/{j}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ticks_preserve_rate_precision_and_only_strip_whole_byte_decimals() {
+        for (value, rate, bytes) in [
+            (0, "0", "0"),
+            (1, "1B", "1B"),
+            (1024, "1K", "1K"),
+            (1 << 20, "1.00M", "1M"),
+            (10 << 20, "10.0M", "10M"),
+            (1 << 30, "1024.0M", "1G"),
+            (3 << 29, "1536.0M", "1.50G"),
+        ] {
+            assert_eq!(Axis::Rate.label(value), rate);
+            assert_eq!(Axis::Buckets.label(value), bytes);
+            assert_eq!(Axis::Projection.label(value), bytes);
+        }
+    }
+
+    #[test]
+    fn projection_guides_keep_caps_gaps_and_partial_last_dash() {
+        for (guide, end, stride, dash, width, cap) in [
+            (Guide::Quota, 14.0, 11.5, 7.0, 1.35, LineCap::Butt),
+            (Guide::Forecast, 12.0, 10.5, 6.0, 1.75, LineCap::Round),
+            (Guide::Anchor, 7.0, 6.0, 3.0, 1.0, LineCap::Butt),
+        ] {
+            let color = Color::WHITE;
+            let expected = Shape::new()
+                .line([3.0, 0.0], [3.0, dash], width, cap, color)
+                .line([3.0, stride], [3.0, end], width, cap, color);
+            assert_eq!(
+                guide.draw(Shape::new(), [3.0, 0.0], [3.0, end], color),
+                expected
+            );
+        }
+        assert!(
+            Guide::Anchor
+                .draw(Shape::new(), [0.0, 0.0], [0.0, 0.49], Color::WHITE)
+                .is_empty()
         );
     }
 }

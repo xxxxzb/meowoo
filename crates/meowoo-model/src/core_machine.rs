@@ -7,15 +7,17 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CONSECUTIVE_FAILURES: u32 = 5;
 pub const MAX_BACKOFF_SECS: u64 = 30;
 
+crate::types::named_options! {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum UpgradeStage {
-    Downloading,
-    Verifying,
-    Extracting,
-    Validating,
-    Authorizing,
-    Restarting,
-    HealthChecking,
+pub enum UpgradeStage(label -> &'static str) {
+        Downloading => "正在下载新内核",
+        Verifying => "正在校验 SHA-256",
+        Extracting => "正在安全解压",
+        Validating => "正在验证版本与配置",
+        Authorizing => "等待管理员授权",
+        Restarting => "正在切换内核",
+        HealthChecking => "正在健康检查",
+    }
 }
 
 impl UpgradeStage {
@@ -29,19 +31,6 @@ impl UpgradeStage {
                 | Self::Validating
                 | Self::Authorizing
         )
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Downloading => "正在下载新内核",
-            Self::Verifying => "正在校验 SHA-256",
-            Self::Extracting => "正在安全解压",
-            Self::Validating => "正在验证版本与配置",
-            Self::Authorizing => "等待管理员授权",
-            Self::Restarting => "正在切换内核",
-            Self::HealthChecking => "正在健康检查",
-        }
     }
 }
 
@@ -79,25 +68,31 @@ pub enum CoreStatus {
 }
 
 impl CoreStatus {
-    #[must_use]
-    pub fn live_session(&self) -> Option<CoreSession> {
-        match self {
+    fn running_session(&self) -> Option<CoreSession> {
+        match *self {
             Self::Running {
                 pid,
                 started_at_unix,
                 under_helper,
                 ..
             } => Some(CoreSession {
-                pid: *pid,
-                started_at_unix: *started_at_unix,
-                under_helper: *under_helper,
+                pid,
+                started_at_unix,
+                under_helper,
             }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn live_session(&self) -> Option<CoreSession> {
+        match *self {
             Self::Upgrading {
                 previous: PreUpgradeCore::Alive(session),
                 stage,
                 ..
-            } if stage.is_pre_swap() => Some(*session),
-            _ => None,
+            } if stage.is_pre_swap() => Some(session),
+            _ => self.running_session(),
         }
     }
 
@@ -108,29 +103,21 @@ impl CoreStatus {
 
     #[must_use]
     pub fn is_under_helper(&self) -> bool {
-        matches!(
-            self,
-            Self::Running {
-                under_helper: true,
-                ..
-            }
-        )
+        self.running_session()
+            .is_some_and(|session| session.under_helper)
     }
 
     #[must_use]
     pub fn running_pid(&self) -> Option<u32> {
-        match self {
-            Self::Running { pid, .. } => *pid,
-            _ => None,
-        }
+        self.running_session().and_then(|session| session.pid)
     }
 
     #[must_use]
     pub fn running_version(&self) -> Option<&str> {
         match self {
-            Self::Running { version, .. } => Some(version.as_str()),
-            Self::Upgrading { from_version, .. } => Some(from_version.as_str()),
-            Self::RollingBack { to_version, .. } => Some(to_version.as_str()),
+            Self::Running { version, .. } => Some(version),
+            Self::Upgrading { from_version, .. } => Some(from_version),
+            Self::RollingBack { to_version, .. } => Some(to_version),
             _ => None,
         }
     }
@@ -157,12 +144,7 @@ impl CoreStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CoreEvent {
     StartRequested,
-    HealthCheckPassed {
-        version: String,
-        pid: Option<u32>,
-        started_at_unix: u64,
-        under_helper: bool,
-    },
+    HealthCheckPassed(String, CoreSession),
     HealthCheckFailed {
         reason: String,
     },
@@ -177,12 +159,7 @@ pub enum CoreEvent {
         target_version: String,
     },
     UpgradeStageChanged(UpgradeStage),
-    UpgradeSucceeded {
-        version: String,
-        pid: Option<u32>,
-        started_at_unix: u64,
-        under_helper: bool,
-    },
+    UpgradeSucceeded(String, CoreSession),
     /// Upgrade failed before stopping the running core (e.g. download, SHA-256, or `-t` check).
     /// Restores the live running core, or enters backoff if it exited during staging.
     UpgradeAborted {
@@ -195,23 +172,13 @@ pub enum CoreEvent {
     UpgradeFailed {
         reason: String,
     },
-    RollbackSucceeded {
-        version: String,
-        pid: Option<u32>,
-        started_at_unix: u64,
-        under_helper: bool,
-    },
+    RollbackSucceeded(String, CoreSession),
     RollbackFailed {
         reason: String,
     },
     /// Running core ownership migrated cleanly between user-mode `ManagedCore` and privileged
     /// `meowoo-helper` (or restarted on a new port under the active supervisor).
-    SupervisionTransferred {
-        version: String,
-        pid: Option<u32>,
-        started_at_unix: u64,
-        under_helper: bool,
-    },
+    SupervisionTransferred(String, CoreSession),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,6 +195,15 @@ pub enum CoreEffect {
     NotifyError { title: String, detail: String },
 }
 
+impl CoreEffect {
+    fn notify(title: &str, detail: String) -> Self {
+        Self::NotifyError {
+            title: title.into(),
+            detail,
+        }
+    }
+}
+
 /// Computes bounded exponential backoff: 1s, 2s, 4s, 8s, 16s, capped at 30s.
 #[must_use]
 pub fn backoff_secs(attempt: u32) -> u64 {
@@ -240,6 +216,17 @@ pub struct CoreSession {
     pub pid: Option<u32>,
     pub started_at_unix: u64,
     pub under_helper: bool,
+}
+
+impl CoreSession {
+    fn running(self, version: String) -> CoreStatus {
+        CoreStatus::Running {
+            version,
+            pid: self.pid,
+            started_at_unix: self.started_at_unix,
+            under_helper: self.under_helper,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -275,276 +262,142 @@ impl CoreMachine {
                 .is_some_and(|session| session.under_helper)
     }
 
+    fn schedule_backoff(&mut self, attempt: u32, reason: String) -> CoreEffect {
+        let wait_secs = backoff_secs(attempt);
+        self.status = CoreStatus::Backoff {
+            attempt,
+            wait_secs,
+            reason,
+        };
+        CoreEffect::ScheduleBackoff { attempt, wait_secs }
+    }
+
+    fn give_up(&mut self, title: &str, reason: String) -> CoreEffect {
+        self.status = CoreStatus::GaveUp {
+            reason: reason.clone(),
+        };
+        CoreEffect::notify(title, reason)
+    }
+
     pub fn step(&mut self, event: CoreEvent) -> Vec<CoreEffect> {
-        match (&self.status, event) {
-            (CoreStatus::Stopped, CoreEvent::StartRequested) => {
-                self.status = CoreStatus::Starting { attempt: 1 };
-                vec![
-                    CoreEffect::ReapStalePid,
-                    CoreEffect::SpawnCore,
-                    CoreEffect::StartHealthCheck,
-                ]
+        use CoreEffect::*;
+        use CoreEvent::*;
+        use CoreStatus::*;
+        use std::mem::take;
+
+        match (&mut self.status, event) {
+            (Stopped | GaveUp { .. }, StartRequested) | (GaveUp { .. }, RetryRequested) => {
+                self.status = Starting { attempt: 1 };
+                vec![ReapStalePid, SpawnCore, StartHealthCheck]
             }
-            (
-                CoreStatus::Starting { .. },
-                CoreEvent::HealthCheckPassed {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                },
-            ) => {
-                self.status = CoreStatus::Running {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
+            (Backoff { attempt, .. }, BackoffElapsed) => {
+                self.status = Starting {
+                    attempt: attempt.saturating_add(1),
                 };
-                vec![CoreEffect::ConnectStreams]
+                vec![SpawnCore, StartHealthCheck]
             }
-            (
-                CoreStatus::Starting { attempt },
-                CoreEvent::HealthCheckFailed { reason } | CoreEvent::ProcessExited { reason, .. },
-            ) => {
-                let next_attempt = *attempt;
-                if next_attempt >= MAX_CONSECUTIVE_FAILURES {
-                    self.status = CoreStatus::GaveUp {
-                        reason: reason.clone(),
-                    };
-                    vec![
-                        CoreEffect::DisconnectStreams,
-                        CoreEffect::StopCore,
-                        CoreEffect::NotifyError {
-                            title: "内核连续启动失败".into(),
-                            detail: reason,
-                        },
-                    ]
+            (Starting { .. }, HealthCheckPassed(version, session))
+            | (Running { .. }, SupervisionTransferred(version, session))
+            | (Upgrading { .. }, UpgradeSucceeded(version, session))
+            | (RollingBack { .. }, RollbackSucceeded(version, session)) => {
+                self.status = session.running(version);
+                vec![ConnectStreams]
+            }
+            (Starting { attempt }, HealthCheckFailed { reason } | ProcessExited { reason, .. }) => {
+                let attempt = *attempt;
+                let next = if attempt >= MAX_CONSECUTIVE_FAILURES {
+                    self.give_up("内核连续启动失败", reason)
                 } else {
-                    let wait_secs = backoff_secs(next_attempt);
-                    self.status = CoreStatus::Backoff {
-                        attempt: next_attempt,
-                        wait_secs,
-                        reason,
-                    };
-                    vec![
-                        CoreEffect::DisconnectStreams,
-                        CoreEffect::StopCore,
-                        CoreEffect::ScheduleBackoff {
-                            attempt: next_attempt,
-                            wait_secs,
-                        },
-                    ]
-                }
-            }
-            (CoreStatus::Running { .. }, CoreEvent::ProcessExited { reason, .. }) => {
-                let wait_secs = backoff_secs(1);
-                self.status = CoreStatus::Backoff {
-                    attempt: 1,
-                    wait_secs,
-                    reason,
+                    self.schedule_backoff(attempt, reason)
                 };
-                vec![
-                    CoreEffect::DisconnectStreams,
-                    CoreEffect::ScheduleBackoff {
-                        attempt: 1,
-                        wait_secs,
-                    },
-                ]
+                vec![DisconnectStreams, StopCore, next]
             }
-            (CoreStatus::Backoff { attempt, .. }, CoreEvent::BackoffElapsed) => {
-                let next = attempt.saturating_add(1);
-                self.status = CoreStatus::Starting { attempt: next };
-                vec![CoreEffect::SpawnCore, CoreEffect::StartHealthCheck]
-            }
-            (CoreStatus::GaveUp { .. }, CoreEvent::RetryRequested | CoreEvent::StartRequested) => {
-                self.status = CoreStatus::Starting { attempt: 1 };
-                vec![
-                    CoreEffect::ReapStalePid,
-                    CoreEffect::SpawnCore,
-                    CoreEffect::StartHealthCheck,
-                ]
+            (Running { .. }, ProcessExited { reason, .. }) => {
+                vec![DisconnectStreams, self.schedule_backoff(1, reason)]
             }
             (
-                CoreStatus::Running {
+                Running {
                     version,
                     pid,
                     started_at_unix,
                     under_helper,
                 },
-                CoreEvent::UpgradeRequested { target_version },
+                UpgradeRequested { target_version },
             ) => {
-                self.status = CoreStatus::Upgrading {
+                self.status = Upgrading {
                     previous: PreUpgradeCore::Alive(CoreSession {
                         pid: *pid,
                         started_at_unix: *started_at_unix,
                         under_helper: *under_helper,
                     }),
-                    from_version: version.clone(),
+                    from_version: take(version),
                     to_version: target_version.clone(),
                     stage: UpgradeStage::Downloading,
                 };
-                vec![CoreEffect::RunUpgrade { target_version }]
+                vec![RunUpgrade { target_version }]
             }
-            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeStageChanged(next)) => {
-                if let CoreStatus::Upgrading { stage, .. } = &mut self.status {
-                    *stage = next;
-                }
+            (Upgrading { stage, .. }, UpgradeStageChanged(next)) => {
+                *stage = next;
                 Vec::new()
             }
+            (Upgrading { previous, .. }, ProcessExited { reason, .. })
+                if matches!(previous, PreUpgradeCore::Alive(_)) =>
+            {
+                *previous = PreUpgradeCore::Exited { reason };
+                vec![DisconnectStreams]
+            }
             (
-                CoreStatus::Upgrading {
-                    previous: PreUpgradeCore::Alive(_),
+                Upgrading {
+                    previous,
+                    from_version,
                     ..
                 },
-                CoreEvent::ProcessExited { reason, .. },
+                outcome @ (UpgradeAborted { .. } | UpgradeCanceled),
             ) => {
-                if let CoreStatus::Upgrading { previous, .. } = &mut self.status {
-                    *previous = PreUpgradeCore::Exited { reason };
-                }
-                vec![CoreEffect::DisconnectStreams]
-            }
-            (
-                CoreStatus::Upgrading { .. },
-                CoreEvent::UpgradeSucceeded {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                },
-            ) => {
-                self.status = CoreStatus::Running {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
+                let retry = match previous {
+                    PreUpgradeCore::Alive(session) => {
+                        self.status = session.running(take(from_version));
+                        None
+                    }
+                    PreUpgradeCore::Exited { reason } => {
+                        let reason = take(reason);
+                        Some(self.schedule_backoff(1, reason))
+                    }
                 };
-                vec![CoreEffect::ConnectStreams]
+                match (retry, outcome) {
+                    (None, UpgradeAborted { reason }) => vec![CoreEffect::notify(
+                        "内核升级未执行，当前内核继续运行",
+                        reason,
+                    )],
+                    (Some(retry), UpgradeAborted { reason }) => vec![
+                        DisconnectStreams,
+                        retry,
+                        CoreEffect::notify("内核升级未执行，原内核已退出正在重连", reason),
+                    ],
+                    (Some(retry), _) => vec![DisconnectStreams, retry],
+                    (None, _) => Vec::new(),
+                }
             }
-            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeAborted { reason }) => {
-                self.abort_pre_swap_upgrade(Some(reason))
-            }
-            (CoreStatus::Upgrading { .. }, CoreEvent::UpgradeCanceled) => {
-                self.abort_pre_swap_upgrade(None)
-            }
-            (CoreStatus::Upgrading { from_version, .. }, CoreEvent::UpgradeFailed { reason }) => {
-                let prev = from_version.clone();
-                self.status = CoreStatus::RollingBack {
-                    to_version: prev,
+            (Upgrading { from_version, .. }, UpgradeFailed { reason }) => {
+                self.status = RollingBack {
+                    to_version: take(from_version),
                     reason: reason.clone(),
                 };
                 vec![
-                    CoreEffect::DisconnectStreams,
-                    CoreEffect::SpawnPreviousCore,
-                    CoreEffect::NotifyError {
-                        title: "内核升级失败，正在回滚".into(),
-                        detail: reason,
-                    },
+                    DisconnectStreams,
+                    SpawnPreviousCore,
+                    CoreEffect::notify("内核升级失败，正在回滚", reason),
                 ]
             }
-            (
-                CoreStatus::RollingBack { .. },
-                CoreEvent::RollbackSucceeded {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                },
-            ) => {
-                self.status = CoreStatus::Running {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                };
-                vec![CoreEffect::ConnectStreams]
+            (RollingBack { .. }, RollbackFailed { reason }) => {
+                vec![self.give_up("内核回滚失败", reason)]
             }
-            (CoreStatus::RollingBack { .. }, CoreEvent::RollbackFailed { reason }) => {
-                self.status = CoreStatus::GaveUp {
-                    reason: reason.clone(),
-                };
-                vec![CoreEffect::NotifyError {
-                    title: "内核回滚失败".into(),
-                    detail: reason,
-                }]
-            }
-            (
-                CoreStatus::Running { .. },
-                CoreEvent::SupervisionTransferred {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                },
-            ) => {
-                self.status = CoreStatus::Running {
-                    version,
-                    pid,
-                    started_at_unix,
-                    under_helper,
-                };
-                vec![CoreEffect::ConnectStreams]
-            }
-            (_, CoreEvent::StopRequested) => {
-                if self.status == CoreStatus::Stopped {
-                    Vec::new()
-                } else {
-                    self.status = CoreStatus::Stopped;
-                    vec![CoreEffect::DisconnectStreams, CoreEffect::StopCore]
-                }
+            (Stopped, StopRequested) => Vec::new(),
+            (_, StopRequested) => {
+                self.status = Stopped;
+                vec![DisconnectStreams, StopCore]
             }
             _ => Vec::new(),
-        }
-    }
-
-    fn abort_pre_swap_upgrade(&mut self, notify_reason: Option<String>) -> Vec<CoreEffect> {
-        let CoreStatus::Upgrading {
-            previous,
-            from_version,
-            ..
-        } = &self.status
-        else {
-            return Vec::new();
-        };
-        match previous {
-            PreUpgradeCore::Alive(session) => {
-                self.status = CoreStatus::Running {
-                    version: from_version.clone(),
-                    pid: session.pid,
-                    started_at_unix: session.started_at_unix,
-                    under_helper: session.under_helper,
-                };
-                match notify_reason {
-                    Some(detail) => vec![CoreEffect::NotifyError {
-                        title: "内核升级未执行，当前内核继续运行".into(),
-                        detail,
-                    }],
-                    None => Vec::new(),
-                }
-            }
-            PreUpgradeCore::Exited {
-                reason: exit_reason,
-            } => {
-                let wait_secs = backoff_secs(1);
-                self.status = CoreStatus::Backoff {
-                    attempt: 1,
-                    wait_secs,
-                    reason: exit_reason.clone(),
-                };
-                let mut fx = vec![
-                    CoreEffect::DisconnectStreams,
-                    CoreEffect::ScheduleBackoff {
-                        attempt: 1,
-                        wait_secs,
-                    },
-                ];
-                if let Some(detail) = notify_reason {
-                    fx.push(CoreEffect::NotifyError {
-                        title: "内核升级未执行，原内核已退出正在重连".into(),
-                        detail,
-                    });
-                }
-                fx
-            }
         }
     }
 }
@@ -552,6 +405,27 @@ impl CoreMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_labels_and_serialized_names_remain_distinct() {
+        for (stage, name, label) in [
+            (UpgradeStage::Downloading, "Downloading", "正在下载新内核"),
+            (UpgradeStage::Verifying, "Verifying", "正在校验 SHA-256"),
+            (UpgradeStage::Extracting, "Extracting", "正在安全解压"),
+            (UpgradeStage::Validating, "Validating", "正在验证版本与配置"),
+            (UpgradeStage::Authorizing, "Authorizing", "等待管理员授权"),
+            (UpgradeStage::Restarting, "Restarting", "正在切换内核"),
+            (
+                UpgradeStage::HealthChecking,
+                "HealthChecking",
+                "正在健康检查",
+            ),
+        ] {
+            assert_eq!(stage.label(), label);
+            let wire = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+            assert_eq!(Deserialize::deserialize(wire).ok(), Some(stage));
+        }
+    }
 
     #[test]
     fn start_running_crash_backoff_and_give_up() {
@@ -567,12 +441,14 @@ mod tests {
             ]
         );
 
-        let fx = m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        let fx = m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         assert!(m.status.is_running());
         assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
 
@@ -624,15 +500,100 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_keeps_only_the_first_exit_reason_and_orders_recovery_effects() {
+        use CoreEffect::*;
+        use CoreEvent::*;
+
+        let mut m = CoreMachine::new();
+        m.step(StartRequested);
+        m.step(HealthCheckPassed(
+            "old".into(),
+            CoreSession {
+                pid: Some(7),
+                started_at_unix: 17,
+                under_helper: true,
+            },
+        ));
+        m.step(UpgradeRequested {
+            target_version: "new".into(),
+        });
+        assert_eq!(m.status.running_pid(), None);
+        assert!(!m.status.is_under_helper());
+        assert!(m.is_pre_swap_under_helper());
+        let mut rollback = m.clone();
+        for reason in ["first", "duplicate"] {
+            m.step(ProcessExited {
+                code: None,
+                reason: reason.into(),
+            });
+        }
+        assert_eq!(
+            m.step(UpgradeAborted {
+                reason: "checksum".into()
+            }),
+            [
+                DisconnectStreams,
+                ScheduleBackoff {
+                    attempt: 1,
+                    wait_secs: 1
+                },
+                NotifyError {
+                    title: "内核升级未执行，原内核已退出正在重连".into(),
+                    detail: "checksum".into()
+                },
+            ]
+        );
+        assert_eq!(
+            m.status,
+            CoreStatus::Backoff {
+                attempt: 1,
+                wait_secs: 1,
+                reason: "first".into()
+            }
+        );
+
+        rollback.step(UpgradeStageChanged(UpgradeStage::HealthChecking));
+        assert_eq!(
+            rollback.step(UpgradeFailed {
+                reason: "timeout".into()
+            }),
+            [
+                DisconnectStreams,
+                SpawnPreviousCore,
+                NotifyError {
+                    title: "内核升级失败，正在回滚".into(),
+                    detail: "timeout".into()
+                },
+            ]
+        );
+        assert_eq!(rollback.status.running_version(), Some("old"));
+        assert_eq!(
+            rollback.step(RollbackFailed {
+                reason: "missing".into()
+            }),
+            [NotifyError {
+                title: "内核回滚失败".into(),
+                detail: "missing".into()
+            }]
+        );
+        assert_eq!(
+            rollback.step(StartRequested),
+            [ReapStalePid, SpawnCore, StartHealthCheck]
+        );
+    }
+
+    #[test]
     fn upgrade_failure_rolls_back_to_previous_version() {
         let mut m = CoreMachine::new();
         m.step(CoreEvent::StartRequested);
-        m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(10),
-            started_at_unix: 1,
-            under_helper: false,
-        });
+        m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(10),
+                started_at_unix: 1,
+                under_helper: false,
+            },
+        ));
 
         let fx = m.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
@@ -653,12 +614,14 @@ mod tests {
         ));
         assert!(fx.contains(&CoreEffect::SpawnPreviousCore));
 
-        let fx = m.step(CoreEvent::RollbackSucceeded {
-            version: "0.30.0".into(),
-            pid: Some(11),
-            started_at_unix: 2,
-            under_helper: false,
-        });
+        let fx = m.step(CoreEvent::RollbackSucceeded(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(11),
+                started_at_unix: 2,
+                under_helper: false,
+            },
+        ));
         assert!(m.status.is_running());
         assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
     }
@@ -667,12 +630,14 @@ mod tests {
     fn pre_swap_upgrade_abort_restores_running_without_disconnecting_streams() {
         let mut m = CoreMachine::new();
         m.step(CoreEvent::StartRequested);
-        m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         m.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
         });
@@ -717,20 +682,24 @@ mod tests {
     fn supervision_transfer_updates_under_helper_and_upgrade_abort_preserves_it() {
         let mut m = CoreMachine::new();
         m.step(CoreEvent::StartRequested);
-        m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         assert!(!m.status.is_under_helper());
 
-        let fx = m.step(CoreEvent::SupervisionTransferred {
-            version: "0.30.0".into(),
-            pid: Some(88),
-            started_at_unix: 200,
-            under_helper: true,
-        });
+        let fx = m.step(CoreEvent::SupervisionTransferred(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(88),
+                started_at_unix: 200,
+                under_helper: true,
+            },
+        ));
         assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
         assert!(m.status.is_under_helper());
         assert_eq!(m.status.running_pid(), Some(88));
@@ -752,12 +721,14 @@ mod tests {
             }
         );
 
-        let fx = m.step(CoreEvent::SupervisionTransferred {
-            version: "0.30.0".into(),
-            pid: Some(99),
-            started_at_unix: 300,
-            under_helper: false,
-        });
+        let fx = m.step(CoreEvent::SupervisionTransferred(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(99),
+                started_at_unix: 300,
+                under_helper: false,
+            },
+        ));
         assert_eq!(fx, vec![CoreEffect::ConnectStreams]);
         assert!(!m.status.is_under_helper());
         assert_eq!(m.status.running_pid(), Some(99));
@@ -768,12 +739,14 @@ mod tests {
     {
         let mut m = CoreMachine::new();
         m.step(CoreEvent::StartRequested);
-        m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: true,
-        });
+        m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: true,
+            },
+        ));
         m.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
         });
@@ -828,12 +801,14 @@ mod tests {
     fn upgrade_canceled_omits_error_notification_for_live_and_exited_cores() {
         let mut live = CoreMachine::new();
         live.step(CoreEvent::StartRequested);
-        live.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        live.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         live.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
         });
@@ -851,12 +826,14 @@ mod tests {
 
         let mut exited = CoreMachine::new();
         exited.step(CoreEvent::StartRequested);
-        exited.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        exited.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         exited.step(CoreEvent::UpgradeRequested {
             target_version: "0.31.0".into(),
         });
@@ -893,12 +870,14 @@ mod tests {
         m.step(CoreEvent::StartRequested);
         assert!(!m.has_live_core());
 
-        m.step(CoreEvent::HealthCheckPassed {
-            version: "0.30.0".into(),
-            pid: Some(42),
-            started_at_unix: 100,
-            under_helper: false,
-        });
+        m.step(CoreEvent::HealthCheckPassed(
+            "0.30.0".into(),
+            CoreSession {
+                pid: Some(42),
+                started_at_unix: 100,
+                under_helper: false,
+            },
+        ));
         assert!(m.has_live_core());
 
         m.step(CoreEvent::UpgradeRequested {

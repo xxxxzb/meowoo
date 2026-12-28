@@ -1,165 +1,82 @@
-//! Reusable Catppuccin-themed widgets: cards, Mauve switch, segmented controls, pills,
+//! Reusable switches, segmented controls, pills,
 //! signal meters, search boxes, buttons, and error toasts.
 
 use std::sync::{Arc, OnceLock};
 
-use meowoo_model::{ResolvedUsageView, ToastLevel, UsageSourceState, api::DelayStatus};
+use crate::layout::{
+    ElementExt, bottom_row, dot, flex_col, full_row, inline_row, split_row, stack, styled_text,
+};
+use meowoo_model::{
+    AppUpdateStatus, OutboundMode, ResolvedUsageView, ToastLevel, UsageSourceState,
+    api::DelayStatus,
+};
 use rune::{
-    Color, Cursor, Easing, El, Icon, ImageCache, LoopSpec, Pixels, Shadow, Span, TextEdit,
-    TextStyle, Transition, col, el, icon, row, text, text_input,
+    Color, Cursor, Easing, El, Icon, ImageCache, LoopSpec, Pixels, TextEdit, TextStyle, Transition,
+    col, el, icon, row, text_input,
 };
 
 use crate::icons;
 use crate::state::UiState;
-use crate::theme::{Palette, R_LG, R_MD, R_SM, mono, motion, sans};
+use crate::theme::{Palette, R_MD, R_SM, mono, motion, sans};
 
-/// Two-layer rounded card container that separates outer surface decoration from inner clipping.
-///
-/// In Rune, `clip_rounded` intersects the active clip rectangle with the element's own bounds
-/// before outer `box_shadow`s are emitted, and `border` draws under children without taking layout
-/// space unless `border_layout` is enabled. Splitting the outer shell (`radius`, `gradient`,
-/// `border` + `border_layout`, inset highlight, and outer drop shadow) from the inner rounded
-/// clip container (`clip_rounded(R_LG - 1.0)`) guarantees that filled table headers, hovered or
-/// selected rows, and row dividers never bleed past the rounded corners or overwrite the 1px frame.
-pub struct Card {
-    outer: El,
-    inner: El,
-}
+const BRAND_LOGO_RGBA: &[u8; 256 * 256 * 4] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/brand.rgba"));
 
-impl Card {
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        self.outer = self.outer.key(key);
-        self
-    }
-
-    pub fn w_full(mut self) -> Self {
-        self.outer = self.outer.w_full();
-        self
-    }
-
-    pub fn w(mut self, width: f32) -> Self {
-        self.outer = self.outer.w(width);
-        self
-    }
-
-    pub fn grow(mut self, factor: f32) -> Self {
-        self.outer = self.outer.grow(factor);
-        self
-    }
-
-    pub fn min_w(mut self, width: f32) -> Self {
-        self.outer = self.outer.min_w(width);
-        self
-    }
-
-    pub fn min_h(mut self, height: f32) -> Self {
-        self.outer = self.outer.min_h(height);
-        self.inner = self.inner.min_h((height - 2.0).max(0.0));
-        self
-    }
-
-    pub fn border(mut self, width: f32, color: Color) -> Self {
-        self.outer = self.outer.border(width, color);
-        self
-    }
-
-    /// Paints a subtle clipped radial glow across the card's interior surface.
-    pub fn ambient_glow(mut self, center: [f32; 2], radius: [f32; 2], color: Color) -> Self {
-        self.inner =
-            self.inner
-                .radial_gradient(center, radius, [(0.0, color), (1.0, color.alpha(0.0))]);
-        self
-    }
-
-    pub fn padding(mut self, pad: f32) -> Self {
-        self.inner = self.inner.padding(pad);
-        self
-    }
-
-    pub fn px(mut self, pad: f32) -> Self {
-        self.inner = self.inner.px(pad);
-        self
-    }
-
-    pub fn py(mut self, pad: f32) -> Self {
-        self.inner = self.inner.py(pad);
-        self
-    }
-
-    pub fn gap(mut self, gap: f32) -> Self {
-        self.inner = self.inner.gap(gap);
-        self
-    }
-
-    pub fn child(mut self, child: El) -> Self {
-        self.inner = self.inner.child(child);
-        self
-    }
-
-    pub fn children(mut self, children: impl IntoIterator<Item = El>) -> Self {
-        self.inner = self.inner.children(children);
-        self
-    }
-
-    #[must_use]
-    pub fn into_el(self) -> El {
-        self.outer.child(self.inner)
-    }
-}
-
-impl From<Card> for El {
-    fn from(card: Card) -> Self {
-        card.into_el()
-    }
-}
-
-#[must_use]
-pub fn card(p: &Palette) -> Card {
-    let (card_top, card_bot) = p.card_surface_colors();
-    let mut outer = col()
-        .radius(R_LG)
-        .continuous_corners()
-        .gradient(card_top, card_bot)
-        .border_gradient(1.0, p.card_top_border(), p.line)
-        .border_layout()
-        .box_shadow(Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 0.0,
-            spread: 0.0,
-            color: p.card_top_highlight(),
-            inset: true,
-        });
-    if let Some(sh) = p.card_shadow {
-        outer = outer.box_shadow(sh);
-    }
-    let inner_radius = (R_LG - 1.0).max(0.0);
-    // Use `h_full()` instead of `grow(1.0)` so auto-height cards (e.g. inside `row().items_start()`)
-    // size to their content instead of collapsing to `flex-basis: 0`, while stretched/bounded cards
-    // still fill the outer shell's height.
-    let inner = col()
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .clip_rounded(inner_radius)
-        .continuous_corners();
-    Card { outer, inner }
-}
-
-static BRAND_LOGO_PIXELS: OnceLock<Pixels> = OnceLock::new();
-const BRAND_LOGO_BYTES: &[u8] = include_bytes!("../assets/brand-logo.png");
-
-fn brand_logo_pixels() -> &'static Pixels {
-    BRAND_LOGO_PIXELS.get_or_init(|| {
-        let cache = ImageCache::new(Arc::new(|| {}));
-        let image = cache.load(BRAND_LOGO_BYTES);
-        let _ = image.wait();
+fn brand_logo_pixels(device_px: f32) -> &'static Pixels {
+    static LOGO: [OnceLock<Pixels>; 3] = [const { OnceLock::new() }; 3];
+    let (idx, side, bytes): (usize, u32, &[u8]) = match device_px {
+        _ if device_px > 16.0 && device_px <= 32.0 => (
+            0,
+            32,
+            include_bytes!(concat!(env!("OUT_DIR"), "/brand-32.rgba")),
+        ),
+        _ if device_px > 32.0 && device_px <= 64.0 => (
+            1,
+            64,
+            include_bytes!(concat!(env!("OUT_DIR"), "/brand-64.rgba")),
+        ),
+        _ => (2, 256, BRAND_LOGO_RGBA),
+    };
+    LOGO[idx].get_or_init(|| {
+        let (done, ready) = std::sync::mpsc::sync_channel(1);
+        let image = ImageCache::new(Arc::new(move || {
+            let _ = done.send(());
+        }))
+        .rgba(side, side, bytes);
+        let _ = ready.recv();
         image.pixels().clone()
     })
 }
 
-pub fn brand_mark(_p: &Palette, size: f32) -> El {
-    el().size(size, size).pixels(brand_logo_pixels())
+pub fn brand_mark(size: f32, scale: f32) -> El {
+    el().size(size, size)
+        .pixels(brand_logo_pixels(size * scale))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingUpdate<'a> {
+    pub version: &'a str,
+    pub manual_url: Option<&'a str>,
+}
+
+pub(crate) fn pending_update(status: &AppUpdateStatus) -> Option<PendingUpdate<'_>> {
+    let version = status.actionable_version()?;
+    let manual_url = match status {
+        AppUpdateStatus::ManualDownloadRequired { release_url, .. } => Some(release_url.as_str()),
+        _ => None,
+    };
+    Some(PendingUpdate {
+        version,
+        manual_url,
+    })
+}
+
+pub(crate) fn disclosure_icon(expanded: bool) -> &'static Icon {
+    if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    }
 }
 
 pub fn switch_control(
@@ -169,143 +86,199 @@ pub fn switch_control(
     p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
+    switch_track(key, on, compact, p, true)
+        .motion(motion::CONTROL)
+        .press_scale(0.95)
+        .cursor(Cursor::Pointer)
+        .on_press(on_press)
+}
+
+pub(crate) fn locked_rule_switch(key: String, on: bool, reason: &'static str, p: &Palette) -> El {
+    switch_track(key, on, true, p, false)
+        .label(reason)
+        .opacity(0.45)
+}
+
+fn switch_track(
+    key: impl Into<String>,
+    on: bool,
+    compact: bool,
+    p: &Palette,
+    animated: bool,
+) -> El {
     let (w, h, knob) = if compact {
         (26.0, 15.0, 11.0)
     } else {
         (32.0, 18.0, 14.0)
     };
     let left = if on { w - knob - 2.0 } else { 2.0 };
+    let knob = dot(knob, if on { p.knob_on } else { p.knob })
+        .key("knob")
+        .absolute(left, 2.0)
+        .shadow(1.0, 2.0, p.shadow_color(0.28))
+        .a11y_hidden();
     el().key(key)
         .role("switch")
         .checked(on)
         .size(w, h)
         .radius(h * 0.5)
         .fill(if on { p.accent_fill } else { p.switch_off })
-        .motion(motion::CONTROL)
-        .press_scale(0.95)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(
-            el().key("knob")
-                .size(knob, knob)
-                .radius(knob * 0.5)
-                .fill(if on { p.knob_on } else { p.knob })
-                .absolute(left, 2.0)
-                .shadow(1.0, 2.0, p.shadow_color(0.28))
-                .motion(motion::CONTROL)
-                .a11y_hidden(),
-        )
+        .child(if animated {
+            knob.motion(motion::CONTROL)
+        } else {
+            knob
+        })
 }
 
-/// A single option built by [`seg_item`] for [`seg_container`].
-pub struct SegItem {
-    el: El,
-    active: bool,
-}
+impl Palette {
+    pub(crate) fn exit_header(
+        &self,
+        gap: f32,
+        badge: &str,
+        active: bool,
+        name: El,
+        detail: El,
+        delay: Option<u16>,
+    ) -> El {
+        full_row(gap)
+            .child(country_badge_box(badge, active, true, self))
+            .child(flex_col(2.0).child(name).child(detail))
+            .children(delay.map(|ms| {
+                let (fg, _, bg, _) = self.latency(ms);
+                pill(format!("{ms} ms"), fg, bg, true)
+            }))
+    }
 
-pub fn seg_container(scope: &str, p: &Palette, items: Vec<SegItem>) -> El {
-    let count = items.len().max(1);
-    let active_idx = items.iter().position(|item| item.active);
-    let mut root = row()
-        .key(scope)
-        .equal_columns(count)
-        .padding(2.0)
-        .radius(8.0)
-        .continuous_corners()
-        .fill(p.seg_bg)
-        .border(1.0, p.line);
-    if let Some(sel) = active_idx {
-        // Persistent indicator in the active grid cell paints under all segment labels so it
-        // glides cleanly on `motion::CONTROL` with zero text occlusion or duplicate labels.
-        root = root.child(
-            el().key("seg-indicator")
-                .grid_cell(sel)
+    pub(crate) fn success_badge(&self, label: impl Into<String>) -> El {
+        pill(label, self.good_ink, self.good_soft, false)
+    }
+
+    pub(crate) fn warning_badge(&self, label: impl Into<String>) -> El {
+        pill(label, self.warn_ink, self.warn_soft, false)
+    }
+
+    pub(crate) fn icon_button(
+        &self,
+        key: impl Into<String>,
+        label: impl Into<String>,
+        size: f32,
+    ) -> El {
+        self.nav_button(key, label, size).w(size)
+    }
+
+    pub(crate) fn nav_button(
+        &self,
+        key: impl Into<String>,
+        label: impl Into<String>,
+        size: f32,
+    ) -> El {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .h(size)
+            .radius(size * 0.25)
+            .hover(self.nav_hover)
+            .cursor(Cursor::Pointer)
+            .center()
+    }
+
+    pub(crate) fn segments<K: Into<String>, T: Copy + PartialEq + 'static, const N: usize>(
+        &self,
+        scope: &str,
+        current: T,
+        options: [(K, &'static str, T); N],
+        select: impl Fn(&mut UiState, T) + Copy + 'static,
+    ) -> El {
+        let active_idx = options.iter().position(|(_, _, value)| *value == current);
+        let cell = |idx| {
+            el().grid_cell(idx)
                 .h(26.0)
-                .radius(6.0)
-                .continuous_corners()
-                .fill(p.seg_on)
-                .shadow(1.0, 2.0, p.shadow_color(if p.dark { 0.35 } else { 0.14 }))
+                .rounded(6.0)
                 .motion(motion::CONTROL)
-                .lead(motion::LEAD_FAST, motion::CONTROL)
-                .width_leads()
-                .a11y_hidden(),
-        );
+        };
+        let mut root = row()
+            .key(scope)
+            .equal_columns(N.max(1))
+            .padding(2.0)
+            .rounded_frame(8.0, self.seg_bg, self.line);
+        if let Some(sel) = active_idx {
+            // Persistent indicator in the active grid cell paints under all segment labels so it
+            // glides cleanly on `motion::CONTROL` with zero text occlusion or duplicate labels.
+            let shadow = self.shadow_color(if self.dark { 0.35 } else { 0.14 });
+            root = root.child(
+                cell(sel)
+                    .key("seg-indicator")
+                    .fill(self.seg_on)
+                    .shadow(1.0, 2.0, shadow)
+                    .lead(motion::LEAD_FAST, motion::CONTROL)
+                    .width_leads()
+                    .a11y_hidden(),
+            );
+        }
+        for (idx, (key, label, value)) in options.into_iter().enumerate() {
+            let active = current == value;
+            let mut button = cell(idx)
+                .key(key)
+                .px(12.0)
+                .center()
+                .pressable(0.97)
+                .on_press(move |st: &mut UiState| select(st, value))
+                .child(self.choice_label(label, active));
+            if !active {
+                button = button.hover(self.nav_hover);
+            }
+            root = root.child(button);
+        }
+        root
     }
-    for (idx, item) in items.into_iter().enumerate() {
-        root = root.child(item.el.grid_cell(idx));
+
+    fn choice_label(&self, label: &str, active: bool) -> El {
+        self.label(label)
+            .color(if active { self.ink } else { self.ink2 })
     }
-    root
 }
 
-pub fn seg_item(
-    key: impl Into<String>,
-    label: &str,
-    active: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> SegItem {
-    let mut b = el()
-        .key(key)
-        .h(26.0)
-        .px(12.0)
-        .radius(6.0)
-        .continuous_corners()
-        .center()
-        .motion(motion::CONTROL)
-        .press_scale(0.97)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .cursor(Cursor::Pointer)
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(sans(12.0, 500.0))
-                .color(if active { p.ink } else { p.ink2 }),
-        );
-    if !active {
-        b = b.hover(p.nav_hover);
-    }
-    SegItem { el: b, active }
+pub(crate) fn mode_switch(mode: OutboundMode, menu: bool, p: &Palette) -> El {
+    let (scope, keys) = if menu {
+        (
+            "menubar:mode-seg",
+            ["mb-mode-rule", "mb-mode-global", "mb-mode-direct"],
+        )
+    } else {
+        ("main:mode-seg", ["tb-rule", "tb-global", "tb-direct"])
+    };
+    let modes = OutboundMode::ALL;
+    let options = std::array::from_fn::<_, 3, _>(|i| (keys[i], modes[i].label(), modes[i]));
+    p.segments(scope, mode, options, UiState::set_mode)
 }
 
 pub fn pill(label: impl Into<String>, fg: Color, bg: Color, is_mono: bool) -> El {
-    let font = if is_mono {
-        mono(11.0, 500.0)
-    } else {
-        sans(11.0, 500.0)
-    };
+    let font = if is_mono { mono } else { sans };
     el().h(22.0)
         .px(8.0)
         .radius(11.0)
         .fill(bg)
         .center()
-        .child(text(label).font(font).color(fg))
+        .child(styled_text(label, font(11.0, 500.0), fg))
 }
 
 #[must_use]
 pub fn usage_source_badge_colors(usage: &ResolvedUsageView, p: &Palette) -> (Color, Color) {
-    if usage.source_state == UsageSourceState::Unconfigured {
-        (p.ink2, p.tag_bg)
-    } else if usage.is_manual_calibrated() {
-        (p.accent_text, p.accent_soft)
-    } else if usage.is_sync_degraded() {
-        (p.warn_ink, p.warn_soft)
-    } else {
-        match usage.source_state {
-            UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
-            UsageSourceState::LocalEstimate => (p.info_ink, p.info_soft),
-            UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
-        }
+    match usage.source_state {
+        UsageSourceState::Unconfigured => (p.ink2, p.tag_bg),
+        _ if usage.is_manual_calibrated() => (p.accent_text, p.accent_soft),
+        _ if usage.is_sync_degraded() => (p.warn_ink, p.warn_soft),
+        UsageSourceState::ProviderData => (p.good_ink, p.good_soft),
+        UsageSourceState::LocalEstimate => (p.info_ink, p.info_soft),
     }
 }
 
 pub fn tag(label: impl Into<String>, p: &Palette) -> El {
     el().h(20.0)
         .px(6.0)
-        .radius(5.0)
-        .fill(p.tag_bg)
-        .border(1.0, p.line)
+        .framed(5.0, p.tag_bg, p.line)
         .center()
-        .child(text(label).font(sans(11.0, 400.0)).color(p.ink2))
+        .child(p.small(label))
 }
 
 pub fn country_badge_box(code: &str, accented: bool, large: bool, p: &Palette) -> El {
@@ -314,191 +287,157 @@ pub fn country_badge_box(code: &str, accented: bool, large: bool, p: &Palette) -
     } else {
         (26.0, 18.0, 10.0, 4.0)
     };
-    el().size(w, h)
-        .radius(r)
-        .fill(if accented { p.accent_soft } else { p.tag_bg })
-        .border(1.0, if accented { p.accent_line } else { p.line2 })
-        .center()
-        .child(text(code).font(mono(fs, 600.0)).color(if accented {
-            p.accent_text
-        } else {
-            p.ink2
-        }))
-}
-
-pub fn button_primary(
-    key: impl Into<String>,
-    ic: Option<&'static Icon>,
-    label: &str,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let mut inner = row().items_center().gap(6.0);
-    if let Some(ic) = ic {
-        inner = inner.child(icon(ic, 14.0).color(p.accent_ink));
-    }
-    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(p.accent_ink));
-    el().key(key)
-        .h(28.0)
-        .px(12.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.accent_fill)
-        .hover(p.accent_2)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
-        .center()
-        .on_press(on_press)
-        .child(inner)
-}
-
-pub fn button_primary_busy(
-    key: impl Into<String>,
-    ic: &'static Icon,
-    label: &str,
-    busy: bool,
-    disabled: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let mut glyph = icon(ic, 14.0).color(p.accent_ink);
-    if busy {
-        glyph = glyph.looping(LoopSpec::rotation(0.95));
-    }
-    let inner = row()
-        .items_center()
-        .gap(6.0)
-        .child(glyph)
-        .child(text(label).font(sans(12.0, 500.0)).color(p.accent_ink));
-    let mut btn = el()
-        .key(key)
-        .h(28.0)
-        .px(12.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.accent_fill)
-        .center()
-        .child(inner);
-    if busy || disabled {
-        btn = btn.opacity(if busy { 0.75 } else { 0.55 });
+    let (fill, border, ink) = if accented {
+        (p.accent_soft, p.accent_line, p.accent_text)
     } else {
-        btn = btn
-            .hover(p.accent_2)
-            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-            .press_scale(0.97)
-            .cursor(Cursor::Pointer)
-            .on_press(on_press);
-    }
-    btn
-}
-
-pub fn button_tonal(
-    key: impl Into<String>,
-    ic: Option<&'static Icon>,
-    label: &str,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let mut inner = row().items_center().gap(6.0);
-    if let Some(ic) = ic {
-        inner = inner.child(icon(ic, 14.0).color(p.ink2));
-    }
-    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(p.ink));
-    el().key(key)
-        .h(28.0)
-        .px(12.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.tag_bg)
-        .border(1.0, p.line2)
-        .hover(p.nav_active)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
-        .center()
-        .on_press(on_press)
-        .child(inner)
-}
-
-pub fn button_tonal_busy(
-    key: impl Into<String>,
-    ic: &'static Icon,
-    label: &str,
-    busy: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let mut glyph = icon(ic, 14.0).color(p.ink2);
-    if busy {
-        glyph = glyph.looping(LoopSpec::rotation(0.95));
-    }
-    let inner = row()
-        .items_center()
-        .gap(6.0)
-        .child(glyph)
-        .child(text(label).font(sans(12.0, 500.0)).color(p.ink));
-    let mut btn = el()
-        .key(key)
-        .h(28.0)
-        .px(12.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.tag_bg)
-        .border(1.0, p.line2)
-        .center()
-        .child(inner);
-    if busy {
-        btn = btn.opacity(0.75);
-    } else {
-        btn = btn
-            .hover(p.nav_active)
-            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-            .press_scale(0.97)
-            .cursor(Cursor::Pointer)
-            .on_press(on_press);
-    }
-    btn
-}
-
-pub fn button_ghost(
-    key: impl Into<String>,
-    ic: Option<&'static Icon>,
-    label: &str,
-    active: bool,
-    danger: bool,
-    p: &Palette,
-    on_press: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let fg = if danger {
-        p.bad_ink
-    } else if active {
-        p.accent_text
-    } else {
-        p.ink2
+        (p.tag_bg, p.line2, p.ink2)
     };
-    let mut inner = row().items_center().gap(6.0);
-    if let Some(ic) = ic {
-        inner = inner.child(icon(ic, 14.0).color(fg));
-    }
-    inner = inner.child(text(label).font(sans(12.0, 500.0)).color(fg));
-    let mut b = el()
-        .key(key)
-        .h(28.0)
-        .px(10.0)
-        .radius(7.0)
-        .continuous_corners()
-        .hover(p.nav_hover)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
+    el().size(w, h)
+        .framed(r, fill, border)
         .center()
-        .on_press(on_press)
-        .child(inner);
-    if active {
-        b = b.fill(p.accent_soft).border(1.0, p.accent_line);
+        .child(styled_text(code, mono(fs, 600.0), ink))
+}
+
+pub(crate) enum ButtonStyle {
+    Primary,
+    Tonal,
+    Ghost(bool),
+    Danger,
+}
+
+use ButtonStyle::*;
+
+macro_rules! text_buttons {
+    ($($name:ident => $style:ident),*) => {
+        $(
+            pub(crate) fn $name(
+                &self,
+                key: impl Into<String>,
+                label: &str,
+                action: impl Fn(&mut UiState) + 'static,
+            ) -> El {
+                self.render_button(key, $style, None, label, ButtonState::Ready, action)
+            }
+        )*
+    };
+}
+
+impl Palette {
+    pub(crate) fn button(
+        &self,
+        key: impl Into<String>,
+        style: ButtonStyle,
+        icon: &'static Icon,
+        label: &str,
+        action: impl Fn(&mut UiState) + 'static,
+    ) -> El {
+        self.render_button(key, style, Some(icon), label, ButtonState::Ready, action)
     }
-    b
+
+    pub(crate) fn render_button(
+        &self,
+        key: impl Into<String>,
+        style: ButtonStyle,
+        ic: Option<&'static Icon>,
+        label: &str,
+        state: ButtonState,
+        on_press: impl Fn(&mut UiState) + 'static,
+    ) -> El {
+        let p = self;
+        let base = el().key(key).h(28.0).rounded(7.0).center();
+        let (base, fg, hover) = match style {
+            Primary => (base.px(12.0).fill(p.accent_fill), p.accent_ink, p.accent_2),
+            Tonal => (
+                base.px(12.0).fill(p.tag_bg).border(1.0, p.line2),
+                p.ink,
+                p.nav_active,
+            ),
+            Ghost(true) => (
+                base.px(10.0).fill(p.accent_soft).border(1.0, p.accent_line),
+                p.accent_text,
+                p.nav_hover,
+            ),
+            Ghost(false) => (base.px(10.0), p.ink2, p.nav_hover),
+            Danger => (base.px(10.0), p.bad_ink, p.nav_hover),
+        };
+        let glyph = ic.map(|ic| {
+            let color = if matches!(style, Tonal) { p.ink2 } else { fg };
+            let glyph = icon(ic, 14.0).color(color);
+            if matches!(state, ButtonState::Busy) {
+                glyph.looping(LoopSpec::rotation(0.95))
+            } else {
+                glyph
+            }
+        });
+        let content = inline_row(6.0)
+            .children(glyph)
+            .child(p.label(label).color(fg));
+        let btn = base.child(content);
+        match state {
+            ButtonState::Ready => btn.hover(hover).pressable(0.97).on_press(on_press),
+            ButtonState::Busy => btn.opacity(0.75),
+            ButtonState::Disabled => btn.opacity(0.55),
+        }
+    }
+
+    pub(crate) fn ghost(
+        &self,
+        key: impl Into<String>,
+        label: &str,
+        active: bool,
+        action: impl Fn(&mut UiState) + 'static,
+    ) -> El {
+        self.render_button(key, Ghost(active), None, label, ButtonState::Ready, action)
+    }
+
+    text_buttons!(primary => Primary, tonal => Tonal, danger => Danger);
+
+    pub(crate) fn delay_button(
+        &self,
+        key: &str,
+        style: ButtonStyle,
+        label: &str,
+        testing: bool,
+        disabled: bool,
+        action: impl Fn(&mut UiState) + 'static,
+    ) -> El {
+        let (ic, label) = if testing {
+            (&icons::REFRESH, "测速中")
+        } else {
+            (&icons::BOLT, label)
+        };
+        let state = ButtonState::new(testing, disabled);
+        self.render_button(key, style, Some(ic), label, state, action)
+    }
+
+    pub(crate) fn submit(
+        &self,
+        key: &str,
+        label: &str,
+        busy_label: &str,
+        busy: bool,
+        action: fn(&mut UiState),
+    ) -> El {
+        let state = ButtonState::new(busy, false);
+        let icon = busy.then_some(&icons::REFRESH);
+        let text = if busy { busy_label } else { label };
+        self.render_button(key, Primary, icon, text, state, action)
+    }
+}
+pub(crate) enum ButtonState {
+    Ready,
+    Busy,
+    Disabled,
+}
+
+impl ButtonState {
+    pub(crate) fn new(busy: bool, disabled: bool) -> Self {
+        match (busy, disabled) {
+            (true, _) => Self::Busy,
+            (false, true) => Self::Disabled,
+            (false, false) => Self::Ready,
+        }
+    }
 }
 
 pub fn chip(
@@ -509,31 +448,21 @@ pub fn chip(
     p: &Palette,
     on_press: impl Fn(&mut UiState) + 'static,
 ) -> El {
-    let mut content = row().items_center().gap(6.0).shrink().child(
-        text(label)
-            .shrink()
-            .truncate()
-            .font(sans(12.0, 500.0))
-            .color(if active { p.ink } else { p.ink2 }),
-    );
-    if let Some(c) = count {
-        content = content.child(text(c.to_string()).font(mono(11.0, 400.0)).color(p.ink3));
-    }
+    let content = inline_row(6.0)
+        .shrink()
+        .child(p.choice_label(label, active).shrink().truncate())
+        .children(count.map(|c| p.mono_caption(c.to_string())));
+    let (fill, border) = if active {
+        (p.chip_bg, p.line3)
+    } else {
+        (Color::TRANSPARENT, p.line2)
+    };
     el().key(key)
         .h(26.0)
         .px(10.0)
-        .radius(13.0)
-        .continuous_corners()
-        .fill(if active {
-            p.chip_bg
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, if active { p.line3 } else { p.line2 })
+        .rounded_frame(13.0, fill, border)
         .hover(p.nav_hover)
-        .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-        .press_scale(0.97)
-        .cursor(Cursor::Pointer)
+        .pressable(0.97)
         .center()
         .on_press(on_press)
         .child(content)
@@ -547,155 +476,86 @@ pub fn themed_text_input(edit: &TextEdit, style: TextStyle, p: &Palette) -> El {
         .caret(p.input_caret(), p.input_selection())
 }
 
-pub fn search_box(
-    key: &'static str,
-    edit: &TextEdit,
-    placeholder: &str,
-    width: f32,
-    p: &Palette,
-    edit_access: fn(&mut UiState) -> &mut TextEdit,
-    on_change: fn(&mut UiState, &mut rune::Tx),
-) -> El {
-    row()
-        .h(28.0)
-        .w(width)
-        .px(10.0)
-        .radius(7.0)
-        .continuous_corners()
-        .clip_rounded(7.0)
-        .fill(p.field_surface())
-        .border(1.0, p.line)
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-        .items_center()
-        .gap(8.0)
-        .child(icon(&icons::SEARCH, 13.0).color(p.ink3))
-        .child(
-            themed_text_input(edit, sans(12.0, 400.0), p)
-                .key(key)
-                .single_line()
-                .grow(1.0)
-                .shrink()
-                .placeholder(placeholder, p.ink3)
-                .on_edit(edit_access)
-                .on_input_change(on_change),
-        )
-        .child(if edit.text.is_empty() {
-            el().px(5.0)
-                .py(1.0)
-                .radius(4.0)
-                .border(1.0, p.line2)
-                .child(text("⌘F").font(mono(10.0, 400.0)).color(p.ink3))
-        } else {
-            el().key(format!("{key}-clear"))
-                .role("button")
-                .label("清除搜索")
-                .size(22.0, 22.0)
-                .radius(11.0)
-                .cursor(Cursor::Pointer)
-                .hover(p.nav_hover)
-                .center()
-                .child(icon(&icons::CLOSE, 16.0).color(p.ink2))
-                .on_press_tx(move |st: &mut UiState, tx| {
-                    edit_access(st).clear();
-                    on_change(st, tx);
-                    tx.focus(key, true);
-                })
-        })
+#[derive(Clone, Copy)]
+pub(crate) struct SearchField {
+    pub key: &'static str,
+    edit: fn(&mut UiState) -> &mut TextEdit,
+    changed: fn(&mut UiState),
 }
 
-pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
+impl SearchField {
+    const fn new(key: &'static str, edit: fn(&mut UiState) -> &mut TextEdit) -> Self {
+        Self {
+            key,
+            edit,
+            changed: |_| {},
+        }
     }
-    let h = haystack.as_bytes();
-    let n = needle.as_bytes();
-    h.len() >= n.len() && h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
-}
+    pub const PROXIES: Self = Self::new("px-search", |s| &mut s.proxy.search);
+    pub const CHAINS: Self = Self::new("chain-search", |s| &mut s.chain_search);
+    pub const RULES: Self = Self::new("rule-search", |s| &mut s.rules.search);
+    pub const LOGS: Self = Self::new("log-search", |s| &mut s.logs.search);
+    pub const CONNECTIONS: Self = Self {
+        changed: |s| s.connections.confirm = None,
+        ..Self::new("cx-search", |s| &mut s.connections.search)
+    };
+    pub const DNS: Self = Self {
+        changed: |s| s.dns.limit = crate::pages::dns::RECORD_PAGE_SIZE,
+        ..Self::new("dns-search", |s| &mut s.dns.search)
+    };
 
+    pub(crate) fn clear(self, st: &mut UiState) {
+        (self.edit)(st).clear();
+        (self.changed)(st);
+    }
+
+    pub fn render(self, edit: &TextEdit, placeholder: &str, width: f32, p: &Palette) -> El {
+        let key = self.key;
+        inline_row(8.0)
+            .h(28.0)
+            .w(width)
+            .px(10.0)
+            .rounded_frame(7.0, p.field_surface(), p.line)
+            .clip_rounded(7.0)
+            .focus_within_ring(2.5, 1.0, p.focus_ring_color())
+            .child(icon(&icons::SEARCH, 13.0).color(p.ink3))
+            .child(
+                themed_text_input(edit, sans(12.0, 400.0), p)
+                    .key(key)
+                    .single_line()
+                    .grow(1.0)
+                    .shrink()
+                    .placeholder(placeholder, p.ink3)
+                    .on_edit(self.edit)
+                    .on_input_change(move |s: &mut UiState, _| (self.changed)(s)),
+            )
+            .child(if edit.text.is_empty() {
+                el().insets(5.0, 1.0)
+                    .radius(4.0)
+                    .border(1.0, p.line2)
+                    .child(styled_text("⌘F", mono(10.0, 400.0), p.ink3))
+            } else {
+                p.icon_button(format!("{key}-clear"), "清除搜索", 22.0)
+                    .radius(11.0)
+                    .child(icon(&icons::CLOSE, 16.0).color(p.ink2))
+                    .on_press_tx(move |st: &mut UiState, tx| {
+                        self.clear(st);
+                        tx.focus(key, true);
+                    })
+            })
+    }
+}
 /// Formats a trimmed search keyword in CJK corner quotes, capping very long queries so
 /// centered empty-state copy cannot overflow narrow viewports.
 #[must_use]
 pub fn quoted_search_filter(trimmed: &str) -> String {
     const MAX_PREVIEW_CHARS: usize = 24;
-    let mut chars = trimmed.chars();
-    let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
-    if chars.next().is_some() {
+    if let Some((end, _)) = trimmed.char_indices().nth(MAX_PREVIEW_CHARS) {
+        let preview = &trimmed[..end];
         format!("「{preview}…」")
     } else {
         format!("「{trimmed}」")
     }
-}
-
-/// Distinguishes a genuinely empty table from an active filter/search yielding zero matches.
-pub enum TableEmptyReason<'a> {
-    /// Underlying collection is genuinely empty.
-    NoData(&'a str),
-    /// Underlying collection has `total` items, none matching `filter_parts`.
-    NoMatch {
-        total: usize,
-        item_noun: &'a str,
-        filter_parts: &'a [String],
-        clear_btn_key: &'static str,
-    },
-}
-
-/// Centered table empty state shared by Connections, Rules, and Logs, aligned with
-/// `proxies::nodes_empty_box` copy and reset action conventions.
-pub fn table_empty_state(
-    key: &'static str,
-    reason: TableEmptyReason<'_>,
-    p: &Palette,
-    on_clear: impl Fn(&mut UiState) + 'static,
-) -> El {
-    let content = match reason {
-        TableEmptyReason::NoData(empty_label) => col()
-            .items_center()
-            .child(text(empty_label).font(sans(13.0, 400.0)).color(p.ink3)),
-        TableEmptyReason::NoMatch {
-            total,
-            item_noun,
-            filter_parts,
-            clear_btn_key,
-        } => {
-            let headline = if filter_parts.is_empty() {
-                text(format!("没有符合当前筛选条件的{item_noun}"))
-                    .font(sans(13.0, 400.0))
-                    .color(p.ink3)
-            } else {
-                let what = filter_parts.join(" · ");
-                let prefix = "没有符合 ";
-                let full = format!("{prefix}{what} 的{item_noun}");
-                let highlight = Span::new(prefix.len(), prefix.len() + what.len())
-                    .weight(500.0)
-                    .color(p.ink2);
-                text(full)
-                    .font(sans(13.0, 400.0))
-                    .color(p.ink3)
-                    .spans(vec![highlight])
-                    .max_w(560.0)
-                    .truncate()
-            };
-
-            col()
-                .items_center()
-                .gap(12.0)
-                .child(
-                    col().items_center().gap(4.0).child(headline).child(
-                        text(format!("当前共有 {total} 条{item_noun}"))
-                            .font(sans(11.0, 400.0))
-                            .color(p.ink3),
-                    ),
-                )
-                .child(button_tonal(clear_btn_key, None, "清除筛选", p, on_clear))
-        }
-    };
-
-    el().key(key)
-        .w_full()
-        .py(40.0)
-        .px(24.0)
-        .center()
-        .child(content)
 }
 
 /// Four-bar signal strength meter + colored latency readout (`<100ms` good, `<180ms` warn, else bad).
@@ -707,104 +567,80 @@ pub fn latency_meter(status: DelayStatus, p: &Palette) -> El {
         DelayStatus::Failed => ("失败".into(), p.bad_ink, p.bad, 0),
         DelayStatus::Timeout => ("超时".into(), p.warn_ink, p.warn, 0),
         DelayStatus::Success(ms) => {
-            let (tc, bc, bars) = if ms < 100 {
-                (p.good_ink, p.good, 4)
-            } else if ms < 180 {
-                (p.warn_ink, p.warn, 3)
-            } else {
-                (p.bad_ink, p.bad, 2)
-            };
+            let (tc, bc, _, bars) = p.latency(ms);
             (format!("{ms} ms"), tc, bc, bars)
         }
     };
 
-    let bars: Vec<El> = [4.0, 6.0, 8.0, 10.0]
-        .into_iter()
-        .enumerate()
-        .map(|(i, h)| {
-            let mut bar = el().size(3.0, h).radius(1.0).fill(if testing {
-                p.accent_fill
-            } else if i < lit_bars {
-                bar_color
-            } else {
-                p.switch_off
-            });
-            if testing {
-                bar = bar.looping(LoopSpec::opacity(0.9, i as f64 * 0.14, 0.25, 1.0));
-            }
-            bar
-        })
-        .collect();
+    let bars = [4.0, 6.0, 8.0, 10.0].into_iter().enumerate().map(|(i, h)| {
+        let mut bar = el().size(3.0, h).radius(1.0).fill(if testing {
+            p.accent_fill
+        } else if i < lit_bars {
+            bar_color
+        } else {
+            p.switch_off
+        });
+        if testing {
+            bar = bar.looping(LoopSpec::opacity(0.9, i as f64 * 0.14, 0.25, 1.0));
+        }
+        bar
+    });
 
-    row()
-        .items_center()
-        .gap(8.0)
-        .child(text(label).font(mono(12.0, 400.0)).color(text_color))
-        .child(row().items_end().gap(2.0).h(10.0).children(bars))
+    inline_row(8.0)
+        .child(styled_text(label, mono(12.0, 400.0), text_color))
+        .child(bottom_row(2.0).h(10.0).children(bars))
+}
+
+fn progress_color(muted: bool, p: &Palette) -> Color {
+    if muted {
+        p.ink3.alpha(0.55)
+    } else {
+        p.accent_fill
+    }
 }
 
 pub fn progress_bar(ratio: f32, width: f32, muted: bool, p: &Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
     let fill_w = (width * clamped).max(if clamped > 0.0 { 2.0 } else { 0.0 });
-    let bar = el()
-        .size(fill_w, 4.0)
-        .radius(2.0)
-        .fill(if muted {
-            p.ink3.alpha(0.55)
-        } else {
-            p.accent_fill
-        })
+    let fill = bar(4.0, progress_color(muted, p))
+        .w(fill_w)
         .motion(motion::SURFACE);
-    el().size(width, 4.0)
-        .radius(2.0)
-        .fill(p.bar_track)
-        .child(bar)
+    bar(4.0, p.bar_track).w(width).child(fill)
+}
+
+fn bar(height: f32, color: Color) -> El {
+    el().h(height).radius(height * 0.5).fill(color)
 }
 
 /// Full-width fluid progress bar that scales cleanly to its container at any window size.
 pub fn progress_bar_fluid(ratio: f32, muted: bool, p: &Palette) -> El {
-    let clamped = ratio.clamp(0.0, 1.0);
-    let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
-    if clamped > 0.0 {
-        let bar = el()
-            .w_frac(clamped.max(0.015))
-            .h(4.0)
-            .radius(2.0)
-            .fill(if muted {
-                p.ink3.alpha(0.55)
-            } else {
-                p.accent_fill
-            })
-            .motion(motion::SURFACE);
-        track = track.child(bar);
-    }
-    track
+    progress_bar_fluid_colored(ratio, progress_color(muted, p), p)
 }
 
 /// Full-width fluid progress bar tinted with a specific semantic slot color (used for rule hits).
 pub fn progress_bar_fluid_colored(ratio: f32, fill_color: Color, p: &Palette) -> El {
+    fluid_bar(ratio, fill_color, 4.0, true, p)
+}
+
+pub(crate) fn fluid_bar(ratio: f32, color: Color, height: f32, animated: bool, p: &Palette) -> El {
     let clamped = ratio.clamp(0.0, 1.0);
-    let mut track = el().w_full().h(4.0).radius(2.0).fill(p.bar_track);
+    let mut track = bar(height, p.bar_track).w_full();
     if clamped > 0.0 {
-        track = track.child(
-            el().w_frac(clamped.max(0.015))
-                .h(4.0)
-                .radius(2.0)
-                .fill(fill_color)
-                .motion(motion::SURFACE),
-        );
+        let fill = bar(height, color).w_frac(clamped.max(0.015));
+        track = track.child(if animated {
+            fill.motion(motion::SURFACE)
+        } else {
+            fill
+        });
     }
     track
 }
 
 /// Sleek 2pt indeterminate light-sweep bar for active background probes, syncs, and update checks.
 pub fn shimmer_bar(key: impl Into<String>, p: &Palette) -> El {
-    el().key(key)
-        .w_full()
-        .h(2.0)
-        .radius(1.0)
+    bar(2.0, p.bar_track)
+        .full_width(key)
         .clip_rounded(1.0)
-        .fill(p.bar_track)
         .child(
             el().w_frac(0.36)
                 .h_full()
@@ -815,16 +651,23 @@ pub fn shimmer_bar(key: impl Into<String>, p: &Palette) -> El {
 }
 
 pub fn app_avatar(letter: &str, app_name: &str, size: f32, p: &Palette) -> El {
+    let (bg, ink) = p.app_badge_pair(app_name);
+    let (radius, font_size) = if size >= 32.0 {
+        (9.0, 13.0)
+    } else {
+        (R_SM, 10.0)
+    };
     el().size(size, size)
-        .radius(if size >= 32.0 { 9.0 } else { R_SM })
-        .fill(p.app_badge_color(app_name))
-        .border(1.0, Color::WHITE.alpha(0.14))
+        .framed(radius, bg, Color::WHITE.alpha(0.14))
         .center()
-        .child(
-            text(letter)
-                .font(sans(if size >= 32.0 { 13.0 } else { 10.0 }, 600.0))
-                .color(p.app_badge_ink(app_name)),
-        )
+        .child(styled_text(letter, sans(font_size, 600.0), ink))
+}
+
+fn notice_close(key: &str, p: &Palette, close: fn(&mut UiState)) -> El {
+    p.icon_button(key, "关闭提示", 22.0)
+        .radius(5.0)
+        .on_press(close)
+        .child(icon(&icons::CLOSE, 12.0).color(p.ink2))
 }
 
 pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
@@ -835,121 +678,48 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
         ToastLevel::Warning => p.warn,
         ToastLevel::Error => p.bad,
     };
-    let mut inner = col()
+    let title = styled_text(&toast.title, sans(13.0, 500.0).lh(18.0), p.ink);
+    let header = row().key("toast-header").items_start().gap(8.0).children([
+        dot(7.0, dot_color).mt(5.5),
+        title.key("toast-title").flexible().wrap(),
+        notice_close("toast-close", p, UiState::dismiss_toast),
+    ]);
+    let mut inner = stack(8.0)
         .key("toast-card-body")
-        .w_full()
         .padding(14.0)
-        .gap(8.0)
-        .radius(R_MD)
-        .continuous_corners()
+        .rounded(R_MD)
         .clip_rounded(R_MD)
-        .child(
-            row()
-                .key("toast-header")
-                .items_start()
-                .gap(8.0)
-                .child(el().size(7.0, 7.0).mt(5.5).radius(3.5).fill(dot_color))
-                .child(
-                    text(&toast.title)
-                        .key("toast-title")
-                        .font(sans(13.0, 500.0).lh(18.0))
-                        .color(p.ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                )
-                .child(
-                    el().key("toast-close")
-                        .role("button")
-                        .label("关闭提示")
-                        .size(22.0, 22.0)
-                        .radius(5.0)
-                        .hover(p.nav_hover)
-                        .cursor(Cursor::Pointer)
-                        .center()
-                        .on_press(|st: &mut UiState| {
-                            st.app.toast = None;
-                            st.toast_details_open = false;
-                            st.toast_shown_at = None;
-                        })
-                        .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
-                ),
-        );
+        .child(header);
+    let fixed = |key: &str, item: El| item.key(key).transition(Transition::none());
     if let Some(summary) = &toast.summary {
-        inner = inner.child(
-            text(summary)
-                .key("toast-summary")
-                .font(sans(12.0, 400.0).lh(17.0))
-                .color(p.ink2)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-                .transition(Transition::none()),
-        );
+        let text = styled_text(summary, sans(12.0, 400.0).lh(17.0), p.ink2);
+        inner = inner.child(fixed("toast-summary", text.paragraph()));
     }
     if let Some(detail) = &toast.detail {
+        let action = |key: &str, label: &str, color| {
+            fixed(key, el())
+                .insets(6.0, 2.0)
+                .radius(4.0)
+                .hover(p.nav_hover)
+                .cursor(Cursor::Pointer)
+                .child(styled_text(label, sans(11.0, 500.0), color))
+        };
+        let mut actions = fixed("toast-actions", split_row(8.0));
         if s.toast_details_open {
             let copy_text = detail.clone();
-            inner = inner
+            let text = styled_text(detail, mono(11.0, 400.0).lh(15.0), p.ink2);
+            let body = el()
+                .w_full()
+                .padding(8.0)
+                .rounded_frame(6.0, p.field_bg, p.line);
+            inner = inner.child(
+                fixed("toast-detail-box", body).child(text.key("toast-detail-text").paragraph()),
+            );
+            actions = actions
+                .child(fixed("toast-actions-spacer", el().grow(1.0)))
                 .child(
-                    el().key("toast-detail-box")
-                        .w_full()
-                        .padding(8.0)
-                        .radius(6.0)
-                        .continuous_corners()
-                        .fill(p.field_bg)
-                        .border(1.0, p.line)
-                        .transition(Transition::none())
-                        .child(
-                            text(detail)
-                                .key("toast-detail-text")
-                                .font(mono(11.0, 400.0).lh(15.0))
-                                .color(p.ink2)
-                                .w_full()
-                                .min_w(0.0)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    row()
-                        .key("toast-actions")
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap(8.0)
-                        .transition(Transition::none())
-                        .child(
-                            el().key("toast-actions-spacer")
-                                .grow(1.0)
-                                .transition(Transition::none()),
-                        )
-                        .child(
-                            el().key("toast-copy")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(p.nav_hover)
-                                .cursor(Cursor::Pointer)
-                                .transition(Transition::none())
-                                .on_press_tx(move |_: &mut UiState, tx| {
-                                    tx.copy(copy_text.clone());
-                                })
-                                .child(text("复制详情").font(sans(11.0, 500.0)).color(p.ink2)),
-                        )
-                        .child(
-                            el().key("toast-collapse")
-                                .px(6.0)
-                                .py(2.0)
-                                .radius(4.0)
-                                .hover(p.nav_hover)
-                                .cursor(Cursor::Pointer)
-                                .transition(Transition::none())
-                                .on_press_tx(|st: &mut UiState, tx| {
-                                    st.toast_details_open = false;
-                                    tx.instant();
-                                })
-                                .child(text("收起").font(sans(11.0, 500.0)).color(p.accent)),
-                        ),
+                    action("toast-copy", "复制详情", p.ink2)
+                        .on_press_tx(move |_: &mut UiState, tx| tx.copy(copy_text.clone())),
                 );
         } else {
             let hint = if toast.summary.is_some() {
@@ -957,131 +727,261 @@ pub fn toast_card(s: &UiState, p: &Palette) -> Option<El> {
             } else {
                 "点击右侧「详情」查看原始诊断信息"
             };
-            inner = inner.child(
-                row()
-                    .key("toast-actions")
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(8.0)
-                    .transition(Transition::none())
-                    .child(
-                        text(hint)
-                            .key("toast-hint")
-                            .font(sans(11.0, 400.0))
-                            .color(p.ink3)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .transition(Transition::none()),
-                    )
-                    .child(
-                        el().key("toast-more")
-                            .px(6.0)
-                            .py(2.0)
-                            .radius(4.0)
-                            .hover(p.nav_hover)
-                            .cursor(Cursor::Pointer)
-                            .transition(Transition::none())
-                            .on_press_tx(|st: &mut UiState, tx| {
-                                st.toast_details_open = true;
-                                tx.instant();
-                            })
-                            .child(text("详情").font(sans(11.0, 500.0)).color(p.accent)),
-                    ),
-            );
+            actions = actions.child(fixed("toast-hint", p.caption(hint).flexible()));
         }
+        let open = !s.toast_details_open;
+        let (key, label) = if open {
+            ("toast-more", "详情")
+        } else {
+            ("toast-collapse", "收起")
+        };
+        inner = inner.child(actions.child(action(key, label, p.accent).on_press_tx(
+            move |st: &mut UiState, tx| {
+                st.toast_details_open = open;
+                tx.instant();
+            },
+        )));
     }
     Some(
-        el().key("toast-card")
-            .w(380.0)
-            .radius(R_MD)
-            .continuous_corners()
-            .backdrop_blur(14.0)
-            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
-            .border(1.0, p.line2)
-            .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
-            .transition(
-                Transition::offset(0.0, 14.0)
-                    .combined(Transition::opacity())
-                    .springs(motion::OVERLAY_SPRINGS),
-            )
-            .child(inner),
+        notice_surface(
+            el().key("toast-card").w(380.0),
+            p.line2,
+            Transition::offset(0.0, 14.0),
+            p,
+        )
+        .child(inner),
     )
+}
+
+fn notice_surface(base: El, border: Color, entrance: Transition, p: &Palette) -> El {
+    let fill = p.pop.alpha(if p.dark { 0.88 } else { 0.92 });
+    base.rounded_frame(R_MD, fill, border)
+        .backdrop_blur(14.0)
+        .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
+        .transition(crate::layout::overlay_transition(entrance))
 }
 
 pub fn sysproxy_takeover_card(s: &UiState, p: &Palette) -> Option<El> {
     let prompt = s.app.sysproxy_takeover.as_ref()?;
-    Some(
-        col()
-            .key("sysproxy-takeover-card")
-            .w(400.0)
-            .padding(14.0)
-            .gap(10.0)
-            .radius(R_MD)
-            .continuous_corners()
-            .backdrop_blur(14.0)
-            .fill(p.pop.alpha(if p.dark { 0.88 } else { 0.92 }))
-            .border(1.0, p.warn.alpha(0.55))
-            .shadow(10.0, 28.0, p.shadow_color(if p.dark { 0.55 } else { 0.20 }))
-            .transition(
-                Transition::scale(0.96)
-                    .combined(Transition::opacity())
-                    .springs(motion::OVERLAY_SPRINGS),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(el().size(7.0, 7.0).radius(3.5).fill(p.warn))
-                    .child(
-                        text(prompt.title())
-                            .font(sans(13.0, 600.0))
-                            .color(p.ink)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        el().key("sysproxy-takeover-close")
-                            .role("button")
-                            .label("关闭提示")
-                            .size(22.0, 22.0)
-                            .radius(5.0)
-                            .hover(p.nav_hover)
-                            .cursor(Cursor::Pointer)
-                            .center()
-                            .on_press(|st: &mut UiState| st.dismiss_sysproxy_takeover())
-                            .child(icon(&icons::CLOSE, 12.0).color(p.ink2)),
-                    ),
-            )
-            .child(
-                text(prompt.summary())
-                    .font(sans(12.0, 400.0).lh(18.0))
-                    .color(p.ink2)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap(),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .justify_end()
-                    .items_center()
-                    .gap(8.0)
-                    .child(button_tonal(
-                        "sysproxy-takeover-cancel",
-                        None,
-                        "取消",
-                        p,
-                        UiState::dismiss_sysproxy_takeover,
-                    ))
-                    .child(button_primary(
-                        "sysproxy-takeover-confirm",
-                        None,
-                        "仍然接管",
-                        p,
-                        UiState::confirm_sysproxy_takeover,
-                    )),
-            ),
-    )
+    let card = col()
+        .key("sysproxy-takeover-card")
+        .w(400.0)
+        .padding(14.0)
+        .gap(10.0);
+    let card = notice_surface(card, p.warn.alpha(0.55), Transition::scale(0.96), p);
+    Some(takeover_content(card, prompt, false, p))
+}
+
+pub(crate) fn takeover_content(
+    card: El,
+    prompt: &meowoo_model::SystemProxyTakeoverPrompt,
+    compact: bool,
+    p: &Palette,
+) -> El {
+    let (prefix, size, title_size, body) = if compact {
+        ("mb-", 6.0, 12.0, sans(11.5, 400.0).lh(17.0))
+    } else {
+        ("", 7.0, 13.0, sans(12.0, 400.0).lh(18.0))
+    };
+    let mut header = full_row(size + 1.0)
+        .child(dot(size, p.warn))
+        .child(styled_text(prompt.title(), sans(title_size, 600.0), p.ink).flexible());
+    if !compact {
+        header = header.child(notice_close(
+            "sysproxy-takeover-close",
+            p,
+            UiState::dismiss_sysproxy_takeover,
+        ));
+    }
+    let cancel = [prefix, "sysproxy-takeover-cancel"].concat();
+    let confirm = [prefix, "sysproxy-takeover-confirm"].concat();
+    let actions = full_row(8.0)
+        .justify_end()
+        .child(p.tonal(cancel, "取消", UiState::dismiss_sysproxy_takeover))
+        .child(p.primary(confirm, "仍然接管", UiState::confirm_sysproxy_takeover));
+    card.child(header)
+        .child(styled_text(prompt.summary(), body, p.ink2).paragraph())
+        .child(actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn search_clear_returns_keyboard_focus_to_the_matching_editor_only() {
+        fn view(s: &UiState, _: &mut rune::Cx<UiState>) -> El {
+            let p = Palette::light();
+            let inputs = [
+                (SearchField::PROXIES, &s.proxy.search),
+                (SearchField::CHAINS, &s.chain_search),
+                (SearchField::RULES, &s.rules.search),
+                (SearchField::LOGS, &s.logs.search),
+                (SearchField::CONNECTIONS, &s.connections.search),
+                (SearchField::DNS, &s.dns.search),
+            ];
+            stack(4.0).children(inputs.map(|(field, edit)| field.render(edit, "", 230.0, &p)))
+        }
+
+        let mut state = UiState::new(Default::default(), None);
+        state.connections.confirm = Some((vec!["pending".into()], 1));
+        state.dns.limit = usize::MAX;
+        let keys = [
+            "px-search",
+            "chain-search",
+            "rule-search",
+            "log-search",
+            "cx-search",
+            "dns-search",
+        ];
+        for edit in [
+            &mut state.proxy.search,
+            &mut state.chain_search,
+            &mut state.rules.search,
+            &mut state.logs.search,
+            &mut state.connections.search,
+            &mut state.dns.search,
+        ] {
+            edit.replace_text("draft");
+        }
+        let mut rt = Runtime::new(state, view, (300.0, 300.0), Env::new(false, 2.0));
+        rt.frame(0.0);
+        for (index, key) in keys.iter().enumerate() {
+            let time = (index + 1) as f64;
+            let (x, y) = rt.find(&format!("{key}-clear")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(time);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text((*key).into()),
+                mods: Default::default(),
+            });
+            rt.frame(time + 0.01);
+            let s = &rt.state;
+            let edits = [
+                &s.proxy.search,
+                &s.chain_search,
+                &s.rules.search,
+                &s.logs.search,
+                &s.connections.search,
+                &s.dns.search,
+            ];
+            for (i, edit) in edits.iter().enumerate() {
+                assert_eq!(edit.text, if i <= index { keys[i] } else { "draft" });
+                assert_eq!(edit.focused, i == index);
+            }
+            assert_eq!(s.connections.confirm.is_some(), index < 4);
+            assert_eq!(
+                s.dns.limit,
+                if index < 5 {
+                    usize::MAX
+                } else {
+                    crate::pages::dns::RECORD_PAGE_SIZE
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn busy_and_disabled_buttons_keep_their_opacity_and_ignore_clicks() {
+        fn view(_: &UiState, _: &mut rune::Cx<UiState>) -> El {
+            let p = Palette::dark();
+            let press = |ui: &mut UiState| ui.go(meowoo_model::Page::Settings);
+            col()
+                .child(p.render_button(
+                    "busy",
+                    Primary,
+                    Some(&icons::PROXIES),
+                    "Busy",
+                    ButtonState::new(true, true),
+                    press,
+                ))
+                .child(p.render_button(
+                    "disabled",
+                    Primary,
+                    Some(&icons::PROXIES),
+                    "Disabled",
+                    ButtonState::new(false, true),
+                    press,
+                ))
+                .child(p.render_button(
+                    "loading",
+                    Tonal,
+                    Some(&icons::PROXIES),
+                    "Loading",
+                    ButtonState::new(true, false),
+                    press,
+                ))
+                .child(p.render_button(
+                    "ready",
+                    Tonal,
+                    Some(&icons::PROXIES),
+                    "Ready",
+                    ButtonState::new(false, false),
+                    press,
+                ))
+        }
+        let state = UiState::new(Default::default(), None);
+        let mut rt = Runtime::new(state, view, (400.0, 300.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        for (index, (key, opacity)) in [
+            ("busy", 0.75),
+            ("disabled", 0.55),
+            ("loading", 0.75),
+            ("ready", 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some((_, actual)) = rt.presented(key) else {
+                panic!("missing {key}")
+            };
+            assert!((actual - opacity).abs() < 0.01, "{key} opacity {actual}");
+            let Some((x, y)) = rt.find(key) else {
+                panic!("missing {key}")
+            };
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame((index + 1) as f64 * 0.1);
+            assert_eq!(
+                rt.state.app.page == meowoo_model::Page::Settings,
+                key == "ready",
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_and_menu_share_the_correct_logo_level_across_display_scales() {
+        for (scale, edge) in [(1.0, 32), (2.0, 64), (3.0, 256)] {
+            let icon = brand_logo_pixels(26.0 * scale);
+            assert!(std::ptr::eq(icon, brand_logo_pixels(28.0 * scale)));
+            assert_eq!(icon.size(), (edge, edge));
+        }
+        for (px, side) in [
+            (16.0, 256),
+            (16.1, 32),
+            (32.0, 32),
+            (32.1, 64),
+            (64.0, 64),
+            (64.1, 256),
+        ] {
+            assert_eq!(brand_logo_pixels(px).size(), (side, side));
+        }
+    }
+
+    #[test]
+    fn window_and_menu_share_the_original_full_resolution_logo() {
+        let pixels = brand_logo_pixels(256.0);
+        assert!(std::ptr::eq(pixels, brand_logo_pixels(256.0)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while pixels.size() == (0, 0) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(pixels.size(), (256, 256));
+        let rgba = BRAND_LOGO_RGBA.as_chunks::<4>().0;
+        assert!(rgba.iter().any(|p| p[3] == 255));
+        assert!(rgba.iter().any(|p| p[3] == 0));
+    }
 }

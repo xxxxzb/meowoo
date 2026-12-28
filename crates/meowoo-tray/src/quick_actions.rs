@@ -4,10 +4,6 @@ use std::net::IpAddr;
 use meowoo_model::format::{format_bytes, redact_urls_in_text};
 use meowoo_model::{AppState, OutboundMode, Port, ProxyNode, ResolvedUsageView, UsageAlertLevel};
 
-use crate::bridge::TrayInputs;
-use meowoo_model::api::DelayStatus;
-use meowoo_model::stats::UsageOutlook;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCopy {
     Address,
@@ -17,9 +13,9 @@ pub enum TrayCopy {
 impl TrayCopy {
     #[must_use]
     pub fn text(self, port: Port) -> String {
-        let address = format!("http://127.0.0.1:{port}");
+        let address = format_args!("http://127.0.0.1:{port}");
         match self {
-            Self::Address => address,
+            Self::Address => address.to_string(),
             Self::Terminal => format!(
                 "export http_proxy={address} https_proxy={address} all_proxy=socks5h://127.0.0.1:{port}"
             ),
@@ -64,10 +60,24 @@ pub struct TrayQuickActions {
 }
 
 impl TrayQuickActions {
-    pub(crate) fn from_app(app: &AppState, inputs: &TrayInputs<'_>) -> Self {
+    #[must_use]
+    pub fn copy_port(app: &AppState) -> Option<Port> {
+        app.active_port.filter(|_| Self::ready(app))
+    }
+
+    #[must_use]
+    pub fn can_check(app: &AppState) -> bool {
+        !app.exit_pending && Self::copy_port(app).is_some()
+    }
+
+    fn ready(app: &AppState) -> bool {
+        app.core_is_serving() && !app.update_restore.is_active()
+    }
+
+    pub(crate) fn from_app(app: &AppState) -> Self {
+        let settings = &app.settings;
         let usage = app.resolved_active_subscription_usage();
-        let ready = app.core_is_serving() && !app.update_restore.is_active();
-        let copy_port = app.active_port.filter(|_| ready);
+        let ready = Self::ready(app);
         let chain =
             if ready && (app.mode != OutboundMode::Global || app.global_proxy_group().is_some()) {
                 app.primary_chain()
@@ -79,98 +89,111 @@ impl TrayQuickActions {
             .filter_map(|name| app.proxy_page_group(name))
             .filter(|node| node.is_selectable())
             .collect::<Vec<_>>();
-        let exit_line = if !ready {
-            "出口 · 内核未就绪".into()
-        } else if app.mode == OutboundMode::Direct || chain.last().is_some_and(|n| n == "DIRECT") {
-            "出口 · 直连".into()
-        } else if matches!(
-            chain.last().map(String::as_str),
-            Some("REJECT" | "REJECT-DROP")
-        ) {
-            "出口 · 拒绝连接".into()
-        } else if let Some(leaf) = chain
-            .last()
-            .filter(|n| !app.proxies.proxies.get(*n).is_some_and(ProxyNode::is_group))
-        {
-            let name = if inputs.privacy {
-                "已隐藏".into()
-            } else {
-                menu_name(leaf)
-            };
-            let delay = delay_label(app, leaf, &groups);
-            format!("出口 · {name} · {delay}")
-        } else {
-            "出口 · 暂无节点".into()
+        let leaf = chain.last().map(String::as_str);
+        let node = leaf.and_then(|name| app.proxies.proxies.get(name));
+        let exit_line = match (app.mode, leaf) {
+            _ if !ready => "出口 · 内核未就绪".into(),
+            (OutboundMode::Direct, _) | (_, Some("DIRECT")) => "出口 · 直连".into(),
+            (_, Some("REJECT" | "REJECT-DROP")) => "出口 · 拒绝连接".into(),
+            (_, Some(name)) if !node.is_some_and(ProxyNode::is_group) => {
+                node_line(app, &groups, name, node, None)
+            }
+            _ => "出口 · 暂无节点".into(),
         };
         Self {
-            subscriptions: subscriptions(app, inputs.privacy),
+            subscriptions: subscriptions(app),
             exit_line,
             usage_line: usage_line(&usage),
-            budget: usage
-                .remaining_bytes
-                .filter(|&v| v > 0)
-                .and_then(|_| usage.budget_label()),
-            favorites: shortcuts("常用节点", inputs.favorites, app, &groups, inputs.privacy),
-            recent: shortcuts("最近使用", inputs.recent, app, &groups, inputs.privacy),
-            copy_port,
-            check_title: check_title(app, inputs, ready),
-            check_enabled: copy_port.is_some() && !inputs.exit_pending,
+            budget: match usage.remaining_bytes {
+                Some(1..) => usage.budget_label(),
+                _ => None,
+            },
+            favorites: shortcuts("常用节点", settings.favorite_nodes(), app, &groups),
+            recent: shortcuts("最近使用", settings.recent_nodes(), app, &groups),
+            copy_port: Self::copy_port(app),
+            check_title: check_title(app, ready),
+            check_enabled: Self::can_check(app),
         }
     }
 }
 
 pub(crate) fn menu_name(raw: &str) -> String {
-    let redacted;
-    let name = if raw.contains("://") {
-        redacted = redact_urls_in_text(raw);
-        &redacted
-    } else {
-        raw
-    };
-    let chars = name.trim().chars().filter(|c| !c.is_control());
-    let label: String = if chars.clone().nth(30).is_some() {
-        let tail: Vec<_> = chars.clone().rev().take(7).collect();
-        chars
-            .take(22)
-            .chain(['…'])
-            .chain(tail.into_iter().rev())
-            .collect()
-    } else {
-        chars.collect()
-    };
-    if label.contains('&') {
-        label.replace('&', "&&")
-    } else {
-        label
-    }
+    menu_label(raw, None)
 }
 
-fn subscriptions(app: &AppState, privacy: bool) -> TrayChoiceMenu {
-    let active = app.active_subscription();
-    let mut title = "暂无订阅".into();
-    let choices = app
-        .settings
-        .subscriptions
-        .iter()
-        .enumerate()
-        .map(|(idx, sub)| {
-            let label = if privacy || sub.name.trim().is_empty() {
-                format!("订阅 {}", idx + 1)
-            } else {
-                menu_name(&app.settings.subscription_label(sub))
-            };
-            let selected = active.is_some_and(|s| s.id == sub.id);
-            if selected {
-                title = format!("切换订阅 · {label}");
+pub(crate) fn menu_label(raw: &str, delay: Option<u16>) -> String {
+    // C1 controls begin with 0xc2. URLs and menu mnemonics also need the full text path.
+    const SPECIAL: [bool; 256] = {
+        let mut flags = [false; 256];
+        let mut i = 0;
+        while i < flags.len() {
+            flags[i] = matches!(i as u8, 0..=31 | 127 | 0xc2 | b'&' | b':');
+            i += 1;
+        }
+        flags
+    };
+    let mut digits = std::fmt::NumBuffer::new();
+    let ms = delay.map(|v| v.format_into(&mut digits));
+    let name = raw.trim();
+    let suffix = ms.map_or(0, |n| n.len() + "  ( ms)".len());
+    let mut label = String::with_capacity(name.len().min(120) + suffix);
+    if name.len() <= 120
+        && (name.len() <= 30 || name.chars().count() <= 30)
+        && !name.bytes().any(|b| SPECIAL[b as usize])
+    {
+        label.push_str(name);
+    } else {
+        let redacted = raw.contains("://").then(|| redact_urls_in_text(raw));
+        let name = redacted.as_deref().map_or(name, str::trim);
+        let mut chars = name.chars().filter(|c| !c.is_control());
+        let mut append = |ch| {
+            label.push(ch);
+            if ch == '&' {
+                label.push('&');
             }
-            TrayChoice {
-                label,
-                selected,
-                target: TraySelection::SwitchSubscription(sub.id.clone()),
-            }
-        })
-        .collect();
-    TrayChoiceMenu { title, choices }
+        };
+        if chars.clone().nth(30).is_some() {
+            let tail: [_; 7] = std::array::from_fn(|_| chars.next_back());
+            chars.take(22).for_each(&mut append);
+            append('…');
+            tail.into_iter().rev().flatten().for_each(append);
+        } else {
+            chars.for_each(append);
+        }
+        label.shrink_to(label.len() + suffix);
+    }
+    if let Some(ms) = ms {
+        label.push_str("  (");
+        label.push_str(ms);
+        label.push_str(" ms)");
+    }
+    label
+}
+
+fn subscriptions(app: &AppState) -> TrayChoiceMenu {
+    let settings = &app.settings;
+    let mut title = None;
+    let mut choices = Vec::with_capacity(settings.subscriptions.len());
+    for (index, sub) in settings.subscriptions.iter().enumerate() {
+        let label = if settings.privacy_mode || sub.name.trim().is_empty() {
+            format!("订阅 {}", index + 1)
+        } else {
+            menu_name(&settings.subscription_label(sub))
+        };
+        let selected = settings.active_subscription_id.as_ref() == Some(&sub.id);
+        if selected {
+            title = Some(format!("切换订阅 · {label}"));
+        }
+        choices.push(TrayChoice {
+            label,
+            selected,
+            target: TraySelection::SwitchSubscription(sub.id.clone()),
+        });
+    }
+    TrayChoiceMenu {
+        title: title.unwrap_or_else(|| "暂无订阅".into()),
+        choices,
+    }
 }
 
 fn shortcuts(
@@ -178,33 +201,25 @@ fn shortcuts(
     names: &[String],
     app: &AppState,
     groups: &[&ProxyNode],
-    privacy: bool,
 ) -> TrayChoiceMenu {
     let mut seen = HashSet::new();
     let mut choices = Vec::new();
+    let names = if groups.is_empty() { &[] } else { names };
     for name in names {
-        if !seen.insert(name)
-            || !app
-                .proxies
-                .proxies
-                .get(name)
-                .is_some_and(|n| !n.is_group() && !n.is_builtin() && !n.hidden.unwrap_or(false))
-        {
+        let Some(node) = app.proxies.proxies.get(name) else {
+            continue;
+        };
+        if node.is_group() || node.is_builtin() || node.hidden == Some(true) {
             continue;
         }
-        let Some(group) = groups
-            .iter()
-            .find(|g| g.all.as_ref().is_some_and(|all| all.contains(name)))
-        else {
+        if names.len() > 1 && !seen.insert(name) {
+            continue;
+        }
+        let Some(group) = groups.iter().find(|g| includes(g, name)) else {
             continue;
         };
-        let display = if privacy {
-            format!("节点 {}", choices.len() + 1)
-        } else {
-            menu_name(name)
-        };
         choices.push(TrayChoice {
-            label: format!("{display} · {}", delay_label(app, name, groups)),
+            label: node_line(app, groups, name, Some(node), Some(choices.len() + 1)),
             selected: group.now.as_ref() == Some(name),
             target: TraySelection::SelectProxy {
                 subscription_id: app.settings.active_subscription_id.clone(),
@@ -220,56 +235,58 @@ fn shortcuts(
     TrayChoiceMenu { title, choices }
 }
 
-fn delay_label(app: &AppState, name: &str, groups: &[&ProxyNode]) -> String {
-    if let Some(testing) = &app.testing_group
-        && groups.iter().any(|g| {
-            g.name == *testing
-                && g.all
-                    .as_ref()
-                    .is_some_and(|nodes| nodes.iter().any(|n| n == name))
-        })
-    {
-        return "测速中…".into();
-    }
-    match app
-        .proxies
-        .proxies
-        .get(name)
-        .map(|node| node.delay_status(false))
-    {
-        Some(DelayStatus::Success(ms)) => format!("{ms} ms"),
-        Some(DelayStatus::Timeout) => "测速超时".into(),
-        Some(DelayStatus::Failed) => "测速失败".into(),
-        Some(DelayStatus::Testing) => "测速中…".into(),
-        _ => "未测速".into(),
-    }
+fn includes(group: &ProxyNode, name: &str) -> bool {
+    group.all.iter().flatten().any(|n| n == name)
 }
 
-fn check_title(app: &AppState, inputs: &TrayInputs<'_>, ready: bool) -> String {
-    if !ready {
-        "检测当前出口（内核未就绪）".into()
-    } else if app.active_port.is_none() {
-        "检测当前出口（端口待确认）".into()
-    } else if inputs.exit_pending {
-        "正在检测出口…".into()
-    } else if inputs.exit_failed {
-        "出口检测失败 · 重新检测".into()
-    } else if let Some(ip) = app
-        .exit_ip
-        .as_deref()
-        .and_then(|ip| ip.trim().parse::<IpAddr>().ok())
-    {
-        if inputs.privacy {
-            "检测当前出口 · 上次结果已隐藏".into()
-        } else {
-            format!("检测当前出口 · 上次 {ip}")
+fn node_line(
+    app: &AppState,
+    groups: &[&ProxyNode],
+    name: &str,
+    node: Option<&ProxyNode>,
+    shortcut: Option<usize>,
+) -> String {
+    use meowoo_model::api::DelayStatus::*;
+    let prefix = if shortcut.is_some() { "" } else { "出口 · " };
+    let display = match shortcut {
+        _ if !app.settings.privacy_mode => menu_name(name),
+        Some(i) => format!("节点 {i}"),
+        None => "已隐藏".into(),
+    };
+    let running = app
+        .testing_group
+        .as_ref()
+        .is_some_and(|t| groups.iter().any(|g| g.name == *t && includes(g, name)));
+    let missing = if running { Testing } else { Untested };
+    let delay = match node.map_or(missing, |n| n.delay_status(running)) {
+        Success(ms) => return format!("{prefix}{display} · {ms} ms"),
+        Timeout => "测速超时",
+        Failed => "测速失败",
+        Testing => "测速中…",
+        Untested => "未测速",
+    };
+    format!("{prefix}{display} · {delay}")
+}
+
+fn check_title(app: &AppState, ready: bool) -> String {
+    match app.exit_ip.as_deref() {
+        _ if !ready => "检测当前出口（内核未就绪）",
+        _ if app.active_port.is_none() => "检测当前出口（端口待确认）",
+        _ if app.exit_pending => "正在检测出口…",
+        _ if app.exit_failed => "出口检测失败 · 重新检测",
+        Some(raw) if let Ok(ip) = raw.trim().parse::<IpAddr>() => {
+            if !app.settings.privacy_mode {
+                return format!("检测当前出口 · 上次 {ip}");
+            }
+            "检测当前出口 · 上次结果已隐藏"
         }
-    } else {
-        "检测当前出口 · 尚未检测".into()
+        _ => "检测当前出口 · 尚未检测",
     }
+    .into()
 }
 
 fn usage_line(usage: &ResolvedUsageView) -> String {
+    use meowoo_model::stats::UsageOutlook::*;
     let (Some(remaining), Some(quota)) = (usage.remaining_bytes, usage.quota_bytes) else {
         return if usage.sync_error.is_some() {
             "用量同步失败 · 暂无额度".into()
@@ -283,12 +300,8 @@ fn usage_line(usage: &ResolvedUsageView) -> String {
         "套餐已用尽".into()
     } else {
         let risk = match usage.budget_outlook() {
-            Some(
-                UsageOutlook::RunsOutIn(_)
-                | UsageOutlook::LessThanOneDay
-                | UsageOutlook::JustShortOfReset,
-            ) => "预计超额",
-            Some(UsageOutlook::EnoughUntilReset) => "预计够用",
+            Some(RunsOutIn(_) | LessThanOneDay | JustShortOfReset) => "预计超额",
+            Some(EnoughUntilReset) => "预计够用",
             _ => "暂无预测",
         };
         format!("余 {} · {risk}", format_bytes(remaining))

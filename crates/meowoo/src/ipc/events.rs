@@ -9,6 +9,12 @@ struct Shared {
     room: Condvar,
 }
 
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, EventQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub struct EventSender {
     shared: Arc<Shared>,
     ready: mpsc::Sender<()>,
@@ -45,27 +51,26 @@ impl EventSender {
     }
 
     fn enqueue(&self, event: BackendEvent, wait: bool) -> Result<bool, Box<BackendEvent>> {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         let mut event = Box::new(event);
+        let shared = &self.shared;
+        let mut queue = shared.lock();
         while !self.ready.is_closed() {
             let empty = queue.is_empty();
             match queue.push(event) {
-                Ok(accepted) => {
-                    drop(queue);
-                    if empty && accepted {
-                        let _ = self.ready.try_send(());
-                    }
-                    return Ok(accepted);
-                }
                 Err(full) if wait => {
                     event = full;
-                    queue = self
-                        .shared
+                    queue = shared
                         .room
                         .wait(queue)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(|err| err.into_inner());
                 }
-                Err(full) => return Err(full),
+                result => {
+                    drop(queue);
+                    if empty && matches!(result, Ok(true)) {
+                        let _ = self.ready.try_send(());
+                    }
+                    return result;
+                }
             }
         }
         Ok(false)
@@ -73,27 +78,22 @@ impl EventSender {
 }
 
 impl EventReceiver {
-    fn pop(&self) -> Option<BackendEvent> {
-        let event = self
-            .shared
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop()?;
+    fn pop(&self) -> Option<Box<BackendEvent>> {
+        let event = self.shared.lock().pop()?;
         self.shared.room.notify_one();
-        Some(*event)
+        Some(event)
     }
 
     pub fn blocking_recv(&mut self) -> Option<BackendEvent> {
         loop {
             if let Some(event) = self.pop() {
-                return Some(event);
+                return Some(*event);
             }
             self.ready.blocking_recv()?;
         }
     }
 
-    pub(super) async fn recv(&mut self) -> Option<BackendEvent> {
+    pub(super) async fn recv(&mut self) -> Option<Box<BackendEvent>> {
         loop {
             if let Some(event) = self.pop() {
                 return Some(event);
@@ -105,7 +105,7 @@ impl EventReceiver {
 
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        let _guard = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self.shared.lock();
         self.ready.close();
         self.shared.room.notify_all();
     }

@@ -64,8 +64,7 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
             mode: OutboundMode::Rule,
             machine,
             managed_core: managed,
-            pending_under_helper: false,
-            pending_core_version: None,
+            pending_core: Default::default(),
             helper,
             client,
             streams: StreamSupervisor::new(),
@@ -79,14 +78,14 @@ async fn live_backend_failed_upgrade_restarts_current_without_rewinding_pointer(
             app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
             core_updates: CoreUpdateJobs::default(),
             subscriptions: SubscriptionJobs::default(),
-            rule_provider_refresh: None,
+            queries: QueryJobs::default(),
             shutdown: CancellationToken::new(),
             emit: Arc::clone(&emit),
         };
         rt.execute_effects(effects).await;
         assert!(matches!(
             rx.try_recv().unwrap(),
-            CoreEvent::RollbackSucceeded { .. }
+            CoreEvent::RollbackSucceeded(..)
         ));
         assert_eq!(store.read_pointer().unwrap().unwrap(), pointer);
         let mut recovered = rt.managed_core.unwrap();
@@ -109,7 +108,7 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
         ..AppSettings::default()
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
@@ -157,10 +156,10 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
                     if !sent_cmds {
                         sent_cmds = true;
                         cmd_tx
-                            .send(UiCommand::SetMode(OutboundMode::Global))
+                            .try_send(UiCommand::SetMode(OutboundMode::Global))
                             .expect("send mode");
                         cmd_tx
-                            .send(UiCommand::QueryDns("localhost".into()))
+                            .try_send(UiCommand::QueryDns("localhost".into()))
                             .expect("send dns query");
                     }
                 }
@@ -237,7 +236,7 @@ async fn live_backend_starts_real_meow_streams_traffic_handles_commands_and_quit
     );
     assert!(saw_dns_answer, "backend never answered UiCommand::QueryDns");
 
-    cmd_tx.send(UiCommand::Quit).expect("send quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send quit");
     tokio::time::timeout(Duration::from_secs(5), actor)
         .await
         .expect("backend shutdown timed out")
@@ -269,7 +268,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
         ..AppSettings::default()
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
@@ -310,7 +309,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     assert!(running, "core did not start");
 
     cmd_tx
-        .send(UiCommand::SetMixedPort(port_b))
+        .try_send(UiCommand::SetMixedPort(port_b))
         .expect("send port");
     let port_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut port_synced = false;
@@ -349,14 +348,14 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     );
 
     cmd_tx
-        .send(UiCommand::AddProxyLinks {
+        .try_send(UiCommand::AddProxyLinks {
             name: "Bad".into(),
             content: "not valid yaml or uri :::".into(),
         })
         .expect("send bad");
 
     cmd_tx
-        .send(UiCommand::AddProxyLinks {
+        .try_send(UiCommand::AddProxyLinks {
             name: "My Node".into(),
             content: "trojan://pw@example.com:443#当前流量：31.77G%20/%20150.00G\ntrojan://pw@example.com:443?sni=example.com#JP%20Test".into(),
         })
@@ -395,7 +394,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     assert!(saw_node, "imported node JP Test did not appear in /proxies");
 
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 78,
             subscription_id: Some(sub_id.clone()),
             rule: "DOMAIN,rollback.test,DIRECT".into(),
@@ -406,7 +405,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     })
     .await;
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 0,
             disabled: true,
@@ -435,7 +434,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     std::fs::rename(&dirs.settings_json, &settings_bak).unwrap();
     std::os::unix::fs::symlink(&settings_bak, &dirs.settings_json).unwrap();
     cmd_tx
-        .send(UiCommand::DeleteSubscription(sub_id.clone()))
+        .try_send(UiCommand::DeleteSubscription(sub_id.clone()))
         .unwrap();
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
@@ -467,7 +466,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     std::fs::rename(&settings_bak, &dirs.settings_json).unwrap();
 
     cmd_tx
-        .send(UiCommand::DeleteSubscription(sub_id.clone()))
+        .try_send(UiCommand::DeleteSubscription(sub_id.clone()))
         .expect("send delete");
     let del_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut deleted = false;
@@ -487,7 +486,7 @@ async fn live_backend_rebinds_mixed_port_imports_uri_rejects_broken_and_deletes(
     assert!(deleted, "DeleteSubscription did not remove subscription");
     assert!(!dirs.profile_path(&sub_id).exists());
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(5), actor)
         .await
         .expect("shutdown timeout")

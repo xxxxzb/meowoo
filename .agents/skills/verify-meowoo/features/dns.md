@@ -11,6 +11,8 @@ DNS lets a user inspect resolver/Fake-IP/cache status, run ad-hoc domain lookups
 - `dns-search` (`Cmd+F`) matches domains and every returned IP address. Use `dns-load-more` for the next 120 matches and `dns-clear-filter` to reset an unsuccessful search.
 - `dns-capabilities-mode`: renders capability-gated cache/pool stats between `--scene dns` and `--scene dns-caps`.
 
+- When a subscription provider is rejected, both nameserver policies and the DNS filter lists drop its rule-set references. In a comma-separated policy the remaining names keep the original upstream unless there is a separate policy for those names.
+
 ## How to get to it (user POV)
 
 - Click `DNS` (`nav-Dns`) or press `Cmd+6`.
@@ -31,3 +33,5 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 
 - In pure `--scene` headless mode, no live `meow` core answers DNS queries; use `live-e2e` to verify live backend responses.
 - Always inspect both `--scene dns` and `--scene dns-caps` when editing capability-gated UI in `pages/dns.rs`.
+
+Run `cargo test -p meowoo-core-manager --lib dns_` to verify import, reload and helper normalization. Check that mixed provider lists retain valid names, including names that differ only in case. Domain patterns, literal domains, unrelated policy keys and fallback actions must stay intact.

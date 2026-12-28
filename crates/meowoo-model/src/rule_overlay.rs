@@ -1,6 +1,6 @@
 //! Structured per-subscription user rule overlay (add, reorder, disable) and deterministic merge.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,17 +33,19 @@ pub struct RuleRef {
     pub occurrence: usize,
 }
 
+type RuleKey<'a> = (usize, &'a str);
+
+fn rule_kind(raw: &str) -> &str {
+    raw.split_once(',').map_or("", |(kind, _)| kind.trim())
+}
+
 impl RuleRef {
-    fn is_final(&self) -> bool {
-        self.rule
-            .split_once(',')
-            .is_some_and(|(kind, _)| kind.trim().eq_ignore_ascii_case("final"))
+    fn key(&self) -> RuleKey<'_> {
+        (self.occurrence, &self.rule)
     }
 
     fn is_fallback(&self) -> bool {
-        self.rule
-            .split_once(',')
-            .is_some_and(|(kind, _)| is_fallback(kind))
+        is_fallback(rule_kind(&self.rule))
     }
 
     #[must_use]
@@ -88,8 +90,8 @@ impl RulePlacement {
 }
 
 /// A single user-initiated rule priority move.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "StoredMove", into = "StoredMove")]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(from = "StoredMove")]
 pub struct RuleMove {
     pub rule: RuleRef,
     pub placement: RulePlacement,
@@ -97,41 +99,41 @@ pub struct RuleMove {
 
 // Older readers understand concrete anchors and ignore the additional placement policy.
 #[derive(Serialize, Deserialize)]
-struct StoredMove {
-    rule: RuleRef,
-    placement: RulePlacement,
+struct StoredMove<R = RuleRef, P = RulePlacement> {
+    rule: R,
+    placement: P,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     follow_fallback: bool,
 }
 
-impl From<RuleMove> for StoredMove {
-    fn from(mv: RuleMove) -> Self {
-        let follow_fallback = mv.placement.is_insertion();
-        let placement = match mv.placement {
-            RulePlacement::BeforeFirstFallback { anchor } => RulePlacement::Before {
-                // A move relative to itself is a no-op when there is no catch-all.
-                anchor: anchor.unwrap_or_else(|| mv.rule.clone()),
+impl Serialize for RuleMove {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let placement = match &self.placement {
+            RulePlacement::BeforeFirstFallback { anchor } => &RulePlacement::Before {
+                // Without a catch-all older readers see a move relative to itself.
+                anchor: anchor.as_ref().unwrap_or(&self.rule).clone(),
             },
             placement => placement,
         };
-        Self {
-            rule: mv.rule,
+        StoredMove {
+            rule: &self.rule,
             placement,
-            follow_fallback,
+            follow_fallback: self.placement.is_insertion(),
         }
+        .serialize(serializer)
     }
 }
 
 impl From<StoredMove> for RuleMove {
     fn from(mv: StoredMove) -> Self {
-        let placement = match mv.placement {
-            RulePlacement::Before { anchor } if mv.follow_fallback => {
-                RulePlacement::BeforeFirstFallback {
-                    anchor: Some(anchor),
-                }
-            }
-            placement => placement,
-        };
+        let mut placement = mv.placement;
+        if mv.follow_fallback
+            && let RulePlacement::Before { anchor } = placement
+        {
+            placement = RulePlacement::BeforeFirstFallback {
+                anchor: Some(anchor),
+            };
+        }
         Self {
             rule: mv.rule,
             placement,
@@ -145,8 +147,7 @@ impl From<StoredMove> for RuleMove {
 /// - Original profile YAML files under `profiles/` are never mutated or corrupted.
 /// - Refreshing a subscription cleanly re-merges user additions, surviving reorders, and disables.
 /// - Switching subscriptions isolates each profile's rules and target proxy groups.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "StoredOverlay", into = "StoredOverlay")]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuleOverlay {
     pub added_rules: Vec<String>,
     pub moves: Vec<RuleMove>,
@@ -154,41 +155,42 @@ pub struct RuleOverlay {
     legacy_occurrences: Vec<usize>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RuleOverlay")]
 struct StoredOverlay {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     added_rules: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     moves: Vec<RuleMove>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disabled_rules: Vec<RuleRef>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    stable_occurrences: Vec<usize>,
+    #[serde(
+        default,
+        rename = "stable_occurrences",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    legacy_occurrences: Vec<usize>,
 }
 
-impl From<RuleOverlay> for StoredOverlay {
-    fn from(mut overlay: RuleOverlay) -> Self {
-        overlay.swap_occurrences();
-        Self {
-            added_rules: overlay.added_rules,
-            moves: overlay.moves,
-            disabled_rules: overlay.disabled_rules,
-            stable_occurrences: overlay.legacy_occurrences,
+impl Serialize for RuleOverlay {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.needs_translation() {
+            let mut stored = self.clone();
+            stored.swap_occurrences();
+            StoredOverlay::serialize(&stored, serializer)
+        } else {
+            StoredOverlay::serialize(self, serializer)
         }
     }
 }
 
-impl From<StoredOverlay> for RuleOverlay {
-    fn from(stored: StoredOverlay) -> Self {
-        let mut overlay = Self {
-            added_rules: stored.added_rules,
-            moves: stored.moves,
-            disabled_rules: stored.disabled_rules,
-            legacy_occurrences: stored.stable_occurrences,
-        };
-        overlay.swap_occurrences();
-        overlay
+impl<'de> Deserialize<'de> for RuleOverlay {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut overlay = StoredOverlay::deserialize(deserializer)?;
+        if overlay.needs_translation() {
+            overlay.swap_occurrences();
+        }
+        Ok(overlay)
     }
 }
 
@@ -216,6 +218,12 @@ impl OccurrenceMap {
 }
 
 impl RuleOverlay {
+    fn move_refs(&self) -> impl Iterator<Item = &RuleRef> {
+        self.moves
+            .iter()
+            .flat_map(|mv| std::iter::once(&mv.rule).chain(mv.placement.anchor()))
+    }
+
     fn insertion_ids(&self) -> impl DoubleEndedIterator<Item = &RuleRef> {
         self.moves
             .iter()
@@ -223,36 +231,31 @@ impl RuleOverlay {
             .map(|m| &m.rule)
     }
 
+    fn needs_translation(&self) -> bool {
+        !self.legacy_occurrences.is_empty()
+            && self
+                .insertion_ids()
+                .map(|id| id.occurrence)
+                .ne(self.legacy_occurrences.iter().copied())
+    }
+
     // On disk the moves use consecutive IDs and the side list holds stable IDs, in insertion order.
     // In memory their roles are reversed. Validate the entire mapping before changing any reference.
     fn swap_occurrences(&mut self) {
-        if self.legacy_occurrences.is_empty()
-            || self
-                .insertion_ids()
-                .map(|id| id.occurrence)
-                .eq(self.legacy_occurrences.iter().copied())
-        {
-            return;
-        }
         let targets = std::mem::take(&mut self.legacy_occurrences);
         let mut maps = BTreeMap::<String, OccurrenceMap>::new();
-        let mut original = Vec::with_capacity(targets.len());
-        for id in self.insertion_ids() {
-            let Some(&target) = targets.get(original.len()) else {
-                return;
-            };
+        if self.insertion_ids().count() != targets.len() {
+            return;
+        }
+        for (id, &target) in self.insertion_ids().zip(&targets) {
             let map = maps.entry(id.rule.clone()).or_default();
             if map.insertions.insert(id.occurrence, target).is_some()
                 || !map.reserved.insert(target)
             {
                 return;
             }
-            original.push(id.occurrence);
         }
-        if original.len() != targets.len() {
-            return;
-        }
-        self.legacy_occurrences = original;
+        self.legacy_occurrences = self.insertion_ids().map(|id| id.occurrence).collect();
         let translate = |id: &mut RuleRef| {
             if let Some(map) = maps.get(&id.rule) {
                 id.occurrence = map.translate(id.occurrence);
@@ -289,15 +292,9 @@ impl RuleOverlay {
         if raw.is_empty() {
             return;
         }
-        let mut occurrence = base
-            .iter()
-            .chain(&self.added_rules)
-            .filter(|r| r.trim() == raw)
-            .count();
+        let mut occurrence = lines(base, &self.added_rules).filter(|&r| r == raw).count();
         let referenced: HashSet<_> = self
-            .moves
-            .iter()
-            .flat_map(|mv| std::iter::once(&mv.rule).chain(mv.placement.anchor()))
+            .move_refs()
             .chain(&self.disabled_rules)
             .filter(|id| id.rule == raw)
             .map(|id| id.occurrence)
@@ -305,7 +302,7 @@ impl RuleOverlay {
         while referenced.contains(&occurrence) {
             occurrence += 1;
         }
-        self.record_append(raw);
+        self.added_rules.push(raw.to_owned());
         self.moves.push(RuleMove {
             rule: RuleRef::new(raw, occurrence),
             placement: RulePlacement::BeforeFirstFallback { anchor: None },
@@ -323,48 +320,59 @@ impl RuleOverlay {
         self.has_insertions() && self.legacy_occurrences.is_empty()
     }
 
-    fn legacy_insertion_ids(&self, items: &[RuleRef]) -> Vec<usize> {
-        let mut counts: BTreeMap<_, _> = self
-            .insertion_ids()
+    /// Keep the placement used by earlier versions in sync with the current profile.
+    pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
+        if self.has_insertions() {
+            self.replay(base, PlacementMode::Meow);
+        }
+    }
+
+    fn replay(&mut self, base: &[String], mode: PlacementMode) {
+        // Unreferenced runs never change order. One gap preserves their position for no-op detection.
+        let mut tracked: BTreeMap<_, _> = self
+            .move_refs()
             .map(|id| (id.rule.as_str(), 0usize))
             .collect();
-        for item in items {
-            if let Some(count) = counts.get_mut(item.rule.as_str()) {
+        let mut items = Vec::with_capacity(base.len() + self.added_rules.len());
+        let mut gap = false;
+        for raw in lines(base, &[]) {
+            let relevant = tracked.contains_key(raw) || fallback_kind(raw, mode);
+            if relevant || (mode == PlacementMode::Standard && !gap) {
+                items.push((0, raw));
+            }
+            gap = !relevant;
+        }
+        items.extend(lines(&[], &self.added_rules).map(|s| (0, s)));
+        let mut next = numbering(self, items.len());
+        for (n, raw) in &mut items {
+            *n = next(raw);
+            if let Some(count) = tracked.get_mut(*raw) {
                 *count += 1;
             }
         }
-        // As in build_base_with_added, the last copies of each rule are the insertions.
-        let mut ids = self
-            .insertion_ids()
-            .rev()
-            .map(|id| {
-                let next = counts.get_mut(id.rule.as_str())?;
-                *next = next.checked_sub(1)?;
-                Some(*next)
-            })
-            .collect::<Option<Vec<_>>>()
-            .unwrap_or_default();
-        ids.reverse();
-        ids
-    }
-
-    /// Keep the placement used by earlier versions in sync with the current profile.
-    pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
-        if !self.has_insertions() {
-            return;
+        drop(next);
+        let original = (mode == PlacementMode::Standard).then(|| items.clone());
+        if mode == PlacementMode::Meow {
+            // Legacy insertions are the last copies, regardless of their stable IDs.
+            let legacy = |id: &RuleRef| {
+                let count = tracked.get_mut(id.rule.as_str())?;
+                *count = count.checked_sub(1)?;
+                Some(*count)
+            };
+            let ids: Option<Vec<_>> = self.insertion_ids().rev().map(legacy).collect();
+            self.legacy_occurrences = ids.unwrap_or_default();
+            self.legacy_occurrences.reverse();
         }
-        let mut items = build_base_with_added(base, self);
-        self.legacy_occurrences = self.legacy_insertion_ids(&items);
+        let disabled = disabled_index(&self.disabled_rules);
         for mv in &mut self.moves {
-            let target = apply_move(&mut items, mv, &self.disabled_rules, PlacementMode::Meow);
+            let target = mv.apply(&mut items, mode, &disabled, |k| *k);
             if let RulePlacement::BeforeFirstFallback { anchor } = &mut mv.placement {
-                *anchor = Some(
-                    target
-                        .and_then(|idx| items.get(idx))
-                        .unwrap_or(&mv.rule)
-                        .clone(),
-                );
+                let (occurrence, raw) = target.map(|i| items[i]).unwrap_or_else(|| mv.rule.key());
+                *anchor = Some(RuleRef::new(raw, occurrence));
             }
+        }
+        if original.as_ref() == Some(&items) {
+            self.moves.clear();
         }
     }
 
@@ -373,40 +381,28 @@ impl RuleOverlay {
         if placement.anchor() == Some(&rule) {
             return;
         }
-        let mut remove_indices = Vec::new();
-        for (idx, mv) in self.moves.iter().enumerate().rev() {
-            if mv.placement.is_insertion() && (mv.rule == rule || rule.is_fallback()) {
-                break;
-            }
-            if mv.rule == rule {
-                remove_indices.push(idx);
-            } else if mv.placement.anchor() == Some(&rule) {
-                break;
-            }
-        }
-        for idx in remove_indices {
-            self.moves.remove(idx);
-        }
+        let barrier = self.moves.iter().rposition(|mv| {
+            (mv.placement.is_insertion() && (mv.rule == rule || rule.is_fallback()))
+                || (mv.rule != rule && mv.placement.anchor() == Some(&rule))
+        });
+        let start = barrier.map_or(0, |i| i + 1);
+        self.moves
+            .extract_if(start.., |mv| mv.rule == rule)
+            .for_each(drop);
         self.moves.push(RuleMove { rule, placement });
 
         if self.has_insertions() {
-            self.refresh_fallback_anchors(base_rules);
-            return;
-        }
-        let unmoved = build_base_with_added(base_rules, self);
-        let moved = apply_moves(unmoved.clone(), self, PlacementMode::Standard);
-        if moved == unmoved {
-            self.moves.clear();
+            self.replay(base_rules, PlacementMode::Meow);
+        } else {
+            self.replay(base_rules, PlacementMode::Standard);
         }
     }
 
     pub fn set_disabled(&mut self, rule: RuleRef, disabled: bool) {
-        if disabled {
-            if !self.disabled_rules.contains(&rule) {
-                self.disabled_rules.push(rule);
-            }
-        } else {
+        if !disabled {
             self.disabled_rules.retain(|r| r != &rule);
+        } else if !self.disabled_rules.contains(&rule) {
+            self.disabled_rules.push(rule);
         }
     }
 }
@@ -415,8 +411,14 @@ impl RuleOverlay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedRule {
     pub id: RuleRef,
-    pub raw: String,
     pub disabled: bool,
+}
+
+impl ResolvedRule {
+    #[must_use]
+    pub fn raw(&self) -> &str {
+        &self.id.rule
+    }
 }
 
 /// Classification of a live `/rules` slot after alignment with [`ResolvedRules`].
@@ -443,13 +445,15 @@ impl ResolvedRules {
         self
     }
 
-    #[must_use]
-    pub fn raw_rules(&self) -> Vec<String> {
+    pub fn iter_raw_rules(&self) -> impl Iterator<Item = &String> {
         self.prefix_rules
             .iter()
-            .cloned()
-            .chain(self.entries.iter().map(|e| e.raw.clone()))
-            .collect()
+            .chain(self.entries.iter().map(|e| &e.id.rule))
+    }
+
+    #[must_use]
+    pub fn raw_rules(&self) -> Vec<String> {
+        self.iter_raw_rules().cloned().collect()
     }
 
     #[must_use]
@@ -458,7 +462,7 @@ impl ResolvedRules {
             + self
                 .entries
                 .iter()
-                .filter(|entry| !entry.id.is_final())
+                .filter(|entry| !rule_kind(&entry.id.rule).eq_ignore_ascii_case("final"))
                 .count()
     }
 
@@ -474,138 +478,60 @@ impl ResolvedRules {
     /// core skipped an unparseable rule line from the subscription.
     #[must_use]
     pub fn align_with_live(&self, live: &[RuleEntry]) -> Vec<Option<usize>> {
-        let prefix_len = self.prefix_rules.len();
-        if live.len() == prefix_len + self.entries.len()
+        self.managed_indices(live).collect()
+    }
+
+    fn managed_indices(&self, live: &[RuleEntry]) -> impl Iterator<Item = Option<usize>> {
+        let prefix = self.prefix_rules.len();
+        let positional = live.len() == prefix + self.entries.len()
             && self
                 .prefix_rules
                 .iter()
-                .zip(live.iter())
-                .all(|(raw, entry)| rule_matches_entry(raw, entry))
-        {
-            return (0..prefix_len)
-                .map(|_| None)
-                .chain((0..self.entries.len()).map(Some))
-                .collect();
-        }
-
-        let mut out = Vec::with_capacity(live.len());
-        let mut live_idx = 0usize;
-        let mut prefix_cursor = 0usize;
-        while prefix_cursor < prefix_len && live_idx < live.len() {
-            if let Some(rel) = self.prefix_rules[prefix_cursor..]
-                .iter()
-                .position(|raw| rule_matches_entry(raw, &live[live_idx]))
-            {
-                prefix_cursor += rel + 1;
-                out.push(None);
-                live_idx += 1;
-            } else {
-                break;
-            }
-        }
-
-        let remaining = &live[live_idx..];
-        if remaining.len() == self.entries.len()
-            && self
-                .entries
-                .iter()
-                .zip(remaining.iter())
-                .all(|(cand, entry)| rule_matches_entry(&cand.raw, entry))
-        {
-            out.extend((0..self.entries.len()).map(Some));
-            return out;
-        }
-
-        let mut cursor = 0usize;
-        for live_rule in remaining {
-            if let Some(rel) = self.entries[cursor..]
-                .iter()
-                .position(|cand| rule_matches_entry(&cand.raw, live_rule))
-            {
-                let matched = cursor + rel;
-                out.push(Some(matched));
-                cursor = matched + 1;
-            } else {
-                out.push(None);
-            }
-        }
-        out
+                .zip(live)
+                .all(|(raw, rule)| rule_matches_entry(raw, rule));
+        let mut aligned = self.aligned_indices(live);
+        (0..live.len()).map(move |i| {
+            let index = if positional { i } else { aligned.next()?? };
+            index.checked_sub(prefix)
+        })
     }
 
-    /// Classifies each live `/rules` slot as either a locked `/etc/hosts` prefix rule, a
-    /// managed subscription/user rule, or unrecognized (`None`).
+    /// Strict YAML indices including locked prefixes. Unknown entries leave the managed cursor in place.
+    pub fn aligned_indices(&self, live: &[RuleEntry]) -> impl Iterator<Item = Option<usize>> {
+        let mut prefixes = self.prefix_rules.iter().enumerate();
+        let mut cursor = 0;
+        live.iter().map(move |rule| {
+            if let Some((index, _)) = prefixes.find(|(_, raw)| rule_matches_entry(raw, rule)) {
+                return Some(index);
+            }
+            let index = cursor
+                + self.entries[cursor..]
+                    .iter()
+                    .position(|r| rule_matches_entry(r.raw(), rule))?;
+            cursor = index + 1;
+            Some(self.prefix_rules.len() + index)
+        })
+    }
+
+    /// Classifies each live rule as locked, managed, or unrecognized.
     #[must_use]
     pub fn align_slots_with_live(&self, live: &[RuleEntry]) -> Vec<Option<LiveRuleSlot>> {
-        let prefix_len = self.prefix_rules.len();
-        let mut out = Vec::with_capacity(live.len());
-        let mut live_idx = 0usize;
-        let mut prefix_cursor = 0usize;
-        while prefix_cursor < prefix_len && live_idx < live.len() {
-            if let Some(rel) = self.prefix_rules[prefix_cursor..]
-                .iter()
-                .position(|raw| rule_matches_entry(raw, &live[live_idx]))
-            {
-                prefix_cursor += rel + 1;
-                out.push(Some(LiveRuleSlot::SystemHostsPrefix));
-                live_idx += 1;
-            } else {
-                break;
-            }
-        }
-
-        let remaining = &live[live_idx..];
-        if remaining.len() == self.entries.len()
-            && self
-                .entries
-                .iter()
-                .zip(remaining.iter())
-                .all(|(cand, entry)| rule_matches_entry(&cand.raw, entry))
-        {
-            out.extend(
-                self.entries
-                    .iter()
-                    .map(|e| Some(LiveRuleSlot::Managed(e.id.clone()))),
-            );
-            return out;
-        }
-
-        let mut cursor = 0usize;
-        for live_rule in remaining {
-            if let Some(rel) = self.entries[cursor..]
-                .iter()
-                .position(|cand| rule_matches_entry(&cand.raw, live_rule))
-            {
-                let matched = cursor + rel;
-                out.push(Some(LiveRuleSlot::Managed(
-                    self.entries[matched].id.clone(),
-                )));
-                cursor = matched + 1;
-            } else {
-                out.push(None);
-            }
-        }
-        out
+        self.aligned_indices(live)
+            .map(|i| self.slot_at(None, i?))
+            .collect()
     }
 
     /// Resolves the [`LiveRuleSlot`] for a live `/rules` index.
     #[must_use]
     pub fn slot_at(&self, live: Option<&[RuleEntry]>, index: usize) -> Option<LiveRuleSlot> {
-        match live {
-            Some(live_rules) => self
-                .align_slots_with_live(live_rules)
-                .get(index)
-                .cloned()
-                .flatten(),
-            None => {
-                if index < self.prefix_rules.len() {
-                    Some(LiveRuleSlot::SystemHostsPrefix)
-                } else {
-                    self.entries
-                        .get(index - self.prefix_rules.len())
-                        .map(|e| LiveRuleSlot::Managed(e.id.clone()))
-                }
-            }
-        }
+        let index = match live {
+            Some(rules) => self.aligned_indices(rules).nth(index)??,
+            None => index,
+        };
+        let Some(i) = index.checked_sub(self.prefix_rules.len()) else {
+            return Some(LiveRuleSlot::SystemHostsPrefix);
+        };
+        Some(LiveRuleSlot::Managed(self.entries.get(i)?.id.clone()))
     }
 
     /// Returns the live `/rules` index of the first managed (non-prefix) rule, if any.
@@ -613,9 +539,8 @@ impl ResolvedRules {
     pub fn first_managed_live_index(&self, live: Option<&[RuleEntry]>) -> Option<usize> {
         match live {
             Some(live_rules) => self
-                .align_slots_with_live(live_rules)
-                .into_iter()
-                .position(|slot| matches!(slot, Some(LiveRuleSlot::Managed(_)))),
+                .aligned_indices(live_rules)
+                .position(|slot| slot.is_some_and(|i| i >= self.prefix_rules.len())),
             None => (!self.entries.is_empty()).then_some(self.prefix_rules.len()),
         }
     }
@@ -632,16 +557,9 @@ impl ResolvedRules {
     /// Computes live `/rules` indices that must be marked `disabled: true` via `PATCH /rules/disable`.
     #[must_use]
     pub fn live_disabled_indices(&self, live: &[RuleEntry]) -> Vec<usize> {
-        self.align_with_live(live)
-            .into_iter()
+        self.managed_indices(live)
             .enumerate()
-            .filter_map(|(live_idx, resolved_idx)| {
-                let idx = resolved_idx?;
-                self.entries
-                    .get(idx)
-                    .filter(|e| e.disabled)
-                    .map(|_| live_idx)
-            })
+            .filter_map(|(live_idx, index)| self.entries[index?].disabled.then_some(live_idx))
             .collect()
     }
 }
@@ -684,275 +602,288 @@ fn resolve_overlay(
 ) -> ResolvedRules {
     let empty = RuleOverlay::default();
     let ov = overlay.unwrap_or(&empty);
-    let tagged = build_base_with_added(base_rules, ov);
-    let ordered = apply_moves(tagged, ov, mode);
-    let disabled_set: HashSet<&RuleRef> = ov.disabled_rules.iter().collect();
-    let entries = ordered
-        .into_iter()
-        .map(|id| {
-            let disabled = disabled_set.contains(&id);
-            let raw = id.rule.clone();
-            ResolvedRule { id, raw, disabled }
-        })
-        .collect();
+    let disabled = disabled_index(&ov.disabled_rules);
+    let mut entries = Vec::with_capacity(base_rules.len() + ov.added_rules.len());
+    entries.extend(lines(base_rules, &ov.added_rules).map(|rule| ResolvedRule {
+        id: RuleRef::new(rule, 0),
+        disabled: false,
+    }));
+    let mut next = numbering(ov, entries.len());
+    for e in &mut entries {
+        e.id.occurrence = next(&e.id.rule);
+        e.disabled = disabled(e.id.key());
+    }
+    drop(next);
+    for mv in &ov.moves {
+        mv.apply(&mut entries, mode, &disabled, |e| e.id.key());
+    }
     ResolvedRules {
         prefix_rules: Vec::new(),
         entries,
     }
 }
 
-fn build_base_with_added(base_rules: &[String], overlay: &RuleOverlay) -> Vec<RuleRef> {
-    let mut insertions = BTreeMap::<&str, Vec<usize>>::new();
-    for id in overlay.insertion_ids() {
-        insertions.entry(&id.rule).or_default().push(id.occurrence);
+fn disabled_index(ids: &[RuleRef]) -> impl Fn(RuleKey) -> bool {
+    let index = (ids.len() > 8).then(|| ids.iter().map(RuleRef::key).collect::<HashSet<_>>());
+    move |key| match &index {
+        Some(set) => set.contains(&key),
+        None => ids.iter().any(|id| id.key() == key),
+    }
+}
+
+fn fallback_kind(raw: &str, mode: PlacementMode) -> bool {
+    match raw.as_bytes().first() {
+        Some(b'M' | b'm') => rule_kind(raw).eq_ignore_ascii_case("match"),
+        Some(b'F' | b'f') if mode == PlacementMode::Standard => {
+            rule_kind(raw).eq_ignore_ascii_case("final")
+        }
+        _ => false,
+    }
+}
+
+fn lines<'a>(base: &'a [String], added: &'a [String]) -> impl DoubleEndedIterator<Item = &'a str> {
+    base.iter()
+        .chain(added)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn numbering<'a, S: ?Sized + AsRef<str> + Eq + std::hash::Hash + 'a>(
+    ov: &RuleOverlay,
+    size: usize,
+) -> impl FnMut(&'a S) -> usize {
+    let mut slots = BTreeMap::<&str, Vec<usize>>::new();
+    for id in ov.insertion_ids() {
+        slots.entry(&id.rule).or_default().push(id.occurrence);
     }
     // Match from the end so legacy appends predating insertion records keep their old numbering.
-    let added = &overlay.added_rules;
-    let mut assigned = vec![None; added.len()];
-    let mut reserved = HashSet::new();
-    for (raw, slot) in added.iter().zip(&mut assigned).rev() {
-        let key = raw.trim();
-        if let Some(n) = insertions.get_mut(key).and_then(Vec::pop)
-            && reserved.insert((key, n))
-        {
-            *slot = Some(n);
+    let mut assigned = Vec::new();
+    let mut reserved = BTreeSet::new();
+    if !slots.is_empty() {
+        for key in lines(&[], &ov.added_rules).rev() {
+            let n = slots.get_mut(key).and_then(Vec::pop);
+            assigned.push(n.filter(|&n| reserved.insert((n, key))));
         }
     }
-    let mut counts = BTreeMap::<&str, usize>::new();
-    let mut out = Vec::with_capacity(base_rules.len() + added.len());
-    let base = base_rules.iter().map(|raw| (raw, None));
-    for (raw, slot) in base.chain(added.iter().zip(assigned)) {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
+    // Borrow owned strings as thin keys in the full build and slices during replay.
+    let mut counts = HashMap::new();
+    let upstream = std::iter::repeat_n(None, size - assigned.len());
+    let mut slots = upstream.chain(assigned.into_iter().rev());
+    move |key| {
+        if let Some(n) = slots.next().flatten() {
+            return n;
         }
-        let occurrence = slot.unwrap_or_else(|| {
-            let next = counts.entry(trimmed).or_default();
-            while reserved.contains(&(trimmed, *next)) {
-                *next += 1;
-            }
-            let occurrence = *next;
+        // Avoid allocating a full table for a profile with only one or two distinct lines.
+        if !counts.is_empty() && counts.len() == counts.capacity() {
+            counts.reserve(size - counts.len());
+        }
+        let next = counts.entry(key).or_insert(0);
+        while reserved.contains(&(*next, key.as_ref())) {
             *next += 1;
-            occurrence
-        });
-        out.push(RuleRef::new(trimmed, occurrence));
-    }
-    out
-}
-
-fn apply_moves(
-    mut items: Vec<RuleRef>,
-    overlay: &RuleOverlay,
-    mode: PlacementMode,
-) -> Vec<RuleRef> {
-    for mv in &overlay.moves {
-        apply_move(&mut items, mv, &overlay.disabled_rules, mode);
-    }
-    items
-}
-
-// The returned index identifies the concrete fallback after inserting the rule.
-fn apply_move(
-    items: &mut Vec<RuleRef>,
-    mv: &RuleMove,
-    disabled: &[RuleRef],
-    mode: PlacementMode,
-) -> Option<usize> {
-    let src = items.iter().position(|r| r == &mv.rule)?;
-    let enabled_fallback = |r: &RuleRef| {
-        r.is_fallback()
-            && (mode == PlacementMode::Standard || !r.is_final())
-            && !disabled.contains(r)
-    };
-    let item = items.remove(src);
-    let target = match &mv.placement {
-        RulePlacement::Top => Some(0),
-        RulePlacement::BeforeFirstFallback { anchor } if mode == PlacementMode::Legacy => anchor
-            .as_ref()
-            .and_then(|anchor| items.iter().position(|r| r == anchor)),
-        RulePlacement::BeforeFirstFallback { .. } => items.iter().position(enabled_fallback),
-        RulePlacement::Before { anchor } => items.iter().position(|r| r == anchor).or_else(|| {
-            if mode != PlacementMode::Legacy && anchor != &mv.rule && anchor.is_fallback() {
-                items.iter().position(enabled_fallback)
-            } else {
-                None
-            }
-        }),
-        RulePlacement::After { anchor } => {
-            items.iter().position(|r| r == anchor).map(|idx| idx + 1)
         }
-    };
-    items.insert(target.unwrap_or(src), item);
-    target
-        .filter(|_| mv.placement.is_insertion())
-        .map(|idx| idx + 1)
+        *next += 1;
+        *next - 1
+    }
+}
+
+impl RuleMove {
+    // For insertion records, return the concrete fallback's index after the move.
+    fn apply<T>(
+        &self,
+        items: &mut [T],
+        mode: PlacementMode,
+        disabled: impl Fn(RuleKey) -> bool,
+        key: impl Fn(&T) -> RuleKey<'_>,
+    ) -> Option<usize> {
+        let position = |id: &RuleRef| items.iter().rposition(|item| key(item) == id.key());
+        let src = position(&self.rule)?;
+        let fallback = || {
+            items.iter().position(|item| {
+                let id = key(item);
+                fallback_kind(id.1, mode) && id != self.rule.key() && !disabled(id)
+            })
+        };
+        let target = match &self.placement {
+            RulePlacement::Top => 0,
+            RulePlacement::BeforeFirstFallback { anchor } if mode == PlacementMode::Legacy => {
+                position(anchor.as_ref()?)?
+            }
+            RulePlacement::BeforeFirstFallback { .. } => fallback()?,
+            RulePlacement::Before { anchor } => match position(anchor) {
+                Some(i) => i,
+                None if mode != PlacementMode::Legacy && anchor.is_fallback() => fallback()?,
+                None => return None,
+            },
+            RulePlacement::After { anchor } => position(anchor)? + 1,
+        };
+        if src < target {
+            items[src..target].rotate_left(1);
+            Some(target)
+        } else {
+            items[target..=src].rotate_right(1);
+            Some(target + 1)
+        }
+    }
 }
 
 fn canonical_rule_type(s: &str) -> String {
-    let norm: String = s
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
+    let mut norm: String = s
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|c| char::from(c.to_ascii_lowercase()))
         .collect();
     // `meow` reports both IP-CIDR and IP-CIDR6 as `IPCIDR` (and likewise for SRC-IP-CIDR6).
-    match norm.as_str() {
-        "ipcidr6" => "ipcidr".into(),
-        "srcipcidr6" => "srcipcidr".into(),
-        _ => norm,
+    if matches!(norm.as_str(), "ipcidr6" | "srcipcidr6") {
+        norm.pop();
     }
-}
-
-fn canonical_leaf_payload(canon_type: &str, payload: &str) -> String {
-    let trimmed = payload.trim();
-    match canon_type {
-        "domain" | "domainsuffix" | "domainkeyword" | "geoip" | "network" | "ipcidr"
-        | "srcipcidr" | "dstport" | "srcport" | "inport" | "intype" | "inname" => {
-            trimmed.to_ascii_lowercase()
-        }
-        _ => trimmed.to_string(),
-    }
+    norm
 }
 
 /// Strips a single outer matching pair of parentheses if the opening `(` at byte 0 closes at the end.
 fn strip_outer_parens(s: &str) -> &str {
-    let trimmed = s.trim();
-    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
-        return trimmed;
-    }
+    let s = s.trim();
+    let Some(inner) = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+        return s;
+    };
     let mut depth = 0usize;
-    for (idx, ch) in trimmed.char_indices() {
-        match ch {
-            '(' => depth += 1,
-            ')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 && idx + ch.len_utf8() < trimmed.len() {
-                    return trimmed;
-                }
-            }
+    for byte in inner.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' if depth == 0 => return s,
+            b')' => depth -= 1,
             _ => {}
         }
     }
-    if depth != 0 {
-        return trimmed;
-    }
-    &trimmed[1..trimmed.len() - 1]
+    if depth == 0 { inner.trim() } else { s }
 }
 
 /// Splits top-level commas outside balanced parentheses (handles Clash `AND`/`OR`/`NOT` rules).
-fn split_top_level_commas(raw: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    for (idx, ch) in raw.char_indices() {
-        match ch {
-            '(' => depth = depth.saturating_add(1),
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
-                parts.push(raw[start..idx].trim());
-                start = idx + 1;
+fn split_top_level<'a>(raw: &'a str, op: &'a str) -> impl Iterator<Item = &'a str> {
+    let mut remaining = Some(raw);
+    std::iter::from_fn(move || {
+        let input = remaining.take()?;
+        let mut depth = 0usize;
+        for (idx, ch) in input.bytes().enumerate() {
+            match ch {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ if depth == 0
+                    && (ch == b','
+                        || (op != "," && input.as_bytes()[idx..].starts_with(op.as_bytes()))) =>
+                {
+                    remaining = Some(&input[idx + if ch == b',' { 1 } else { op.len() }..]);
+                    return Some(input[..idx].trim());
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    parts.push(raw[start..].trim());
-    parts
+        Some(input.trim())
+    })
 }
 
-/// Splits top-level logical operands separated by `op_sep` (`&&` / `||`) or `,` outside parens.
-fn split_top_level_logic_terms<'a>(raw: &'a str, op_sep: &str) -> Vec<&'a str> {
-    let bytes = raw.as_bytes();
-    let sep_bytes = op_sep.as_bytes();
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'(' => {
-                depth = depth.saturating_add(1);
-                idx += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                idx += 1;
-            }
-            _ if depth == 0 && bytes[idx..].starts_with(sep_bytes) => {
-                parts.push(raw[start..idx].trim());
-                idx += sep_bytes.len();
-                start = idx;
-            }
-            b',' if depth == 0 => {
-                parts.push(raw[start..idx].trim());
-                idx += 1;
-                start = idx;
-            }
-            _ => idx += 1,
+/// Checks rule predicates only, so names in the action or a regular expression never match.
+#[must_use]
+pub fn rule_references_provider(rule: &str, names: &HashSet<String>) -> bool {
+    fn matches(raw: &str, names: &HashSet<String>, depth: usize) -> bool {
+        let Some((kind, rest)) = raw.split_once(',') else {
+            return false;
+        };
+        let kind = kind.trim();
+        if kind.eq_ignore_ascii_case("RULE-SET") {
+            return names.contains(rest.split(',').next().unwrap_or_default().trim());
         }
+        if depth == 0
+            || !["AND", "OR", "NOT", "SUB-RULE"]
+                .iter()
+                .any(|k| kind.eq_ignore_ascii_case(k))
+        {
+            return false;
+        }
+        let condition = strip_outer_parens(split_top_level(rest, ",").next().unwrap_or_default());
+        if kind.eq_ignore_ascii_case("SUB-RULE") {
+            return matches(strip_outer_parens(condition), names, depth - 1);
+        }
+        split_top_level(condition, ",")
+            .any(|term| matches(strip_outer_parens(term), names, depth - 1))
     }
-    parts.push(raw[start..].trim());
-    parts
+    // Meow limits logical predicates to 64 levels.
+    !names.is_empty() && matches(rule, names, 64)
 }
 
 fn canonicalize_subrule(term: &str) -> String {
-    let inner = strip_outer_parens(term).trim();
-    let parts = split_top_level_commas(inner);
-    match parts.as_slice() {
-        [ty, payload, ..] => {
-            let ctype = canonical_rule_type(ty);
-            if matches!(ctype.as_str(), "and" | "or" | "not") {
-                format!("({ctype},{})", canonicalize_logic_payload(&ctype, payload))
-            } else {
-                format!("({ctype},{})", canonical_leaf_payload(&ctype, payload))
-            }
+    let inner = strip_outer_parens(term);
+    let mut parts = split_top_level(inner, ",");
+    let (Some(ty), Some(payload)) = (parts.next(), parts.next()) else {
+        return inner.to_ascii_lowercase();
+    };
+    let ctype = canonical_rule_type(ty);
+    let normalized = canonical_payload(&ctype, payload);
+    format!("({ctype},{normalized})")
+}
+
+fn canonical_payload(kind: &str, payload: &str) -> String {
+    match kind {
+        "not" => {
+            let inner = strip_outer_parens(payload);
+            let sub = inner.strip_prefix('!').unwrap_or(inner);
+            format!("(!{})", canonicalize_subrule(sub))
         }
-        _ => inner.to_ascii_lowercase(),
+        "and" | "or" => {
+            let op = if kind == "and" { "&&" } else { "||" };
+            let terms: Vec<_> = split_top_level(strip_outer_parens(payload), op)
+                .map(canonicalize_subrule)
+                .collect();
+            format!("({})", terms.join(&format!(" {op} ")))
+        }
+        "domain" | "domainsuffix" | "domainkeyword" | "geoip" | "network" | "ipcidr"
+        | "srcipcidr" | "dstport" | "srcport" | "inport" | "intype" | "inname" => {
+            payload.trim().to_ascii_lowercase()
+        }
+        _ => payload.trim().to_owned(),
     }
 }
 
-fn canonicalize_logic_payload(canon_op: &str, expr: &str) -> String {
-    let inner = strip_outer_parens(expr).trim();
-    match canon_op {
-        "not" => {
-            let sub = inner.strip_prefix('!').unwrap_or(inner).trim();
-            format!("(!{})", canonicalize_subrule(sub))
-        }
-        "and" => {
-            let terms: Vec<String> = split_top_level_logic_terms(inner, "&&")
-                .into_iter()
-                .map(canonicalize_subrule)
-                .collect();
-            format!("({})", terms.join(" && "))
-        }
-        "or" => {
-            let terms: Vec<String> = split_top_level_logic_terms(inner, "||")
-                .into_iter()
-                .map(canonicalize_subrule)
-                .collect();
-            format!("({})", terms.join(" || "))
-        }
-        _ => inner.to_ascii_lowercase(),
-    }
+pub(crate) fn kind_matches(raw: &str, expected: &str) -> bool {
+    raw.eq_ignore_ascii_case(expected)
+        || (raw.len() > expected.len()
+            && raw
+                .bytes()
+                .filter(|&b| b != b'-')
+                .map(|b| b.to_ascii_lowercase())
+                .eq(expected.bytes().map(|b| b.to_ascii_lowercase())))
 }
 
 fn rule_matches_entry(raw: &str, entry: &RuleEntry) -> bool {
-    let parts = split_top_level_commas(raw.trim());
-    let (rule_type, payload, proxy) = match parts.as_slice() {
-        [ty, target] => (*ty, "", *target),
-        [ty, payload, target, ..] => (*ty, *payload, *target),
-        _ => return false,
+    let mut simple = raw.split(',');
+    let mut nested = raw.contains('(').then(|| split_top_level(raw, ","));
+    let mut next = || match &mut nested {
+        Some(fields) => fields.next(),
+        None => simple.next(),
     };
-    let raw_type = canonical_rule_type(rule_type);
-    let entry_type = canonical_rule_type(&entry.rule_type);
-    if raw_type != entry_type || proxy != entry.proxy.trim() {
+    let (Some(kind), Some(second)) = (next(), next()) else {
+        return false;
+    };
+    let (payload, proxy) = next().map_or(("", second), |proxy| (second, proxy));
+    if proxy != entry.proxy && proxy.trim() != entry.proxy.trim() {
         return false;
     }
-    if matches!(raw_type.as_str(), "and" | "or" | "not") {
-        canonicalize_logic_payload(&raw_type, payload)
-            == canonicalize_logic_payload(&entry_type, &entry.payload)
-    } else {
-        canonical_leaf_payload(&raw_type, payload)
-            == canonical_leaf_payload(&entry_type, &entry.payload)
+    if payload == entry.payload && kind_matches(kind, &entry.rule_type) {
+        return true;
     }
+    let live = entry.payload.trim();
+    // Only AND, OR and NOT can change more than the payload's ASCII casing.
+    if !payload.trim().eq_ignore_ascii_case(live)
+        && kind
+            .bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .nth(3)
+            .is_some()
+    {
+        return false;
+    }
+    let kind = canonical_rule_type(kind);
+    kind == canonical_rule_type(&entry.rule_type)
+        && canonical_payload(&kind, payload) == canonical_payload(&kind, live)
 }
 
 #[cfg(test)]
@@ -973,6 +904,375 @@ mod tests {
             size: -1,
             extra: RuleExtra::default(),
         }
+    }
+
+    #[test]
+    fn provider_references_respect_condition_boundaries_and_the_core_depth_limit() {
+        let removed = HashSet::from(["news".to_owned()]);
+        for rule in [
+            "RULE-SET,news,REJECT,no-resolve",
+            " rule-set , news , DIRECT",
+            "SUB-RULE,(RULE-SET,news),traffic",
+            "SUB-RULE,((RULE-SET,news)),traffic",
+            "SUB-RULE,(AND,((NETWORK,tcp),(RULE-SET,news,no-resolve))),traffic",
+            "OR,((NETWORK,udp),(NOT,((RULE-SET,news)))),DIRECT",
+        ] {
+            assert!(rule_references_provider(rule, &removed), "{rule}");
+            assert!(!rule_references_provider(rule, &HashSet::new()));
+        }
+        for rule in [
+            "",
+            "RULE-SET",
+            "RULE-SET,News,DIRECT",
+            "RULE-SET,news2,REJECT",
+            "DOMAIN,RULE-SET,news",
+            "SUB-RULE,(NETWORK,tcp),news",
+            "DOMAIN-REGEX,(RULE-SET,news),REJECT",
+            "AND,((DOMAIN-REGEX,(RULE-SET,news)),(NETWORK,tcp)),REJECT",
+            "SUB-RULE,(DOMAIN-REGEX,(RULE-SET,news)),traffic",
+            "AND,((DOMAIN,z.test),(RULE-SET,sports)),news",
+            "NOT,((RULE-SET,sports)),REJECT",
+            "AND,(DOMAIN",
+        ] {
+            assert!(!rule_references_provider(rule, &removed), "{rule}");
+        }
+        let deep = |n| {
+            format!(
+                "{}RULE-SET,news{},REJECT",
+                "NOT,((".repeat(n),
+                "))".repeat(n)
+            )
+        };
+        assert!(rule_references_provider(&deep(64), &removed));
+        assert!(!rule_references_provider(&deep(4096), &removed));
+    }
+
+    #[test]
+    fn strict_alignment_preserves_yaml_positions_across_skipped_and_unknown_rules() {
+        for size in [1, 16, 8193] {
+            let mut base = vec!["DOMAIN,a,DIRECT".to_owned(); size];
+            base.insert(size / 2, "FINAL,REJECT".into());
+            let resolved = apply_meow_rule_overlay(&base, None)
+                .with_prefix_rules(strs(&["DOMAIN,local,DIRECT"]));
+            let mut live = vec![entry(0, "Domain", "local", "DIRECT")];
+            for i in 0..size {
+                if i == size / 2 {
+                    live.push(entry(live.len(), "Domain", "unknown", "DIRECT"));
+                }
+                live.push(entry(live.len(), "Domain", "a", "DIRECT"));
+            }
+            let mut indices = resolved.aligned_indices(&live);
+            assert_eq!(indices.next(), Some(Some(0)));
+            let slots = resolved.align_slots_with_live(&live);
+            assert_eq!(slots[0], Some(LiveRuleSlot::SystemHostsPrefix));
+            for (i, slot) in slots.iter().enumerate().skip(1) {
+                if i == size / 2 + 1 {
+                    assert_eq!(indices.next(), Some(None));
+                    assert_eq!(*slot, None);
+                } else {
+                    assert_eq!(indices.next(), Some(Some(i)));
+                    let occurrence = i - 1 - usize::from(i > size / 2 + 1);
+                    let id = RuleRef::new("DOMAIN,a,DIRECT", occurrence);
+                    assert_eq!(*slot, Some(LiveRuleSlot::Managed(id)));
+                }
+            }
+            assert_eq!(indices.next(), None);
+            assert_eq!(resolved.raw_rules()[size / 2 + 1], "FINAL,REJECT");
+        }
+    }
+
+    #[test]
+    fn replay_keeps_unreferenced_runs_and_never_matches_a_blank_move() {
+        let base = strs(&["A", "b", "c", " ", "d", "e"]);
+        let first = RuleRef::new("A", 0);
+        let mut overlay = RuleOverlay::default();
+        overlay.record_move(RuleRef::new("", 0), RulePlacement::Top, &base);
+        assert!(overlay.is_empty());
+        overlay.record_move(
+            first.clone(),
+            RulePlacement::After {
+                anchor: RuleRef::new("d", 0),
+            },
+            &base,
+        );
+        assert_eq!(
+            apply_rule_overlay(&base, Some(&overlay)).raw_rules(),
+            ["b", "c", "d", "A", "e"]
+        );
+        overlay.record_move(first, RulePlacement::Top, &base);
+        assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn disabled_index_skips_only_the_exact_fallback_copies() {
+        let mut base = vec!["MATCH,X".to_string(); 24];
+        let mut overlay = RuleOverlay::default();
+        for occurrence in 0..20 {
+            overlay.set_disabled(RuleRef::new("MATCH,X", occurrence), true);
+        }
+        overlay.insert_user_rule("DOMAIN,猫,A", &base);
+        base.insert(10, "FINAL,Y".to_string());
+        overlay.refresh_fallback_anchors(&base);
+        let current = apply_meow_rule_overlay(&base, Some(&overlay));
+        assert_eq!(
+            current,
+            apply_legacy_meow_rule_overlay(&base, Some(&overlay))
+        );
+        assert_eq!(current.entries[21].raw(), "DOMAIN,猫,A");
+        assert_eq!(current.entries[22].id.occurrence, 20);
+        assert_eq!(current.entries.iter().filter(|e| e.disabled).count(), 20);
+        assert_eq!(
+            apply_rule_overlay(&base, Some(&overlay)).entries[10].raw(),
+            "DOMAIN,猫,A"
+        );
+    }
+
+    #[test]
+    fn resolved_text_follows_the_identity_for_every_projection() {
+        let base = strs(&["  DOMAIN,猫.test,A  ", "", "DOMAIN,猫.test,A"]);
+        let mut resolved =
+            apply_rule_overlay(&base, None).with_prefix_rules(strs(&["DOMAIN,locked,DIRECT"]));
+        let mut copy = resolved.clone();
+        copy.entries[0].id.rule = "MATCH,B".into();
+        assert_eq!(copy.entries[0].raw(), "MATCH,B");
+        assert_eq!(
+            copy.raw_rules(),
+            ["DOMAIN,locked,DIRECT", "MATCH,B", "DOMAIN,猫.test,A"]
+        );
+        assert_eq!(copy.entries[1].id.occurrence, 1);
+        resolved.entries[0].disabled = true;
+        assert_eq!(resolved.entries[0].raw(), "DOMAIN,猫.test,A");
+        assert_eq!(
+            resolved.iter_raw_rules().nth(1),
+            Some(&resolved.entries[0].id.rule)
+        );
+        assert!(!copy.has_disabled());
+    }
+
+    #[test]
+    fn large_merge_preserves_ids_across_copy_boundaries_and_scopes() {
+        let raw = "DOMAIN,猫.test,直连";
+        let count = 16_384;
+        let base = vec![format!("　{raw}\t"); count];
+        let mut overlay = RuleOverlay::default();
+        overlay.insert_user_rule(raw, &base[..3]);
+        let user = RuleRef::new(raw, 3);
+        let last = RuleRef::new(raw, count);
+        overlay.record_move(last.clone(), RulePlacement::Top, &base);
+        for id in [user.clone(), last.clone(), RuleRef::new(raw, 0)] {
+            overlay.set_disabled(id, true);
+        }
+        let merged = apply_rule_overlay(&base, Some(&overlay));
+        assert_eq!(merged.entries.len(), count + 1);
+        assert_eq!(merged.entries[0].id, last);
+        assert_eq!(merged.entries[count].id, user);
+        for (i, entry) in merged.entries.iter().enumerate() {
+            assert_eq!(entry.raw(), raw);
+            assert_eq!(entry.id.rule, raw);
+            assert_eq!(entry.disabled, matches!(i, 0 | 1) || i == count);
+            if i > 0 && i < count {
+                assert_eq!(entry.id.occurrence, if i <= 3 { i - 1 } else { i });
+            }
+        }
+        let mut with_blanks = base.clone();
+        with_blanks.insert(6000, "　".into());
+        assert_eq!(apply_rule_overlay(&with_blanks, Some(&overlay)), merged);
+        let other = apply_rule_overlay(&base, None);
+        assert!(!other.has_disabled());
+        assert!(
+            other
+                .entries
+                .iter()
+                .enumerate()
+                .all(|(i, e)| e.id.occurrence == i)
+        );
+        assert_eq!(apply_rule_overlay(&base, Some(&overlay)), merged);
+    }
+
+    #[test]
+    fn missing_and_self_anchors_preserve_disabled_fallback_order_by_mode() {
+        let base = strs(&[
+            "mAtCh,A",
+            "MATCH,A",
+            "fiNal,B",
+            "MATCH,C",
+            "坏(,值",
+            "DOMAIN,a,X",
+        ]);
+        let mut overlay = RuleOverlay::default();
+        for raw in &base[..2] {
+            overlay.set_disabled(RuleRef::new(raw, 0), true);
+        }
+        let before = |rule: &str, anchor: &str| RuleMove {
+            rule: RuleRef::new(rule, 0),
+            placement: RulePlacement::Before {
+                anchor: RuleRef::new(anchor, 0),
+            },
+        };
+        overlay.moves = vec![
+            before(&base[3], &base[3]),
+            before(&base[4], "MISSING"),
+            before(&base[5], "  Final ,old"),
+        ];
+        for (resolve, index) in [
+            (
+                apply_rule_overlay as fn(&[String], Option<&RuleOverlay>) -> ResolvedRules,
+                2,
+            ),
+            (apply_meow_rule_overlay, 3),
+            (apply_legacy_meow_rule_overlay, 5),
+        ] {
+            let resolved = resolve(&base, Some(&overlay));
+            let mut expected = base.clone();
+            let moved = expected.remove(5);
+            expected.insert(index, moved);
+            assert_eq!(resolved.raw_rules(), expected);
+            assert!(
+                resolved
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .all(|(i, e)| e.disabled == (i < 2))
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_insertions_claim_the_last_nonempty_copy_only_once() {
+        let raw = "DOMAIN,例子,A";
+        let mut overlay = RuleOverlay {
+            added_rules: strs(&[raw, "  ", raw]),
+            ..RuleOverlay::default()
+        };
+        let insertion = RuleMove {
+            rule: RuleRef::new(raw, 0),
+            placement: RulePlacement::BeforeFirstFallback { anchor: None },
+        };
+        overlay.moves = vec![insertion.clone(), insertion];
+        overlay.disabled_rules = vec![RuleRef::new(raw, 0), RuleRef::new(raw, 0)];
+        let base = strs(&["", raw, "domain,例子,A", "MATCH,X"]);
+        overlay.refresh_fallback_anchors(&base);
+        let merged = apply_rule_overlay(&base, Some(&overlay));
+        assert_eq!(
+            merged
+                .entries
+                .iter()
+                .map(|e| (e.id.key(), e.disabled))
+                .collect::<Vec<_>>(),
+            [
+                ((1, raw), false),
+                ((0, "domain,例子,A"), false),
+                ((0, raw), true),
+                ((0, "MATCH,X"), false),
+                ((2, raw), false)
+            ]
+        );
+        assert_eq!(overlay.legacy_occurrences, [1, 2]);
+    }
+
+    #[test]
+    fn positional_disabled_mapping_stays_separate_from_strict_live_identity() {
+        let mut overlay = RuleOverlay::default();
+        overlay.set_disabled(RuleRef::new("DOMAIN,a,A", 0), true);
+        let resolved = apply_rule_overlay(&strs(&["DOMAIN,a,A", "MATCH,B"]), Some(&overlay))
+            .with_prefix_rules(strs(&["DOMAIN,p,DIRECT"]));
+        let mut live = [
+            entry(0, "Domain", "p", "DIRECT"),
+            entry(1, "Alien", "", "A"),
+            entry(2, "Match", "", "B"),
+        ];
+        assert_eq!(resolved.align_with_live(&live), [None, Some(0), Some(1)]);
+        assert_eq!(resolved.live_disabled_indices(&live), [1]);
+        assert_eq!(resolved.slot_at(Some(&live), 1), None);
+        assert_eq!(resolved.first_managed_live_index(Some(&live)), Some(2));
+        live[0].payload = "unknown".into();
+        assert_eq!(resolved.align_with_live(&live), [None, None, Some(1)]);
+        assert!(resolved.live_disabled_indices(&live).is_empty());
+    }
+
+    #[test]
+    fn matching_preserves_case_sensitive_payloads_and_nonstandard_logic_spellings() {
+        let process = entry(0, "ProcessName", "Foo", "Group");
+        assert!(rule_matches_entry(
+            " process-name , Foo , Group ,extra",
+            &process
+        ));
+        assert!(!rule_matches_entry("PROCESS-NAME,foo,Group", &process));
+        assert!(!rule_matches_entry("PROCESS-NAME,Foo,group", &process));
+        assert!(rule_matches_entry(
+            "S-R-C-IP-CIDR6,ABCD::/32,A,no-resolve",
+            &entry(0, "SrcIpCidr", "abcd::/32", "A")
+        ));
+        assert!(rule_matches_entry(
+            "A_N-D,((DOMAIN,a),(DST-PORT,80)),A",
+            &entry(0, "AND", "((Domain,A) && (DstPort,80))", "A")
+        ));
+        assert_eq!(strip_outer_parens("(a)(b)"), "(a)(b)");
+        assert_eq!(strip_outer_parens("((中文)"), "((中文)");
+    }
+
+    #[test]
+    fn occurrence_translation_is_atomic_and_reversible_for_moves_and_anchors() {
+        let mut overlay = RuleOverlay::default();
+        let raw = "DOMAIN,a,A";
+        let old = strs(&[raw, raw, "MATCH,B"]);
+        overlay.insert_user_rule(raw, &old);
+        overlay.insert_user_rule(raw, &old);
+        overlay.set_disabled(RuleRef::new(raw, 2), true);
+        overlay.record_move(
+            RuleRef::new(raw, 0),
+            RulePlacement::Before {
+                anchor: RuleRef::new(raw, 3),
+            },
+            &old,
+        );
+        overlay.refresh_fallback_anchors(&strs(&["MATCH,B"]));
+        let original = overlay.clone();
+        assert_eq!(overlay.legacy_occurrences, [0, 1]);
+        overlay.swap_occurrences();
+        assert_eq!(overlay.legacy_occurrences, [2, 3]);
+        assert_eq!(overlay.disabled_rules[0].occurrence, 0);
+        assert_eq!(overlay.moves[2].rule.occurrence, 2);
+        assert_eq!(overlay.moves[2].placement.anchor().unwrap().occurrence, 1);
+        overlay.swap_occurrences();
+        assert_eq!(overlay, original);
+        for invalid in [vec![0], vec![1, 1], vec![0, 1, 2]] {
+            overlay.legacy_occurrences = invalid;
+            overlay.swap_occurrences();
+            assert!(overlay.legacy_occurrences.is_empty());
+            assert_eq!(overlay.moves, original.moves);
+            assert_eq!(overlay.disabled_rules, original.disabled_rules);
+        }
+    }
+
+    #[test]
+    fn unknown_entries_leave_the_next_managed_rule_available_for_point_lookups() {
+        let resolved = apply_rule_overlay(&strs(&["DOMAIN-SUFFIX,hello.test,A", "MATCH,B"]), None)
+            .with_prefix_rules(strs(&["DOMAIN,hosts.test,DIRECT"]));
+        let live = [
+            entry(0, "Domain", "hosts.test", "DIRECT"),
+            entry(1, "Alien", "unknown", "B"),
+            entry(2, "DomainSuffix", "hello.test", "A"),
+            entry(3, "Match", "", "B"),
+        ];
+        let slots = resolved.align_slots_with_live(&live);
+        assert_eq!(slots[0], Some(LiveRuleSlot::SystemHostsPrefix));
+        assert_eq!(slots[1], None);
+        assert_eq!(
+            resolved.align_with_live(&live),
+            [None, None, Some(0), Some(1)]
+        );
+        assert_eq!(resolved.first_managed_live_index(Some(&live)), Some(2));
+        for (i, slot) in slots.into_iter().enumerate() {
+            assert_eq!(resolved.slot_at(Some(&live), i), slot);
+        }
+        assert_eq!(resolved.slot_at(Some(&live), live.len()), None);
+        assert_eq!(resolved.first_managed_live_index(Some(&live[..2])), None);
+        assert_eq!(
+            resolved.slot_at(None, 0),
+            Some(LiveRuleSlot::SystemHostsPrefix)
+        );
+        assert_eq!(resolved.slot_at(None, 3), None);
     }
 
     #[test]
@@ -1058,7 +1358,7 @@ mod tests {
             let merged = apply_rule_overlay(&refreshed, Some(&overlay));
             assert_eq!(merged.entries[0].id, user);
             assert!(merged.entries[0].disabled);
-            assert_eq!(merged.entries[1].raw, "MATCH,A");
+            assert_eq!(merged.entries[1].raw(), "MATCH,A");
             assert!(merged.entries[1..].iter().all(|e| !e.disabled));
             if copies > 0 {
                 assert_eq!(merged.entries[2].id, upstream);

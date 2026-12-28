@@ -182,9 +182,7 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
         popover_visible: false,
     };
     if case == StartupIgnoredDisable {
-        assert!(
-            !replay_active_disabled_rules(&client, &dirs, &initial, &rt.system_hosts, &emit).await
-        );
+        assert!(!rt.replay_rules(&client).await);
         assert!(rx.try_iter().any(
             |e| matches!(e, BackendEvent::Toast(t) if t.title.contains("未能恢复停用的规则"))
         ));
@@ -195,7 +193,7 @@ async fn exercise_rule_reload(case: RuleReloadCase) {
     let hosts = matches!(case, HostsIgnoredDisable | HostsRejectedDisable);
     if hosts {
         std::fs::write(&rt.system_hosts_path, "10.0.0.1 hosts.dev.test\n").unwrap();
-        rt.sync_system_hosts_if_changed().await;
+        rt.reload_config(network::Reload::HostsChanged).await;
         assert!(rt.system_hosts.routing_domains.is_empty());
         assert!(rt.system_hosts_fingerprint.is_none());
     } else {
@@ -452,4 +450,42 @@ async fn rule_append_rollback_never_claims_recovery_when_disable_patch_is_ignore
     assert_eq!(rt.settings, initial);
     assert!(!dirs.config_yaml.exists());
     server.abort();
+}
+
+#[tokio::test]
+async fn adoption_never_reenables_foreign_disables_or_patches_an_unstable_list() {
+    use meowoo_model::{RuleRef, RulesSnapshot};
+    let (_temp, mut rt, _events) = validated_runtime();
+    rt.system_hosts.routing_domains.push("local.test".into());
+    rt.settings
+        .active_rule_overlay_mut()
+        .set_disabled(RuleRef::new("MATCH,节点选择", 0), true);
+    let yaml = rt.render_active(None, false).unwrap();
+    std::fs::write(&rt.dirs.config_yaml, &yaml).unwrap();
+    for foreign in [true, false] {
+        let mut live: RulesSnapshot = serde_json::from_value(serde_json::json!({"rules":[
+            {"index":0,"type":"Domain","payload":"local.test","proxy":"DIRECT","extra":{"disabled":foreign}},
+            {"index":1,"type":"Match","proxy":"节点选择"}
+        ]})).unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = reads.clone();
+        let (client, server) = live_backend_update_rules::rule_server(move |request| {
+            assert!(request.starts_with("GET /rules "));
+            if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                live.rules[1].index = 0;
+            }
+            Some(live.clone())
+        })
+        .await;
+        let result = rt.sync_adopted_rules(&client, &rt.settings).await;
+        server.abort();
+        if foreign {
+            result.unwrap();
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("禁用状态"));
+            assert_eq!(reads.load(Ordering::SeqCst), 2);
+        }
+        assert_eq!(std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(), yaml);
+    }
 }

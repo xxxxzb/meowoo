@@ -4,7 +4,7 @@
 use meowoo_model::{AppState, OutboundMode, Port};
 
 use crate::quick_actions::{TrayCopy, TraySelection};
-use crate::tray_logic::{DisplayBounds, RawTrayRect, StatusBarPresentation};
+use crate::tray_logic::{RawTrayRect, StatusBarPresentation, TrayMenuSnapshot};
 
 #[cfg(target_os = "macos")]
 mod quick;
@@ -27,39 +27,40 @@ pub enum NativeTrayEvent {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::iter::zip;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
 
-    use meowoo_model::{AppState, OutboundMode};
+    use meowoo_model::OutboundMode::{Direct, Global, Rule};
     use objc2::MainThreadMarker;
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSScreen;
     use tray_icon::menu::{
-        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+        CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
     };
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
-    use super::NativeTrayEvent;
-    use super::quick::{
-        MENU_CHECK_EXIT_ID, MENU_COPY_ADDRESS_ID, MENU_COPY_TERMINAL_ID, QuickMenu,
-    };
-    use crate::quick_actions::{TrayCopy, TraySelection};
-    use crate::tray_logic::{
+    use super::quick::{Choices, reset_children};
+    use super::{NativeTrayEvent, Port};
+    use crate::{
         AppKitScreenFrame, DisplayBounds, ProxyMenuSyncAction, RawTrayRect, STATUS_ICON_SCALE,
-        StatusBarPresentation, TrayAppUpdateItem, TrayMenuChecks, TrayProxyGroupsSnapshot,
-        TrayStatusLine, TrayTunItem, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
+        StatusBarPresentation, TrayChoiceMenu, TrayCopy, TrayMenuSnapshot, TrayProxyGroupsSnapshot,
+        TraySelection, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
     };
 
+    const BUDGET_INDEX: usize = 4;
     const TRAY_ID: &str = "app.meowoo.status-item";
     const MENU_STATUS_ID: &str = "meowoo.tray.status";
+    const MENU_CHECK_EXIT_ID: &str = "meowoo.tray.check-exit";
+    const MENU_COPY_ADDRESS_ID: &str = "meowoo.tray.copy-address";
+    const MENU_COPY_TERMINAL_ID: &str = "meowoo.tray.copy-terminal";
     const MENU_SYSPROXY_ID: &str = "meowoo.tray.sysproxy";
     const MENU_TUN_ID: &str = "meowoo.tray.tun";
-    const MENU_MODE_RULE_ID: &str = "meowoo.tray.mode.rule";
-    const MENU_MODE_GLOBAL_ID: &str = "meowoo.tray.mode.global";
-    const MENU_MODE_DIRECT_ID: &str = "meowoo.tray.mode.direct";
+    const MENU_RULE_ID: &str = "meowoo.tray.mode.rule";
+    const MENU_GLOBAL_ID: &str = "meowoo.tray.mode.global";
+    const MENU_DIRECT_ID: &str = "meowoo.tray.mode.direct";
     const MENU_PROXY_PREFIX: &str = "meowoo.tray.proxy.";
     const MENU_APP_UPDATE_ID: &str = "meowoo.tray.app_update";
     const MENU_OPEN_ID: &str = "meowoo.tray.open";
@@ -67,51 +68,86 @@ mod imp {
 
     type EventSink = Arc<dyn Fn(NativeTrayEvent) + Send + Sync>;
 
-    static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
-    static PROXY_MENU_ACTIONS: OnceLock<Mutex<HashMap<String, TraySelection>>> = OnceLock::new();
+    static EVENT_SINK: Mutex<Option<EventSink>> = Mutex::new(None);
     static PROXY_MENU_GEN: AtomicU64 = AtomicU64::new(1);
     static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
 
-    struct ProxyGroupHandle {
-        submenu: Submenu,
-        nodes: Vec<CheckMenuItem>,
+    impl TrayMenuSnapshot {
+        fn labels(&self) -> [(&'static str, &str, bool); 7] {
+            let q = &self.quick;
+            let copy = q.copy_port.is_some();
+            [
+                (MENU_STATUS_ID, &self.status_line.title, false),
+                ("meowoo.tray.exit", &q.exit_line, false),
+                ("meowoo.tray.usage", &q.usage_line, false),
+                (MENU_CHECK_EXIT_ID, &q.check_title, q.check_enabled),
+                (MENU_COPY_ADDRESS_ID, "复制当前代理地址", copy),
+                (MENU_COPY_TERMINAL_ID, "复制终端代理命令", copy),
+                (MENU_APP_UPDATE_ID, &self.update.title, self.update.enabled),
+            ]
+        }
+
+        // None means permanently enabled. Only dynamic items need enabled-state repairs.
+        fn toggles(&self) -> [(&'static str, &str, Option<bool>, bool); 5] {
+            let proxy = self.checks;
+            let mode = |id, title, value| (id, title, None, self.mode == value);
+            let tun = &self.tun;
+            [
+                (
+                    MENU_SYSPROXY_ID,
+                    proxy.proxy_title(),
+                    Some(proxy.proxy_enabled),
+                    proxy.system_proxy,
+                ),
+                (MENU_TUN_ID, &tun.title, Some(tun.enabled), tun.checked),
+                mode(MENU_RULE_ID, "规则模式 (Rule)", Rule),
+                mode(MENU_GLOBAL_ID, "全局模式 (Global)", Global),
+                mode(MENU_DIRECT_ID, "直连模式 (Direct)", Direct),
+            ]
+        }
     }
 
     struct NativeTray {
         tray: TrayIcon,
-        status_item: MenuItem,
-        quick: QuickMenu,
-        sysproxy_item: CheckMenuItem,
-        tun_item: CheckMenuItem,
-        mode_rule_item: CheckMenuItem,
-        mode_global_item: CheckMenuItem,
-        mode_direct_item: CheckMenuItem,
+        menu: Menu,
+        labels: [MenuItem; 7],
+        toggles: [CheckMenuItem; 5],
+        quick: [Choices; 3],
+        budget: MenuItem,
         proxies_submenu: Submenu,
-        proxy_group_handles: Vec<ProxyGroupHandle>,
-        app_update_item: MenuItem,
+        proxy_group_handles: Vec<Choices>,
         last_presentation: StatusBarPresentation,
-        last_status_line: TrayStatusLine,
-        last_checks: Option<TrayMenuChecks>,
-        last_tun: Option<TrayTunItem>,
-        last_mode: OutboundMode,
-        last_proxy_groups: TrayProxyGroupsSnapshot,
-        last_app_update: Option<TrayAppUpdateItem>,
+        last: TrayMenuSnapshot,
     }
 
     thread_local! {
         static TRAY_SLOT: RefCell<Option<NativeTray>> = const { RefCell::new(None) };
     }
 
-    fn sink_slot() -> &'static Mutex<Option<EventSink>> {
-        EVENT_SINK.get_or_init(|| Mutex::new(None))
+    fn replace_sink(next: Option<EventSink>) -> Option<EventSink> {
+        let mut sink = EVENT_SINK.lock().ok()?;
+        std::mem::replace(&mut *sink, next)
     }
 
-    fn proxy_actions_slot() -> &'static Mutex<HashMap<String, TraySelection>> {
-        PROXY_MENU_ACTIONS.get_or_init(|| Mutex::new(HashMap::new()))
+    #[cfg(test)]
+    #[test]
+    fn replacing_event_sink_releases_captured_values_outside_the_lock() {
+        struct Capture;
+        impl Drop for Capture {
+            fn drop(&mut self) {
+                assert!(EVENT_SINK.try_lock().is_ok());
+            }
+        }
+        let capture = Capture;
+        let callback = move |_| {
+            let _ = &capture;
+        };
+        assert!(replace_sink(Some(Arc::new(callback))).is_none());
+        assert!(replace_sink(None).is_some());
     }
 
     fn emit(event: NativeTrayEvent) {
-        let sink = sink_slot().lock().ok().and_then(|guard| guard.clone());
+        let sink = EVENT_SINK.lock().ok().and_then(|guard| guard.clone());
         if let Some(sink) = sink {
             sink(event);
         }
@@ -140,45 +176,250 @@ mod imp {
                 }
             }));
 
-            MenuEvent::set_event_handler(Some(Arc::new(|ev: MenuEvent| {
-                let id = ev.id();
-                if *id == MenuId::new(MENU_SYSPROXY_ID) {
-                    emit(NativeTrayEvent::ToggleSystemProxy);
-                } else if *id == MenuId::new(MENU_TUN_ID) {
-                    emit(NativeTrayEvent::ToggleTun);
-                } else if *id == MenuId::new(MENU_MODE_RULE_ID) {
-                    emit(NativeTrayEvent::SetMode(OutboundMode::Rule));
-                } else if *id == MenuId::new(MENU_MODE_GLOBAL_ID) {
-                    emit(NativeTrayEvent::SetMode(OutboundMode::Global));
-                } else if *id == MenuId::new(MENU_MODE_DIRECT_ID) {
-                    emit(NativeTrayEvent::SetMode(OutboundMode::Direct));
-                } else if *id == MenuId::new(MENU_CHECK_EXIT_ID) {
-                    emit(NativeTrayEvent::RefreshExit);
-                } else if *id == MenuId::new(MENU_COPY_ADDRESS_ID) {
-                    emit(NativeTrayEvent::Copy(TrayCopy::Address));
-                } else if *id == MenuId::new(MENU_COPY_TERMINAL_ID) {
-                    emit(NativeTrayEvent::Copy(TrayCopy::Terminal));
-                } else if *id == MenuId::new(MENU_APP_UPDATE_ID) {
-                    emit(NativeTrayEvent::AppUpdateAction);
-                } else if *id == MenuId::new(MENU_OPEN_ID) {
-                    emit(NativeTrayEvent::OpenMain);
-                } else if *id == MenuId::new(MENU_QUIT_ID) {
-                    emit(NativeTrayEvent::Quit);
-                } else if id.as_ref().starts_with(MENU_PROXY_PREFIX) {
-                    let target = proxy_actions_slot()
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(id.as_ref()).cloned());
-                    if let Some(target) = target {
-                        emit(NativeTrayEvent::Select(target));
-                    }
-                } else if let Some(target) =
-                    TRAY_SLOT.with(|slot| slot.try_borrow().ok()?.as_ref()?.quick.selection(id))
-                {
-                    emit(NativeTrayEvent::Select(target));
+            MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| {
+                if let Some(action) = menu_event(event.id()) {
+                    emit(action);
                 }
             })));
         });
+    }
+
+    fn menu_event(id: &MenuId) -> Option<NativeTrayEvent> {
+        use NativeTrayEvent::*;
+        Some(match id.as_ref() {
+            MENU_SYSPROXY_ID => ToggleSystemProxy,
+            MENU_TUN_ID => ToggleTun,
+            MENU_CHECK_EXIT_ID => RefreshExit,
+            MENU_COPY_ADDRESS_ID => Copy(TrayCopy::Address),
+            MENU_COPY_TERMINAL_ID => Copy(TrayCopy::Terminal),
+            MENU_APP_UPDATE_ID => AppUpdateAction,
+            MENU_OPEN_ID => OpenMain,
+            MENU_QUIT_ID => Quit,
+            MENU_RULE_ID => SetMode(Rule),
+            MENU_GLOBAL_ID => SetMode(Global),
+            MENU_DIRECT_ID => SetMode(Direct),
+            key => Select(TRAY_SLOT.with(|slot| {
+                let borrow = slot.try_borrow().ok()?;
+                let native = borrow.as_ref()?;
+                if key.starts_with(MENU_PROXY_PREFIX) {
+                    proxy_selection(id, &native.last.groups, |i, j| {
+                        Some(native.proxy_group_handles.get(i)?.items.get(j)?.id())
+                    })
+                } else {
+                    zip(&native.quick, native.last.quick.menus())
+                        .find_map(|(items, menu)| items.selection(id, menu))
+                }
+            })?),
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn snapshot_projects_menu_order_enabled_state_and_recovery_checks() {
+        use meowoo_model::{AppState, Port, ThemePreference, UpdateRestore};
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        app.active_port = Some(Port::DEV_MIXED);
+        app.exit_pending = true;
+        let snapshot = TrayMenuSnapshot::from_app(&app);
+        let [status, exit, usage, check, address, terminal, update] = snapshot.labels();
+        assert_eq!(
+            status,
+            (MENU_STATUS_ID, snapshot.status_line.title.as_str(), false)
+        );
+        assert_eq!((exit.1, exit.2), (snapshot.quick.exit_line.as_str(), false));
+        assert_eq!(
+            (usage.1, usage.2),
+            (snapshot.quick.usage_line.as_str(), false)
+        );
+        assert_eq!(check, (MENU_CHECK_EXIT_ID, "正在检测出口…", false));
+        assert_eq!(address, (MENU_COPY_ADDRESS_ID, "复制当前代理地址", true));
+        assert_eq!(terminal, (MENU_COPY_TERMINAL_ID, "复制终端代理命令", true));
+        assert_eq!(
+            update,
+            (
+                MENU_APP_UPDATE_ID,
+                snapshot.update.title.as_str(),
+                snapshot.update.enabled
+            )
+        );
+        let [proxy, tun, ..] = snapshot.toggles();
+        assert_eq!(
+            proxy,
+            (
+                MENU_SYSPROXY_ID,
+                "系统代理",
+                Some(true),
+                app.system_proxy.is_ours()
+            )
+        );
+        assert_eq!(
+            tun,
+            (
+                MENU_TUN_ID,
+                snapshot.tun.title.as_str(),
+                Some(snapshot.tun.enabled),
+                snapshot.tun.checked
+            )
+        );
+        app.update_restore = UpdateRestore::WaitingForPort;
+        app.exit_pending = false;
+        let restoring = TrayMenuSnapshot::from_app(&app);
+        assert!(restoring.labels()[3..6].iter().all(|row| !row.2));
+        assert!(
+            restoring.toggles()[..2]
+                .iter()
+                .all(|row| row.2 == Some(false))
+        );
+        assert_eq!(restoring.toggles()[0].1, "系统代理（恢复中）");
+        assert_eq!(restoring.toggles()[1].1, "TUN 模式（恢复中）");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn every_mode_and_quick_menu_keeps_its_action_position_during_restore() {
+        use meowoo_model::{AppState, ThemePreference, UpdateRestore};
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.update_restore = UpdateRestore::WaitingForPort;
+        for current in [Rule, Global, Direct] {
+            app.mode = current;
+            let snapshot = TrayMenuSnapshot::from_app(&app);
+            let rows = snapshot.toggles();
+            for (row, (value, expected)) in zip(
+                &rows[2..],
+                [
+                    (Rule, "规则模式 (Rule)"),
+                    (Global, "全局模式 (Global)"),
+                    (Direct, "直连模式 (Direct)"),
+                ],
+            ) {
+                let &(id, title, enabled, checked) = row;
+                assert_eq!(
+                    (title, enabled, checked),
+                    (expected, None, current == value)
+                );
+                assert!(
+                    matches!(menu_event(&MenuId::new(id)), Some(NativeTrayEvent::SetMode(mode)) if mode == value)
+                );
+            }
+            let quick = &snapshot.quick;
+            assert_eq!(
+                quick.menus(),
+                [&quick.subscriptions, &quick.favorites, &quick.recent]
+            );
+        }
+        use NativeTrayEvent::*;
+        let event = |id: &str| menu_event(&MenuId::new(id));
+        assert!(matches!(
+            event("meowoo.tray.sysproxy"),
+            Some(ToggleSystemProxy)
+        ));
+        assert!(matches!(event("meowoo.tray.tun"), Some(ToggleTun)));
+        assert!(matches!(event("meowoo.tray.check-exit"), Some(RefreshExit)));
+        assert!(matches!(
+            event("meowoo.tray.app_update"),
+            Some(AppUpdateAction)
+        ));
+        assert!(matches!(event("meowoo.tray.open"), Some(OpenMain)));
+        assert!(matches!(event("meowoo.tray.quit"), Some(Quit)));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn menu_ids_dispatch_exact_actions_and_ignore_unknown_or_retired_items() {
+        for (mode, id) in [Rule, Global, Direct].into_iter().zip([
+            "meowoo.tray.mode.rule",
+            "meowoo.tray.mode.global",
+            "meowoo.tray.mode.direct",
+        ]) {
+            assert!(
+                matches!(menu_event(&MenuId::new(id)), Some(NativeTrayEvent::SetMode(m)) if m == mode)
+            );
+        }
+        assert!(matches!(
+            menu_event(&MenuId::new("meowoo.tray.copy-terminal")),
+            Some(NativeTrayEvent::Copy(TrayCopy::Terminal))
+        ));
+        assert!(matches!(
+            menu_event(&MenuId::new("meowoo.tray.copy-address")),
+            Some(NativeTrayEvent::Copy(TrayCopy::Address))
+        ));
+        for id in [
+            "meowoo.tray.mode",
+            "meowoo.tray.mode.RULE",
+            "meowoo.tray.mode.unknown",
+            "meowoo.tray.quit.extra",
+            "meowoo.tray.proxy.0.0",
+            MENU_STATUS_ID,
+        ] {
+            assert!(menu_event(&MenuId::new(id)).is_none());
+        }
+    }
+
+    fn proxy_selection<'a>(
+        id: &MenuId,
+        snapshot: &TrayProxyGroupsSnapshot,
+        item_id: impl FnOnce(usize, usize) -> Option<&'a MenuId>,
+    ) -> Option<TraySelection> {
+        let mut index = id.as_ref().rsplit_once('.')?.1.parse::<usize>().ok()?;
+        for (i, group) in snapshot.groups.iter().enumerate() {
+            if let Some(node) = group.nodes.get(index) {
+                // A stale generation can have the same index after switching subscriptions.
+                return (item_id(i, index)? == id).then(|| TraySelection::SelectProxy {
+                    subscription_id: snapshot.subscription_id.clone(),
+                    group: group.name.clone(),
+                    node: node.name.clone(),
+                });
+            }
+            index -= group.nodes.len();
+        }
+        None
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn proxy_selection_requires_the_current_generation_and_exact_flat_index() {
+        use crate::{TrayProxyGroupItem, TrayProxyNodeItem};
+        let group = |name: &str| TrayProxyGroupItem {
+            name: name.into(),
+            title: "策略组".into(),
+            nodes: vec![TrayProxyNodeItem {
+                name: "same".into(),
+                label: "选项 1".into(),
+                selected: true,
+            }],
+        };
+        let snapshot = TrayProxyGroupsSnapshot {
+            subscription_id: Some("new".into()),
+            groups: vec![group("first"), group("second")],
+        };
+        let current = MenuId::new("meowoo.tray.proxy.8.1");
+        let select = |id| {
+            proxy_selection(&id, &snapshot, |i, j| {
+                ((i, j) == (1, 0)).then_some(&current)
+            })
+        };
+        assert_eq!(
+            select(current.clone()),
+            Some(TraySelection::SelectProxy {
+                subscription_id: Some("new".into()),
+                group: "second".into(),
+                node: "same".into(),
+            })
+        );
+        for suffix in [
+            "7.1",
+            "8.0",
+            "8.01",
+            "8.+1",
+            "8.2",
+            "8.notanindex",
+            "8.18446744073709551616",
+        ] {
+            assert_eq!(
+                select(MenuId::new(format!("{MENU_PROXY_PREFIX}{suffix}"))),
+                None
+            );
+        }
     }
 
     fn build_template_icon(presentation: &StatusBarPresentation) -> Option<Icon> {
@@ -188,226 +429,131 @@ mod imp {
 
     fn rebuild_proxies_submenu(
         submenu: &Submenu,
+        handles: &mut Vec<Choices>,
         snapshot: &TrayProxyGroupsSnapshot,
-    ) -> Vec<ProxyGroupHandle> {
-        while submenu.remove_at(0).is_some() {}
-
-        let mut action_map = HashMap::new();
-        let mut handles = Vec::with_capacity(snapshot.groups.len());
-        if snapshot.groups.is_empty() {
-            let empty_item = MenuItem::new("暂无可用策略组", false, None);
-            let _ = submenu.append(&empty_item);
-        } else {
-            let gen_id = PROXY_MENU_GEN.fetch_add(1, Ordering::Relaxed);
-            let mut next_idx = 0usize;
-            for group in &snapshot.groups {
-                let group_sub = Submenu::new(&group.title, true);
-                let mut node_handles = Vec::with_capacity(group.nodes.len());
-                for node in &group.nodes {
-                    let menu_id = format!("{MENU_PROXY_PREFIX}{gen_id}.{next_idx}");
-                    next_idx += 1;
-                    action_map.insert(
-                        menu_id.clone(),
-                        TraySelection::SelectProxy {
-                            subscription_id: snapshot.subscription_id.clone(),
-                            group: group.name.clone(),
-                            node: node.name.clone(),
-                        },
-                    );
-                    let item =
-                        CheckMenuItem::with_id(menu_id, &node.label, true, node.selected, None);
-                    let _ = group_sub.append(&item);
-                    node_handles.push(item);
-                }
-                let _ = submenu.append(&group_sub);
-                handles.push(ProxyGroupHandle {
-                    submenu: group_sub,
-                    nodes: node_handles,
-                });
-            }
-        }
-
-        if let Ok(mut guard) = proxy_actions_slot().lock() {
-            *guard = action_map;
-        }
-        handles
-    }
-
-    fn update_proxies_submenu_in_place(
-        handles: &[ProxyGroupHandle],
-        prev: &TrayProxyGroupsSnapshot,
-        next: &TrayProxyGroupsSnapshot,
-        force_checks: bool,
     ) {
-        debug_assert_eq!(handles.len(), next.groups.len());
-        debug_assert_eq!(prev.groups.len(), next.groups.len());
-
-        for ((handle, old_group), new_group) in handles.iter().zip(&prev.groups).zip(&next.groups) {
-            if old_group.title != new_group.title {
-                handle.submenu.set_text(&new_group.title);
-            }
-            debug_assert_eq!(handle.nodes.len(), new_group.nodes.len());
-            for ((item, old_node), new_node) in handle
-                .nodes
-                .iter()
-                .zip(&old_group.nodes)
-                .zip(&new_group.nodes)
+        if handles.is_empty() {
+            submenu.remove_at(0); // Empty-state placeholder.
+        }
+        reset_children(submenu, handles, snapshot.groups.len());
+        if snapshot.groups.is_empty() {
+            let _ = submenu.append(&MenuItem::new("暂无可用策略组", false, None));
+            return;
+        }
+        let generation = PROXY_MENU_GEN.fetch_add(1, Ordering::Relaxed);
+        let mut indices = 0usize..;
+        for group in &snapshot.groups {
+            let items = group.nodes.iter().zip(&mut indices).map(|(node, index)| {
+                let id = format!("{MENU_PROXY_PREFIX}{generation}.{index}");
+                CheckMenuItem::with_id(id, &node.label, true, node.selected, None)
+            });
+            let choices = Choices::new(Submenu::new(&group.title, true), items);
+            if choices.items.len() != group.nodes.len() || submenu.append(&choices.submenu).is_err()
             {
-                if old_node.label != new_node.label {
-                    item.set_text(&new_node.label);
-                }
-                if force_checks || old_node.selected != new_node.selected {
-                    item.set_checked(new_node.selected);
-                }
+                break;
             }
+            handles.push(choices);
         }
     }
 
-    pub fn install(
-        initial_app: &AppState,
+    /// Registers the persistent status item on the main thread.
+    pub fn install_snapshot(
+        snapshot: TrayMenuSnapshot,
+        presentation: StatusBarPresentation,
         on_event: impl Fn(NativeTrayEvent) + Send + Sync + 'static,
     ) {
-        if let Ok(mut guard) = sink_slot().lock() {
-            *guard = Some(Arc::new(on_event));
-        }
         ensure_handlers_installed();
-
-        TRAY_SLOT.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.is_some() {
-                return;
+        let installed = TRAY_SLOT.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = NativeTray::build(snapshot, presentation);
             }
+            slot.is_some()
+        });
+        if installed {
+            drop(replace_sink(Some(Arc::new(on_event))));
+        }
+    }
 
-            let snapshot = crate::TrayMenuSnapshot::from_app(initial_app);
-            let status_line = snapshot.status_line;
-            let checks = snapshot.checks;
-            let tun_meta = snapshot.tun;
-            let proxy_groups = snapshot.groups;
-            let app_update_meta = snapshot.update;
-
-            let status_item = MenuItem::with_id(MENU_STATUS_ID, &status_line.title, false, None);
-            let sep_top = PredefinedMenuItem::separator();
-            let sysproxy_item = CheckMenuItem::with_id(
-                MENU_SYSPROXY_ID,
-                checks.proxy_title(),
-                checks.proxy_enabled,
-                checks.system_proxy,
-                None,
-            );
-            let tun_item = CheckMenuItem::with_id(
-                MENU_TUN_ID,
-                &tun_meta.title,
-                tun_meta.enabled,
-                tun_meta.checked,
-                None,
-            );
-            let sep_mid = PredefinedMenuItem::separator();
-
-            let mode_rule_item = CheckMenuItem::with_id(
-                MENU_MODE_RULE_ID,
-                "规则模式 (Rule)",
-                true,
-                initial_app.mode == OutboundMode::Rule,
-                None,
-            );
-            let mode_global_item = CheckMenuItem::with_id(
-                MENU_MODE_GLOBAL_ID,
-                "全局模式 (Global)",
-                true,
-                initial_app.mode == OutboundMode::Global,
-                None,
-            );
-            let mode_direct_item = CheckMenuItem::with_id(
-                MENU_MODE_DIRECT_ID,
-                "直连模式 (Direct)",
-                true,
-                initial_app.mode == OutboundMode::Direct,
-                None,
-            );
-            let mode_submenu = Submenu::new("出站模式", true);
-            let _ =
-                mode_submenu.append_items(&[&mode_rule_item, &mode_global_item, &mode_direct_item]);
-
+    impl NativeTray {
+        fn build(snapshot: TrayMenuSnapshot, presentation: StatusBarPresentation) -> Option<Self> {
+            let icon = build_template_icon(&presentation)?;
+            let labels = snapshot
+                .labels()
+                .map(|(id, title, enabled)| MenuItem::with_id(id, title, enabled, None));
+            let [status, exit, usage, check, address, terminal, update] = &labels;
+            let toggles = snapshot.toggles().map(|(id, title, enabled, checked)| {
+                CheckMenuItem::with_id(id, title, enabled.unwrap_or(true), checked, None)
+            });
+            let [proxy, tun, rule, global, direct] = &toggles;
+            let quick = snapshot.quick.menus().map(TrayChoiceMenu::build);
+            let [subscriptions, favorites, recent] = &quick;
+            let mode_submenu =
+                Submenu::with_items("出站模式", true, &[rule, global, direct]).ok()?;
             let proxies_submenu = Submenu::new("策略组", true);
-            let proxy_group_handles = rebuild_proxies_submenu(&proxies_submenu, &proxy_groups);
-
-            let sep_bottom = PredefinedMenuItem::separator();
-            let app_update_item = MenuItem::with_id(
-                MENU_APP_UPDATE_ID,
-                &app_update_meta.title,
-                app_update_meta.enabled,
-                None,
-            );
-            let open_item = MenuItem::with_id(MENU_OPEN_ID, "打开 Meowoo", true, None);
-            let quit_item = MenuItem::with_id(MENU_QUIT_ID, "退出 Meowoo", true, None);
-
-            let menu = Menu::new();
-            let _ = menu.append(&status_item);
-            let quick = QuickMenu::install(&menu, snapshot.quick);
-            let _ = menu.append_items(&[
-                &sep_top,
-                &sysproxy_item,
-                &tun_item,
-                &sep_mid,
+            let mut proxy_group_handles = Vec::new();
+            rebuild_proxies_submenu(&proxies_submenu, &mut proxy_group_handles, &snapshot.groups);
+            let header: [&dyn IsMenuItem; BUDGET_INDEX] =
+                [status, &subscriptions.submenu, exit, usage];
+            let menu = Menu::with_items(&header).ok()?;
+            let title = snapshot.quick.budget.as_deref();
+            let budget = MenuItem::new(title.unwrap_or_default(), false, None);
+            if title.is_some() {
+                menu.append(&budget).ok()?;
+            }
+            menu.append_items(&[
+                &PredefinedMenuItem::separator(),
+                &favorites.submenu,
+                &recent.submenu,
+                check,
+                address,
+                terminal,
+                &PredefinedMenuItem::separator(),
+                proxy,
+                tun,
+                &PredefinedMenuItem::separator(),
                 &mode_submenu,
                 &proxies_submenu,
-                &sep_bottom,
-                &app_update_item,
-                &open_item,
-                &quit_item,
-            ]);
-
-            let presentation = StatusBarPresentation::from_app(initial_app);
-            let Some(icon) = build_template_icon(&presentation) else {
-                return;
-            };
-
-            let built = TrayIconBuilder::new()
+                &PredefinedMenuItem::separator(),
+                update,
+                &MenuItem::with_id(MENU_OPEN_ID, "打开 Meowoo", true, None),
+                &MenuItem::with_id(MENU_QUIT_ID, "退出 Meowoo", true, None),
+            ])
+            .ok()?;
+            let tray = TrayIconBuilder::new()
                 .with_id(TRAY_ID)
                 .with_autosave_name(TRAY_ID)
                 .with_tooltip("Meowoo")
                 .with_icon_templated(icon)
-                .with_menu(Box::new(menu))
+                .with_menu(Box::new(menu.clone()))
                 .with_menu_on_left_click(true)
                 .with_menu_on_right_click(true)
-                .build();
-
-            if let Ok(tray) = built {
-                *slot = Some(NativeTray {
-                    tray,
-                    status_item,
-                    quick,
-                    sysproxy_item,
-                    tun_item,
-                    mode_rule_item,
-                    mode_global_item,
-                    mode_direct_item,
-                    proxies_submenu,
-                    proxy_group_handles,
-                    app_update_item,
-                    last_presentation: presentation,
-                    last_status_line: status_line,
-                    last_checks: Some(checks),
-                    last_tun: Some(tun_meta),
-                    last_mode: initial_app.mode,
-                    last_proxy_groups: proxy_groups,
-                    last_app_update: Some(app_update_meta),
-                });
-            }
-        });
+                .build()
+                .ok()?;
+            Some(Self {
+                tray,
+                menu,
+                labels,
+                toggles,
+                quick,
+                budget,
+                proxies_submenu,
+                proxy_group_handles,
+                last_presentation: presentation,
+                last: snapshot,
+            })
+        }
     }
 
     pub fn sync(
-        menu: Option<crate::TrayMenuSnapshot>,
+        menu: Option<TrayMenuSnapshot>,
         presentation: &StatusBarPresentation,
         force_checks: bool,
     ) {
         // Drain Cocoa autoreleased objects (`NSImage` / `NSBitmapImageRep` created when the
         // formatted rate string changes) immediately on each GCD main-queue sync tick.
         autoreleasepool(|_| {
-            TRAY_SLOT.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                let Some(native) = slot.as_mut() else {
+            TRAY_SLOT.with_borrow_mut(|slot| {
+                let Some(native) = slot else {
                     return;
                 };
 
@@ -418,77 +564,82 @@ mod imp {
                     native.last_presentation = presentation.clone();
                 }
 
-                let Some(menu) = menu else {
-                    return;
-                };
-                native.quick.sync(menu.quick, force_checks);
-                let status_line = menu.status_line;
-                if status_line != native.last_status_line {
-                    native.status_item.set_text(&status_line.title);
-                    native.last_status_line = status_line;
-                }
-
-                let checks = menu.checks;
-                if force_checks || native.last_checks != Some(checks) {
-                    native.sysproxy_item.set_text(checks.proxy_title());
-                    native.sysproxy_item.set_checked(checks.system_proxy);
-                    native.sysproxy_item.set_enabled(checks.proxy_enabled);
-                    native.last_checks = Some(checks);
-                }
-
-                let tun_meta = menu.tun;
-                if force_checks || native.last_tun.as_ref() != Some(&tun_meta) {
-                    native.tun_item.set_text(&tun_meta.title);
-                    native.tun_item.set_checked(tun_meta.checked);
-                    native.tun_item.set_enabled(tun_meta.enabled);
-                    native.last_tun = Some(tun_meta);
-                }
-
-                if force_checks || native.last_mode != menu.mode {
-                    native
-                        .mode_rule_item
-                        .set_checked(menu.mode == OutboundMode::Rule);
-                    native
-                        .mode_global_item
-                        .set_checked(menu.mode == OutboundMode::Global);
-                    native
-                        .mode_direct_item
-                        .set_checked(menu.mode == OutboundMode::Direct);
-                    native.last_mode = menu.mode;
-                }
-
-                let proxy_groups = menu.groups;
-                match native
-                    .last_proxy_groups
-                    .diff_action(&proxy_groups, force_checks)
-                {
-                    ProxyMenuSyncAction::Noop => {}
-                    ProxyMenuSyncAction::UpdateInPlace => {
-                        update_proxies_submenu_in_place(
-                            &native.proxy_group_handles,
-                            &native.last_proxy_groups,
-                            &proxy_groups,
-                            force_checks,
-                        );
-                        native.last_proxy_groups = proxy_groups;
-                    }
-                    ProxyMenuSyncAction::Rebuild => {
-                        native.proxy_group_handles =
-                            rebuild_proxies_submenu(&native.proxies_submenu, &proxy_groups);
-                        native.last_proxy_groups = proxy_groups;
-                    }
-                }
-
-                let app_update_meta = menu.update;
-                if native.last_app_update.as_ref() != Some(&app_update_meta) {
-                    native.app_update_item.set_text(&app_update_meta.title);
-                    native.app_update_item.set_enabled(app_update_meta.enabled);
-                    native.last_app_update = Some(app_update_meta);
+                if let Some(next) = menu {
+                    native.sync_menu(next, force_checks);
                 }
             });
         });
     }
 
+    impl NativeTray {
+        fn sync_menu(&mut self, mut next: TrayMenuSnapshot, force: bool) {
+            use ProxyMenuSyncAction::*;
+            let prev = &self.last;
+            let labels = zip(prev.labels(), next.labels());
+            for (item, ((_, old, was_enabled), (_, title, enabled))) in zip(&self.labels, labels) {
+                if old != title {
+                    item.set_text(title);
+                }
+                if was_enabled != enabled {
+                    item.set_enabled(enabled);
+                }
+            }
+            let toggles = zip(prev.toggles(), next.toggles());
+            for (item, (old, new)) in zip(&self.toggles, toggles) {
+                match new {
+                    (_, title, Some(enabled), checked) if force || old != new => {
+                        item.set_text(title);
+                        item.set_checked(checked);
+                        item.set_enabled(enabled);
+                    }
+                    (_, _, None, checked) if force || prev.mode != next.mode => {
+                        item.set_checked(checked);
+                    }
+                    _ => {}
+                }
+            }
+            let menus = zip(prev.quick.menus(), next.quick.menus());
+            for (items, (old, new)) in zip(&mut self.quick, menus) {
+                items.sync(old, new, force);
+            }
+            if prev.quick.budget != next.quick.budget {
+                if let Some(title) = &next.quick.budget {
+                    self.budget.set_text(title);
+                    if prev.quick.budget.is_none()
+                        && self.menu.insert(&self.budget, BUDGET_INDEX).is_err()
+                    {
+                        next.quick.budget = None;
+                    }
+                } else {
+                    // muda reports NotAChild when the budget is already absent.
+                    let _ = self.menu.remove(&self.budget);
+                }
+            }
+            let (old, new) = (&prev.groups, &next.groups);
+            let handles = &mut self.proxy_group_handles;
+            let action = if handles.len() == old.groups.len() {
+                old.diff_action(new, force)
+            } else {
+                Rebuild
+            };
+            match action {
+                Noop => {}
+                UpdateInPlace => {
+                    for (handle, (a, b)) in zip(handles, zip(&old.groups, &new.groups)) {
+                        handle.update_title(&a.title, &b.title);
+                        handle.update_items(&a.nodes, &b.nodes, force, false, |n| {
+                            (&n.label, n.selected)
+                        });
+                    }
+                }
+                Rebuild => rebuild_proxies_submenu(&self.proxies_submenu, handles, new),
+            }
+            self.last = next;
+        }
+    }
+
+    /// Queries live AppKit display bounds, returning an empty list off the main thread.
+    #[must_use]
     pub fn current_displays() -> Vec<DisplayBounds> {
         let Some(mtm) = MainThreadMarker::new() else {
             return Vec::new();
@@ -509,51 +660,8 @@ mod imp {
         display_bounds_from_appkit_screens(&frames)
     }
 
-    pub fn teardown() {
-        if let Ok(mut guard) = sink_slot().lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = proxy_actions_slot().lock() {
-            guard.clear();
-        }
-        TRAY_SLOT.with(|slot| {
-            // Dropping `TrayIcon` calls `NSStatusBar::removeStatusItem:` on the main thread.
-            let _ = slot.borrow_mut().take();
-        });
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-mod imp {
-    use meowoo_model::AppState;
-
-    use super::NativeTrayEvent;
-    use crate::tray_logic::{DisplayBounds, StatusBarPresentation};
-
-    pub fn install(
-        _initial_app: &AppState,
-        _on_event: impl Fn(NativeTrayEvent) + Send + Sync + 'static,
-    ) {
-    }
-
-    pub fn sync(
-        _menu: Option<crate::TrayMenuSnapshot>,
-        _presentation: &StatusBarPresentation,
-        _force_checks: bool,
-    ) {
-    }
-
-    pub fn current_displays() -> Vec<DisplayBounds> {
-        Vec::new()
-    }
-
-    pub fn teardown() {}
-}
-
-#[must_use]
-pub fn copy_proxy(kind: TrayCopy, port: Port) -> bool {
-    #[cfg(target_os = "macos")]
-    {
+    #[must_use]
+    pub fn copy_proxy(kind: TrayCopy, port: Port) -> bool {
         use objc2_app_kit::NSPasteboard;
         use objc2_foundation::{NSString, ns_string};
 
@@ -562,43 +670,57 @@ pub fn copy_proxy(kind: TrayCopy, port: Port) -> bool {
         pasteboard.clearContents();
         pasteboard.setString_forType(&text, ns_string!("public.utf8-plain-text"))
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (kind, port);
-        false
+
+    /// Removes the status item and drops event callbacks.
+    pub fn teardown() {
+        let sink = replace_sink(None);
+        drop(TRAY_SLOT.take());
+        drop(sink);
     }
 }
 
-/// Registers the persistent system menu bar status item on the main thread.
-pub fn install(initial_app: &AppState, on_event: impl Fn(NativeTrayEvent) + Send + Sync + 'static) {
-    imp::install(initial_app, on_event);
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use super::{NativeTrayEvent, Port, StatusBarPresentation, TrayCopy, TrayMenuSnapshot};
+    use crate::DisplayBounds;
+
+    pub fn install_snapshot(
+        _snapshot: TrayMenuSnapshot,
+        _presentation: StatusBarPresentation,
+        _on_event: impl Fn(NativeTrayEvent) + Send + Sync + 'static,
+    ) {
+    }
+
+    pub fn sync(_: Option<TrayMenuSnapshot>, _: &StatusBarPresentation, _: bool) {}
+
+    #[must_use]
+    pub fn current_displays() -> Vec<DisplayBounds> {
+        Vec::new()
+    }
+
+    #[must_use]
+    pub fn copy_proxy(_: TrayCopy, _: Port) -> bool {
+        false
+    }
+
+    pub fn teardown() {}
+}
+
+pub use imp::{copy_proxy, current_displays, install_snapshot, sync as sync_snapshot, teardown};
+
+pub fn install(app: &AppState, on_event: impl Fn(NativeTrayEvent) + Send + Sync + 'static) {
+    install_snapshot(
+        TrayMenuSnapshot::from_app(app),
+        StatusBarPresentation::from_app(app),
+        on_event,
+    );
 }
 
 /// Updates the status bar bitmap and extended menu items only when derived state changed.
 pub fn sync(app: &AppState, presentation: &StatusBarPresentation, force_checks: bool) {
     imp::sync(
-        Some(crate::TrayMenuSnapshot::from_app(app)),
+        Some(TrayMenuSnapshot::from_app(app)),
         presentation,
         force_checks,
     );
-}
-
-pub fn sync_snapshot(
-    menu: Option<crate::TrayMenuSnapshot>,
-    presentation: &StatusBarPresentation,
-    force_checks: bool,
-) {
-    imp::sync(menu, presentation, force_checks);
-}
-
-/// Queries live display bounds on the AppKit main thread (`NSScreen::screens`), returning an empty
-/// list off the main thread or on non-macOS platforms so callers can fall back cleanly.
-#[must_use]
-pub fn current_displays() -> Vec<DisplayBounds> {
-    imp::current_displays()
-}
-
-/// Removes the status item cleanly from `NSStatusBar` and drops event callbacks.
-pub fn teardown() {
-    imp::teardown();
 }

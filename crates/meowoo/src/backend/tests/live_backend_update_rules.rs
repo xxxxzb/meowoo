@@ -75,7 +75,7 @@ async fn repairs_lost_fallback_before_first_edit() {
     assert_eq!(payloads(&initial), ["example.test", "", "one.test"]);
     assert!(initial.rules.iter().enumerate().all(|(i, r)| i == r.index));
 
-    let (cmd, rx) = mpsc::sync_channel(32);
+    let (cmd, rx) = async_mpsc::channel::<UiCommand>(32);
     let (tx, events) = mpsc::sync_channel(256);
     core.detach_for_update();
     let actor = tokio::spawn(run_backend_with_deps_and_hosts(
@@ -106,7 +106,7 @@ async fn repairs_lost_fallback_before_first_edit() {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        cmd.send(UiCommand::AppendRule {
+        cmd.try_send(UiCommand::AppendRule {
             request_id: 1,
             subscription_id: Some(SUB.into()),
             rule: NEW.into(),
@@ -132,7 +132,7 @@ async fn repairs_lost_fallback_before_first_edit() {
         .unwrap()
         .peer_cred()
         .unwrap();
-    cmd.send(UiCommand::Quit).unwrap();
+    cmd.try_send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(8), actor)
         .await
         .unwrap()
@@ -189,7 +189,7 @@ async fn moves_disabled_rules_and_rolls_back_failed_config_write() {
     atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
     let legacy =
         format!("rules: ['{BASE}', 'FINAL,REJECT', 'MATCH,DIRECT', '{USER}', '{second}']\n");
-    let yaml = build_runtime_config_with_overlay_and_system_hosts(
+    let yaml = meowoo_core_manager::build_runtime_config_with_overlay_and_system_hosts(
         &settings,
         OutboundMode::Rule,
         false,
@@ -214,7 +214,7 @@ async fn moves_disabled_rules_and_rolls_back_failed_config_write() {
     std::fs::rename(&dirs.config_yaml, &backup).unwrap();
     std::os::unix::fs::symlink(&backup, &dirs.config_yaml).unwrap();
     let error = rt.sync_adopted_rules(&client, &settings).await.unwrap_err();
-    assert!(error.contains("symlink"), "{error}");
+    assert!(error.to_string().contains("symlink"), "{error}");
     assert_eq!(
         rule_summary(&client.rules().await.unwrap()),
         rule_summary(&before)
@@ -269,10 +269,30 @@ async fn moves_disabled_rules_and_rolls_back_failed_config_write() {
     assert!(!dirs.settings_json.exists());
 }
 
-async fn rule_server(
+pub(in crate::backend) async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    let mut reader = BufReader::new(socket).take(64 * 1024);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
+    }
+    let len = request
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, n)| n.trim().parse::<usize>().unwrap());
+    assert!(len <= 32 * 1024 * 1024);
+    let mut body = vec![0; len];
+    reader.into_inner().read_exact(&mut body).await.unwrap();
+    request.push_str(&String::from_utf8_lossy(&body));
+    request
+}
+
+pub(in crate::backend) async fn rule_server(
     mut respond: impl FnMut(&str) -> Option<RulesSnapshot> + Send + 'static,
 ) -> (CoreClient, tokio::task::JoinHandle<()>) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -281,9 +301,7 @@ async fn rule_server(
     let server = tokio::spawn(async move {
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0; 4096];
-            let n = socket.read(&mut buf).await.unwrap();
-            let (status, body) = match respond(&String::from_utf8_lossy(&buf[..n])) {
+            let (status, body) = match respond(&read_request(&mut socket).await) {
                 Some(snapshot) => ("200 OK", serde_json::to_string(&snapshot).unwrap()),
                 None => ("503 Service Unavailable", String::new()),
             };

@@ -4,7 +4,7 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
-use crate::traffic_stats::{CivilDate, days_in_month, utc_date_from_unix_u64};
+use crate::traffic_stats::{CivilDate, MAX_UTC_DAY, days_in_month};
 
 /// A provider's fixed offset in minutes east of UTC. Legacy subscriptions reset in UTC.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,21 +17,34 @@ impl BillingOffset {
         ((-720..=840).contains(&minutes) && minutes % 15 == 0).then_some(Self(minutes))
     }
 
+    pub(crate) fn calendar_day(self, unix_secs: u64) -> i64 {
+        self.day_epoch(unix_secs).min(MAX_UTC_DAY) as i64
+    }
+
     #[must_use]
     pub fn date(self, unix_secs: u64) -> CivilDate {
-        utc_date_from_unix_u64(unix_secs.saturating_add_signed(i64::from(self.0) * 60))
+        CivilDate::from_unix_days(self.calendar_day(unix_secs))
+    }
+
+    #[must_use]
+    pub fn cycle(self, unix_secs: u64, reset_day: u8) -> BillingCycle {
+        BillingCycle::for_monthly_reset(self.date(unix_secs), reset_day)
+    }
+
+    #[must_use]
+    pub fn same_cycle(self, now: u64, other: u64, reset_day: u8) -> bool {
+        self.day_epoch(now) == self.day_epoch(other)
+            || self.cycle(now, reset_day).contains_unix(self, other)
     }
 
     #[must_use]
     pub fn cycle_key(self, unix_secs: u64, reset_day: u8) -> String {
-        BillingCycle::for_monthly_reset(self.date(unix_secs), reset_day)
-            .start
-            .to_string()
+        crate::traffic_stats::cycle_key(self.cycle(unix_secs, reset_day).start)
     }
 
     #[must_use]
     pub fn day_epoch(self, unix_secs: u64) -> u64 {
-        unix_secs.saturating_add_signed(i64::from(self.0) * 60) / 86_400
+        unix_secs.saturating_add_signed(i64::from(self.0) * 60) / crate::SECS_PER_DAY
     }
 }
 
@@ -62,19 +75,12 @@ impl FromStr for BillingOffset {
         const INVALID: &str = "重置时区请输入 −12:00 至 +14:00 的 UTC 偏移，如 +08:00 或 +05:30";
         let input = input.trim();
         let input = input.strip_prefix("UTC").unwrap_or(input).trim();
-        let (sign, digits) = match input.chars().next() {
-            Some(sign @ ('-' | '−')) => (-1, &input[sign.len_utf8()..]),
-            Some('+') => (1, &input[1..]),
-            _ => (1, input),
+        let (sign, digits) = match input.strip_prefix(['-', '−']) {
+            Some(rest) => (-1, rest),
+            None => (1, input.strip_prefix('+').unwrap_or(input)),
         };
         let (hours, minutes) = digits.split_once(':').unwrap_or((digits, "00"));
-        if !(1..=2).contains(&hours.len())
-            || minutes.len() != 2
-            || !hours
-                .bytes()
-                .chain(minutes.bytes())
-                .all(|b| b.is_ascii_digit())
-        {
+        if hours.len() > 2 || minutes.len() != 2 || digits.contains(['+', '-']) {
             return Err(INVALID);
         }
         let h: i16 = hours.parse().map_err(|_| INVALID)?;
@@ -127,90 +133,52 @@ impl BillingCycle {
     /// clamping month-end days cleanly across 28/29/30/31-day months and year boundaries.
     #[must_use]
     pub const fn for_monthly_reset(today: CivilDate, reset_day: u8) -> Self {
-        let clamped_reset_day = if reset_day < 1 {
-            1
-        } else if reset_day > 31 {
-            31
+        let CivilDate { year, month, .. } = today;
+        let reset = monthly_reset(year, month, reset_day);
+        if today.day >= reset.day || reset.day <= 1 {
+            let end = if month >= 12 {
+                monthly_reset(year.saturating_add(1), 1, reset_day)
+            } else {
+                monthly_reset(year, month + 1, reset_day)
+            };
+            Self { start: reset, end }
         } else {
-            reset_day
-        };
-
-        let this_month_reset = clamped_month_date(today.year, today.month, clamped_reset_day);
-        if today.to_unix_days() >= this_month_reset.to_unix_days() {
-            let (next_y, next_m) = next_year_month(today.year, today.month);
-            let end = clamped_month_date(next_y, next_m, clamped_reset_day);
-            Self {
-                start: this_month_reset,
-                end,
-            }
-        } else {
-            let (prev_y, prev_m) = prev_year_month(today.year, today.month);
-            let start = clamped_month_date(prev_y, prev_m, clamped_reset_day);
-            Self {
-                start,
-                end: this_month_reset,
-            }
+            let start = if month <= 1 {
+                monthly_reset(year.saturating_sub(1), 12, reset_day)
+            } else {
+                monthly_reset(year, month - 1, reset_day)
+            };
+            Self { start, end: reset }
         }
     }
 
     /// Normalizes a fixed `[start, end)` window so `end` is always at least 1 day after `start`.
     #[must_use]
     pub const fn from_fixed_window(start: CivilDate, end: CivilDate) -> Self {
-        if end.to_unix_days() <= start.to_unix_days() {
-            Self {
-                start,
-                end: start.add_days(1),
-            }
+        let end = if end.to_unix_days() <= start.to_unix_days() {
+            start.add_days(1)
         } else {
-            Self { start, end }
-        }
+            end
+        };
+        Self { start, end }
     }
 
     /// Total calendar days in this billing cycle (`>= 1`).
     #[must_use]
     pub const fn total_days(self) -> u32 {
-        let diff = self
-            .end
-            .to_unix_days()
-            .saturating_sub(self.start.to_unix_days());
-        if diff <= 0 {
-            1
-        } else if diff > u32::MAX as i64 {
-            u32::MAX
-        } else {
-            diff as u32
-        }
+        bounded_days(self.start, self.end, 1, u32::MAX)
     }
 
     /// Whole calendar days elapsed before `today` (clamped to `0..=total_days`).
     #[must_use]
     pub const fn elapsed_days(self, today: CivilDate) -> u32 {
-        let diff = today
-            .to_unix_days()
-            .saturating_sub(self.start.to_unix_days());
-        if diff <= 0 {
-            0
-        } else {
-            let total = self.total_days();
-            if diff >= total as i64 {
-                total
-            } else {
-                diff as u32
-            }
-        }
+        bounded_days(self.start, today, 0, self.total_days())
     }
 
     /// Remaining calendar days from `today` until `end` (clamped to `>= 0`).
     #[must_use]
     pub const fn remaining_days(self, today: CivilDate) -> u32 {
-        let diff = self.end.to_unix_days().saturating_sub(today.to_unix_days());
-        if diff <= 0 {
-            0
-        } else if diff > u32::MAX as i64 {
-            u32::MAX
-        } else {
-            diff as u32
-        }
+        bounded_days(today, self.end, 0, u32::MAX)
     }
 
     #[must_use]
@@ -225,8 +193,19 @@ impl BillingCycle {
 
     #[must_use]
     pub const fn contains_date(self, date: CivilDate) -> bool {
-        let d = date.to_unix_days();
-        d >= self.start.to_unix_days() && d < self.end.to_unix_days()
+        self.contains_day(date.to_unix_days())
+    }
+
+    pub(crate) fn contains_unix(self, zone: BillingOffset, ts: u64) -> bool {
+        self.contains_day(zone.calendar_day(ts))
+    }
+
+    pub(crate) fn stale(self, zone: BillingOffset, synced: Option<u64>) -> bool {
+        synced.is_some_and(|ts| !self.contains_unix(zone, ts))
+    }
+
+    const fn contains_day(self, day: i64) -> bool {
+        day >= self.start.to_unix_days() && day < self.end.to_unix_days()
     }
 
     #[must_use]
@@ -235,32 +214,19 @@ impl BillingCycle {
     }
 }
 
-const fn clamped_month_date(year: i32, month: u8, desired_day: u8) -> CivilDate {
-    let max_day = days_in_month(year, month);
-    let day = if desired_day > max_day {
-        max_day
-    } else if desired_day == 0 {
-        1
-    } else {
-        desired_day
-    };
+const fn bounded_days(start: CivilDate, end: CivilDate, min: u32, max: u32) -> u32 {
+    match end.to_unix_days().saturating_sub(start.to_unix_days()) {
+        days if days < min as i64 => min,
+        days if days > max as i64 => max,
+        days => days as u32,
+    }
+}
+
+const fn monthly_reset(year: i32, month: u8, reset_day: u8) -> CivilDate {
+    let last = days_in_month(year, month);
+    let requested = if reset_day == 0 { 1 } else { reset_day };
+    let day = if requested > last { last } else { requested };
     CivilDate { year, month, day }
-}
-
-const fn next_year_month(year: i32, month: u8) -> (i32, u8) {
-    if month >= 12 {
-        (year.saturating_add(1), 1)
-    } else {
-        (year, month + 1)
-    }
-}
-
-const fn prev_year_month(year: i32, month: u8) -> (i32, u8) {
-    if month <= 1 {
-        (year.saturating_sub(1), 12)
-    } else {
-        (year, month - 1)
-    }
 }
 
 #[cfg(test)]
@@ -271,6 +237,33 @@ mod tests {
 
     fn d(year: i32, month: u8, day: u8) -> CivilDate {
         CivilDate::try_new(year, month, day).expect("valid date")
+    }
+
+    #[test]
+    fn offsets_round_trip_and_reject_embedded_signs() {
+        for minutes in (-720..=840).step_by(15) {
+            let zone = BillingOffset::from(minutes);
+            assert_eq!(zone.to_string().parse(), Ok(zone));
+        }
+        for malformed in ["++1", "--1", "−-0", "UTC+1:+0", "+:00", "UTC−2:-0", "00:−0"] {
+            assert!(malformed.parse::<BillingOffset>().is_err(), "{malformed}");
+        }
+    }
+
+    #[test]
+    fn same_cycle_matches_monthly_calendar_across_offsets_and_extreme_timestamps() {
+        for minutes in (-720..=840).step_by(15) {
+            let zone = BillingOffset::from(minutes);
+            for reset in [0, 1, 28, 29, 30, 31, 255] {
+                for unix in [0, 1_709_251_200, 1_735_689_600, 253_402_300_799, u64::MAX] {
+                    let key = |ts| BillingCycle::for_monthly_reset(zone.date(ts), reset).start;
+                    for shift in [-2_678_400, -86_400, -1, 0, 1, 86_400, 2_678_400] {
+                        let other = unix.saturating_add_signed(shift);
+                        assert_eq!(zone.same_cycle(unix, other, reset), key(unix) == key(other));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -355,6 +348,22 @@ mod tests {
                 prev = curr;
             }
         }
+    }
+
+    #[test]
+    fn calendar_distances_cap_elapsed_days_but_count_all_days_until_a_future_end() {
+        let start = d(2024, 2, 28);
+        let cycle = BillingCycle::from_fixed_window(start, d(2024, 3, 1));
+        for (delta, elapsed, remaining) in [(-2, 0, 4), (0, 0, 2), (1, 1, 1), (2, 2, 0), (3, 2, 0)]
+        {
+            let today = start.add_days(delta);
+            assert_eq!(cycle.elapsed_days(today), elapsed);
+            assert_eq!(cycle.remaining_days(today), remaining);
+        }
+        let long = BillingCycle::from_fixed_window(start, d(i32::MAX, 1, 1));
+        assert_eq!(long.total_days(), u32::MAX);
+        assert_eq!(long.remaining_days(start), u32::MAX);
+        assert_eq!(long.elapsed_days(long.end), u32::MAX);
     }
 
     #[test]

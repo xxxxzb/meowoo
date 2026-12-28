@@ -72,45 +72,30 @@ impl FromStr for AppVersion {
     }
 }
 
-/// Reason in-place `.app` replacement is disabled and the user must download manually.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ManualUpdateReason {
-    AppTranslocation,
-    ReadOnlyDirectory,
-    DevelopmentBuild,
-    UnsupportedPlatform,
-    MissingPublicKey,
-}
-
-impl ManualUpdateReason {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::AppTranslocation => "当前在隔离目录运行",
-            Self::ReadOnlyDirectory => "安装目录为只读",
-            Self::DevelopmentBuild => "开发构建需手动更新",
-            Self::UnsupportedPlatform => "当前平台暂不支持自动替换",
-            Self::MissingPublicKey => "未内置签名公钥",
-        }
-    }
-
-    #[must_use]
-    pub const fn detail(self) -> &'static str {
-        match self {
-            Self::AppTranslocation => {
-                "请先将 Meowoo.app 拖入「应用程序」文件夹后再使用应用内更新，或前往发布页手动下载。"
-            }
-            Self::ReadOnlyDirectory => {
-                "当前应用所在目录不可写入（如从磁盘镜像运行或权限受限），请前往发布页手动下载替换。"
-            }
-            Self::DevelopmentBuild => "当前进程来自本地开发环境构建，请前往发布页下载正式安装包。",
-            Self::UnsupportedPlatform => {
-                "仅 macOS 正式包支持应用内原子替换，请前往发布页手动下载。"
-            }
-            Self::MissingPublicKey => {
-                "当前构建未嵌入发布签名公钥，出于安全考虑已降级为前往发布页手动下载。"
-            }
-        }
+crate::types::named_options! {
+    /// Reason in-place `.app` replacement is disabled and the user must download manually.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum ManualUpdateReason (label, detail) {
+        AppTranslocation => (
+            "当前在隔离目录运行",
+            "请先将 Meowoo.app 拖入「应用程序」文件夹后再使用应用内更新，或前往发布页手动下载。"
+        ),
+        ReadOnlyDirectory => (
+            "安装目录为只读",
+            "当前应用所在目录不可写入（如从磁盘镜像运行或权限受限），请前往发布页手动下载替换。"
+        ),
+        DevelopmentBuild => (
+            "开发构建需手动更新",
+            "当前进程来自本地开发环境构建，请前往发布页下载正式安装包。"
+        ),
+        UnsupportedPlatform => (
+            "当前平台暂不支持自动替换",
+            "仅 macOS 正式包支持应用内原子替换，请前往发布页手动下载。"
+        ),
+        MissingPublicKey => (
+            "未内置签名公钥",
+            "当前构建未嵌入发布签名公钥，出于安全考虑已降级为前往发布页手动下载。"
+        ),
     }
 }
 
@@ -121,24 +106,14 @@ pub enum UpdateCapability {
     ManualOnly(ManualUpdateReason),
 }
 
+crate::types::named_options! {
 /// Pipeline stage at which an app update failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum AppUpdateFailureStage {
-    Check,
-    Download,
-    Verify,
-    Install,
-}
-
-impl AppUpdateFailureStage {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Check => "检查更新",
-            Self::Download => "下载安装包",
-            Self::Verify => "校验签名",
-            Self::Install => "安装更新",
-        }
+pub enum AppUpdateFailureStage(label -> &'static str) {
+        Check => "检查更新",
+        Download => "下载安装包",
+        Verify => "校验签名",
+        Install => "安装更新",
     }
 }
 
@@ -255,6 +230,26 @@ pub enum AppUpdateEvent {
     DismissError,
 }
 
+impl AppUpdateEvent {
+    fn op_id(&self) -> Option<u64> {
+        match *self {
+            Self::CheckFoundUpToDate { op_id, .. }
+            | Self::CheckFoundNewer { op_id, .. }
+            | Self::CheckFailed { op_id, .. }
+            | Self::DownloadProgress { op_id, .. }
+            | Self::DownloadFinished { op_id }
+            | Self::VerifySucceeded { op_id, .. }
+            | Self::DownloadOrVerifyFailed { op_id, .. } => Some(op_id),
+            Self::CheckRequested { .. }
+            | Self::RestartToUpdateRequested
+            | Self::HandoffFailed { .. }
+            | Self::OpenManualDownloadRequested
+            | Self::RollbackObserved { .. }
+            | Self::DismissError => None,
+        }
+    }
+}
+
 /// Side effects emitted by [`AppUpdateMachine::step`] for the backend actor to execute.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppUpdateEffect {
@@ -272,50 +267,31 @@ struct StagedReady {
     notes: Option<String>,
 }
 
-impl StagedReady {
-    fn into_status(self) -> AppUpdateStatus {
-        AppUpdateStatus::ReadyToRestart {
-            version: self.version,
-            release_url: self.release_url,
-            notes: self.notes,
-        }
-    }
-}
-
 /// Pure application self-update state machine with monotonic operation fencing, staged-ready
 /// protection, and post-rollback auto-download suppression.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct AppUpdateMachine {
     pub status: AppUpdateStatus,
-    next_op_id: u64,
-    active_op_id: Option<u64>,
+    last_op_id: u64,
+    active: bool,
     active_manual: bool,
     staged_ready: Option<StagedReady>,
     suppressed_auto_version: Option<String>,
 }
 
-impl Default for AppUpdateMachine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AppUpdateMachine {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            status: AppUpdateStatus::Idle,
-            next_op_id: 1,
-            active_op_id: None,
-            active_manual: false,
-            staged_ready: None,
-            suppressed_auto_version: None,
-        }
+        Self::default()
     }
 
     #[must_use]
     pub const fn active_op_id(&self) -> Option<u64> {
-        self.active_op_id
+        if self.active {
+            Some(self.last_op_id)
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -338,343 +314,218 @@ impl AppUpdateMachine {
         self.suppressed_auto_version.as_deref()
     }
 
-    fn alloc_op_id(&mut self) -> u64 {
-        let id = self.next_op_id;
-        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
-        id
+    fn start_operation(&mut self, status: AppUpdateStatus) -> u64 {
+        self.last_op_id = self.last_op_id.wrapping_add(1).max(1);
+        self.active = true;
+        self.status = status;
+        self.last_op_id
     }
 
     fn restore_quiet_state(&mut self) {
-        self.status = self
-            .staged_ready
-            .clone()
-            .map_or(AppUpdateStatus::Idle, StagedReady::into_status);
+        self.status = match &self.staged_ready {
+            Some(staged) => AppUpdateStatus::ReadyToRestart {
+                version: staged.version.clone(),
+                release_url: staged.release_url.clone(),
+                notes: staged.notes.clone(),
+            },
+            None => AppUpdateStatus::Idle,
+        };
     }
 
-    fn is_version_suppressed_for_silent_check(&self, offer_version: &str) -> bool {
-        if self.active_manual {
-            return false;
-        }
-        let Some(suppressed) = self.suppressed_auto_version.as_deref() else {
-            return false;
+    fn is_suppressed(&self, version: &str) -> bool {
+        self.suppressed_auto_version().is_some_and(|failed| {
+            version == failed
+                || matches!(
+                    (AppVersion::parse_str(version), AppVersion::parse_str(failed)),
+                    (Some(offer), Some(rollback)) if offer <= rollback
+                )
+        })
+    }
+
+    fn fail(
+        &mut self,
+        stage: AppUpdateFailureStage,
+        reason: String,
+        title: Option<String>,
+    ) -> Vec<AppUpdateEffect> {
+        self.active = false;
+        let Some(title) = title else {
+            self.restore_quiet_state();
+            return Vec::new();
         };
-        if offer_version == suppressed {
-            return true;
-        }
-        match (
-            AppVersion::parse_str(offer_version),
-            AppVersion::parse_str(suppressed),
-        ) {
-            (Some(offer_ver), Some(suppressed_ver)) => offer_ver <= suppressed_ver,
-            _ => false,
-        }
+        self.status = AppUpdateStatus::Failed {
+            stage,
+            reason: reason.clone(),
+            retryable: true,
+        };
+        vec![AppUpdateEffect::NotifyError {
+            title,
+            detail: reason,
+        }]
     }
 
     pub fn step(&mut self, event: AppUpdateEvent) -> Vec<AppUpdateEffect> {
-        match event {
-            AppUpdateEvent::CheckRequested { manual } => match &self.status {
-                // Never let background silent checks wipe a visible install/rollback failure.
-                AppUpdateStatus::Failed {
-                    stage: AppUpdateFailureStage::Install,
-                    ..
-                } if !manual => Vec::new(),
-                AppUpdateStatus::Idle
-                | AppUpdateStatus::UpToDate { .. }
-                | AppUpdateStatus::Failed { .. }
-                | AppUpdateStatus::ManualDownloadRequired { .. }
-                | AppUpdateStatus::ReadyToRestart { .. } => {
-                    let op_id = self.alloc_op_id();
-                    self.active_op_id = Some(op_id);
-                    self.active_manual = manual;
-                    self.status = AppUpdateStatus::Checking { manual };
-                    vec![AppUpdateEffect::StartCheck { op_id, manual }]
-                }
-                AppUpdateStatus::Checking {
-                    manual: current_manual,
-                } => {
-                    if manual && !*current_manual {
-                        self.active_manual = true;
-                        self.status = AppUpdateStatus::Checking { manual: true };
-                    }
-                    Vec::new()
-                }
-                AppUpdateStatus::Downloading { .. } | AppUpdateStatus::Verifying { .. } => {
-                    if manual {
-                        self.active_manual = true;
-                    }
-                    Vec::new()
-                }
-                AppUpdateStatus::Installing { .. } => Vec::new(),
-            },
+        use AppUpdateEffect::*;
+        use AppUpdateEvent::*;
+        use AppUpdateFailureStage::{Check, Install};
+        use AppUpdateStatus::*;
 
-            AppUpdateEvent::CheckFoundUpToDate {
-                op_id,
-                checked_at_unix,
-            } => {
-                if !matches!(self.status, AppUpdateStatus::Checking { .. })
-                    || self.active_op_id != Some(op_id)
-                {
-                    return Vec::new();
+        if let Some(id) = event.op_id()
+            && self.active_op_id() != Some(id)
+        {
+            return Vec::new();
+        }
+
+        match (&mut self.status, event) {
+            (Installing { .. }, CheckRequested { .. })
+            | (Failed { stage: Install, .. }, CheckRequested { manual: false }) => {}
+            (Checking { manual: current }, CheckRequested { manual }) => {
+                if manual && !*current {
+                    *current = true;
+                    self.active_manual = true;
                 }
-                self.active_op_id = None;
-                if !self.active_manual && self.staged_ready.is_some() {
+            }
+            (Downloading { .. } | Verifying { .. }, CheckRequested { manual }) => {
+                self.active_manual |= manual;
+            }
+            (_, CheckRequested { manual }) => {
+                self.active_manual = manual;
+                let op_id = self.start_operation(Checking { manual });
+                return vec![StartCheck { op_id, manual }];
+            }
+            (
+                Checking { .. },
+                CheckFoundUpToDate {
+                    checked_at_unix, ..
+                },
+            ) => {
+                self.active = false;
+                if !self.active_manual && self.has_staged_ready() {
                     self.restore_quiet_state();
                 } else {
                     self.staged_ready = None;
-                    self.status = AppUpdateStatus::UpToDate { checked_at_unix };
-                }
-                Vec::new()
-            }
-
-            AppUpdateEvent::CheckFoundNewer {
-                op_id,
-                offer,
-                capability,
-            } => {
-                if !matches!(self.status, AppUpdateStatus::Checking { .. })
-                    || self.active_op_id != Some(op_id)
-                {
-                    return Vec::new();
-                }
-                match capability {
-                    UpdateCapability::ManualOnly(reason) => {
-                        if self.active_manual {
-                            self.suppressed_auto_version = None;
-                        }
-                        self.active_op_id = None;
-                        self.staged_ready = None;
-                        self.status = AppUpdateStatus::ManualDownloadRequired {
-                            version: offer.version,
-                            release_url: offer.release_url,
-                            reason,
-                            notes: offer.notes,
-                        };
-                        Vec::new()
-                    }
-                    UpdateCapability::Replaceable => {
-                        if self.is_version_suppressed_for_silent_check(&offer.version) {
-                            self.active_op_id = None;
-                            self.restore_quiet_state();
-                            return Vec::new();
-                        }
-                        if self.active_manual {
-                            self.suppressed_auto_version = None;
-                        }
-                        if let Some(staged) = self.staged_ready.clone()
-                            && staged.version == offer.version
-                        {
-                            self.active_op_id = None;
-                            self.status = staged.into_status();
-                            return Vec::new();
-                        }
-                        let dl_op_id = self.alloc_op_id();
-                        self.active_op_id = Some(dl_op_id);
-                        self.status = AppUpdateStatus::Downloading {
-                            version: offer.version.clone(),
-                            received_bytes: 0,
-                            total_bytes: offer.size_bytes,
-                        };
-                        vec![AppUpdateEffect::StartDownloadAndVerify {
-                            op_id: dl_op_id,
-                            offer,
-                        }]
-                    }
+                    self.status = UpToDate { checked_at_unix };
                 }
             }
-
-            AppUpdateEvent::CheckFailed { op_id, reason } => {
-                if !matches!(self.status, AppUpdateStatus::Checking { .. })
-                    || self.active_op_id != Some(op_id)
-                {
-                    return Vec::new();
+            (
+                Checking { .. },
+                CheckFoundNewer {
+                    offer, capability, ..
+                },
+            ) => {
+                self.active = false;
+                if self.active_manual {
+                    self.suppressed_auto_version = None;
                 }
-                self.active_op_id = None;
-                if !self.active_manual {
-                    self.restore_quiet_state();
-                    Vec::new()
-                } else {
-                    self.status = AppUpdateStatus::Failed {
-                        stage: AppUpdateFailureStage::Check,
-                        reason: reason.clone(),
-                        retryable: true,
+                if let UpdateCapability::ManualOnly(reason) = capability {
+                    self.staged_ready = None;
+                    self.status = ManualDownloadRequired {
+                        version: offer.version,
+                        release_url: offer.release_url,
+                        reason,
+                        notes: offer.notes,
                     };
-                    vec![AppUpdateEffect::NotifyError {
-                        title: "检查应用更新失败".into(),
-                        detail: reason,
-                    }]
-                }
-            }
-
-            AppUpdateEvent::DownloadProgress {
-                op_id,
-                received_bytes,
-                total_bytes,
-            } => {
-                let AppUpdateStatus::Downloading {
-                    version,
-                    total_bytes: existing_total,
-                    ..
-                } = &self.status
-                else {
-                    return Vec::new();
-                };
-                if self.active_op_id != Some(op_id) {
-                    return Vec::new();
-                }
-                let effective_total = if total_bytes > 0 {
-                    total_bytes
-                } else {
-                    *existing_total
-                };
-                let clamped_received = if effective_total > 0 {
-                    received_bytes.min(effective_total)
-                } else {
-                    received_bytes
-                };
-                self.status = AppUpdateStatus::Downloading {
-                    version: version.clone(),
-                    received_bytes: clamped_received,
-                    total_bytes: effective_total,
-                };
-                Vec::new()
-            }
-
-            AppUpdateEvent::DownloadFinished { op_id } => {
-                let AppUpdateStatus::Downloading { version, .. } = &self.status else {
-                    return Vec::new();
-                };
-                if self.active_op_id != Some(op_id) {
-                    return Vec::new();
-                }
-                self.status = AppUpdateStatus::Verifying {
-                    version: version.clone(),
-                };
-                Vec::new()
-            }
-
-            AppUpdateEvent::VerifySucceeded {
-                op_id,
-                version,
-                release_url,
-                notes,
-            } => {
-                if !matches!(self.status, AppUpdateStatus::Verifying { .. })
-                    || self.active_op_id != Some(op_id)
+                } else if self.staged_ready_version() == Some(&offer.version)
+                    || self.is_suppressed(&offer.version)
                 {
-                    return Vec::new();
+                    self.restore_quiet_state();
+                } else {
+                    let op_id = self.start_operation(Downloading {
+                        version: offer.version.clone(),
+                        received_bytes: 0,
+                        total_bytes: offer.size_bytes,
+                    });
+                    return vec![StartDownloadAndVerify { op_id, offer }];
                 }
-                self.active_op_id = None;
-                let staged = StagedReady {
+            }
+            (Checking { .. }, CheckFailed { reason, .. }) => {
+                let title = self.active_manual.then(|| "检查应用更新失败".into());
+                return self.fail(Check, reason, title);
+            }
+            (
+                Downloading {
+                    received_bytes,
+                    total_bytes,
+                    ..
+                },
+                DownloadProgress {
+                    received_bytes: received,
+                    total_bytes: total,
+                    ..
+                },
+            ) => {
+                if total > 0 {
+                    *total_bytes = total;
+                }
+                *received_bytes = if *total_bytes == 0 {
+                    received
+                } else {
+                    received.min(*total_bytes)
+                };
+            }
+            (Downloading { version, .. }, DownloadFinished { .. }) => {
+                self.status = Verifying {
+                    version: std::mem::take(version),
+                };
+            }
+            (
+                Verifying { .. },
+                VerifySucceeded {
                     version,
                     release_url,
                     notes,
-                };
-                self.status = staged.clone().into_status();
-                self.staged_ready = Some(staged);
-                Vec::new()
+                    ..
+                },
+            ) => {
+                self.active = false;
+                self.staged_ready = Some(StagedReady {
+                    version,
+                    release_url,
+                    notes,
+                });
+                self.restore_quiet_state();
             }
-
-            AppUpdateEvent::DownloadOrVerifyFailed {
-                op_id,
-                stage,
-                reason,
-            } => {
-                if !matches!(
-                    self.status,
-                    AppUpdateStatus::Downloading { .. } | AppUpdateStatus::Verifying { .. }
-                ) || self.active_op_id != Some(op_id)
-                {
-                    return Vec::new();
-                }
-                self.active_op_id = None;
-                if !self.active_manual {
-                    self.restore_quiet_state();
-                    Vec::new()
-                } else {
-                    self.status = AppUpdateStatus::Failed {
-                        stage,
-                        reason: reason.clone(),
-                        retryable: true,
-                    };
-                    vec![AppUpdateEffect::NotifyError {
-                        title: format!("{}失败", stage.label()),
-                        detail: reason,
-                    }]
-                }
+            (
+                Downloading { .. } | Verifying { .. },
+                DownloadOrVerifyFailed { stage, reason, .. },
+            ) => {
+                let title = self.active_manual.then(|| format!("{}失败", stage.label()));
+                return self.fail(stage, reason, title);
             }
-
-            AppUpdateEvent::RestartToUpdateRequested => {
-                let AppUpdateStatus::ReadyToRestart { version, .. } = &self.status else {
-                    return Vec::new();
-                };
-                let version = version.clone();
-                self.active_op_id = None;
-                self.status = AppUpdateStatus::Installing {
+            (ReadyToRestart { version, .. }, RestartToUpdateRequested) => {
+                let version = std::mem::take(version);
+                self.active = false;
+                self.status = Installing {
                     version: version.clone(),
                 };
-                vec![AppUpdateEffect::ApplyAndRestart { version }]
+                return vec![ApplyAndRestart { version }];
             }
-
-            AppUpdateEvent::HandoffFailed { reason } => {
-                if !matches!(self.status, AppUpdateStatus::Installing { .. }) {
-                    return Vec::new();
-                }
-                self.active_op_id = None;
+            (Installing { .. }, HandoffFailed { reason }) => {
                 self.staged_ready = None;
-                self.status = AppUpdateStatus::Failed {
-                    stage: AppUpdateFailureStage::Install,
-                    reason: reason.clone(),
-                    retryable: true,
-                };
-                vec![AppUpdateEffect::NotifyError {
-                    title: "应用更新安装失败".into(),
-                    detail: reason,
-                }]
+                return self.fail(Install, reason, Some("应用更新安装失败".into()));
             }
-
-            AppUpdateEvent::OpenManualDownloadRequested => {
-                let AppUpdateStatus::ManualDownloadRequired { release_url, .. } = &self.status
-                else {
-                    return Vec::new();
-                };
+            (ManualDownloadRequired { release_url, .. }, OpenManualDownloadRequested) => {
                 let url = release_url.trim();
-                if url.is_empty() {
-                    return Vec::new();
+                if !url.is_empty() {
+                    return vec![OpenExternalUrl { url: url.into() }];
                 }
-                vec![AppUpdateEffect::OpenExternalUrl {
-                    url: url.to_string(),
-                }]
             }
-
-            AppUpdateEvent::RollbackObserved {
-                failed_version,
-                reason,
-            } => {
-                if !matches!(self.status, AppUpdateStatus::Idle) {
-                    return Vec::new();
-                }
-                self.active_op_id = None;
+            (
+                Idle,
+                RollbackObserved {
+                    failed_version,
+                    reason,
+                },
+            ) => {
+                let title = format!("应用更新至 v{failed_version} 失败，已自动回滚");
+                self.suppressed_auto_version = Some(failed_version);
                 self.staged_ready = None;
-                self.suppressed_auto_version = Some(failed_version.clone());
-                self.status = AppUpdateStatus::Failed {
-                    stage: AppUpdateFailureStage::Install,
-                    reason: reason.clone(),
-                    retryable: true,
-                };
-                vec![AppUpdateEffect::NotifyError {
-                    title: format!("应用更新至 v{failed_version} 失败，已自动回滚"),
-                    detail: reason,
-                }]
+                return self.fail(Install, reason, Some(title));
             }
-
-            AppUpdateEvent::DismissError => {
-                if !matches!(self.status, AppUpdateStatus::Failed { .. }) {
-                    return Vec::new();
-                }
-                self.restore_quiet_state();
-                Vec::new()
-            }
+            (Failed { .. }, DismissError) => self.restore_quiet_state(),
+            _ => {}
         }
+        Vec::new()
     }
 }
 
@@ -691,6 +542,36 @@ mod tests {
             notes: Some("修复若干问题".into()),
             asset_name: format!("Meowoo-{version}-macos-arm64.zip"),
             size_bytes: 12_000_000,
+        }
+    }
+
+    #[test]
+    fn stage_labels_and_serialized_names_remain_distinct() {
+        for (stage, name, label) in [
+            (AppUpdateFailureStage::Check, "Check", "检查更新"),
+            (AppUpdateFailureStage::Download, "Download", "下载安装包"),
+            (AppUpdateFailureStage::Verify, "Verify", "校验签名"),
+            (AppUpdateFailureStage::Install, "Install", "安装更新"),
+        ] {
+            assert_eq!(stage.label(), label);
+            let wire = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name);
+            assert_eq!(Deserialize::deserialize(wire).ok(), Some(stage));
+        }
+    }
+
+    #[test]
+    fn manual_download_reasons_distinguish_security_and_deployment_conditions() {
+        use ManualUpdateReason::*;
+        for (reason, label, detail) in [
+            (AppTranslocation, "隔离", "应用程序"),
+            (ReadOnlyDirectory, "只读", "目录不可写入"),
+            (DevelopmentBuild, "开发", "开发环境"),
+            (UnsupportedPlatform, "平台", "macOS"),
+            (MissingPublicKey, "签名公钥", "签名公钥"),
+        ] {
+            assert!(reason.label().contains(label));
+            assert!(reason.detail().contains(detail));
+            assert!(reason.detail().contains("发布页"));
         }
     }
 
@@ -793,6 +674,137 @@ mod tests {
     }
 
     #[test]
+    fn operation_wrap_and_manual_promotion_preserve_the_download_fence() {
+        use AppUpdateEvent::*;
+
+        let mut m = AppUpdateMachine {
+            last_op_id: u64::MAX - 1,
+            ..Default::default()
+        };
+        let check = u64::MAX;
+        assert_eq!(
+            m.step(CheckRequested { manual: false }),
+            [AppUpdateEffect::StartCheck {
+                op_id: check,
+                manual: false
+            }]
+        );
+        let mut offer = sample_offer("0.3.0");
+        offer.size_bytes = 0;
+        assert_eq!(
+            m.step(CheckFoundNewer {
+                op_id: check,
+                offer: offer.clone(),
+                capability: UpdateCapability::Replaceable
+            }),
+            [AppUpdateEffect::StartDownloadAndVerify { op_id: 1, offer }]
+        );
+        for op_id in [0, check] {
+            assert!(m.step(DownloadFinished { op_id }).is_empty());
+        }
+        assert!(m.step(CheckRequested { manual: true }).is_empty());
+        assert!(m.step(CheckRequested { manual: false }).is_empty());
+        assert!(m.active_manual());
+        assert_eq!(m.active_op_id(), Some(1));
+        for (received, total, expected, known) in [
+            (12, 0, 12, 0),
+            (15, 10, 10, 10),
+            (20, 0, 10, 10),
+            (21, 30, 21, 30),
+        ] {
+            assert!(
+                m.step(DownloadProgress {
+                    op_id: 1,
+                    received_bytes: received,
+                    total_bytes: total
+                })
+                .is_empty()
+            );
+            assert_eq!(
+                m.status,
+                AppUpdateStatus::Downloading {
+                    version: "0.3.0".into(),
+                    received_bytes: expected,
+                    total_bytes: known,
+                }
+            );
+        }
+        assert!(m.step(DownloadFinished { op_id: 1 }).is_empty());
+        assert_eq!(m.active_op_id(), Some(1));
+        assert_eq!(
+            m.step(DownloadOrVerifyFailed {
+                op_id: 1,
+                stage: AppUpdateFailureStage::Verify,
+                reason: "signature".into()
+            }),
+            [AppUpdateEffect::NotifyError {
+                title: "校验签名失败".into(),
+                detail: "signature".into()
+            }]
+        );
+        assert_eq!(m.active_op_id(), None);
+        assert!(m.active_manual());
+    }
+
+    #[test]
+    fn same_version_and_dismissed_failure_restore_verified_metadata() {
+        use AppUpdateEvent::*;
+
+        let mut m = AppUpdateMachine::new();
+        m.step(CheckRequested { manual: false });
+        m.step(CheckFoundNewer {
+            op_id: 1,
+            offer: sample_offer("0.3.0"),
+            capability: UpdateCapability::Replaceable,
+        });
+        m.step(DownloadFinished { op_id: 2 });
+        m.step(VerifySucceeded {
+            op_id: 2,
+            version: "0.3.0".into(),
+            release_url: "verified".into(),
+            notes: Some("original".into()),
+        });
+        let ready = m.status.clone();
+        assert!(matches!(ready, AppUpdateStatus::ReadyToRestart { .. }));
+        m.step(CheckRequested { manual: true });
+        assert!(
+            m.step(CheckFoundNewer {
+                op_id: 3,
+                offer: sample_offer("0.3.0"),
+                capability: UpdateCapability::Replaceable,
+            })
+            .is_empty()
+        );
+        assert_eq!(m.status, ready);
+        m.step(CheckRequested { manual: false });
+        m.step(CheckRequested { manual: true });
+        assert_eq!(
+            m.step(CheckFailed {
+                op_id: 4,
+                reason: "offline".into()
+            }),
+            [AppUpdateEffect::NotifyError {
+                title: "检查应用更新失败".into(),
+                detail: "offline".into()
+            }]
+        );
+        assert!(m.step(DismissError).is_empty());
+        assert_eq!(m.status, ready);
+        m.step(CheckRequested { manual: true });
+        m.step(CheckFoundUpToDate {
+            op_id: 5,
+            checked_at_unix: 17,
+        });
+        assert_eq!(
+            m.status,
+            AppUpdateStatus::UpToDate {
+                checked_at_unix: 17
+            }
+        );
+        assert!(!m.has_staged_ready());
+    }
+
+    #[test]
     fn stale_op_ids_are_strictly_ignored() {
         let mut m = AppUpdateMachine::new();
         let _ = m.step(AppUpdateEvent::CheckRequested { manual: true });
@@ -824,6 +836,35 @@ mod tests {
         );
         assert_eq!(m.status, before);
         assert_eq!(m.active_op_id(), Some(active));
+    }
+
+    #[test]
+    fn rollback_suppression_uses_exact_text_or_parsed_precedence() {
+        use AppUpdateEvent::*;
+
+        for (failed, offered, suppress) in [
+            ("0.3.0-rc.10", "v0.3.0-rc.2", true),
+            ("0.3.0-rc.10", "0.3.0", false),
+            ("nightly", "nightly", true),
+            ("nightly", "0.3.0", false),
+            ("0.3.0", "nightly", false),
+        ] {
+            let mut m = AppUpdateMachine::new();
+            m.step(RollbackObserved {
+                failed_version: failed.into(),
+                reason: "timeout".into(),
+            });
+            m.step(DismissError);
+            m.step(CheckRequested { manual: false });
+            let effects = m.step(CheckFoundNewer {
+                op_id: 1,
+                offer: sample_offer(offered),
+                capability: UpdateCapability::Replaceable,
+            });
+            assert_eq!(effects.is_empty(), suppress, "{failed} -> {offered}");
+            assert_eq!(m.status == AppUpdateStatus::Idle, suppress);
+            assert_eq!(m.suppressed_auto_version(), Some(failed));
+        }
     }
 
     #[test]

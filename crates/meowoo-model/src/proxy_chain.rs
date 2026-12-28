@@ -44,20 +44,19 @@ impl AppState {
             for (index, member) in node.all.as_ref()?.iter().enumerate() {
                 self.append_hops(member, None, self_dial && index == 0, hops, remaining)?;
             }
-        } else if node.is_group() {
+            return Some(());
+        }
+        if node.is_group() {
             if let Some(now) = node.now.as_deref().filter(|s| !s.is_empty())
                 && !node.proxy_type.eq_ignore_ascii_case("LoadBalance")
             {
-                self.append_hops(now, group.or(Some(&node.name)), self_dial, hops, remaining)?;
-            } else {
-                hops.push(ChainHop { node, group });
+                let group = group.or(Some(&node.name));
+                return self.append_hops(now, group, self_dial, hops, remaining);
             }
-        } else {
-            if self_dial && let Some(front) = self.proxy_dialers.get(name) {
-                self.append_hops(front, None, true, hops, remaining)?;
-            }
-            hops.push(ChainHop { node, group });
+        } else if self_dial && let Some(front) = self.proxy_dialers.get(name) {
+            self.append_hops(front, None, true, hops, remaining)?;
         }
+        hops.push(ChainHop { node, group });
         Some(())
     }
 }
@@ -99,6 +98,35 @@ impl ProxiesSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_budget_counts_reused_direct_hops_and_load_balance_stays_unresolved() {
+        let mut app = AppState::default();
+        let relay = |count| ProxyNode {
+            name: "R".into(),
+            proxy_type: "Relay".into(),
+            all: Some(vec!["DIRECT".into(); count]),
+            ..Default::default()
+        };
+        app.proxies.proxies.insert("R".into(), relay(63));
+        assert!(app.configured_path("R").unwrap().is_empty());
+        app.proxies.proxies.insert("R".into(), relay(64));
+        assert!(app.configured_path("R").is_none());
+        app.proxies.proxies.insert(
+            "LB".into(),
+            ProxyNode {
+                name: "LB".into(),
+                proxy_type: "LoadBalance".into(),
+                all: Some(vec!["R".into()]),
+                now: Some("R".into()),
+                ..Default::default()
+            },
+        );
+        app.proxy_dialers.insert("LB".into(), "missing".into());
+        let hops = app.configured_path("LB").unwrap();
+        assert_eq!(hops.len(), 1);
+        assert_eq!(hops[0].node.name, "LB");
+    }
 
     #[test]
     fn chain_flattens_transports_in_order_without_counting_strategy_groups() {

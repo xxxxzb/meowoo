@@ -19,6 +19,13 @@ fn running() -> AppState {
     app
 }
 
+fn set_shortcuts(app: &mut AppState, favorites: &[String], recent: &[String]) {
+    let key = app.settings.active_rule_scope_key().to_owned();
+    let scope = app.settings.subscription_states.entry(key).or_default();
+    scope.node_favorites = Some(favorites.to_vec());
+    scope.node_recents = Some(recent.to_vec());
+}
+
 fn quick(app: &AppState) -> TrayQuickActions {
     TrayMenuSnapshot::from_app(app).quick
 }
@@ -136,23 +143,20 @@ fn exhausted_untrusted_and_degraded_usage_do_not_offer_misleading_forecasts() {
 fn same_named_proxy_targets_are_rebound_when_the_subscription_changes() {
     let mut app = running();
     let names = ["香港 01".into()];
-    let inputs = TrayInputs {
-        favorites: &names,
-        recent: &names,
-        ..Default::default()
-    };
-    let old = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    set_shortcuts(&mut app, &names, &names);
+    let old = TrayMenuSnapshot::from_app(&app);
     let same_named = app.proxies.clone();
     app.apply_event(BackendEvent::Subscriptions(
         app.settings.subscriptions.clone(),
         Some("backup-local".into()),
     ));
-    let pending = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    set_shortcuts(&mut app, &names, &names);
+    let pending = TrayMenuSnapshot::from_app(&app);
     assert!(pending.groups.groups.is_empty());
     assert!(pending.quick.favorites.choices.is_empty());
     assert!(pending.quick.recent.choices.is_empty());
     app.apply_event(BackendEvent::Proxies(same_named));
-    let new = TrayMenuSnapshot::with_inputs(&app, &inputs);
+    let new = TrayMenuSnapshot::from_app(&app);
     assert_eq!(old.groups.groups, new.groups.groups);
     assert_eq!(
         old.groups.diff_action(&new.groups, false),
@@ -186,12 +190,8 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     ]
     .map(String::from);
     let recent = ["东京 01", "香港 01"].map(String::from);
-    let inputs = TrayInputs {
-        favorites: &favorites,
-        recent: &recent,
-        ..Default::default()
-    };
-    let menu = TrayQuickActions::from_app(&app, &inputs);
+    set_shortcuts(&mut app, &favorites, &recent);
+    let menu = TrayQuickActions::from_app(&app);
     assert_eq!(menu.exit_line, "出口 · 东京 03 · 38 ms");
     assert_eq!(menu.favorites.choices.len(), 2);
     assert!(menu.favorites.title.contains("香港 01 · 62 ms"));
@@ -205,13 +205,13 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
         }
     );
     app.proxies.proxies.get_mut("节点选择").unwrap().now = Some("香港 01".into());
-    let switched = TrayQuickActions::from_app(&app, &inputs);
+    let switched = TrayQuickActions::from_app(&app);
     assert!(switched.favorites.choices[0].selected);
     assert!(switched.recent.choices[1].selected);
 
     app.mode = OutboundMode::Global;
     app.proxies.proxies.remove("GLOBAL");
-    let waiting = TrayQuickActions::from_app(&app, &inputs);
+    let waiting = TrayQuickActions::from_app(&app);
     assert!(waiting.favorites.choices.is_empty());
     assert_eq!(waiting.exit_line, "出口 · 暂无节点");
     app.proxies.proxies.insert(
@@ -224,7 +224,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
             ..Default::default()
         },
     );
-    let global = TrayQuickActions::from_app(&app, &inputs);
+    let global = TrayQuickActions::from_app(&app);
     assert_eq!(
         global.recent.choices[0].target,
         TraySelection::SelectProxy {
@@ -239,7 +239,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     );
 
     app.proxies.proxies.get_mut("GLOBAL").unwrap().now = Some("东京 01".into());
-    let pinned = TrayQuickActions::from_app(&app, &inputs);
+    let pinned = TrayQuickActions::from_app(&app);
     assert_eq!(
         pinned.recent.choices.len(),
         1,
@@ -248,7 +248,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     assert!(pinned.recent.choices[0].selected);
 
     app.mode = OutboundMode::Direct;
-    let direct = TrayQuickActions::from_app(&app, &inputs);
+    let direct = TrayQuickActions::from_app(&app);
     assert_eq!(direct.exit_line, "出口 · 直连");
     assert!(direct.recent.choices.is_empty() && direct.favorites.choices.is_empty());
 }
@@ -267,13 +267,9 @@ fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
         },
     );
     let names = ["东京 01".into(), "香港 01".into()];
-    let inputs = TrayInputs {
-        favorites: &names,
-        recent: &names,
-        ..Default::default()
-    };
+    set_shortcuts(&mut app, &names, &names);
     app.rules.rules.last_mut().unwrap().proxy = "出口B".into();
-    let menu = TrayQuickActions::from_app(&app, &inputs);
+    let menu = TrayQuickActions::from_app(&app);
     assert_eq!(menu.exit_line, "出口 · 香港 01 · 62 ms");
     for choices in [menu.favorites.choices, menu.recent.choices] {
         assert_eq!(choices.len(), 1);
@@ -294,7 +290,7 @@ fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
         ("REJECT", "出口 · 拒绝连接"),
     ] {
         app.rules.rules.last_mut().unwrap().proxy = target.into();
-        let menu = TrayQuickActions::from_app(&app, &inputs);
+        let menu = TrayQuickActions::from_app(&app);
         assert_eq!(menu.exit_line, expected);
         assert!(menu.favorites.choices.is_empty() && menu.recent.choices.is_empty());
     }
@@ -332,15 +328,10 @@ fn private_labels_keep_action_targets_but_hide_every_visible_identifier() {
     let mut app = running();
     app.settings.subscriptions[1].name = "私人订阅.example".into();
     let names = ["东京 03".into(), "香港 01".into()];
-    let private = TrayMenuSnapshot::with_inputs(
-        &app,
-        &TrayInputs {
-            favorites: &names,
-            recent: &names,
-            privacy: true,
-            ..Default::default()
-        },
-    );
+    set_shortcuts(&mut app, &names, &names);
+    app.settings.privacy_mode = true;
+    let private = TrayMenuSnapshot::from_app(&app);
+    app.settings.privacy_mode = false;
     let quick = &private.quick;
     assert_eq!(quick.subscriptions.title, "切换订阅 · 订阅 1");
     assert_eq!(quick.subscriptions.choices[1].label, "订阅 2");
@@ -417,18 +408,16 @@ fn copy_uses_only_the_serving_port_and_never_the_saved_default() {
 fn exit_check_never_presents_a_previous_result_as_pending_or_failed() {
     let mut app = running();
     assert!(quick(&app).check_title.contains("上次 203.0.113.24"));
-    let mut status = TrayInputs {
-        exit_pending: true,
-        ..Default::default()
-    };
-    let pending = TrayQuickActions::from_app(&app, &status);
+    app.exit_pending = true;
+    let pending = TrayQuickActions::from_app(&app);
     assert_eq!(pending.check_title, "正在检测出口…");
     assert!(!pending.check_enabled);
-    status.exit_pending = false;
-    status.exit_failed = true;
-    let failed = TrayQuickActions::from_app(&app, &status);
+    app.exit_pending = false;
+    app.exit_failed = true;
+    let failed = TrayQuickActions::from_app(&app);
     assert_eq!(failed.check_title, "出口检测失败 · 重新检测");
     assert!(failed.check_enabled);
+    app.exit_failed = false;
     app.exit_ip = None;
     assert!(quick(&app).check_title.contains("尚未检测"));
     app.core_status = CoreStatus::Stopped;
@@ -451,4 +440,146 @@ fn long_and_sensitive_names_are_bounded_without_altering_selection_keys() {
         TraySelection::SwitchSubscription("nebula".into())
     );
     assert_eq!(choices[1].label, "https://example.invalid");
+}
+
+#[test]
+fn menu_latency_preserves_redaction_escaping_and_character_limits() {
+    for (raw, expected) in [
+        ("  节点甲 ", "节点甲"),
+        (
+            "🇸🇬 Singapore | 低延迟专线-0001",
+            "🇸🇬 Singapore | 低延迟专线-0001",
+        ),
+        ("a&b\u{0085}c", "a&&bc"),
+        (
+            "https://name:pass@example.invalid/path",
+            "https://example.invalid",
+        ),
+        (
+            "0123456789012345678901234567890",
+            "0123456789012345678901…4567890",
+        ),
+    ] {
+        assert_eq!(menu_label(raw, None), expected);
+        assert_eq!(
+            menu_label(raw, Some(u16::MAX)),
+            format!("{expected}  (65535 ms)")
+        );
+    }
+}
+
+#[test]
+fn menu_names_truncate_visible_characters_before_escaping_mnemonics() {
+    let prefix = "节".repeat(21);
+    let tail = "de&f🍀gh";
+    assert_eq!(
+        menu_name(&format!(" {prefix}&z{tail} ")),
+        format!("{prefix}&&zde&&f🍀gh")
+    );
+    assert_eq!(
+        menu_name(&format!(" {prefix}&zzde&f\n🍀gh ")),
+        format!("{prefix}&&…de&&f🍀gh")
+    );
+    assert_eq!(menu_name("a&&b\n c"), "a&&&&b c");
+    assert_eq!(
+        menu_name("https://u:p@example.invalid/private/token"),
+        "https://example.invalid"
+    );
+}
+
+#[test]
+fn fast_labels_cover_control_ranges_unicode_boundaries_and_digit_widths() {
+    for c in ('\0'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
+        assert_eq!(menu_label(&format!("港{c}A"), Some(7)), "港A  (7 ms)");
+    }
+    for name in [
+        "港 A",
+        "東京 · A",
+        "☁️",
+        "A\u{a0}B",
+        "012345678901234567890123456789",
+    ] {
+        for ms in [0, 9, 10, 99, 100, 999, 1000, 9999, 10000, u16::MAX] {
+            assert_eq!(menu_label(name, Some(ms)), format!("{name}  ({ms} ms)"));
+        }
+    }
+    let limit = "🦀".repeat(30);
+    assert_eq!(menu_name(&limit), limit);
+    assert_eq!(
+        menu_name(&format!("{limit}z")),
+        format!("{}…{}z", "🦀".repeat(22), "🦀".repeat(6))
+    );
+}
+
+#[test]
+fn invalid_exit_and_stale_results_remain_hidden_in_private_mode() {
+    let mut app = running();
+    app.settings.privacy_mode = true;
+    for (ip, expected) in [
+        ("not-an-address", "检测当前出口 · 尚未检测"),
+        (" 2001:db8::5 ", "检测当前出口 · 上次结果已隐藏"),
+    ] {
+        app.exit_ip = Some(ip.into());
+        assert_eq!(quick(&app).check_title, expected);
+    }
+    app.exit_failed = true;
+    app.exit_pending = true;
+    assert_eq!(quick(&app).check_title, "正在检测出口…");
+    app.active_port = None;
+    assert_eq!(quick(&app).check_title, "检测当前出口（端口待确认）");
+}
+
+#[test]
+fn quick_diff_cannot_reuse_a_menu_after_an_edit_followed_by_a_reordered_target() {
+    use crate::ProxyMenuSyncAction::{self, Noop, Rebuild, UpdateInPlace};
+
+    let mut app = running();
+    app.settings.privacy_mode = true;
+    let names = ["香港 01", "东京 01", "东京 03"].map(String::from);
+    set_shortcuts(&mut app, &names, &names);
+    let old = quick(&app).favorites.choices;
+    let mut next = quick(&app).favorites.choices;
+    assert_eq!(old.len(), 3);
+    let diff =
+        |rows: &[TrayChoice], force| ProxyMenuSyncAction::rows(&old, rows, force, |c| &c.target);
+    assert_eq!(diff(&next, false), Noop);
+    assert_eq!(diff(&next, true), UpdateInPlace);
+    next[0].label = "测速中…".into();
+    assert_eq!(diff(&next, false), UpdateInPlace);
+    next.swap(1, 2);
+    for force in [false, true] {
+        assert_eq!(diff(&next, force), Rebuild);
+        assert_eq!(diff(&next[..2], force), Rebuild);
+    }
+    next.swap(1, 2);
+    next[0].target = TraySelection::SwitchSubscription("other".into());
+    assert_eq!(diff(&next, false), Rebuild);
+}
+
+#[test]
+fn menu_labels_filter_controls_escape_mnemonics_and_hide_urls_before_truncation() {
+    for ch in char::MIN..='ÿ' {
+        let inside = match ch {
+            '&' => "&&".into(),
+            c if c.is_control() => String::new(),
+            c => c.to_string(),
+        };
+        let label = format!("  A{ch}B  ");
+        assert_eq!(menu_name(&label), format!("A{inside}B"));
+        assert_eq!(
+            menu_label(&label, Some(65535)),
+            format!("A{inside}B  (65535 ms)")
+        );
+    }
+    assert_eq!(
+        menu_name("📡 https://sub.example/test?k=private"),
+        "📡 https://sub.example"
+    );
+    assert_eq!(menu_name("VLESS://private"), "vless://…");
+    let prefix = "港".repeat(22);
+    let suffix = "后".repeat(7);
+    assert_eq!(
+        menu_name(&format!("{prefix}中间{suffix}")),
+        format!("{prefix}…{suffix}")
+    );
 }

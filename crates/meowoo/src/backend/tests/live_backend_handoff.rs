@@ -54,7 +54,7 @@ async fn live_backend_update_adopts_real_core_and_quits_it_normally() {
         meowoo_platform::InMemorySystemProxy::new(),
     ));
     proxy.force_takeover(port).unwrap();
-    let (cmd, rx) = mpsc::sync_channel(32);
+    let (cmd, rx) = async_mpsc::channel::<UiCommand>(32);
     let (tx, events) = mpsc::sync_channel(256);
     core.detach_for_update();
     std::fs::remove_dir_all(bundle).unwrap();
@@ -97,7 +97,7 @@ async fn live_backend_update_adopts_real_core_and_quits_it_normally() {
     drop(tunnel);
     drop(sink);
     let live = client.configs().await;
-    cmd.send(UiCommand::Quit).unwrap();
+    cmd.try_send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(8), actor)
         .await
         .unwrap()
@@ -127,7 +127,7 @@ async fn live_backend_update_quit_while_waiting_leaves_foreign_system_proxy_unto
         meowoo_platform::InMemorySystemProxy::new(),
     ));
     let before = proxy.force_takeover(port.get()).unwrap();
-    let (cmd, rx) = mpsc::sync_channel(32);
+    let (cmd, rx) = async_mpsc::channel::<UiCommand>(32);
     let (tx, events) = mpsc::sync_channel(256);
     let actor = tokio::spawn(run_backend_with_deps_and_hosts(
         BackendDeps {
@@ -162,7 +162,7 @@ async fn live_backend_update_quit_while_waiting_leaves_foreign_system_proxy_unto
         assert!(tokio::time::Instant::now() < limit);
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    cmd.send(UiCommand::Quit).unwrap();
+    cmd.try_send(UiCommand::Quit).unwrap();
     actor.await.unwrap();
     assert_eq!(proxy.inspect(port.get()).unwrap(), before);
     assert!(!dirs.settings_json.exists());
@@ -187,7 +187,7 @@ async fn live_backend_update_waits_past_old_deadline_and_restores_only_on_saved_
     let proxy = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let (cmd, rx) = mpsc::sync_channel(32);
+    let (cmd, rx) = async_mpsc::channel::<UiCommand>(32);
     let (tx, events) = mpsc::sync_channel(256);
     let actor = tokio::spawn(run_backend_with_deps_and_hosts(
         BackendDeps {
@@ -245,7 +245,7 @@ async fn live_backend_update_waits_past_old_deadline_and_restores_only_on_saved_
         crate::load_settings_with_env(&dirs, false, None).mixed_port,
         port
     );
-    cmd.send(UiCommand::Quit).unwrap();
+    cmd.try_send(UiCommand::Quit).unwrap();
     actor.await.unwrap();
     server.shutdown().await;
 }
@@ -373,8 +373,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
         mode: OutboundMode::Global,
         machine: old_machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: old_helper,
         client: Some(CoreClient::new(
             ControlEndpoint::Unix(helper_srv.api_sock.clone()),
@@ -388,7 +387,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
@@ -452,7 +451,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
     if delay_control {
         std::fs::rename(&helper_srv.api_sock, &delayed_socket).unwrap();
     }
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx_new) = mpsc::sync_channel::<BackendEvent>(256);
     let new_actor = tokio::spawn(run_backend_with_deps_and_hosts(
         BackendDeps {
@@ -551,7 +550,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
     assert_eq!(helper_srv.state.lock().await.core_pid, Some(pid));
 
     cmd_tx
-        .send(UiCommand::SetMode(OutboundMode::Direct))
+        .try_send(UiCommand::SetMode(OutboundMode::Direct))
         .expect("set direct mode");
     let mode_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < mode_deadline {
@@ -566,7 +565,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
         crate::load_settings_with_env(&dirs, false, None).last_session_outbound_mode,
         Some(OutboundMode::Direct)
     );
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(10), new_actor)
         .await
         .expect("new actor shutdown timeout")
@@ -578,7 +577,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
     );
     assert_eq!(helper_srv.stop_calls.load(Ordering::Acquire), 1);
 
-    let (cmd_tx3, cmd_rx3) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx3, cmd_rx3) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx3, ev_rx3) = mpsc::sync_channel::<BackendEvent>(256);
     let third_actor = tokio::spawn(run_backend_with_deps(
         BackendDeps {
@@ -614,7 +613,7 @@ async fn check_app_update_helper_handoff(delay_control: bool) {
     }
     assert_eq!(mode3, Some(OutboundMode::Direct));
     assert_eq!(helper_srv.state.lock().await.mode, "direct");
-    cmd_tx3.send(UiCommand::Quit).expect("quit third");
+    cmd_tx3.try_send(UiCommand::Quit).expect("quit third");
     tokio::time::timeout(Duration::from_secs(10), third_actor)
         .await
         .expect("third actor shutdown timeout")

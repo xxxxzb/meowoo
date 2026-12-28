@@ -1,10 +1,10 @@
 use super::*;
 
-use std::io::Read as _;
+use std::io::{self, ErrorKind, Read as _};
 
 use meowoo_core_manager::{
     ConfigGenError, ProcessError, StoreError, SubscriptionFetchResult,
-    config_gen::SubscriptionUserInfo,
+    config_gen::{Profile, SubscriptionDownload, SubscriptionUserInfo},
 };
 use meowoo_model::settings::validate_subscription_name;
 use meowoo_model::{SubscriptionPreview, SubscriptionSourceInputKind as InputKind};
@@ -17,19 +17,28 @@ enum ImportSource {
         downloaded_at_unix: u64,
     },
     File(PathBuf),
-    Inline,
+    Inline(InputKind, Option<String>),
 }
 
-struct PreparedImport {
+pub(super) struct PreparedImport {
     source: ImportSource,
-    preview: SubscriptionPreview,
+    node_count: usize,
+    source_label: String,
     body: String,
 }
 
 fn set_usage_snapshot(sub: &mut SubscriptionMeta, info: &SubscriptionUserInfo) {
+    update_expiry(sub, info.expire_unix);
+    sub.total_bytes = info.total_bytes.or(sub.total_bytes);
     sub.used_bytes = info.used_bytes;
     sub.userinfo_synced_at_unix = info.used_bytes.map(|_| info.received_at_unix);
     sub.usage_sync_error = None;
+}
+
+pub(super) fn clear_calibration(settings: &mut AppSettings, id: &str) {
+    if let Some(cfg) = settings.existing_usage_estimate_mut(id) {
+        cfg.calibration = None;
+    }
 }
 
 fn update_expiry(sub: &mut SubscriptionMeta, expire_unix: Option<u64>) {
@@ -41,60 +50,119 @@ fn update_expiry(sub: &mut SubscriptionMeta, expire_unix: Option<u64>) {
 }
 
 impl PreparedImport {
-    fn local(kind: InputKind, path: Option<PathBuf>, body: String, node_count: usize) -> Self {
-        let (source, source_label, suggested_name) = if let Some(path) = path {
-            let name = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::trim)
-                .filter(|s| validate_subscription_name(s).is_ok())
-                .unwrap_or("本地配置")
-                .to_owned();
-            let label = local_file_label(&path);
-            (ImportSource::File(path), label, name)
-        } else {
-            let label = if kind == InputKind::Yaml {
-                "YAML 配置"
-            } else {
-                "节点分享链接"
-            };
-            let name = (node_count == 1)
-                .then(|| meowoo_core_manager::config_gen::single_node_name(&body))
-                .flatten()
-                .unwrap_or_else(|| format!("{label} · {node_count} 个节点"));
-            (ImportSource::Inline, label.to_owned(), name)
+    pub(super) fn local(
+        kind: InputKind,
+        path: Option<(PathBuf, String)>,
+        body: String,
+        node_count: usize,
+        suggestion: Option<String>,
+    ) -> Self {
+        let (source, source_label) = match path {
+            Some((path, label)) => (ImportSource::File(path), label),
+            None => {
+                let label = if kind == InputKind::Yaml {
+                    "YAML 配置"
+                } else {
+                    "节点分享链接"
+                };
+                (ImportSource::Inline(kind, suggestion), label.into())
+            }
         };
         Self {
             source,
             body,
-            preview: SubscriptionPreview {
-                kind,
-                source_label,
-                suggested_name,
-                node_count,
-            },
+            node_count,
+            source_label,
         }
     }
 
+    fn suggested_name(&self) -> String {
+        match &self.source {
+            ImportSource::File(path) => safe_name(
+                path.file_stem().and_then(|s| s.to_str()).map(str::trim),
+                "本地配置",
+            ),
+            ImportSource::Inline(_, name) => name
+                .clone()
+                .unwrap_or_else(|| format!("{} · {} 个节点", self.source_label, self.node_count)),
+            ImportSource::Remote { .. } => safe_name(
+                self.source_label.split_once("://").map(|(_, host)| host),
+                "远程订阅",
+            ),
+        }
+    }
+
+    fn preview(&self) -> SubscriptionPreview {
+        let kind = match self.source {
+            ImportSource::Remote { .. } => InputKind::RemoteUrl,
+            ImportSource::File(_) => InputKind::LocalPath,
+            ImportSource::Inline(kind, _) => kind,
+        };
+        SubscriptionPreview {
+            kind,
+            node_count: self.node_count,
+            suggested_name: self.suggested_name(),
+            source_label: self.source_label.clone(),
+        }
+    }
+
+    fn describe(&self, sub: &mut SubscriptionMeta, editing: bool, now: u64) {
+        let count = self.node_count;
+        let inline_edit = editing && matches!(self.source, ImportSource::Inline(..));
+        *sub = SubscriptionMeta {
+            id: std::mem::take(&mut sub.id),
+            name: std::mem::take(&mut sub.name),
+            display_number: sub.display_number,
+            kind: SubscriptionKind::LocalFile,
+            source_label: if inline_edit {
+                format!("{count} 个导入节点")
+            } else {
+                self.source_label.clone()
+            },
+            node_count: count,
+            has_local_source: matches!(self.source, ImportSource::File(_)),
+            ..Default::default()
+        };
+        match &self.source {
+            ImportSource::Remote {
+                info,
+                downloaded_at_unix,
+                ..
+            } => {
+                sub.kind = SubscriptionKind::Remote;
+                set_usage_snapshot(sub, info);
+                sub.mark_updated("刚刚更新", *downloaded_at_unix);
+            }
+            _ if !editing => sub.mark_updated("刚刚导入", now),
+            ImportSource::File(_) => sub.mark_updated("刚刚同步", now),
+            ImportSource::Inline(..) => sub.mark_updated("刚刚更新", now),
+        }
+    }
+
+    pub(super) fn update_settings(
+        &self,
+        next: &mut AppSettings,
+        id: &str,
+        name: String,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        self.describe(
+            next.rename_subscription(id, name).ok_or("未找到对应订阅")?,
+            true,
+            now,
+        );
+        clear_calibration(next, id);
+        Ok(())
+    }
+
     fn remote(url: String, result: SubscriptionFetchResult, downloaded_at_unix: u64) -> Self {
-        let source_label = redact_subscription_url(&url);
-        let suggested_name = source_label
-            .split_once("://")
-            .map(|(_, host)| host)
-            .filter(|host| validate_subscription_name(host).is_ok())
-            .unwrap_or("远程订阅")
-            .to_owned();
         Self {
+            source_label: redact_subscription_url(&url),
+            node_count: result.node_count,
             source: ImportSource::Remote {
                 url,
                 info: result.userinfo,
                 downloaded_at_unix,
-            },
-            preview: SubscriptionPreview {
-                kind: InputKind::RemoteUrl,
-                source_label,
-                suggested_name,
-                node_count: result.node_count,
             },
             body: result.body,
         }
@@ -104,73 +172,90 @@ impl PreparedImport {
 pub(super) const MAX_LOCAL_PROFILE_BYTES: u64 = 16 * 1024 * 1024;
 
 impl Emitter {
-    fn import_error(&self, title: &str, formatted: FormattedError) -> String {
+    pub(super) fn import_error(&self, title: &str, formatted: impl Into<FormattedError>) -> String {
+        let formatted = formatted.into();
         let summary = formatted.summary.clone();
-        self.toast_formatted_error(title, formatted);
+        self.error(title, formatted);
         summary
     }
 
-    fn subscription_edit_error(&self, id: String, title: &str, error: FormattedError) {
-        let summary = error.summary.clone();
-        self.toast_formatted_error(title, error);
+    fn source_error(&self, err: io::Error) -> String {
+        self.import_error(
+            "记录本地源文件路径失败",
+            format_io_error("记录本地源文件路径", &err),
+        )
+    }
+
+    fn import_finished(&self, result: Result<String, String>) {
+        self.send(BackendEvent::SubscriptionImportFinished {
+            ok: result.is_ok(),
+            error: result.err(),
+        });
+    }
+
+    pub(super) fn edit_finished(&self, id: String, result: Result<(), String>) {
         self.send(BackendEvent::SubscriptionEditFinished {
             id,
-            ok: false,
-            error: Some(summary),
+            ok: result.is_ok(),
+            error: result.err(),
         });
     }
 }
 
 pub(super) enum Download {
-    Import {
+    Profile {
         name: String,
         url: String,
-        result: Result<SubscriptionFetchResult, ConfigGenError>,
+        result: Result<SubscriptionDownload, ConfigGenError>,
     },
-    Refresh {
-        id: String,
-        result: Result<SubscriptionFetchResult, ConfigGenError>,
-    },
-    Edit {
-        id: String,
-        name: String,
-        url: String,
-        result: Result<SubscriptionFetchResult, ConfigGenError>,
-    },
-    Usage {
-        id: String,
-        result: Result<SubscriptionUserInfo, ConfigGenError>,
-    },
+    Usage(Result<SubscriptionUserInfo, ConfigGenError>),
 }
 
 pub(super) enum SubscriptionRequest {
-    Import,
-    Preview(u64),
+    Import(Option<u64>),
     Refresh(String),
     Edit(String),
-    Usage(String),
+    Usage(usage::SyncReceipt),
 }
 
-pub(super) struct TimedDownload {
-    download: Download,
-    pub(super) downloaded_at_unix: u64,
+impl SubscriptionRequest {
+    pub(super) fn failed(&self, emit: &Emitter, reason: String) {
+        match self {
+            Self::Import(Some(request_id)) => emit.send(BackendEvent::SubscriptionPreview {
+                request_id: *request_id,
+                result: Err(reason),
+            }),
+            Self::Import(None) => emit.import_finished(Err(reason)),
+            Self::Edit(id) => emit.edit_finished(id.clone(), Err(reason)),
+            Self::Refresh(_) | Self::Usage(_) => {}
+        }
+    }
 }
+
+type TimedDownload = (Download, u64);
 
 pub(super) struct CompletedDownload {
-    receipt: Option<usage::SyncReceipt>,
     pub(super) download: Download,
     downloaded_at_unix: u64,
-    preview_id: Option<u64>,
+    operation: SubscriptionRequest,
     pub(super) activate: bool,
     pub(super) update_usage: bool,
-    shutdown: CancellationToken,
 }
 
 struct ActiveDownload {
-    receipt: Option<usage::SyncReceipt>,
     operation: SubscriptionRequest,
     handle: AbortHandle,
     update_usage: bool,
+}
+
+impl ActiveDownload {
+    fn refreshes(&self, id: &str) -> bool {
+        matches!(&self.operation, SubscriptionRequest::Refresh(key) if key == id)
+    }
+
+    fn syncs_usage(&self, id: &str) -> bool {
+        matches!(&self.operation, SubscriptionRequest::Usage(receipt) if receipt.subscription_id.trim() == id)
+    }
 }
 
 pub(super) struct SubscriptionJobs {
@@ -178,45 +263,35 @@ pub(super) struct SubscriptionJobs {
     active: std::collections::HashMap<Id, ActiveDownload>,
     latest_import: Option<Id>,
     prepared: Option<(u64, PreparedImport)>,
-    pub(super) shutdown: CancellationToken,
     limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for SubscriptionJobs {
     fn default() -> Self {
-        Self::with_shutdown(CancellationToken::new())
-    }
-}
-
-impl SubscriptionJobs {
-    pub(super) fn with_shutdown(shutdown: CancellationToken) -> Self {
         Self {
             tasks: JoinSet::new(),
             active: Default::default(),
             latest_import: None,
             prepared: None,
-            shutdown,
             limit: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
+}
 
+impl SubscriptionJobs {
     pub(super) fn discard_preview(&mut self, id: Option<u64>) {
-        if self
-            .prepared
-            .as_ref()
-            .is_some_and(|(key, _)| id.is_none_or(|id| id == *key))
-        {
-            self.prepared = None;
-        }
-        self.active.retain(|_, task| {
-            if let SubscriptionRequest::Preview(key) = task.operation
-                && id.is_none_or(|id| id == key)
-            {
-                task.handle.abort();
-                return false;
-            }
-            true
+        self.prepared
+            .take_if(|(key, _)| id.is_none_or(|id| id == *key));
+        self.cancel_where(|task| match task.operation {
+            SubscriptionRequest::Import(Some(key)) => id.is_none_or(|id| id == key),
+            _ => false,
         });
+    }
+
+    fn cancel_where(&mut self, matches: impl Fn(&mut ActiveDownload) -> bool) {
+        for (_, task) in self.active.extract_if(|_, task| matches(task)) {
+            task.handle.abort();
+        }
     }
 
     pub(super) fn preserve_selection(&mut self) {
@@ -224,68 +299,54 @@ impl SubscriptionJobs {
     }
 
     pub(super) fn cancel_refresh(&mut self, id: &str) {
-        self.active.retain(|_, task| {
-            if matches!(&task.operation, SubscriptionRequest::Refresh(key) if key == id) {
-                task.handle.abort();
-                return false;
-            }
-            true
-        });
+        self.cancel_where(|task| task.refreshes(id));
     }
 
     pub(super) fn cancel_source_requests(&mut self, id: &str) {
-        self.cancel_refresh(id);
-        self.cancel_usage(id);
+        self.cancel_where(|task| task.refreshes(id) || task.syncs_usage(id));
     }
 
-    pub(super) fn start_remote_edit(
+    pub(super) fn fetch(
         &mut self,
-        id: &str,
-        name: &str,
-        url: &str,
+        operation: SubscriptionRequest,
+        url: String,
+        name: String,
         emit: &Emitter,
-    ) -> Result<(), String> {
-        let fetcher = SubscriptionFetcher::new()
-            .map_err(|err| emit.import_error("初始化下载器失败", format_config_gen_error(&err)))?;
-        let (id, name, url) = (id.to_owned(), name.to_owned(), url.to_owned());
-        self.start(SubscriptionRequest::Edit(id.clone()), async move {
-            let result = fetcher.fetch(&url).await;
-            Download::Edit {
-                id,
-                name,
-                url,
-                result,
+    ) {
+        let refresh = matches!(operation, SubscriptionRequest::Refresh(_));
+        let fetcher = match SubscriptionFetcher::new() {
+            Ok(f) => f,
+            Err(err) => {
+                let title = if refresh {
+                    "更新订阅失败"
+                } else {
+                    "初始化下载器失败"
+                };
+                return operation.failed(emit, emit.import_error(title, &err));
             }
+        };
+        self.start(operation, async move {
+            let result = fetcher.download(&url).await;
+            let url = if refresh { String::new() } else { url };
+            Download::Profile { name, url, result }
         });
-        Ok(())
     }
 
     pub(super) fn cancel_edit(&mut self, id: &str, emit: &Emitter) {
-        self.active.retain(|_, task| {
-            if matches!(&task.operation, SubscriptionRequest::Edit(key) if key == id) {
-                task.handle.abort();
-                emit.send(BackendEvent::SubscriptionEditFinished {
-                    id: id.to_string(),
-                    ok: false,
-                    error: Some("编辑已取消".into()),
-                });
-                return false;
-            }
-            true
-        });
+        for (_, task) in self.active.extract_if(
+            |_, task| matches!(&task.operation, SubscriptionRequest::Edit(key) if key == id),
+        ) {
+            task.handle.abort();
+            task.operation.failed(emit, "编辑已取消".into());
+        }
     }
 
     pub(super) fn cancel_usage(&mut self, id: &str) {
-        self.active.retain(|_, task| {
-            match &task.operation {
-                SubscriptionRequest::Usage(key) if key == id => {
-                    task.handle.abort();
-                    return false;
-                }
-                SubscriptionRequest::Refresh(key) if key == id => task.update_usage = false,
-                _ => {}
+        self.cancel_where(|task| {
+            if task.refreshes(id) {
+                task.update_usage = false;
             }
-            true
+            task.syncs_usage(id)
         });
     }
 
@@ -294,49 +355,25 @@ impl SubscriptionJobs {
         operation: SubscriptionRequest,
         request: impl std::future::Future<Output = Download> + Send + 'static,
     ) {
-        self.start_tracked(operation, None, request);
-    }
-
-    pub(super) fn start_usage(
-        &mut self,
-        id: String,
-        receipt: usage::SyncReceipt,
-        request: impl std::future::Future<Output = Download> + Send + 'static,
-    ) {
-        self.start_tracked(SubscriptionRequest::Usage(id), Some(receipt), request);
-    }
-
-    fn start_tracked(
-        &mut self,
-        operation: SubscriptionRequest,
-        receipt: Option<usage::SyncReceipt>,
-        request: impl std::future::Future<Output = Download> + Send + 'static,
-    ) {
         let limit = Arc::clone(&self.limit);
         let task = self.tasks.spawn(async move {
             let _permit = limit.acquire().await;
             let download = request.await;
-            TimedDownload {
-                download,
-                downloaded_at_unix: unix_now(),
-            }
+            (download, unix_now())
         });
         let update_usage = match &operation {
-            SubscriptionRequest::Import => {
+            SubscriptionRequest::Import(None) => {
                 self.latest_import = Some(task.id());
                 true
             }
-            SubscriptionRequest::Refresh(id) => !self.active.values().any(
-                |active| matches!(&active.operation, SubscriptionRequest::Usage(key) if key == id),
-            ),
-            SubscriptionRequest::Preview(_)
-            | SubscriptionRequest::Edit(_)
-            | SubscriptionRequest::Usage(_) => true,
+            SubscriptionRequest::Refresh(id) => {
+                !self.active.values().any(|task| task.syncs_usage(id))
+            }
+            _ => true,
         };
         self.active.insert(
             task.id(),
             ActiveDownload {
-                receipt,
                 operation,
                 handle: task,
                 update_usage,
@@ -349,54 +386,23 @@ impl SubscriptionJobs {
         result: Result<(Id, TimedDownload), tokio::task::JoinError>,
         emit: &Emitter,
     ) -> Option<CompletedDownload> {
-        let task_id = match &result {
-            Ok((task_id, _)) => *task_id,
-            Err(err) => err.id(),
-        };
+        let task_id = joined_id(&result);
         let task = self.active.remove(&task_id)?;
-        let activate = self.latest_import == Some(task_id);
-        if activate {
-            self.latest_import = None;
-        }
+        let activate = self.latest_import.take_if(|id| *id == task_id).is_some();
         match result {
-            Ok((_, response)) => Some(CompletedDownload {
-                receipt: task.receipt,
-                download: response.download,
-                downloaded_at_unix: response.downloaded_at_unix,
-                preview_id: match task.operation {
-                    SubscriptionRequest::Preview(id) => Some(id),
-                    _ => None,
-                },
+            Ok((_, (download, downloaded_at_unix))) => Some(CompletedDownload {
+                operation: task.operation,
+                download,
+                downloaded_at_unix,
                 activate,
                 update_usage: task.update_usage,
-                shutdown: self.shutdown.clone(),
             }),
             Err(err) => {
-                match task.operation {
-                    SubscriptionRequest::Preview(request_id) => {
-                        emit.send(BackendEvent::SubscriptionPreview {
-                            request_id,
-                            result: Err("订阅请求异常中断".into()),
-                        });
-                    }
-                    SubscriptionRequest::Import => {
-                        emit.send(BackendEvent::SubscriptionImportFinished {
-                            ok: false,
-                            error: Some("订阅请求异常中断".into()),
-                        });
-                    }
-                    SubscriptionRequest::Edit(id) => {
-                        emit.send(BackendEvent::SubscriptionEditFinished {
-                            id,
-                            ok: false,
-                            error: Some("订阅请求异常中断".into()),
-                        });
-                    }
-                    SubscriptionRequest::Refresh(_) | SubscriptionRequest::Usage(_) => {}
-                }
-                emit.toast_formatted_error(
+                task.operation.failed(emit, "订阅请求异常中断".into());
+                emit.explain(
                     "订阅请求异常中断",
-                    format_text_error("订阅下载任务异常中断，请稍后重试。", &err.to_string()),
+                    "订阅下载任务异常中断，请稍后重试。",
+                    &err.to_string(),
                 );
                 None
             }
@@ -404,76 +410,118 @@ impl SubscriptionJobs {
     }
 }
 
-pub(super) struct ActiveDelayTest {
-    group: String,
-    origin: DelayTestOrigin,
-    token: CancellationToken,
-}
-
-impl ActiveDelayTest {
-    pub(super) fn cancel_chain(active: &mut Option<Self>, emit: &Emitter) {
-        if active
-            .as_ref()
-            .is_some_and(|test| test.origin == DelayTestOrigin::Chain)
-            && let Some(test) = active.take()
-        {
-            test.token.cancel();
-            emit.send(BackendEvent::GroupDelayTesting {
-                group: test.group,
-                testing: false,
-            });
-        }
-    }
-
-    pub(super) fn cancel(self) {
-        self.token.cancel();
-    }
-}
-
 pub(super) async fn read_local_profile_bounded(
     path: PathBuf,
     max_bytes: u64,
-) -> std::io::Result<String> {
+) -> io::Result<String> {
     tokio::task::spawn_blocking(move || read_local_profile_bounded_sync(&path, max_bytes))
         .await
-        .map_err(|err| std::io::Error::other(format!("profile read task failed: {err}")))?
+        .map_err(|err| io::Error::other(format!("profile read task failed: {err}")))?
 }
 
-fn read_local_profile_bounded_sync(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+fn read_local_profile_bounded_sync(path: &Path, max_bytes: u64) -> io::Result<String> {
     use rustix::fs::{Mode, OFlags, open};
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
     let file = std::fs::File::from(open(path, flags, Mode::empty())?);
     let meta = file.metadata()?;
     if !meta.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
             "local profile must be a regular file",
         ));
     }
-    if meta.len() > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+    let too_large = || {
+        io::Error::new(
+            ErrorKind::InvalidData,
             format!("local profile exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
+        )
+    };
+    if meta.len() > max_bytes {
+        return Err(too_large());
     }
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("local profile exceeds maximum allowed size of {max_bytes} bytes"),
-        ));
+        return Err(too_large());
     }
-    String::from_utf8(buf).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+    String::from_utf8(buf).map_err(|err| io::Error::new(ErrorKind::InvalidData, err))
 }
 
-impl<
-    B: SystemProxyBackend + 'static,
-    H: HelperServiceInstaller + 'static,
-    K: CredentialStore + 'static,
-> BackendRuntime<B, H, K>
-{
+impl<S: BackendServices> Runtime<S> {
+    pub(super) async fn validate_candidate_profile(
+        &self,
+        profile: &mut Profile<'_>,
+        subscription_id: Option<&str>,
+    ) -> Result<(), FormattedError> {
+        let binary = self.store.resolve_binary().map_err(|err| {
+            FormattedError::summary_only(match err {
+                StoreError::Io(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    "内核文件权限异常，请在「设置」中检查内核状态。"
+                }
+                StoreError::NoCoreBinaryFound => "未找到可用内核，请在「设置」中检查内核状态。",
+                _ => "无法读取内核版本信息，请在「设置」中检查内核状态。",
+            })
+        })?;
+        let eff = settings_for_port(&self.settings, self.active_port);
+        let with_dialers = subscription_id
+            .and_then(|id| eff.dialer_overrides(id))
+            .is_some();
+        for apply in std::iter::once(false).chain(with_dialers.then_some(true)) {
+            let yaml = profile
+                .render_candidate(&eff, self.mode, subscription_id, &self.system_hosts, apply)
+                .map_err(|e| FormattedError::from(&e))?;
+            let check = validate_candidate(&self.dirs, &binary, &yaml)
+                .await
+                .map_err(|_| {
+                    FormattedError::summary_only("无法写入临时校验文件，请检查磁盘空间和目录权限。")
+                })?;
+            check.map_err(|err| {
+                FormattedError::summary_only(match err {
+                    ProcessError::Io(e) if e.kind() == ErrorKind::PermissionDenied => {
+                        "无法启动内核校验，请检查内核文件的执行权限。"
+                    }
+                    ProcessError::ConfigCheck(_) => "内核校验未通过，请检查配置内容和内核状态。",
+                    _ => "无法启动内核校验，请在「设置」中检查内核状态。",
+                })
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn write_source(
+        &self,
+        id: &str,
+        url: Option<String>,
+    ) -> Result<(), meowoo_platform::KeychainError> {
+        use meowoo_platform::keychain::{delete_async, store_async};
+        let account = format!("subscription:{id}");
+        let keychain = self.keychain.clone();
+        match url {
+            Some(url) => store_async(keychain, account, url).await,
+            None => delete_async(keychain, account).await,
+        }
+    }
+
+    async fn store_source(&self, id: &str, url: String) -> Result<(), String> {
+        self.write_source(id, Some(url))
+            .await
+            .map_err(|e| self.emit.import_error("写入系统钥匙串失败", &e))
+    }
+
+    async fn remove_credential(&self, id: &str) {
+        if let Err(err) = self.write_source(id, None).await {
+            self.emit.error("清理订阅钥匙串记录失败", &err);
+        }
+    }
+
+    fn publish_profile_commit(&self, committed: bool) {
+        if !committed {
+            self.publish_settings();
+        }
+        self.publish_subscriptions();
+    }
+
     pub(super) async fn start_import(
         &mut self,
         kind: InputKind,
@@ -481,34 +529,11 @@ impl<
         name: String,
         preview_id: Option<u64>,
     ) {
-        let prepared = match kind {
-            InputKind::RemoteUrl => match SubscriptionFetcher::new() {
-                Ok(fetcher) => {
-                    let job = preview_id
-                        .map_or(SubscriptionRequest::Import, SubscriptionRequest::Preview);
-                    self.subscriptions.start(job, async move {
-                        let result = fetcher.fetch(&source).await;
-                        Download::Import {
-                            name,
-                            url: source,
-                            result,
-                        }
-                    });
-                    return;
-                }
-                Err(err) => Err(self
-                    .emit
-                    .import_error("初始化下载器失败", format_config_gen_error(&err))),
-            },
-            InputKind::LocalPath => self
-                .read_and_validate_local_profile(&source, None, "本地配置校验失败（未保存）")
-                .await
-                .map(|(src, _, body, count)| PreparedImport::local(kind, Some(src), body, count)),
-            InputKind::ProxyLinks | InputKind::Yaml => self
-                .parse_and_validate_proxy_links(&source, None, "配置校验失败（未保存）")
-                .await
-                .map(|(body, count)| PreparedImport::local(kind, None, body, count)),
-        };
+        if kind == InputKind::RemoteUrl {
+            let job = SubscriptionRequest::Import(preview_id);
+            return self.subscriptions.fetch(job, source, name, &self.emit);
+        }
+        let prepared = self.prepare_local_profile(kind, source, None).await;
         self.deliver_import(prepared, preview_id, &name, true).await;
     }
 
@@ -519,42 +544,35 @@ impl<
         name: &str,
         activate: bool,
     ) {
+        let import = match prepared {
+            Ok(import) => import,
+            Err(error) => return SubscriptionRequest::Import(preview_id).failed(&self.emit, error),
+        };
         if let Some(request_id) = preview_id {
-            let result = prepared.map(|import| {
-                let preview = import.preview.clone();
-                self.subscriptions.prepared = Some((request_id, import));
-                preview
-            });
+            let result = Ok(import.preview());
+            self.subscriptions.prepared = Some((request_id, import));
             self.emit
                 .send(BackendEvent::SubscriptionPreview { request_id, result });
             return;
         }
-        let result = match prepared {
-            Ok(import) => self.persist_import(&import, name, activate).await,
-            Err(err) => Err(err),
-        };
-        self.emit.send(BackendEvent::SubscriptionImportFinished {
-            ok: result.is_ok(),
-            error: result.err(),
-        });
+        let result = self.persist_import(&import, name, activate).await;
+        self.emit.import_finished(result);
     }
 
     pub(super) async fn confirm_import(&mut self, request_id: u64, name: &str, activate: bool) {
-        let Some((_, import)) = self
+        let result = if let Some((_, import)) = self
             .subscriptions
             .prepared
             .take_if(|(id, _)| *id == request_id)
-        else {
-            self.emit.send(BackendEvent::SubscriptionImportResult {
-                request_id,
-                result: Err("预览已失效，请重新预览后再导入。".into()),
-            });
-            return;
+        {
+            let result = self.persist_import(&import, name, activate).await;
+            if result.is_err() {
+                self.subscriptions.prepared = Some((request_id, import));
+            }
+            result
+        } else {
+            Err("预览已失效，请重新预览后再导入。".into())
         };
-        let result = self.persist_import(&import, name, activate).await;
-        if result.is_err() {
-            self.subscriptions.prepared = Some((request_id, import));
-        }
         self.emit
             .send(BackendEvent::SubscriptionImportResult { request_id, result });
     }
@@ -565,79 +583,76 @@ impl<
         name: &str,
         activate: bool,
     ) -> Result<String, String> {
-        let preview = &import.preview;
-        let name = if name.trim().is_empty() {
-            &preview.suggested_name
-        } else {
-            name.trim()
-        };
+        let suggestion;
+        let mut name = name.trim();
+        if name.is_empty() {
+            suggestion = import.suggested_name();
+            name = &suggestion;
+        }
         validate_subscription_name(name)?;
         let prefix = match import.source {
             ImportSource::Remote { .. } => "sub",
             ImportSource::File(_) => "local",
-            ImportSource::Inline => "links",
+            ImportSource::Inline(..) => "links",
         };
         let id = next_subscription_id(prefix, &self.settings.subscriptions);
         let path = self.dirs.profile_path(&id);
         let mut meta = SubscriptionMeta {
             id: id.clone(),
             name: self.settings.unique_subscription_name(name),
-            kind: SubscriptionKind::LocalFile,
-            source_label: preview.source_label.clone(),
-            node_count: preview.node_count,
-            updated_label: Some("刚刚导入".into()),
-            updated_at_unix: Some(unix_now()),
             ..Default::default()
         };
-        if let ImportSource::Remote {
-            url,
-            info,
-            downloaded_at_unix,
-        } = &import.source
-        {
-            meowoo_platform::keychain::store_async(
-                Arc::clone(&self.keychain),
-                format!("subscription:{id}"),
-                url.clone(),
-            )
-            .await
-            .map_err(|err| {
-                self.emit
-                    .import_error("写入系统钥匙串失败", format_keychain_error(&err))
-            })?;
-            meta.kind = SubscriptionKind::Remote;
-            set_usage_snapshot(&mut meta, info);
-            meta.total_bytes = info.total_bytes;
-            meta.expire_date = info.expire_unix.and_then(format_unix_date_utc);
-            meta.mark_updated("刚刚更新", *downloaded_at_unix);
+        import.describe(&mut meta, false, unix_now());
+        if let ImportSource::Remote { url, .. } = &import.source {
+            self.store_source(&id, url.clone()).await?;
         }
         if let Err(err) = atomic_write_private(&path, import.body.as_bytes()) {
             if meta.kind == SubscriptionKind::Remote {
-                remove_import_credential(&self.keychain, &id, &self.emit).await;
+                self.remove_credential(&id).await;
             }
             return Err(self
                 .emit
                 .import_error("保存订阅失败", format_io_error("保存订阅文件", &err)));
         }
-        if let ImportSource::File(src) = &import.source {
-            if let Err(err) = write_local_profile_source(&self.dirs, &id, src) {
-                let _ = std::fs::remove_file(path);
-                return Err(self.emit.import_error(
-                    "记录本地源文件路径失败",
-                    format_io_error("记录本地源文件路径", &err),
-                ));
-            }
-            meta.has_local_source = true;
+        if let ImportSource::File(src) = &import.source
+            && let Err(err) = write_local_profile_source(&self.dirs, &id, src)
+        {
+            let _ = std::fs::remove_file(path);
+            return Err(self.emit.source_error(err));
         }
         let remote = meta.kind == SubscriptionKind::Remote;
-        if !self.commit_new_subscription(meta, activate).await {
+        let count = meta.node_count;
+        let mut next = self.settings.clone();
+        next.subscriptions.push(meta);
+        let change = if activate {
+            next.active_subscription_id = Some(id.clone());
+            SettingsChange::ActivateImport(&import.body)
+        } else {
+            SettingsChange::Persist
+        };
+        let applied = self.commit_settings(next, change).await;
+        if applied.is_none() {
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
+        }
+        self.publish_profile_commit(applied.is_some());
+        let Some(applied) = applied else {
             if remote {
-                remove_import_credential(&self.keychain, &id, &self.emit).await;
+                self.remove_credential(&id).await;
             }
             return Err("保存或应用订阅失败，请检查后重试。".into());
+        };
+        if !applied.usage_alerted {
+            let action = if activate {
+                "导入并启用"
+            } else {
+                "导入"
+            };
+            self.emit
+                .success(format!("订阅已{action}（{count} 个节点）"));
         }
-        if activate {
-            self.subscriptions.preserve_selection();
+        if let Some(group) = applied.test_group {
+            self.start_delay(group, DelayTestOrigin::Auto);
         }
         if remote {
             self.accounting.anchor_synced_usage(&id, &self.settings);
@@ -646,406 +661,279 @@ impl<
         Ok(id)
     }
 
+    fn remote_subscription(&self, id: &str) -> Option<&SubscriptionMeta> {
+        self.settings
+            .subscription(id)
+            .filter(|s| s.kind == SubscriptionKind::Remote)
+    }
+
     pub(super) async fn finish_subscription(&mut self, completed: CompletedDownload) {
+        use SubscriptionRequest::*;
         let CompletedDownload {
-            receipt: _receipt,
+            operation,
             download,
-            downloaded_at_unix,
-            preview_id,
+            downloaded_at_unix: now,
             activate,
             update_usage,
-            shutdown,
         } = completed;
-        match download {
-            Download::Import { name, url, result } => {
-                let prepared = match result {
-                    Ok(res) => {
-                        let Some(validation) = validate_download(
-                            &shutdown,
-                            &self.dirs,
-                            validate_candidate_profile(
-                                &self.dirs,
-                                &self.store,
-                                &self.settings,
-                                self.active_port,
-                                self.mode,
-                                &res.body,
-                                None,
-                                &self.system_hosts,
-                            ),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        validation
-                            .map(|()| PreparedImport::remote(url, res, downloaded_at_unix))
-                            .map_err(|err| self.emit.import_error("订阅校验失败（未保存）", err))
-                    }
-                    Err(e) => {
-                        let title = if matches!(e, ConfigGenError::DownloadFailed { .. }) {
-                            "下载订阅失败"
-                        } else {
-                            "订阅内容解析失败"
-                        };
-                        Err(self.emit.import_error(title, format_config_gen_error(&e)))
-                    }
-                };
-                self.deliver_import(prepared, preview_id, &name, activate)
+        let Download::Profile { name, url, result } = download else {
+            if let (Usage(receipt), Download::Usage(result)) = (operation, download) {
+                self.finish_usage(receipt.subscription_id.trim(), result, now)
                     .await;
             }
-            Download::Refresh { id, result } => {
-                if !self
-                    .settings
-                    .subscriptions
-                    .iter()
-                    .any(|sub| sub.id == id && sub.kind == SubscriptionKind::Remote)
-                {
-                    return;
-                }
-                match result {
-                    Ok(res) => {
-                        let Some(validation) = validate_download(
-                            &shutdown,
-                            &self.dirs,
-                            validate_candidate_profile(
-                                &self.dirs,
-                                &self.store,
-                                &self.settings,
-                                self.active_port,
-                                self.mode,
-                                &res.body,
-                                Some(&id),
-                                &self.system_hosts,
-                            ),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        if let Err(err) = validation {
-                            self.emit
-                                .toast_formatted_error("新订阅内容校验失败（已保留旧版）", err);
-                            return;
-                        }
-                        self.sample_usage(UsageRefresh::Sample).await;
-                        let mut next = self.settings.clone();
-                        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
-                            return;
-                        };
-                        let had_prev_provider_usage = sub.used_bytes.is_some();
-                        sub.node_count = res.node_count;
-                        sub.mark_updated("刚刚更新", downloaded_at_unix);
-                        if update_usage {
-                            update_expiry(sub, res.userinfo.expire_unix);
-                            if res.userinfo.used_bytes.is_some() {
-                                set_usage_snapshot(sub, &res.userinfo);
-                                sub.total_bytes = res.userinfo.total_bytes.or(sub.total_bytes);
-                                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
-                                    cfg.calibration = None;
-                                }
-                            } else if had_prev_provider_usage {
-                                prepare_local_usage(&id, "订阅响应未返回流量信息", &mut next);
-                            } else {
-                                sub.total_bytes = res.userinfo.total_bytes;
-                            }
-                        }
-                        if !self.commit_profile_refresh(&id, &res.body, next).await {
-                            return;
-                        }
-                        if update_usage && res.userinfo.used_bytes.is_some() {
-                            self.accounting.anchor_synced_usage(&id, &self.settings);
-                        } else if update_usage && had_prev_provider_usage {
-                            self.accounting.apply_local_usage(
-                                &id,
-                                &self.settings,
-                                downloaded_at_unix,
-                            );
-                        }
-                        self.emit.toast(ToastLevel::Success, "订阅已更新", None);
-                        self.refresh_usage(UsageRefresh::Snapshot);
-                    }
-                    Err(e) => self
-                        .emit
-                        .toast_formatted_error("更新订阅失败", format_config_gen_error(&e)),
-                }
+            return;
+        };
+        let (id, validation_failure) = match &operation {
+            Refresh(id) if self.remote_subscription(id).is_some() => {
+                (Some(id.as_str()), "新订阅内容校验失败（已保留旧版）")
             }
-            Download::Edit {
-                id,
-                name,
-                url,
-                result,
-            } => {
-                let Some(existing) = self
-                    .settings
-                    .subscriptions
-                    .iter()
-                    .find(|s| s.id == id)
-                    .cloned()
-                else {
-                    self.emit.send(BackendEvent::SubscriptionEditFinished {
-                        id,
-                        ok: false,
-                        error: Some("未找到对应订阅".into()),
-                    });
-                    return;
-                };
-                let res = match result {
-                    Ok(r) => r,
-                    Err(e) => {
-                        self.emit.subscription_edit_error(
-                            id,
-                            "下载订阅失败",
-                            format_config_gen_error(&e),
-                        );
-                        return;
-                    }
-                };
-                let Some(validation) = validate_download(
-                    &shutdown,
-                    &self.dirs,
-                    validate_candidate_profile(
-                        &self.dirs,
-                        &self.store,
-                        &self.settings,
-                        self.active_port,
-                        self.mode,
-                        &res.body,
-                        Some(&id),
-                        &self.system_hosts,
-                    ),
-                )
-                .await
-                else {
-                    return;
-                };
-                if let Err(err) = validation {
-                    self.emit
-                        .subscription_edit_error(id, "订阅配置校验失败（已保留原订阅）", err);
-                    return;
-                }
-                if !self.settings.subscriptions.iter().any(|s| s.id == id) {
-                    self.emit.send(BackendEvent::SubscriptionEditFinished {
-                        id,
-                        ok: false,
-                        error: Some("未找到对应订阅".into()),
-                    });
-                    return;
-                }
-                self.sample_usage(UsageRefresh::Sample).await;
-                let prev_was_remote = existing.kind == SubscriptionKind::Remote;
-                let account = format!("subscription:{id}");
-                let prev_keychain = if prev_was_remote {
-                    match meowoo_platform::keychain::load_async(
-                        Arc::clone(&self.keychain),
-                        account.clone(),
-                    )
-                    .await
-                    {
-                        Ok(previous) => previous,
-                        Err(err) => {
-                            self.emit.subscription_edit_error(
-                                id,
-                                "读取系统钥匙串失败",
-                                format_keychain_error(&err),
-                            );
-                            return;
-                        }
-                    }
-                } else {
-                    None
-                };
-                let source_changed = prev_keychain.as_deref() != Some(url.as_str());
-                let source_label = redact_subscription_url(&url);
-                if let Err(e) = meowoo_platform::keychain::store_async(
-                    Arc::clone(&self.keychain),
-                    account.clone(),
-                    url,
-                )
-                .await
-                {
-                    self.emit.subscription_edit_error(
-                        id,
-                        "写入系统钥匙串失败",
-                        format_keychain_error(&e),
-                    );
-                    return;
-                }
-                let mut next = self.settings.clone();
-                let Some(sub) = next.rename_subscription(&id, name) else {
-                    return;
-                };
-                sub.kind = SubscriptionKind::Remote;
-                sub.source_label = source_label;
-                sub.has_local_source = false;
-                sub.node_count = res.node_count;
-                sub.mark_updated("刚刚更新", downloaded_at_unix);
-                sub.expire_date = res.userinfo.expire_unix.and_then(format_unix_date_utc);
-                set_usage_snapshot(sub, &res.userinfo);
-                sub.total_bytes = res.userinfo.total_bytes;
-                if let Some(cfg) = next.existing_usage_estimate_mut(&id) {
-                    cfg.calibration = None;
-                }
-                if !self.commit_profile_refresh(&id, &res.body, next).await {
-                    let rollback = match prev_keychain {
-                        Some(old_url) => {
-                            meowoo_platform::keychain::store_async(
-                                Arc::clone(&self.keychain),
-                                account,
-                                old_url,
-                            )
-                            .await
-                        }
-                        None => {
-                            meowoo_platform::keychain::delete_async(
-                                Arc::clone(&self.keychain),
-                                account,
-                            )
-                            .await
-                        }
-                    };
-                    if let Err(err) = rollback {
-                        self.emit.subscription_edit_error(
-                            id,
-                            "恢复原订阅链接失败",
-                            FormattedError::with_detail(
-                                "订阅未保存，钥匙串中的链接可能已变更。请重新填写原订阅链接。",
-                                err.to_string(),
-                            ),
-                        );
-                        return;
-                    }
-                    self.emit.send(BackendEvent::SubscriptionEditFinished {
-                        id,
-                        ok: false,
-                        error: Some("保存或应用订阅配置失败".into()),
-                    });
-                    return;
-                }
-                if source_changed {
-                    // Requests started during the edit still used the previous URL.
-                    self.subscriptions.cancel_source_requests(&id);
-                }
-                if !prev_was_remote {
-                    let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
-                }
-                if res.userinfo.used_bytes.is_some() {
-                    self.accounting.anchor_synced_usage(&id, &self.settings);
-                } else {
-                    self.accounting
-                        .reset_subscription_calibration(&id, downloaded_at_unix);
-                }
-                self.emit.toast(ToastLevel::Success, "订阅已更新", None);
-                self.refresh_usage(UsageRefresh::Snapshot);
-                self.emit.send(BackendEvent::SubscriptionEditFinished {
-                    id,
-                    ok: true,
-                    error: None,
-                });
+            Refresh(_) | Usage(_) => return,
+            Edit(id) if self.settings.subscription(id).is_some() => {
+                (Some(id.as_str()), "订阅配置校验失败（已保留原订阅）")
             }
-            Download::Usage { id: sub_id, result } => {
-                let Some((sub_name, prev_total)) = self
-                    .settings
-                    .subscriptions
-                    .iter()
-                    .find(|sub| sub.id == sub_id && sub.kind == SubscriptionKind::Remote)
-                    .map(|sub| (sub.name.clone(), sub.total_bytes))
-                else {
-                    return;
+            Edit(_) => return operation.failed(&self.emit, "未找到对应订阅".into()),
+            Import(_) => (None, "订阅校验失败（未保存）"),
+        };
+        let parsed = result.and_then(|doc| {
+            Profile::parse(doc.body).map(|(profile, count)| (profile, count, doc.userinfo))
+        });
+        let (mut profile, node_count, userinfo) = match parsed {
+            Err(err) => {
+                let title = match operation {
+                    Refresh(_) => "更新订阅失败",
+                    Import(_) if !matches!(err, ConfigGenError::DownloadFailed { .. }) => {
+                        "订阅内容解析失败"
+                    }
+                    _ => "下载订阅失败",
                 };
-                match result {
-                    Ok(userinfo) => {
-                        let effective_total = userinfo
-                            .total_bytes
-                            .filter(|&t| t > 0)
-                            .or_else(|| prev_total.filter(|&t| t > 0));
-                        if let (Some(used_bytes), Some(total_bytes)) =
-                            (userinfo.used_bytes, effective_total)
-                        {
-                            self.sample_usage(UsageRefresh::Sample).await;
-                            if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-                                if let Some(sub) =
-                                    next.subscriptions.iter_mut().find(|s| s.id == sub_id)
-                                {
-                                    set_usage_snapshot(sub, &userinfo);
-                                    sub.total_bytes = Some(total_bytes);
-                                    update_expiry(sub, userinfo.expire_unix);
-                                    sub.mark_updated("刚刚校准", downloaded_at_unix);
-                                }
-                                if let Some(cfg) = next.existing_usage_estimate_mut(&sub_id) {
-                                    cfg.calibration = None;
-                                }
-                            }) {
-                                return;
-                            }
-                            self.accounting.anchor_synced_usage(&sub_id, &self.settings);
-                            self.emit.send(BackendEvent::Subscriptions(
-                                self.settings.subscriptions.clone(),
-                                self.settings.active_subscription_id.clone(),
-                            ));
-                            self.emit.toast(
-                                ToastLevel::Success,
-                                "已同步机场最新用量",
-                                Some(format!(
-                                    "{sub_name} 已用 {} / {}，后续代理流量将从此处实时叠加。",
-                                    format_bytes(used_bytes),
-                                    format_bytes(total_bytes),
-                                )),
-                            );
-                            self.refresh_usage(UsageRefresh::Snapshot);
-                        } else {
-                            if !self.degrade_subscription_usage_to_local(
-                                &sub_id,
-                                "订阅响应未返回流量信息",
-                                downloaded_at_unix,
-                                userinfo.expire_unix,
-                            ) {
-                                return;
-                            }
-                            self.emit.toast(
-                                ToastLevel::Error,
-                                "订阅未返回用量信息，已转为本地估算",
-                                Some(format!(
-                                    "「{sub_name}」响应缺少 subscription-userinfo 流量头，已保留上次已知基准继续累加本地代理流量，也可手动修改基准。"
-                                )),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let formatted = format_config_gen_error(&e);
-                        let short_reason = match &e {
-                            meowoo_core_manager::ConfigGenError::DownloadFailed {
-                                kind: meowoo_core_manager::DownloadErrorKind::HttpStatus(code),
-                                ..
-                            } => format!("订阅链接返回 HTTP {code}"),
-                            meowoo_core_manager::ConfigGenError::DownloadFailed {
-                                kind: meowoo_core_manager::DownloadErrorKind::Timeout,
-                                ..
-                            } => "订阅服务器连接超时".into(),
-                            _ => "订阅链接无法访问".into(),
-                        };
-                        if !self.degrade_subscription_usage_to_local(
-                            &sub_id,
-                            &short_reason,
-                            downloaded_at_unix,
-                            None,
-                        ) {
-                            return;
-                        }
-                        self.emit.toast_formatted_error(
-                            "订阅用量同步失败，已转为本地估算",
-                            FormattedError {
-                                summary: format!(
-                                    "{} 已保留上次基准继续累加本地代理流量，可手动调整基准。",
-                                    formatted.summary
-                                ),
-                                detail: formatted.detail,
-                            },
-                        );
-                    }
-                }
+                return operation.failed(&self.emit, self.emit.import_error(title, &err));
             }
+            Ok(profile) => profile,
+        };
+        let check = self.validate_candidate_profile(&mut profile, id);
+        let Some(result) = cancel_first(&self.shutdown, check).await else {
+            // Cancellation can win before validation creates its temporary file guard.
+            let _ = std::fs::remove_file(self.dirs.root.join("config.candidate.yaml"));
+            return;
+        };
+        if let Err(err) = result {
+            return operation.failed(&self.emit, self.emit.import_error(validation_failure, err));
         }
+        let res = SubscriptionFetchResult {
+            body: profile.into_yaml(),
+            node_count,
+            userinfo,
+        };
+        match operation {
+            Import(preview) => {
+                let import = PreparedImport::remote(url, res, now);
+                self.deliver_import(Ok(import), preview, &name, activate)
+                    .await;
+            }
+            Edit(id) => {
+                let result = self
+                    .replace_subscription(&id, name, PreparedImport::remote(url, res, now))
+                    .await;
+                self.emit.edit_finished(id, result);
+            }
+            Refresh(id) => self.commit_refresh(id, res, now, update_usage).await,
+            Usage(_) => {}
+        }
+    }
+
+    async fn commit_refresh(
+        &mut self,
+        id: String,
+        res: SubscriptionFetchResult,
+        downloaded_at_unix: u64,
+        update_usage: bool,
+    ) {
+        self.sample_usage(UsageRefresh::Sample).await;
+        let mut next = self.settings.clone();
+        let Some(sub) = next.subscription_mut(&id) else {
+            return;
+        };
+        sub.node_count = res.node_count;
+        sub.mark_updated("刚刚更新", downloaded_at_unix);
+        let info = &res.userinfo;
+        let synced = update_usage && info.used_bytes.is_some();
+        let lost_header = update_usage && !synced && sub.used_bytes.is_some();
+        if synced {
+            set_usage_snapshot(sub, info);
+            clear_calibration(&mut next, &id);
+        } else if lost_header {
+            prepare_local_usage(&id, "订阅响应未返回流量信息", &mut next, info.expire_unix);
+        } else if update_usage {
+            update_expiry(sub, info.expire_unix);
+            sub.total_bytes = info.total_bytes;
+        }
+        if !self.commit_profile_refresh(&id, &res.body, next).await {
+            return;
+        }
+        if synced {
+            self.accounting.anchor_synced_usage(&id, &self.settings);
+        } else if lost_header {
+            self.accounting
+                .apply_local_usage(&id, &self.settings, downloaded_at_unix);
+        }
+        self.subscription_updated();
+    }
+
+    async fn finish_usage(
+        &mut self,
+        id: &str,
+        result: Result<SubscriptionUserInfo, ConfigGenError>,
+        now: u64,
+    ) {
+        use meowoo_core_manager::DownloadErrorKind;
+
+        let Some(sub) = self.remote_subscription(id) else {
+            return;
+        };
+        let mut info = match result {
+            Ok(info) => info,
+            Err(err) => {
+                let mut formatted = FormattedError::from(&err);
+                let reason = match err {
+                    ConfigGenError::DownloadFailed {
+                        kind: DownloadErrorKind::HttpStatus(code),
+                        ..
+                    } => format!("订阅链接返回 HTTP {code}"),
+                    ConfigGenError::DownloadFailed {
+                        kind: DownloadErrorKind::Timeout,
+                        ..
+                    } => "订阅服务器连接超时".into(),
+                    _ => "订阅链接无法访问".into(),
+                };
+                formatted
+                    .summary
+                    .push_str(" 已保留上次基准继续累加本地代理流量，可手动调整基准。");
+                self.usage_sync_failed(id, &reason, now, formatted);
+                return;
+            }
+        };
+        let total = info
+            .total_bytes
+            .filter(|&t| t > 0)
+            .or_else(|| sub.total_bytes.filter(|&t| t > 0));
+        let name = &sub.name;
+        let (Some(used), Some(total)) = (info.used_bytes, total) else {
+            let message = format!(
+                "「{name}」响应缺少 subscription-userinfo 流量头，已保留上次已知基准继续累加本地代理流量，也可手动修改基准。"
+            );
+            if self.degrade_subscription_usage_to_local(
+                id,
+                "订阅响应未返回流量信息",
+                now,
+                info.expire_unix,
+            ) {
+                self.emit.toast(
+                    ToastLevel::Error,
+                    "订阅未返回用量信息，已转为本地估算",
+                    Some(message),
+                );
+            }
+            return;
+        };
+        let message = format!(
+            "{name} 已用 {} / {}，后续代理流量将从此处实时叠加。",
+            format_bytes(used),
+            format_bytes(total)
+        );
+        self.sample_usage(UsageRefresh::Sample).await;
+        if !self.edit_settings(|next| {
+            if let Some(sub) = next.subscription_mut(id) {
+                info.total_bytes = Some(total);
+                set_usage_snapshot(sub, &info);
+                sub.mark_updated("刚刚校准", now);
+            }
+            clear_calibration(next, id);
+        }) {
+            return;
+        }
+        self.accounting.anchor_synced_usage(id, &self.settings);
+        self.publish_subscriptions();
+        self.emit
+            .toast(ToastLevel::Success, "已同步机场最新用量", Some(message));
+        self.refresh_usage(UsageRefresh::Snapshot);
+    }
+
+    pub(super) async fn replace_subscription(
+        &mut self,
+        id: &str,
+        name: String,
+        replacement: PreparedImport,
+    ) -> Result<(), String> {
+        use subscription_commands::SourceChange;
+
+        self.sample_usage(UsageRefresh::Sample).await;
+        let was_remote = self.settings.subscription(id).ok_or("未找到对应订阅")?.kind
+            == SubscriptionKind::Remote;
+        let mut next = self.settings.clone();
+        replacement.update_settings(&mut next, id, name, unix_now())?;
+        let PreparedImport { source, body, .. } = replacement;
+        let reset_at = if let ImportSource::Remote {
+            url,
+            info,
+            downloaded_at_unix,
+        } = source
+        {
+            let previous = if was_remote {
+                self.remote_source(id).await?
+            } else {
+                None
+            };
+            let changed = previous.as_deref() != Some(&url);
+            self.store_source(id, url).await?;
+            if !self.commit_profile_refresh(id, &body, next).await {
+                self.write_source(id, previous).await.map_err(|err| {
+                    self.emit.import_error(
+                        "恢复原订阅链接失败",
+                        FormattedError::with_detail(
+                            "订阅未保存，钥匙串中的链接可能已变更。请重新填写原订阅链接。",
+                            err.to_string(),
+                        ),
+                    )
+                })?;
+                return Err("保存或应用订阅配置失败".into());
+            }
+            if changed {
+                self.subscriptions.cancel_source_requests(id);
+            }
+            if !was_remote {
+                let _ = std::fs::remove_file(self.dirs.profile_source_path(id));
+            }
+            info.used_bytes.is_none().then_some(downloaded_at_unix)
+        } else {
+            let path = if let ImportSource::File(path) = &source {
+                Some(path.as_path())
+            } else {
+                None
+            };
+            let change = SourceChange::stage(&self.dirs, id, path)
+                .map_err(|err| self.emit.source_error(err))?;
+            let committed = self.commit_profile_refresh(id, &body, next).await;
+            if committed && was_remote {
+                self.remove_credential(id).await;
+            }
+            change.finish(&self.dirs, id, committed);
+            if !committed {
+                return Err("保存或应用订阅配置失败".into());
+            }
+            Some(unix_now())
+        };
+        if let Some(at) = reset_at {
+            self.accounting.reset_subscription_calibration(id, at);
+        } else {
+            self.accounting.anchor_synced_usage(id, &self.settings);
+        }
+        self.subscription_updated();
+        Ok(())
+    }
+
+    pub(super) fn subscription_updated(&mut self) {
+        self.emit.success("订阅已更新");
+        self.refresh_usage(UsageRefresh::Snapshot);
     }
 
     pub(super) fn degrade_subscription_usage_to_local(
@@ -1055,27 +943,53 @@ impl<
         now_unix: u64,
         expire_unix: Option<u64>,
     ) -> bool {
-        if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-            if expire_unix.is_some()
-                && let Some(sub) = next
-                    .subscriptions
-                    .iter_mut()
-                    .find(|s| s.id == subscription_id)
-            {
-                update_expiry(sub, expire_unix);
-            }
-            prepare_local_usage(subscription_id, reason, next);
+        if !self.edit_settings(|next| {
+            prepare_local_usage(subscription_id, reason, next, expire_unix);
         }) {
             return false;
         }
         self.accounting
             .apply_local_usage(subscription_id, &self.settings, now_unix);
-        self.emit.send(BackendEvent::Subscriptions(
-            self.settings.subscriptions.clone(),
-            self.settings.active_subscription_id.clone(),
-        ));
+        self.publish_subscriptions();
         self.refresh_usage(UsageRefresh::Snapshot);
         true
+    }
+
+    async fn read_local_yaml(
+        &self,
+        path: PathBuf,
+        label: &str,
+        refreshing: bool,
+    ) -> Result<(Profile<'static>, usize), String> {
+        let raw = read_local_profile_bounded(path, MAX_LOCAL_PROFILE_BYTES)
+            .await
+            .map_err(|err| {
+                warn!(
+                    source_label = %label, error_kind = ?err.kind(), refreshing,
+                    "failed to read local profile"
+                );
+                let (title, summary) = local_read_failure(label, refreshing, err.kind());
+                self.emit.toast(ToastLevel::Error, title, Some(summary));
+                title.to_owned()
+            })?;
+        Profile::parse(raw).map_err(|err| {
+            warn!(source_label = %label, refreshing, "local profile format unsupported");
+            if refreshing {
+                let title = "本地配置格式不受支持（已保留旧配置）";
+                self.emit.toast(ToastLevel::Error, title, Some(format!(
+                    "源文件「{label}」不是有效的 Clash / mihomo YAML 或节点链接，已保留旧副本生效。"
+                )));
+                return title.to_owned();
+            }
+            self.emit.error(
+                "配置文件格式不受支持",
+                FormattedError::with_detail(
+                    format!("文件「{label}」不是有效的 Clash / mihomo YAML 或节点链接。"),
+                    err.diagnostic_detail(),
+                ),
+            );
+            "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".to_owned()
+        })
     }
 
     pub(super) async fn sync_local_profile_from_source(
@@ -1085,12 +999,10 @@ impl<
     ) -> bool {
         let file_label = self
             .settings
-            .subscriptions
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| s.source_label.clone())
+            .subscription(id)
+            .map(|s| s.source_label.as_str())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "profile.yaml".into());
+            .unwrap_or("profile.yaml");
 
         let Some(src_path) = read_local_profile_source(&self.dirs, id) else {
             warn!(
@@ -1098,110 +1010,48 @@ impl<
                 source_label = %file_label,
                 "local profile has no recorded source path; keeping existing copy"
             );
-            match trigger {
-                LocalSyncTrigger::RefreshCard => self.emit.toast(
-                    ToastLevel::Error,
+            let (title, reason) = match trigger {
+                LocalSyncTrigger::RefreshCard => (
                     "该本地配置未关联外部源文件",
-                    Some(
-                        "仅通过本地 YAML 文件导入的配置支持从源文件同步更新；当前副本继续生效。"
-                            .into(),
-                    ),
+                    "仅通过本地 YAML 文件导入的配置支持从源文件同步更新；当前副本继续生效。".into(),
                 ),
-                LocalSyncTrigger::ReloadConfig => self.emit.toast(
-                    ToastLevel::Error,
+                LocalSyncTrigger::ReloadConfig => (
                     "未找到本地源文件记录（已保留旧配置）",
-                    Some(format!(
+                    format!(
                         "无法定位「{file_label}」的源文件路径，当前代理与旧副本继续生效；如需重新关联请重新导入。"
-                    )),
+                    ),
                 ),
-            }
+            };
+            self.emit.toast(ToastLevel::Error, title, Some(reason));
             return false;
         };
-
-        let raw_body = match read_local_profile_bounded(src_path, MAX_LOCAL_PROFILE_BYTES).await {
-            Ok(body) => body,
-            Err(err) => {
-                warn!(
-                    subscription_id = %id,
-                    source_label = %file_label,
-                    error_kind = ?err.kind(),
-                    "failed to read local profile source; keeping existing copy"
-                );
-                let (title, detail) = match err.kind() {
-                    std::io::ErrorKind::NotFound => (
-                        "本地源文件不存在（已保留旧配置）",
-                        format!(
-                            "未找到源文件「{file_label}」（可能已被移动或删除），当前代理与旧副本继续生效。"
-                        ),
-                    ),
-                    std::io::ErrorKind::PermissionDenied => (
-                        "无权限读取本地源文件（已保留旧配置）",
-                        format!(
-                            "无权读取源文件「{file_label}」，请检查文件权限；当前代理与旧副本继续生效。"
-                        ),
-                    ),
-                    std::io::ErrorKind::InvalidData => (
-                        "本地源文件体积过大或编码无效（已保留旧配置）",
-                        format!(
-                            "源文件「{file_label}」超过 16 MiB 上限或不是有效 UTF-8 文本，当前代理与旧副本继续生效。"
-                        ),
-                    ),
-                    _ => (
-                        "读取本地源文件失败（已保留旧配置）",
-                        format!("读取源文件「{file_label}」失败，当前代理与旧副本继续生效。"),
-                    ),
-                };
-                self.emit.toast(ToastLevel::Error, title, Some(detail));
-                return false;
-            }
-        };
-
-        let Ok((normalized, node_count)) = normalize_profile_content(&raw_body) else {
-            warn!(
-                subscription_id = %id,
-                source_label = %file_label,
-                "local profile source format unsupported; keeping existing copy"
-            );
-            self.emit.toast(
-                ToastLevel::Error,
-                "本地配置格式不受支持（已保留旧配置）",
-                Some(format!(
-                    "源文件「{file_label}」不是有效的 Clash / mihomo YAML 或节点链接，已保留旧副本生效。"
-                )),
-            );
+        let Ok((mut normalized, node_count)) =
+            self.read_local_yaml(src_path, file_label, true).await
+        else {
             return false;
         };
-
-        if let Err(err) = validate_candidate_profile(
-            &self.dirs,
-            &self.store,
-            &self.settings,
-            self.active_port,
-            self.mode,
-            &normalized,
-            Some(id),
-            &self.system_hosts,
-        )
-        .await
+        if let Err(err) = self
+            .validate_candidate_profile(&mut normalized, Some(id))
+            .await
         {
             warn!(
-                subscription_id = %id,
-                source_label = %file_label,
+                subscription_id = %id, source_label = %file_label,
                 "local profile source failed core validation; keeping existing copy"
             );
-            self.emit
-                .toast_formatted_error("本地配置校验失败（已保留旧配置）", err);
+            self.emit.error("本地配置校验失败（已保留旧配置）", err);
             return false;
         }
-
         let mut next = self.settings.clone();
-        let Some(sub) = next.subscriptions.iter_mut().find(|s| s.id == id) else {
+        let Some(sub) = next.subscription_mut(id) else {
             return false;
         };
         sub.node_count = node_count;
         sub.has_local_source = true;
         sub.mark_updated("刚刚同步", unix_now());
-        if !self.commit_profile_refresh(id, &normalized, next).await {
+        if !self
+            .commit_profile_refresh(id, &normalized.into_yaml(), next)
+            .await
+        {
             return false;
         }
         let title = match trigger {
@@ -1210,99 +1060,47 @@ impl<
             }
             LocalSyncTrigger::RefreshCard => format!("本地配置已同步更新（{node_count} 个节点）"),
         };
-        self.emit.toast(ToastLevel::Success, title, None);
+        self.emit.success(title);
         true
     }
 
-    pub(super) async fn read_and_validate_local_profile(
+    pub(super) async fn prepare_local_profile(
         &self,
-        raw_path: &str,
-        subscription_id: Option<&str>,
-        validation_fail_title: &str,
-    ) -> Result<(PathBuf, String, String, usize), String> {
-        let src = resolve_local_source_path(raw_path);
-        let file_name = local_file_label(&src);
-        let raw_body = read_local_profile_bounded(src.clone(), MAX_LOCAL_PROFILE_BYTES)
+        kind: InputKind,
+        source: String,
+        id: Option<&str>,
+    ) -> Result<PreparedImport, String> {
+        let (file, (mut profile, node_count)) = if kind == InputKind::LocalPath {
+            let src = resolve_local_source_path(&source);
+            let file_name = local_file_label(&src);
+            let parsed = self.read_local_yaml(src.clone(), &file_name, false).await?;
+            (Some((src, file_name)), parsed)
+        } else {
+            let parsed = Profile::parse(source)
+                .map_err(|e| self.emit.import_error("订阅内容解析失败", &e))?;
+            (None, parsed)
+        };
+        let failure = match (file.is_some(), id.is_some()) {
+            (true, true) => "本地配置校验失败（已保留原订阅）",
+            (true, false) => "本地配置校验失败（未保存）",
+            (false, true) => "节点配置校验失败（已保留原订阅）",
+            (false, false) => "配置校验失败（未保存）",
+        };
+        let suggested_name = if file.is_none() && id.is_none() && node_count == 1 {
+            profile.single_node_name()
+        } else {
+            None
+        };
+        self.validate_candidate_profile(&mut profile, id)
             .await
-            .map_err(|err| {
-                warn!(
-                    source_label = %file_name,
-                    error_kind = ?err.kind(),
-                    "failed to read local profile"
-                );
-                let (title, summary) = match err.kind() {
-                    std::io::ErrorKind::NotFound => (
-                        "本地配置文件不存在",
-                        format!("未找到配置文件「{file_name}」，请检查路径后重试。"),
-                    ),
-                    std::io::ErrorKind::PermissionDenied => (
-                        "无权限读取本地配置文件",
-                        format!("无权读取配置文件「{file_name}」，请检查文件权限。"),
-                    ),
-                    std::io::ErrorKind::InvalidData => (
-                        "本地配置文件体积过大或编码无效",
-                        format!("文件「{file_name}」超过 16 MiB 上限或不是有效 UTF-8 文本。"),
-                    ),
-                    _ => (
-                        "无法读取本地配置文件",
-                        format!("无法读取配置文件「{file_name}」，请确认文件格式与权限。"),
-                    ),
-                };
-                self.emit.toast(ToastLevel::Error, title, Some(summary));
-                title.to_string()
-            })?;
-        let (normalized, node_count) = normalize_profile_content(&raw_body).map_err(|e| {
-            warn!(
-                source_label = %file_name,
-                "local profile format unsupported"
-            );
-            self.emit.toast_formatted_error(
-                "配置文件格式不受支持",
-                FormattedError::with_detail(
-                    format!("文件「{file_name}」不是有效的 Clash / mihomo YAML 或节点链接。"),
-                    e.diagnostic_detail(),
-                ),
-            );
-            "配置文件格式不受支持，仅支持 Clash / mihomo YAML 或节点链接".to_string()
-        })?;
-        validate_candidate_profile(
-            &self.dirs,
-            &self.store,
-            &self.settings,
-            self.active_port,
-            self.mode,
-            &normalized,
-            subscription_id,
-            &self.system_hosts,
-        )
-        .await
-        .map_err(|err| self.emit.import_error(validation_fail_title, err))?;
-        Ok((src, file_name, normalized, node_count))
-    }
-
-    pub(super) async fn parse_and_validate_proxy_links(
-        &self,
-        content: &str,
-        subscription_id: Option<&str>,
-        validation_fail_title: &str,
-    ) -> Result<(String, usize), String> {
-        let (normalized, node_count) = normalize_profile_content(content).map_err(|e| {
-            self.emit
-                .import_error("订阅内容解析失败", format_config_gen_error(&e))
-        })?;
-        validate_candidate_profile(
-            &self.dirs,
-            &self.store,
-            &self.settings,
-            self.active_port,
-            self.mode,
-            &normalized,
-            subscription_id,
-            &self.system_hosts,
-        )
-        .await
-        .map_err(|err| self.emit.import_error(validation_fail_title, err))?;
-        Ok((normalized, node_count))
+            .map_err(|err| self.emit.import_error(failure, err))?;
+        Ok(PreparedImport::local(
+            kind,
+            file,
+            profile.into_yaml(),
+            node_count,
+            suggested_name,
+        ))
     }
 
     pub(super) async fn commit_profile_refresh(
@@ -1321,108 +1119,84 @@ impl<
             overlay.refresh_fallback_anchors(&base);
         }
         let path = self.dirs.profile_path(id);
-        let previous = match std::fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        let previous = match if_present(std::fs::read(&path)) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 self.emit
-                    .toast_formatted_error("读取原订阅失败", format_io_error("读取订阅文件", &err));
+                    .error("读取原订阅失败", format_io_error("读取订阅文件", &err));
                 return false;
             }
         };
         if let Err(err) = atomic_write_private(&path, body.as_bytes()) {
             self.emit
-                .toast_formatted_error("写入订阅文件失败", format_io_error("写入订阅文件", &err));
+                .error("写入订阅文件失败", format_io_error("写入订阅文件", &err));
             return false;
         }
 
         let change = if self.settings.active_subscription_id.as_deref() == Some(id) {
-            SettingsChange::RefreshProfile
+            SettingsChange::RefreshProfile(body)
         } else {
             SettingsChange::Persist
         };
         let committed = self.commit_settings(next, change).await.is_some();
-        if !committed {
-            let restored = match previous {
-                Some(bytes) => atomic_write_private(&path, &bytes),
-                None => std::fs::remove_file(&path),
-            };
-            if let Err(err) = restored {
-                self.emit
-                    .toast_formatted_error("恢复原订阅失败", format_io_error("恢复订阅文件", &err));
-            }
-            self.publish_settings();
+        if !committed && let Err(err) = restore_file(&path, previous.as_deref()) {
+            self.emit
+                .error("恢复原订阅失败", format_io_error("恢复订阅文件", &err));
         }
-        self.publish_subscriptions();
+        self.publish_profile_commit(committed);
         committed
     }
+}
 
-    pub(super) async fn commit_new_subscription(
-        &mut self,
-        meta: SubscriptionMeta,
-        activate: bool,
-    ) -> bool {
-        let id = meta.id.clone();
-        let count = meta.node_count;
-        let mut next = self.settings.clone();
-        next.subscriptions.push(meta);
-        let change = if activate {
-            next.active_subscription_id = Some(id.clone());
-            SettingsChange::Switch
-        } else {
-            SettingsChange::Persist
+fn local_read_failure(label: &str, refreshing: bool, kind: ErrorKind) -> (&'static str, String) {
+    use ErrorKind::{InvalidData, NotFound, PermissionDenied};
+    if refreshing {
+        let (title, mut reason) = match kind {
+            NotFound => (
+                "本地源文件不存在（已保留旧配置）",
+                format!("未找到源文件「{label}」（可能已被移动或删除），"),
+            ),
+            PermissionDenied => (
+                "无权限读取本地源文件（已保留旧配置）",
+                format!("无权读取源文件「{label}」，请检查文件权限；"),
+            ),
+            InvalidData => (
+                "本地源文件体积过大或编码无效（已保留旧配置）",
+                format!("源文件「{label}」超过 16 MiB 上限或不是有效 UTF-8 文本，"),
+            ),
+            _ => (
+                "读取本地源文件失败（已保留旧配置）",
+                format!("读取源文件「{label}」失败，"),
+            ),
         };
-        if let Some(AppliedSettings {
-            proxies,
-            usage_alerted,
-        }) = self.commit_settings(next, change).await
-        {
-            self.publish_subscriptions();
-            if !usage_alerted {
-                self.emit.toast(
-                    ToastLevel::Success,
-                    if activate {
-                        format!("订阅已导入并启用（{count} 个节点）")
-                    } else {
-                        format!("订阅已导入（{count} 个节点）")
-                    },
-                    None,
-                );
-            }
-            if let Some(snap) = proxies
-                && snap.leaf_node_count() > 0
-                && let Some(first_group) = snap.visible_groups().first().map(|g| g.name.clone())
-            {
-                spawn_group_delay_test(
-                    self.client.as_ref(),
-                    &mut self.delay_test,
-                    &self.shutdown,
-                    &self.emit,
-                    first_group,
-                    DelayTestOrigin::Auto,
-                );
-            }
-            true
-        } else {
-            let _ = std::fs::remove_file(self.dirs.profile_path(&id));
-            let _ = std::fs::remove_file(self.dirs.profile_source_path(&id));
-            self.publish_settings();
-            self.publish_subscriptions();
-            false
-        }
+        reason.push_str("当前代理与旧副本继续生效。");
+        return (title, reason);
+    }
+    match kind {
+        NotFound => (
+            "本地配置文件不存在",
+            format!("未找到配置文件「{label}」，请检查路径后重试。"),
+        ),
+        PermissionDenied => (
+            "无权限读取本地配置文件",
+            format!("无权读取配置文件「{label}」，请检查文件权限。"),
+        ),
+        InvalidData => (
+            "本地配置文件体积过大或编码无效",
+            format!("文件「{label}」超过 16 MiB 上限或不是有效 UTF-8 文本。"),
+        ),
+        _ => (
+            "无法读取本地配置文件",
+            format!("无法读取配置文件「{label}」，请确认文件格式与权限。"),
+        ),
     }
 }
 
 fn expand_local_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        })
+    let unquoted = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| trimmed.strip_prefix(quote)?.strip_suffix(quote))
         .unwrap_or(trimmed);
     if let Some(rest) = unquoted.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME")
@@ -1442,34 +1216,27 @@ pub(super) fn resolve_local_source_path(raw: &str) -> PathBuf {
     expanded
 }
 
-pub(super) fn local_file_label(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .map(str::trim)
+fn safe_name(candidate: Option<&str>, fallback: &str) -> String {
+    candidate
         .filter(|s| validate_subscription_name(s).is_ok())
-        .unwrap_or("profile.yaml")
-        .to_string()
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+pub(super) fn local_file_label(path: &Path) -> String {
+    safe_name(
+        path.file_name().and_then(|s| s.to_str()).map(str::trim),
+        "profile.yaml",
+    )
 }
 
 pub(super) fn next_subscription_id(prefix: &str, existing: &[SubscriptionMeta]) -> String {
-    let base = format!("{prefix}-{}", unix_now());
-    if !existing.iter().any(|s| s.id == base) {
-        return base;
-    }
-    for suffix in 1u32.. {
-        let candidate = format!("{base}-{suffix}");
-        if !existing.iter().any(|s| s.id == candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("u32 suffix space exhausted")
+    available_id(format!("{prefix}-{}", unix_now()), existing)
 }
 
-pub(super) fn write_local_profile_source(
-    dirs: &AppDirs,
-    id: &str,
-    src: &Path,
-) -> std::io::Result<()> {
+pub(super) use meowoo_model::settings::available_subscription_id as available_id;
+
+pub(super) fn write_local_profile_source(dirs: &AppDirs, id: &str, src: &Path) -> io::Result<()> {
     let encoded = src.to_string_lossy();
     atomic_write_private(&dirs.profile_source_path(id), encoded.as_bytes())
 }
@@ -1477,25 +1244,20 @@ pub(super) fn write_local_profile_source(
 pub(super) fn read_local_profile_source(dirs: &AppDirs, id: &str) -> Option<PathBuf> {
     let raw = std::fs::read_to_string(dirs.profile_source_path(id)).ok()?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(trimmed))
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
 /// Redacts local app-support paths from `meow -t` validation output before surfacing it in UI toasts.
 pub(super) fn sanitize_validation_error(err: &str, dirs: &AppDirs) -> String {
     const MAX_CHARS: usize = 240;
     let candidate = dirs.root.join("config.candidate.yaml");
-    let mut cleaned = err
+    let cleaned = err
         .replace(candidate.to_string_lossy().as_ref(), "config.yaml")
         .replace(dirs.root.to_string_lossy().as_ref(), "<app-data>");
-    cleaned = cleaned.trim().to_string();
-    if cleaned.chars().count() > MAX_CHARS {
-        let truncated: String = cleaned.chars().take(MAX_CHARS).collect();
-        format!("{truncated}…")
-    } else {
-        cleaned
+    let trimmed = cleaned.trim();
+    match trimmed.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &trimmed[..end]),
+        None => trimmed.to_owned(),
     }
 }
 
@@ -1505,194 +1267,16 @@ pub(super) enum LocalSyncTrigger {
     RefreshCard,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DelayTestOrigin {
-    Chain,
-    Manual,
-    Auto,
-}
-
-pub(super) fn spawn_group_delay_test(
-    client: Option<&CoreClient>,
-    active_delay_test: &mut Option<ActiveDelayTest>,
-    shutdown: &CancellationToken,
-    emit: &Arc<Emitter>,
-    group: String,
-    origin: DelayTestOrigin,
+fn prepare_local_usage(
+    subscription_id: &str,
+    reason: &str,
+    settings: &mut AppSettings,
+    expire_unix: Option<u64>,
 ) {
-    // Latest-wins cancellation for repeated speed-test requests.
-    if let Some(prev) = active_delay_test.take() {
-        prev.token.cancel();
-        if prev.group != group {
-            emit.send(BackendEvent::GroupDelayTesting {
-                group: prev.group,
-                testing: false,
-            });
-        }
-    }
-    let Some(c) = client.cloned() else {
-        emit.send(BackendEvent::GroupDelayTesting {
-            group,
-            testing: false,
-        });
+    let Some(sub) = settings.subscription_mut(subscription_id) else {
         return;
     };
-    let token = shutdown.child_token();
-    *active_delay_test = Some(ActiveDelayTest {
-        origin,
-        group: group.clone(),
-        token: token.clone(),
-    });
-    let emit_c = Arc::clone(emit);
-    emit_c.send(BackendEvent::GroupDelayTesting {
-        group: group.clone(),
-        testing: true,
-    });
-    tokio::spawn(async move {
-        // Never emit `testing: false` on cancellation: if superseded by a newer test for the same
-        // group, clearing here would race and wipe out the newer test's spinner.
-        let delay_res = tokio::select! {
-            biased;
-            _ = token.cancelled() => return,
-            res = async {
-                if origin == DelayTestOrigin::Chain {
-                    c.proxy_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(Some)
-                } else {
-                    c.group_delay(&group, DELAY_TEST_URL, DELAY_TIMEOUT_MS).await.map(|_| None)
-                }
-            } => res,
-        };
-        if token.is_cancelled() {
-            return;
-        }
-        match delay_res {
-            Ok(Some(0)) => emit_c.toast(ToastLevel::Warning, "链路测速未收到响应", None),
-            Ok(Some(ms)) => emit_c.toast(ToastLevel::Success, format!("链路延迟 {ms} ms"), None),
-            Err(e) if origin != DelayTestOrigin::Auto => {
-                emit_c.toast_formatted_error("测速失败", format_client_error(&e))
-            }
-            _ => {}
-        }
-        let proxies_res = tokio::select! {
-            biased;
-            _ = token.cancelled() => return,
-            proxies = c.proxies() => proxies,
-        };
-        if token.is_cancelled() {
-            return;
-        }
-        if let Ok(proxies) = proxies_res {
-            emit_c.send(BackendEvent::Proxies(proxies));
-        }
-        emit_c.send(BackendEvent::GroupDelayTesting {
-            group,
-            testing: false,
-        });
-    });
-}
-
-pub(super) async fn remove_import_credential<K: CredentialStore + 'static>(
-    keychain: &Arc<K>,
-    id: &str,
-    emit: &Emitter,
-) {
-    if let Err(err) =
-        meowoo_platform::keychain::delete_async(Arc::clone(keychain), format!("subscription:{id}"))
-            .await
-    {
-        emit.toast_formatted_error("清理订阅钥匙串记录失败", format_keychain_error(&err));
-    }
-}
-
-async fn validate_download(
-    shutdown: &CancellationToken,
-    dirs: &AppDirs,
-    validation: impl std::future::Future<Output = Result<(), FormattedError>>,
-) -> Option<Result<(), FormattedError>> {
-    tokio::select! {
-        biased;
-        _ = shutdown.cancelled() => {
-            let _ = std::fs::remove_file(dirs.root.join("config.candidate.yaml"));
-            None
-        },
-        result = validation => Some(result),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn validate_candidate_profile(
-    dirs: &AppDirs,
-    store: &CoreStore,
-    settings: &AppSettings,
-    active_port: Port,
-    mode: OutboundMode,
-    profile_yaml: &str,
-    subscription_id: Option<&str>,
-    system_hosts: &SystemHostsSnapshot,
-) -> Result<(), FormattedError> {
-    let binary = store.resolve_binary().map_err(|err| {
-        FormattedError::summary_only(match err {
-            StoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                "内核文件权限异常，请在「设置」中检查内核状态。"
-            }
-            StoreError::NoCoreBinaryFound => "未找到可用内核，请在「设置」中检查内核状态。",
-            _ => "无法读取内核版本信息，请在「设置」中检查内核状态。",
-        })
-    })?;
-    let mut eff = effective_settings(settings, active_port);
-    let validate = async |yaml: String| {
-        let path = dirs.root.join("config.candidate.yaml");
-        atomic_write_private(&path, yaml.as_bytes()).map_err(|_| {
-            FormattedError::summary_only("无法写入临时校验文件，请检查磁盘空间和目录权限。")
-        })?;
-        let check = validate_config(&binary, &dirs.home_dir, &path).await;
-        let _ = std::fs::remove_file(&path);
-        check.map_err(|err| {
-            FormattedError::summary_only(match err {
-                ProcessError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    "无法启动内核校验，请检查内核文件的执行权限。"
-                }
-                ProcessError::ConfigCheck(_) => "内核校验未通过，请检查配置内容和内核状态。",
-                _ => "无法启动内核校验，请在「设置」中检查内核状态。",
-            })
-        })
-    };
-    // The source must remain usable after restoring the subscription's own dialer.
-    let base = build_runtime_config_with_overlay_and_system_hosts(
-        &eff,
-        mode,
-        false,
-        Some(profile_yaml),
-        subscription_id.and_then(|id| eff.rule_overlay_for(Some(id))),
-        system_hosts,
-    )
-    .map_err(|e| format_config_gen_error(&e))?;
-    validate(base).await?;
-    if let Some(id) = subscription_id
-        && eff.dialer_overrides(id).is_some()
-    {
-        eff.active_subscription_id = Some(id.to_owned());
-        let with_dialers = build_runtime_config_with_system_hosts(
-            &eff,
-            mode,
-            false,
-            Some(profile_yaml),
-            system_hosts,
-        )
-        .map_err(|e| format_config_gen_error(&e))?;
-        validate(with_dialers).await?;
-    }
-    Ok(())
-}
-
-fn prepare_local_usage(subscription_id: &str, reason: &str, settings: &mut AppSettings) {
-    let Some(sub) = settings
-        .subscriptions
-        .iter_mut()
-        .find(|s| s.id == subscription_id)
-    else {
-        return;
-    };
+    update_expiry(sub, expire_unix);
     sub.usage_sync_error = Some(reason.to_string());
     let last_total = sub.total_bytes.filter(|&total| total > 0);
     let cfg = settings.usage_estimate_mut(Some(subscription_id));

@@ -9,8 +9,8 @@
 //!   unreachable, removes the stale socket file safely (refusing symlinks/non-sockets), and takes
 //!   ownership.
 
-use std::fs::{self, File, TryLockError};
-use std::io::{self, Seek as _, SeekFrom, Write as _};
+use std::fs::{File, TryLockError};
+use std::io::{self, Write as _};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -104,78 +104,77 @@ pub fn acquire_single_instance_with_socket(
 ) -> Result<SingleInstanceOutcome, SingleInstanceError> {
     meowoo_core_manager::paths::ensure_owned_dir(data_dir)?;
     let lock_path = data_dir.join(LOCK_FILENAME);
-    let lock_file = open_private_lock_file(&lock_path)?;
-
-    match lock_file.try_lock() {
-        Ok(()) => finalize_primary_lock(lock_file, lock_path, socket_path, page),
-        Err(TryLockError::WouldBlock) => {
-            notify_existing_or_takeover(lock_file, lock_path, socket_path, page, probe_timeout)
+    let mut file = match crate::private_file::open_lock(&lock_path) {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err(SingleInstanceError::SymlinkLockPath(lock_path));
         }
+        result => result?,
+    };
+    let try_lock = || match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
         Err(TryLockError::Error(err)) => Err(SingleInstanceError::Io(err)),
-    }
-}
-
-fn finalize_primary_lock(
-    mut lock_file: File,
-    lock_path: PathBuf,
-    socket_path: &Path,
-    page: Option<Page>,
-) -> Result<SingleInstanceOutcome, SingleInstanceError> {
-    match fs::symlink_metadata(socket_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-                return Err(SingleInstanceError::InvalidSocketPath(
-                    socket_path.to_path_buf(),
-                ));
+    };
+    let mut primary = try_lock()?;
+    let start = Instant::now();
+    let remaining = || probe_timeout.saturating_sub(start.elapsed());
+    loop {
+        let (stale_candidate, wait) = if primary {
+            let Some(meta) = crate::private_file::metadata_if_present(socket_path)? else {
+                break;
+            };
+            if !meta.file_type().is_socket() {
+                return Err(SingleInstanceError::InvalidSocketPath(socket_path.into()));
             }
-            match send_open_main_window(socket_path, page, STALE_SOCKET_PROBE_TIMEOUT) {
-                Ok(()) => {
-                    info!(
-                        socket = %socket_path.display(),
-                        "discovered live ui.sock during lock probe; forwarded OpenMainWindow"
-                    );
-                    return Ok(SingleInstanceOutcome::NotifiedExisting);
-                }
-                Err(
-                    err @ (IpcClientError::HandshakeRejected { .. }
-                    | IpcClientError::UnsafeSocketPath { .. }
-                    | IpcClientError::Protocol(IpcError::VersionMismatch { .. })),
-                ) => {
-                    return Err(SingleInstanceError::NotifyFailed(err));
-                }
-                Err(err) if is_definitively_stale_socket_error(&err) => {
-                    debug!(
-                        socket = %socket_path.display(),
-                        error = %err,
-                        "removing stale ui.sock left by previous crashed instance"
-                    );
-                    if let Err(remove_err) =
-                        super::remove_same_socket(socket_path, (meta.dev(), meta.ino()))
-                        && remove_err.kind() != io::ErrorKind::NotFound
-                    {
-                        return Err(SingleInstanceError::Io(remove_err));
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        socket = %socket_path.display(),
-                        error = %err,
-                        "existing ui.sock did not reject connection cleanly; refusing to unlink"
-                    );
-                    return Err(SingleInstanceError::AlreadyRunningUnreachable {
-                        socket_path: socket_path.to_path_buf(),
-                        reason: err.to_string(),
-                    });
-                }
+            (Some((meta.dev(), meta.ino())), STALE_SOCKET_PROBE_TIMEOUT)
+        } else {
+            let wait = remaining().clamp(Duration::from_millis(50), MAX_SINGLE_PROBE_ATTEMPT);
+            (None, wait)
+        };
+        let err = match send_open_main_window(socket_path, page, wait) {
+            Ok(()) => {
+                info!(socket = %socket_path.display(), "forwarded OpenMainWindow to existing instance");
+                return Ok(SingleInstanceOutcome::NotifiedExisting);
+            }
+            Err(
+                err @ (IpcClientError::HandshakeRejected { .. }
+                | IpcClientError::UnsafeSocketPath { .. }
+                | IpcClientError::Protocol(IpcError::VersionMismatch { .. })),
+            ) => return Err(err.into()),
+            Err(err) => err,
+        };
+        if let Some(identity) = stale_candidate {
+            if is_definitively_stale_socket_error(&err) {
+                debug!(socket = %socket_path.display(), error = %err, "removing stale ui.sock");
+                super::remove_same_socket(socket_path, identity)?;
+                break;
+            }
+        } else {
+            primary = try_lock()?;
+            if primary {
+                continue;
+            }
+            let delay = PROBE_RETRY_INTERVAL.min(remaining());
+            if !delay.is_zero() {
+                thread::sleep(delay);
+                continue;
             }
         }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(SingleInstanceError::Io(err)),
+        warn!(
+            socket = %socket_path.display(), error = %err,
+            "existing ui.sock unreachable; refusing to unlink"
+        );
+        return Err(SingleInstanceError::AlreadyRunningUnreachable {
+            socket_path: socket_path.into(),
+            reason: err.to_string(),
+        });
     }
-
-    write_lock_pid(&mut lock_file);
+    // This descriptor was freshly opened at offset zero. Never unlink the locked inode.
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{}", std::process::id());
+    let _ = file.flush();
     Ok(SingleInstanceOutcome::Acquired(SingleInstanceGuard {
-        _lock_file: lock_file,
+        _lock_file: file,
         lock_path,
     }))
 }
@@ -188,78 +187,4 @@ fn is_definitively_stale_socket_error(err: &IpcClientError) -> bool {
         io_err.kind(),
         io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
     )
-}
-
-fn notify_existing_or_takeover(
-    lock_file: File,
-    lock_path: PathBuf,
-    socket_path: &Path,
-    page: Option<Page>,
-    probe_timeout: Duration,
-) -> Result<SingleInstanceOutcome, SingleInstanceError> {
-    let deadline = Instant::now() + probe_timeout;
-
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let attempt_timeout = remaining
-            .min(MAX_SINGLE_PROBE_ATTEMPT)
-            .max(Duration::from_millis(50));
-
-        let last_reason = match send_open_main_window(socket_path, page, attempt_timeout) {
-            Ok(()) => {
-                info!(
-                    socket = %socket_path.display(),
-                    "forwarded OpenMainWindow to already-running primary instance"
-                );
-                return Ok(SingleInstanceOutcome::NotifiedExisting);
-            }
-            Err(
-                err @ (IpcClientError::HandshakeRejected { .. }
-                | IpcClientError::UnsafeSocketPath { .. }
-                | IpcClientError::Protocol(IpcError::VersionMismatch { .. })),
-            ) => {
-                return Err(SingleInstanceError::NotifyFailed(err));
-            }
-            Err(err) => err.to_string(),
-        };
-
-        // If the previous primary exited while we were probing, take over cleanly.
-        match lock_file.try_lock() {
-            Ok(()) => return finalize_primary_lock(lock_file, lock_path, socket_path, page),
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Error(err)) => return Err(SingleInstanceError::Io(err)),
-        }
-
-        let now = Instant::now();
-        if now >= deadline {
-            warn!(
-                socket = %socket_path.display(),
-                reason = %last_reason,
-                "single-instance lock is held but ui.sock is unreachable"
-            );
-            return Err(SingleInstanceError::AlreadyRunningUnreachable {
-                socket_path: socket_path.to_path_buf(),
-                reason: last_reason,
-            });
-        }
-
-        thread::sleep(PROBE_RETRY_INTERVAL.min(deadline.saturating_duration_since(now)));
-    }
-}
-
-fn open_private_lock_file(path: &Path) -> Result<File, SingleInstanceError> {
-    crate::private_file::open_lock(path).map_err(|err| {
-        if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) {
-            SingleInstanceError::SymlinkLockPath(path.to_path_buf())
-        } else {
-            SingleInstanceError::Io(err)
-        }
-    })
-}
-
-fn write_lock_pid(file: &mut File) {
-    let _ = file.seek(SeekFrom::Start(0));
-    let _ = file.set_len(0);
-    let _ = writeln!(file, "{}", std::process::id());
-    let _ = file.flush();
 }

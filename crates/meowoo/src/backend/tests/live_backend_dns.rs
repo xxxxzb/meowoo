@@ -45,7 +45,7 @@ rules:
         mixed_port: port,
         ..AppSettings::default()
     };
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
@@ -92,7 +92,7 @@ rules:
     assert!(running, "backend did not reach Running");
 
     cmd_tx
-        .send(UiCommand::AddLocalProfile {
+        .try_send(UiCommand::AddLocalProfile {
             name: "DNS Test".into(),
             path: sub_file.to_string_lossy().into_owned(),
         })
@@ -131,7 +131,9 @@ rules:
         "edge-origin.example.test"
     );
 
-    cmd_tx.send(UiCommand::SetIpv6(true)).expect("SetIpv6 true");
+    cmd_tx
+        .try_send(UiCommand::SetIpv6(true))
+        .expect("SetIpv6 true");
     let dl_v6 = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
         if let Ok(raw) = std::fs::read_to_string(&dirs.settings_json)
@@ -158,7 +160,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+        .try_send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
         .expect("SetDnsStrategy Override");
     let dl_ov = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
@@ -193,16 +195,16 @@ rules:
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Subscription))
+        .try_send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Subscription))
         .expect("send failing SetDnsStrategy");
     cmd_tx
-        .send(UiCommand::SetIpv6(false))
+        .try_send(UiCommand::SetIpv6(false))
         .expect("send failing SetIpv6");
     cmd_tx
-        .send(UiCommand::SetDnsMode(meowoo_model::DnsMode::RedirHost))
+        .try_send(UiCommand::SetDnsMode(meowoo_model::DnsMode::RedirHost))
         .expect("send failing SetDnsMode");
     cmd_tx
-        .send(UiCommand::SetDnsUpstream(
+        .try_send(UiCommand::SetDnsUpstream(
             "https://1.1.1.1/dns-query".into(),
         ))
         .expect("send failing SetDnsUpstream");
@@ -261,7 +263,7 @@ rules:
 
     std::fs::write(&cached_profile, &original_profile).expect("restore cached profile");
     cmd_tx
-        .send(UiCommand::SetLogLevel(LogLevel::Warning))
+        .try_send(UiCommand::SetLogLevel(LogLevel::Warning))
         .expect("send SetLogLevel");
     let dl_chk = tokio::time::Instant::now() + Duration::from_secs(5);
     let persisted: AppSettings = loop {
@@ -287,7 +289,7 @@ rules:
         "failed SetIpv6 must roll back in-memory settings"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")

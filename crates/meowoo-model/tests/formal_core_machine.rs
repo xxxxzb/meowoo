@@ -9,8 +9,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use meowoo_model::core_machine::{
-    CoreEffect, CoreEvent, CoreMachine, CoreStatus, MAX_BACKOFF_SECS, MAX_CONSECUTIVE_FAILURES,
-    UpgradeStage, backoff_secs,
+    CoreEffect, CoreEvent, CoreMachine, CoreSession, CoreStatus, MAX_BACKOFF_SECS,
+    MAX_CONSECUTIVE_FAILURES, UpgradeStage, backoff_secs,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,39 +25,47 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
         ("StartRequested", CoreEvent::StartRequested),
         (
             "HealthCheckPassed(v1,user)",
-            CoreEvent::HealthCheckPassed {
-                version: "0.30.0".into(),
-                pid: Some(100),
-                started_at_unix: 1,
-                under_helper: false,
-            },
+            CoreEvent::HealthCheckPassed(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(100),
+                    started_at_unix: 1,
+                    under_helper: false,
+                },
+            ),
         ),
         (
             "HealthCheckPassed(v1,helper)",
-            CoreEvent::HealthCheckPassed {
-                version: "0.30.0".into(),
-                pid: Some(150),
-                started_at_unix: 1,
-                under_helper: true,
-            },
+            CoreEvent::HealthCheckPassed(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(150),
+                    started_at_unix: 1,
+                    under_helper: true,
+                },
+            ),
         ),
         (
             "SupervisionTransferred(helper)",
-            CoreEvent::SupervisionTransferred {
-                version: "0.30.0".into(),
-                pid: Some(150),
-                started_at_unix: 1,
-                under_helper: true,
-            },
+            CoreEvent::SupervisionTransferred(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(150),
+                    started_at_unix: 1,
+                    under_helper: true,
+                },
+            ),
         ),
         (
             "SupervisionTransferred(user)",
-            CoreEvent::SupervisionTransferred {
-                version: "0.30.0".into(),
-                pid: Some(100),
-                started_at_unix: 1,
-                under_helper: false,
-            },
+            CoreEvent::SupervisionTransferred(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(100),
+                    started_at_unix: 1,
+                    under_helper: false,
+                },
+            ),
         ),
         (
             "HealthCheckFailed",
@@ -111,21 +119,25 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
         ),
         (
             "UpgradeSucceeded(v2,user)",
-            CoreEvent::UpgradeSucceeded {
-                version: "0.31.0".into(),
-                pid: Some(200),
-                started_at_unix: 2,
-                under_helper: false,
-            },
+            CoreEvent::UpgradeSucceeded(
+                "0.31.0".into(),
+                CoreSession {
+                    pid: Some(200),
+                    started_at_unix: 2,
+                    under_helper: false,
+                },
+            ),
         ),
         (
             "UpgradeSucceeded(v2,helper)",
-            CoreEvent::UpgradeSucceeded {
-                version: "0.31.0".into(),
-                pid: Some(250),
-                started_at_unix: 2,
-                under_helper: true,
-            },
+            CoreEvent::UpgradeSucceeded(
+                "0.31.0".into(),
+                CoreSession {
+                    pid: Some(250),
+                    started_at_unix: 2,
+                    under_helper: true,
+                },
+            ),
         ),
         (
             "UpgradeAborted",
@@ -142,21 +154,25 @@ fn canonical_events() -> Vec<(&'static str, CoreEvent)> {
         ),
         (
             "RollbackSucceeded(v1,user)",
-            CoreEvent::RollbackSucceeded {
-                version: "0.30.0".into(),
-                pid: Some(101),
-                started_at_unix: 3,
-                under_helper: false,
-            },
+            CoreEvent::RollbackSucceeded(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(101),
+                    started_at_unix: 3,
+                    under_helper: false,
+                },
+            ),
         ),
         (
             "RollbackSucceeded(v1,helper)",
-            CoreEvent::RollbackSucceeded {
-                version: "0.30.0".into(),
-                pid: Some(151),
-                started_at_unix: 3,
-                under_helper: true,
-            },
+            CoreEvent::RollbackSucceeded(
+                "0.30.0".into(),
+                CoreSession {
+                    pid: Some(151),
+                    started_at_unix: 3,
+                    under_helper: true,
+                },
+            ),
         ),
         (
             "RollbackFailed",
@@ -308,6 +324,30 @@ fn check_transition_invariants(
         }
     }
 
+    if let (
+        CoreStatus::Starting { attempt },
+        CoreEvent::HealthCheckFailed { reason } | CoreEvent::ProcessExited { reason, .. },
+    ) = (before, event)
+    {
+        let last = if *attempt >= MAX_CONSECUTIVE_FAILURES {
+            CoreEffect::NotifyError {
+                title: "内核连续启动失败".into(),
+                detail: reason.clone(),
+            }
+        } else {
+            CoreEffect::ScheduleBackoff {
+                attempt: *attempt,
+                wait_secs: backoff_secs(*attempt),
+            }
+        };
+        assert_eq!(
+            effects,
+            &[CoreEffect::DisconnectStreams, CoreEffect::StopCore, last],
+            "I3 violated: startup cleanup must precede retry or notification\nTrace: {}",
+            format_trace(trace)
+        );
+    }
+
     // I3 (effect side): every ScheduleBackoff is bounded and matches backoff_secs.
     for fx in effects {
         if let CoreEffect::ScheduleBackoff { attempt, wait_secs } = fx {
@@ -446,14 +486,56 @@ fn check_transition_invariants(
         }
     }
 
+    let success_allowed = match event {
+        CoreEvent::HealthCheckPassed(..) => matches!(before, CoreStatus::Starting { .. }),
+        CoreEvent::SupervisionTransferred(..) => matches!(before, CoreStatus::Running { .. }),
+        CoreEvent::UpgradeSucceeded(..) => matches!(before, CoreStatus::Upgrading { .. }),
+        CoreEvent::RollbackSucceeded(..) => matches!(before, CoreStatus::RollingBack { .. }),
+        _ => true,
+    };
+    if !success_allowed {
+        assert_eq!(
+            before,
+            after,
+            "out-of-phase {ev_name} changed state: {}",
+            format_trace(trace)
+        );
+        assert!(
+            effects.is_empty(),
+            "out-of-phase {ev_name} produced {effects:?}: {}",
+            format_trace(trace)
+        );
+    }
+
+    if success_allowed
+        && let CoreEvent::HealthCheckPassed(version, session)
+        | CoreEvent::SupervisionTransferred(version, session)
+        | CoreEvent::UpgradeSucceeded(version, session)
+        | CoreEvent::RollbackSucceeded(version, session) = event
+    {
+        assert_eq!(
+            after,
+            &CoreStatus::Running {
+                version: version.clone(),
+                pid: session.pid,
+                started_at_unix: session.started_at_unix,
+                under_helper: session.under_helper,
+            },
+            "successful {ev_name} lost session information: {}",
+            format_trace(trace)
+        );
+        assert_eq!(
+            effects,
+            [CoreEffect::ConnectStreams],
+            "{ev_name} must only reconnect streams: {}",
+            format_trace(trace)
+        );
+    }
+
     // Helper supervision transfer updates Running in place without spawning or stopping.
     if let (
         CoreStatus::Running { .. },
-        CoreEvent::SupervisionTransferred {
-            version,
-            under_helper,
-            ..
-        },
+        CoreEvent::SupervisionTransferred(version, CoreSession { under_helper, .. }),
     ) = (before, event)
     {
         assert!(
@@ -522,7 +604,7 @@ fn check_transition_invariants(
 fn core_event_kind(event: &CoreEvent) -> &'static str {
     match event {
         CoreEvent::StartRequested => "StartRequested",
-        CoreEvent::HealthCheckPassed { .. } => "HealthCheckPassed",
+        CoreEvent::HealthCheckPassed(..) => "HealthCheckPassed",
         CoreEvent::HealthCheckFailed { .. } => "HealthCheckFailed",
         CoreEvent::ProcessExited { .. } => "ProcessExited",
         CoreEvent::BackoffElapsed => "BackoffElapsed",
@@ -530,13 +612,13 @@ fn core_event_kind(event: &CoreEvent) -> &'static str {
         CoreEvent::RetryRequested => "RetryRequested",
         CoreEvent::UpgradeRequested { .. } => "UpgradeRequested",
         CoreEvent::UpgradeStageChanged(_) => "UpgradeStageChanged",
-        CoreEvent::UpgradeSucceeded { .. } => "UpgradeSucceeded",
+        CoreEvent::UpgradeSucceeded(..) => "UpgradeSucceeded",
         CoreEvent::UpgradeAborted { .. } => "UpgradeAborted",
         CoreEvent::UpgradeCanceled => "UpgradeCanceled",
         CoreEvent::UpgradeFailed { .. } => "UpgradeFailed",
-        CoreEvent::RollbackSucceeded { .. } => "RollbackSucceeded",
+        CoreEvent::RollbackSucceeded(..) => "RollbackSucceeded",
         CoreEvent::RollbackFailed { .. } => "RollbackFailed",
-        CoreEvent::SupervisionTransferred { .. } => "SupervisionTransferred",
+        CoreEvent::SupervisionTransferred(..) => "SupervisionTransferred",
     }
 }
 

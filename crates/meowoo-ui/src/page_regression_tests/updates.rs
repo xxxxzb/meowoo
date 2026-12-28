@@ -798,3 +798,53 @@ fn app_update_shows_recovery_until_both_switches_have_a_confirmed_state() {
     assert!(rt.find("tb-update-restore").is_none());
     assert!(switch_checked(&rt, "tb-sysproxy") && switch_checked(&rt, "tb-tun"));
 }
+
+#[test]
+fn download_totals_control_app_and_core_labels_and_progress_independently() {
+    let (mut rt, _rx) = make_runtime(Page::Settings);
+    for (time, app_total, core_total) in [(0.1, 0, 4096), (0.6, 4096, 0)] {
+        rt.update(|s, _| {
+            s.app.app_update = AppUpdateStatus::Downloading {
+                version: "2.4".into(),
+                received_bytes: 512,
+                total_bytes: app_total,
+            };
+            s.app.core_status = CoreStatus::Upgrading {
+                previous: meowoo_model::PreUpgradeCore::Alive(Default::default()),
+                from_version: "0.30.0".into(),
+                to_version: "0.31.0".into(),
+                stage: UpgradeStage::Downloading,
+            };
+            s.app.core_upgrade_progress = Some((1024, core_total));
+        });
+        rt.frame(time);
+        for (row, shimmer, prefix, received, total) in [
+            (
+                "app-update-row",
+                "app-update-shimmer",
+                "正在后台下载 v2.4",
+                512,
+                app_total,
+            ),
+            (
+                "core-update-row",
+                "core-upgrade-shimmer",
+                "正在下载新内核 v0.31.0",
+                1024,
+                core_total,
+            ),
+        ] {
+            use meowoo_model::format::format_bytes;
+            let size = if total == 0 {
+                "未知大小".to_string()
+            } else {
+                format_bytes(total)
+            };
+            assert!(
+                texts_under_key(&rt, row)
+                    .contains(&format!("{prefix}（{} / {size}）", format_bytes(received)))
+            );
+            assert_eq!(rt.find(shimmer).is_some(), total == 0, "{row}");
+        }
+    }
+}

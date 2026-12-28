@@ -3,11 +3,11 @@
 //! `Info.plist` metadata validation, and `codesign --verify` policy hook.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{FileExt as _, PermissionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -19,9 +19,7 @@ use thiserror::Error;
 
 use super::manifest::expected_asset_name;
 use super::{EXPECTED_BUNDLE_EXECUTABLE, EXPECTED_BUNDLE_IDENTIFIER};
-use crate::util::{open_file_no_follow, run_command_with_timeout};
-
-static UNPACK_COUNTER: AtomicU64 = AtomicU64::new(1);
+use crate::util::{self, checked_stdout, open_regular_file, run_command_with_timeout};
 
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
@@ -44,6 +42,8 @@ const ZIP_LOCAL_HEADER_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
 const DITTO_TIMEOUT: Duration = Duration::from_secs(120);
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(60);
 const PLUTIL_TIMEOUT: Duration = Duration::from_secs(10);
+
+type VerifyResult<T> = Result<T, VerifyError>;
 
 #[derive(Debug, Error)]
 pub enum VerifyError {
@@ -73,6 +73,16 @@ pub enum VerifyError {
     InvalidInfoPlist(String),
     #[error("代码签名校验失败: {0}")]
     CodeSignFailed(String),
+}
+
+fn invalid_bundle(message: impl Into<String>) -> VerifyError {
+    VerifyError::InvalidBundleStructure(message.into())
+}
+
+fn require_bundle(valid: bool, message: impl std::fmt::Display) -> VerifyResult<()> {
+    valid
+        .then_some(())
+        .ok_or_else(|| invalid_bundle(message.to_string()))
 }
 
 /// Parameters required to verify a downloaded macOS update archive offline.
@@ -126,60 +136,35 @@ pub fn canonical_signing_payload(
 ///
 /// # Errors
 /// Returns [`VerifyError::InvalidPublicKey`] if decoding fails or the key is not a valid Ed25519 key.
-pub fn parse_verifying_key_base64(input: &str) -> Result<VerifyingKey, VerifyError> {
+pub fn parse_verifying_key_base64(input: &str) -> VerifyResult<VerifyingKey> {
+    use VerifyError::InvalidPublicKey;
     let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(VerifyError::InvalidPublicKey);
-    }
-
-    let key_bytes: [u8; 32] = if trimmed.contains("-----BEGIN") {
-        let lines: Vec<&str> = trimmed
+    let pem = trimmed.contains("-----BEGIN");
+    let mut body = if pem {
+        let mut lines = trimmed
             .lines()
             .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.len() < 3
-            || lines.first() != Some(&PEM_PUBLIC_KEY_BEGIN)
-            || lines.last() != Some(&PEM_PUBLIC_KEY_END)
+            .filter(|line| !line.is_empty());
+        if lines.next() != Some(PEM_PUBLIC_KEY_BEGIN)
+            || lines.next_back() != Some(PEM_PUBLIC_KEY_END)
         {
-            return Err(VerifyError::InvalidPublicKey);
+            return Err(InvalidPublicKey);
         }
-        let body: String = lines[1..lines.len() - 1]
-            .iter()
-            .flat_map(|line| line.chars())
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        let der = BASE64
-            .decode(body)
-            .map_err(|_| VerifyError::InvalidPublicKey)?;
-        if der.len() != 44 || !der.starts_with(&ED25519_SPKI_PREFIX) {
-            return Err(VerifyError::InvalidPublicKey);
-        }
-        der[12..44]
-            .try_into()
-            .map_err(|_| VerifyError::InvalidPublicKey)?
+        lines.collect::<String>()
     } else {
-        let compact: String = trimmed
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        let decoded = BASE64
-            .decode(compact)
-            .map_err(|_| VerifyError::InvalidPublicKey)?;
-        if decoded.len() == 32 {
-            decoded
-                .try_into()
-                .map_err(|_| VerifyError::InvalidPublicKey)?
-        } else if decoded.len() == 44 && decoded.starts_with(&ED25519_SPKI_PREFIX) {
-            decoded[12..44]
-                .try_into()
-                .map_err(|_| VerifyError::InvalidPublicKey)?
-        } else {
-            return Err(VerifyError::InvalidPublicKey);
-        }
+        trimmed.to_owned()
     };
-
-    VerifyingKey::from_bytes(&key_bytes).map_err(|_| VerifyError::InvalidPublicKey)
+    body.retain(|c| !c.is_ascii_whitespace());
+    let decoded = BASE64.decode(body).map_err(|_| InvalidPublicKey)?;
+    let raw = if !pem && decoded.len() == 32 {
+        &decoded[..]
+    } else {
+        decoded
+            .strip_prefix(&ED25519_SPKI_PREFIX)
+            .ok_or(InvalidPublicKey)?
+    };
+    VerifyingKey::from_bytes(raw.try_into().map_err(|_| InvalidPublicKey)?)
+        .map_err(|_| InvalidPublicKey)
 }
 
 /// Signs the canonical statement with a 32-byte Ed25519 secret seed and returns standard base64.
@@ -198,14 +183,12 @@ pub fn sign_canonical_payload(
     BASE64.encode(signature.to_bytes())
 }
 
-pub(crate) fn parse_signature_base64(signature_b64: &str) -> Result<Signature, VerifyError> {
-    let sig_raw = BASE64
-        .decode(signature_b64.trim())
+pub(crate) fn parse_signature_base64(signature_b64: &str) -> VerifyResult<Signature> {
+    let mut bytes = [0; Signature::BYTE_SIZE];
+    let len = BASE64
+        .decode_slice(signature_b64.trim(), &mut bytes)
         .map_err(|_| VerifyError::InvalidSignatureEncoding)?;
-    let sig_bytes: [u8; 64] = sig_raw
-        .try_into()
-        .map_err(|_| VerifyError::InvalidSignatureEncoding)?;
-    Ok(Signature::from_bytes(&sig_bytes))
+    Signature::from_slice(&bytes[..len]).map_err(|_| VerifyError::InvalidSignatureEncoding)
 }
 
 pub(crate) fn verify_canonical_signature(
@@ -216,7 +199,7 @@ pub(crate) fn verify_canonical_signature(
     sha256_hex: &str,
     signature_b64: &str,
     public_key_b64: &str,
-) -> Result<(), VerifyError> {
+) -> VerifyResult<()> {
     let verifying_key = parse_verifying_key_base64(public_key_b64)?;
     let signature = parse_signature_base64(signature_b64)?;
     let payload = canonical_signing_payload(version, arch, asset_name, size, sha256_hex);
@@ -229,11 +212,11 @@ fn verify_computed_digest(
     actual_size: u64,
     actual_sha256: String,
     expectation: &ArchiveExpectation<'_>,
-) -> Result<VerifiedArchiveDigest, VerifyError> {
-    let target_version: AppVersion = expectation
-        .expected_version
+) -> VerifyResult<VerifiedArchiveDigest> {
+    let version = expectation.expected_version;
+    let target_version: AppVersion = version
         .parse()
-        .map_err(|_| VerifyError::InvalidVersion(expectation.expected_version.to_string()))?;
+        .map_err(|_| VerifyError::InvalidVersion(version.into()))?;
     if target_version <= *expectation.current_version {
         return Err(VerifyError::NotNewerVersion {
             current: expectation.current_version.to_string(),
@@ -241,8 +224,7 @@ fn verify_computed_digest(
         });
     }
 
-    let required_asset =
-        expected_asset_name(expectation.expected_version, expectation.expected_arch);
+    let required_asset = expected_asset_name(version, expectation.expected_arch);
     if expectation.expected_asset_name != required_asset {
         return Err(VerifyError::AssetNameMismatch {
             expected: required_asset,
@@ -257,13 +239,12 @@ fn verify_computed_digest(
         });
     }
 
-    let expected_sha = expectation.expected_sha256.to_ascii_lowercase();
-    if actual_sha256 != expected_sha {
+    if !actual_sha256.eq_ignore_ascii_case(expectation.expected_sha256) {
         return Err(VerifyError::Sha256Mismatch);
     }
 
     verify_canonical_signature(
-        expectation.expected_version,
+        version,
         expectation.expected_arch,
         expectation.expected_asset_name,
         actual_size,
@@ -286,7 +267,7 @@ fn verify_computed_digest(
 pub fn verify_archive_bytes(
     archive_bytes: &[u8],
     expectation: &ArchiveExpectation<'_>,
-) -> Result<VerifiedArchiveDigest, VerifyError> {
+) -> VerifyResult<VerifiedArchiveDigest> {
     let actual_size = archive_bytes.len() as u64;
     let actual_sha256 = hex::encode(Sha256::digest(archive_bytes));
     verify_computed_digest(actual_size, actual_sha256, expectation)
@@ -300,41 +281,17 @@ pub fn verify_archive_bytes(
 pub fn verify_archive_file(
     archive_path: &Path,
     expectation: &ArchiveExpectation<'_>,
-) -> Result<VerifiedArchiveDigest, VerifyError> {
-    let meta = fs::symlink_metadata(archive_path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "安装包路径不是普通文件".into(),
-        ));
-    }
-
-    let mut file = open_file_no_follow(archive_path).map_err(|err| {
-        if err.kind() == io::ErrorKind::InvalidInput {
-            VerifyError::InvalidBundleStructure("安装包路径不是普通文件".into())
-        } else {
-            VerifyError::Io(err)
-        }
-    })?;
-    verify_archive_reader(&mut file, expectation)
+) -> VerifyResult<VerifiedArchiveDigest> {
+    let mut file = open_archive(archive_path, "安装包路径不是普通文件")?;
+    let (size, sha256) = crate::util::sha256_file(&mut file)?;
+    verify_computed_digest(size, sha256, expectation)
 }
 
-fn verify_archive_reader(
-    file: &mut File,
-    expectation: &ArchiveExpectation<'_>,
-) -> Result<VerifiedArchiveDigest, VerifyError> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut actual_size: u64 = 0;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        actual_size = actual_size.saturating_add(n as u64);
-    }
-    let actual_sha256 = hex::encode(hasher.finalize());
-    verify_computed_digest(actual_size, actual_sha256, expectation)
+fn open_archive(path: &Path, invalid: &str) -> VerifyResult<File> {
+    open_regular_file(path).map_err(|err| match err.kind() {
+        io::ErrorKind::InvalidInput => invalid_bundle(invalid),
+        _ => VerifyError::Io(err),
+    })
 }
 
 /// Builds the exact `/usr/bin/codesign` CLI arguments for `policy`.
@@ -343,33 +300,25 @@ pub fn build_codesign_verify_args(
     app_bundle: &Path,
     policy: &BundleCodeSignPolicy,
 ) -> Option<Vec<OsString>> {
-    match policy {
-        BundleCodeSignPolicy::Skip => None,
-        BundleCodeSignPolicy::StrictBundle => Some(vec![
-            OsString::from("--verify"),
-            OsString::from("--deep"),
-            OsString::from("--strict"),
-            OsString::from("-R"),
-            OsString::from(format!("=identifier \"{EXPECTED_BUNDLE_IDENTIFIER}\"")),
-            app_bundle.as_os_str().to_os_string(),
-        ]),
+    let requirement = match policy {
+        BundleCodeSignPolicy::Skip => return None,
+        BundleCodeSignPolicy::StrictBundle => {
+            format!("=identifier \"{EXPECTED_BUNDLE_IDENTIFIER}\"")
+        }
         BundleCodeSignPolicy::Requirement(req) => {
             let trimmed = req.trim();
-            let inline_req = if trimmed.starts_with('=') {
-                trimmed.to_string()
-            } else {
-                format!("={trimmed}")
-            };
-            Some(vec![
-                OsString::from("--verify"),
-                OsString::from("--deep"),
-                OsString::from("--strict"),
-                OsString::from("-R"),
-                OsString::from(inline_req),
-                app_bundle.as_os_str().to_os_string(),
-            ])
+            let requirement = trimmed.strip_prefix('=').unwrap_or(trimmed);
+            format!("={requirement}")
         }
-    }
+    };
+    Some(vec![
+        "--verify".into(),
+        "--deep".into(),
+        "--strict".into(),
+        "-R".into(),
+        requirement.into(),
+        app_bundle.into(),
+    ])
 }
 
 /// Executes `/usr/bin/codesign` when required by `policy`.
@@ -379,25 +328,15 @@ pub fn build_codesign_verify_args(
 pub fn verify_bundle_codesign(
     app_bundle: &Path,
     policy: &BundleCodeSignPolicy,
-) -> Result<(), VerifyError> {
+) -> VerifyResult<()> {
     let Some(args) = build_codesign_verify_args(app_bundle, policy) else {
         return Ok(());
     };
-    let output = run_command_with_timeout(
-        Command::new("/usr/bin/codesign").args(&args),
-        None,
-        CODESIGN_TIMEOUT,
-    )?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(VerifyError::CodeSignFailed(if stderr.is_empty() {
-            format!("codesign exited with {}", output.status)
-        } else {
-            stderr
-        }))
-    }
+    let mut verify = Command::new("/usr/bin/codesign");
+    let out = run_command_with_timeout(verify.args(args), None, CODESIGN_TIMEOUT)?;
+    checked_stdout(out, "codesign exited with")
+        .map(drop)
+        .map_err(VerifyError::CodeSignFailed)
 }
 
 /// Inspects a ZIP archive's Central Directory before extraction to reject path traversal,
@@ -405,534 +344,308 @@ pub fn verify_bundle_codesign(
 ///
 /// # Errors
 /// Returns [`VerifyError::InvalidBundleStructure`] or [`VerifyError::Io`] on any unsafe or invalid ZIP.
-pub fn inspect_zip_archive_safety(zip_path: &Path) -> Result<(), VerifyError> {
-    let mut file = open_file_no_follow(zip_path).map_err(|err| {
-        if err.kind() == io::ErrorKind::InvalidInput {
-            VerifyError::InvalidBundleStructure("压缩包路径不是普通文件".into())
-        } else {
-            VerifyError::Io(err)
-        }
-    })?;
-    inspect_zip_reader_safety(&mut file)
+pub fn inspect_zip_archive_safety(zip_path: &Path) -> VerifyResult<()> {
+    inspect_zip_reader_safety(&open_archive(zip_path, "压缩包路径不是普通文件")?)
 }
 
 fn read_u16_le(buf: &[u8], offset: usize) -> Option<u16> {
-    let bytes: [u8; 2] = buf.get(offset..offset + 2)?.try_into().ok()?;
-    Some(u16::from_le_bytes(bytes))
+    Some(u16::from_le_bytes(*buf.get(offset..)?.first_chunk()?))
 }
 
 fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
-    let bytes: [u8; 4] = buf.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
+    Some(u32::from_le_bytes(*buf.get(offset..)?.first_chunk()?))
 }
 
 fn read_u64_le(buf: &[u8], offset: usize) -> Option<u64> {
-    let bytes: [u8; 8] = buf.get(offset..offset + 8)?.try_into().ok()?;
-    Some(u64::from_le_bytes(bytes))
+    Some(u64::from_le_bytes(*buf.get(offset..)?.first_chunk()?))
 }
 
-struct ZipDirectoryInfo {
-    total_entries: u64,
-    cd_size: u64,
-    cd_offset: u64,
+fn zip_range(offset: u64, size: u64, limit: u64, error: &str) -> VerifyResult<u64> {
+    offset
+        .checked_add(size)
+        .filter(|end| *end <= limit)
+        .ok_or_else(|| invalid_bundle(error))
 }
 
-fn locate_zip_central_directory(
-    file: &mut File,
-    file_len: u64,
-) -> Result<ZipDirectoryInfo, VerifyError> {
-    if file_len < 22 {
-        return Err(VerifyError::InvalidBundleStructure(
-            "压缩包不是有效的 ZIP 文件".into(),
-        ));
-    }
-    let tail_len = file_len.min(22 + 65_535) as usize;
-    let tail_start = file_len - tail_len as u64;
-    file.seek(SeekFrom::Start(tail_start))?;
-    let mut tail = vec![0u8; tail_len];
-    file.read_exact(&mut tail)?;
+fn zip_header<const N: usize>(
+    file: &File,
+    offset: u64,
+    signature: [u8; 4],
+    invalid: &str,
+) -> VerifyResult<[u8; N]> {
+    let mut bytes = [0; N];
+    file.read_exact_at(&mut bytes, offset)?;
+    require_bundle(bytes.starts_with(&signature), invalid)?;
+    Ok(bytes)
+}
 
-    let mut eocd_rel = None;
-    for pos in (0..=tail_len - 22).rev() {
-        if tail[pos..pos + 4] == ZIP_EOCD_SIG {
-            let comment_len = read_u16_le(&tail, pos + 20).unwrap_or(0) as usize;
-            if pos + 22 + comment_len == tail_len {
-                eocd_rel = Some(pos);
-                break;
+fn locate_zip_central_directory(file: &File, file_len: u64) -> VerifyResult<(u64, u64, u64)> {
+    require_bundle(file_len >= 22, "压缩包不是有效的 ZIP 文件")?;
+    let limit = file_len.min(22 + u64::from(u16::MAX));
+    // Most archives fit the EOCD and comment in the last page. Retry the full legal window once.
+    let mut len = limit.min(4096);
+    let (eocd_offset, eocd) = 'search: loop {
+        let mut tail = vec![0; len as usize];
+        file.read_exact_at(&mut tail, file_len - len)?;
+        let records = tail.array_windows::<22>().rev().enumerate();
+        for (comment, record) in records {
+            if record.starts_with(&ZIP_EOCD_SIG)
+                && read_u16_le(record, 20).map(usize::from) == Some(comment)
+            {
+                break 'search (file_len - 22 - comment as u64, *record);
             }
         }
-    }
-    let Some(pos) = eocd_rel else {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 缺少中央目录结束记录".into(),
-        ));
+        require_bundle(len < limit, "ZIP 缺少中央目录结束记录")?;
+        len = limit;
     };
+    let short = |at| read_u16_le(&eocd, at).unwrap_or_default();
+    let counts = [short(8), short(10)];
+    let size = read_u32_le(&eocd, 12).unwrap_or_default();
+    let offset = read_u32_le(&eocd, 16).unwrap_or_default();
+    let split = "不支持分卷 ZIP 压缩包";
+    let disks = [short(4), short(6)];
+    require_bundle(disks.iter().all(|d| matches!(*d, 0 | u16::MAX)), split)?;
+    if disks == [0, 0] && !counts.contains(&u16::MAX) && ![size, offset].contains(&u32::MAX) {
+        require_bundle(counts[0] == counts[1], split)?;
+        return Ok((counts[1].into(), size.into(), offset.into()));
+    }
+    let locator_offset = eocd_offset
+        .checked_sub(20)
+        .ok_or_else(|| invalid_bundle("ZIP64 定位记录缺失"))?;
+    let locator = zip_header::<20>(
+        file,
+        locator_offset,
+        ZIP64_LOCATOR_SIG,
+        "ZIP64 定位记录签名无效",
+    )?;
+    require_bundle(
+        locator[4..8] == [0; 4] && read_u32_le(&locator, 16) == Some(1),
+        split,
+    )?;
+    let offset = read_u64_le(&locator, 8).unwrap_or(u64::MAX);
+    zip_range(offset, 56, locator_offset, "ZIP64 中央目录偏移越界")?;
+    let record = zip_header::<56>(file, offset, ZIP64_EOCD_SIG, "ZIP64 中央目录记录签名无效")?;
+    let field = |offset| read_u64_le(&record, offset).unwrap_or_default();
+    require_bundle(
+        (44..=locator_offset - offset - 12).contains(&field(4)),
+        "ZIP64 中央目录记录长度无效",
+    )?;
+    require_bundle(record[16..24] == [0; 8] && field(24) == field(32), split)?;
+    Ok((field(32), field(40), field(48)))
+}
 
-    let disk_num = read_u16_le(&tail, pos + 4).unwrap_or(0);
-    let cd_disk = read_u16_le(&tail, pos + 6).unwrap_or(0);
-    let entries_16 = read_u16_le(&tail, pos + 10).unwrap_or(0);
-    let cd_size_32 = read_u32_le(&tail, pos + 12).unwrap_or(0);
-    let cd_offset_32 = read_u32_le(&tail, pos + 16).unwrap_or(0);
+fn zip64_field(mut extra: &[u8]) -> VerifyResult<&[u8]> {
+    while let Some(header) = extra.split_off(..4) {
+        let size = u16::from_le_bytes([header[2], header[3]]);
+        let field = extra
+            .split_off(..usize::from(size))
+            .ok_or_else(|| invalid_bundle("ZIP 扩展字段越界"))?;
+        if header[..2] == [1, 0] {
+            return Ok(field);
+        }
+    }
+    Err(invalid_bundle("ZIP64 扩展字段缺失"))
+}
 
-    let needs_zip64 = entries_16 == u16::MAX
-        || cd_size_32 == u32::MAX
-        || cd_offset_32 == u32::MAX
-        || disk_num == u16::MAX
-        || cd_disk == u16::MAX;
+fn parse_zip64_extra(extra: &[u8], mut fields: [u64; 3], disk: u16) -> VerifyResult<[u64; 3]> {
+    let sentinel = u64::from(u32::MAX);
+    let mut disk = u32::from(disk);
+    if disk == u32::from(u16::MAX) || fields.contains(&sentinel) {
+        let mut field = zip64_field(extra)?;
+        let errors = [
+            "ZIP64 解压大小缺失",
+            "ZIP64 压缩大小缺失",
+            "ZIP64 本地头偏移缺失",
+        ];
+        for (value, missing) in fields.iter_mut().zip(errors) {
+            if *value == sentinel {
+                *value = read_u64_le(field, 0).ok_or_else(|| invalid_bundle(missing))?;
+                field = &field[8..];
+            }
+        }
+        if disk == u32::from(u16::MAX) {
+            disk = read_u32_le(field, 0).ok_or_else(|| invalid_bundle("ZIP64 起始卷号缺失"))?;
+        }
+    }
+    require_bundle(disk == 0, "不支持分卷 ZIP 压缩包")?;
+    Ok(fields)
+}
 
-    if needs_zip64 {
-        let eocd_abs = tail_start + pos as u64;
-        if eocd_abs < 20 {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP64 定位记录缺失".into(),
-            ));
+fn zip_entry_parent_depth(name: &str) -> VerifyResult<Option<usize>> {
+    if name.is_empty() || name.contains(['\0', '\\']) || name.starts_with('/') {
+        return Err(invalid_bundle(format!("ZIP 包含非法路径条目: {name}")));
+    }
+    let parts = name.trim_end_matches('/').split('/');
+    let root = parts.clone().next().unwrap_or_default();
+    require_bundle(!root.is_empty(), "ZIP 包含空目录条目")?;
+    let mut depth = 0usize;
+    for seg in parts {
+        if matches!(seg, "" | "." | "..") || seg.contains(':') {
+            return Err(invalid_bundle(format!("ZIP 包含路径遍历或非法段: {name}")));
         }
-        file.seek(SeekFrom::Start(eocd_abs - 20))?;
-        let mut locator = [0u8; 20];
-        file.read_exact(&mut locator)?;
-        if locator[0..4] != ZIP64_LOCATOR_SIG {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP64 定位记录签名无效".into(),
-            ));
-        }
-        let zip64_eocd_offset = read_u64_le(&locator, 8).unwrap_or(u64::MAX);
-        if zip64_eocd_offset
-            .checked_add(56)
-            .is_none_or(|end| end > file_len)
-        {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP64 中央目录偏移越界".into(),
-            ));
-        }
-        file.seek(SeekFrom::Start(zip64_eocd_offset))?;
-        let mut z64 = [0u8; 56];
-        file.read_exact(&mut z64)?;
-        if z64[0..4] != ZIP64_EOCD_SIG {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP64 中央目录记录签名无效".into(),
-            ));
-        }
-        let z64_disk = read_u32_le(&z64, 16).unwrap_or(1);
-        let z64_cd_disk = read_u32_le(&z64, 20).unwrap_or(1);
-        if z64_disk != 0 || z64_cd_disk != 0 {
-            return Err(VerifyError::InvalidBundleStructure(
-                "不支持分卷 ZIP 压缩包".into(),
-            ));
-        }
-        Ok(ZipDirectoryInfo {
-            total_entries: read_u64_le(&z64, 32).unwrap_or(0),
-            cd_size: read_u64_le(&z64, 40).unwrap_or(0),
-            cd_offset: read_u64_le(&z64, 48).unwrap_or(0),
-        })
-    } else {
-        if disk_num != 0 || cd_disk != 0 {
-            return Err(VerifyError::InvalidBundleStructure(
-                "不支持分卷 ZIP 压缩包".into(),
-            ));
-        }
-        Ok(ZipDirectoryInfo {
-            total_entries: u64::from(entries_16),
-            cd_size: u64::from(cd_size_32),
-            cd_offset: u64::from(cd_offset_32),
-        })
+        depth += 1;
+    }
+    match root {
+        "Meowoo.app" => Ok(depth.checked_sub(2)),
+        "__MACOSX" => Ok(None),
+        _ => Err(invalid_bundle(format!(
+            "ZIP 包含应用包之外的顶层条目: {name}"
+        ))),
     }
 }
 
-fn parse_zip64_extra(
-    extra: &[u8],
-    uncompressed: &mut u64,
-    compressed: &mut u64,
-    local_offset: &mut u64,
-) -> Result<(), VerifyError> {
-    let mut cursor = 0usize;
-    while cursor + 4 <= extra.len() {
-        let header_id = read_u16_le(extra, cursor).unwrap_or(0);
-        let data_size = read_u16_le(extra, cursor + 2).unwrap_or(0) as usize;
-        let data_start = cursor + 4;
-        let Some(data_end) = data_start.checked_add(data_size) else {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP 扩展字段长度溢出".into(),
-            ));
-        };
-        if data_end > extra.len() {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP 扩展字段越界".into(),
-            ));
+fn validate_relative_symlink_within_bundle(mut depth: usize, target: &str) -> VerifyResult<()> {
+    if target.is_empty() || target.contains(['\0', '\\']) || target.starts_with('/') {
+        return Err(invalid_bundle(format!(
+            "检测到越界或绝对符号链接目标: {target}"
+        )));
+    }
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth = depth.saturating_add(1),
+            Component::ParentDir => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_bundle(format!("符号链接逃逸应用包根目录: {target}")))?
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(invalid_bundle(format!("符号链接指向绝对路径: {target}")));
+            }
         }
-        if header_id == 0x0001 {
-            let field = &extra[data_start..data_end];
-            let mut off = 0usize;
-            if *uncompressed == u64::from(u32::MAX) {
-                *uncompressed = read_u64_le(field, off).ok_or_else(|| {
-                    VerifyError::InvalidBundleStructure("ZIP64 解压大小缺失".into())
-                })?;
-                off += 8;
-            }
-            if *compressed == u64::from(u32::MAX) {
-                *compressed = read_u64_le(field, off).ok_or_else(|| {
-                    VerifyError::InvalidBundleStructure("ZIP64 压缩大小缺失".into())
-                })?;
-                off += 8;
-            }
-            if *local_offset == u64::from(u32::MAX) {
-                *local_offset = read_u64_le(field, off).ok_or_else(|| {
-                    VerifyError::InvalidBundleStructure("ZIP64 本地头偏移缺失".into())
-                })?;
-            }
-            return Ok(());
-        }
-        cursor = data_end;
     }
     Ok(())
 }
 
-fn validate_zip_entry_path(name: &str) -> Result<Vec<&str>, VerifyError> {
-    if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
-        return Err(VerifyError::InvalidBundleStructure(format!(
-            "ZIP 包含非法路径条目: {name}"
-        )));
-    }
-    let trimmed = name.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 包含空目录条目".into(),
-        ));
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
-            return Err(VerifyError::InvalidBundleStructure(format!(
-                "ZIP 包含路径遍历或非法段: {name}"
-            )));
-        }
-        parts.push(seg);
-    }
-    if !matches!(parts.first().copied(), Some("Meowoo.app" | "__MACOSX")) {
-        return Err(VerifyError::InvalidBundleStructure(format!(
-            "ZIP 包含应用包之外的顶层条目: {name}"
-        )));
-    }
-    Ok(parts)
-}
+fn inspect_zip_reader_safety(file: &File) -> VerifyResult<()> {
+    let file_len = file.metadata()?.len();
+    let (entries, size, offset) = locate_zip_central_directory(file, file_len)?;
+    require_bundle(
+        (1..=MAX_ZIP_ENTRIES).contains(&entries),
+        format_args!("ZIP 条目数量异常: {entries}"),
+    )?;
+    require_bundle(
+        size <= MAX_ZIP_CENTRAL_DIR_BYTES,
+        "ZIP 中央目录体积超过安全上限",
+    )?;
+    zip_range(offset, size, file_len, "ZIP 中央目录偏移越界")?;
+    let mut cd_buf = vec![0; size as usize];
+    file.read_exact_at(&mut cd_buf, offset)?;
 
-fn validate_relative_symlink_within_bundle(
-    entry_rel_from_bundle: &[&str],
-    target: &str,
-) -> Result<(), VerifyError> {
-    if target.is_empty()
-        || target.contains('\0')
-        || target.starts_with('/')
-        || target.contains('\\')
-    {
-        return Err(VerifyError::InvalidBundleStructure(format!(
-            "检测到越界或绝对符号链接目标: {target}"
-        )));
-    }
-    let Some(parent_len) = entry_rel_from_bundle.len().checked_sub(1) else {
-        return Err(VerifyError::InvalidBundleStructure(
-            "符号链接不能位于应用包根目录".into(),
-        ));
-    };
-    let mut depth = parent_len;
-    for comp in Path::new(target).components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(_) => {
-                depth = depth.saturating_add(1);
+    let mut directory = cd_buf.as_slice();
+    let mut total_uncompressed: u64 = 0;
+
+    for _ in 0..entries {
+        let bad_header = "ZIP 中央目录头损坏";
+        let header = directory
+            .split_off(..46)
+            .ok_or_else(|| invalid_bundle(bad_header))?;
+        require_bundle(header.starts_with(&ZIP_CD_HEADER_SIG), bad_header)?;
+        let mut take = |len: u16| {
+            directory
+                .split_off(..usize::from(len))
+                .ok_or_else(|| invalid_bundle("ZIP 中央目录条目越界"))
+        };
+        let short = |offset| read_u16_le(header, offset).unwrap_or_default();
+        let long = |offset| read_u32_le(header, offset).unwrap_or_default();
+        let name = take(short(28))?;
+        let extra = take(short(30))?;
+        take(short(32))?;
+        let fields = [long(24), long(20), long(42)];
+        let [uncompressed_size, compressed_size, local_offset] =
+            parse_zip64_extra(extra, fields.map(u64::from), short(34))?;
+        let name = std::str::from_utf8(name)
+            .map_err(|_| invalid_bundle("ZIP 条目文件名不是有效 UTF-8"))?;
+        let parent_depth = zip_entry_parent_depth(name)?;
+
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed_size)
+            .ok_or_else(|| invalid_bundle("ZIP 解压总大小溢出安全上限"))?;
+        require_bundle(
+            total_uncompressed <= MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+            format_args!("ZIP 解压总大小超过安全上限 ({MAX_UNCOMPRESSED_ARCHIVE_BYTES} 字节)"),
+        )?;
+        let unix_mode = match header[5] {
+            3 | 19 => (long(38) >> 16) & 0o170_000,
+            _ => 0,
+        };
+        match unix_mode {
+            0 | 0o040_000 | 0o100_000 => {
+                // A streaming writer can use ZIP64 only in the local header.
+                local_data_offset(file, offset, local_offset)?;
             }
-            Component::ParentDir => {
-                if depth == 0 {
-                    return Err(VerifyError::InvalidBundleStructure(format!(
-                        "符号链接逃逸应用包根目录: {target}"
-                    )));
+            0o120_000 => {
+                let depth = parent_depth
+                    .ok_or_else(|| invalid_bundle(format!("ZIP 含有非法位置的符号链接: {name}")))?;
+                let largest = compressed_size.max(uncompressed_size);
+                if short(10) != 0 || largest > MAX_SYMLINK_TARGET_BYTES {
+                    return Err(invalid_bundle(format!("ZIP 符号链接条目格式异常: {name}")));
                 }
-                depth -= 1;
+                let len = uncompressed_size as usize;
+                let target = read_stored_local_entry(file, offset, local_offset, len)?;
+                validate_relative_symlink_within_bundle(depth, &target)?;
             }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(VerifyError::InvalidBundleStructure(format!(
-                    "符号链接指向绝对路径: {target}"
+            _ => {
+                return Err(invalid_bundle(format!(
+                    "ZIP 包含不允许的特殊文件类型: {name}"
                 )));
             }
         }
     }
+
     Ok(())
 }
 
-fn inspect_zip_reader_safety(file: &mut File) -> Result<(), VerifyError> {
-    let file_len = file.metadata()?.len();
-    let dir_info = locate_zip_central_directory(file, file_len)?;
-
-    if dir_info.total_entries == 0 || dir_info.total_entries > MAX_ZIP_ENTRIES {
-        return Err(VerifyError::InvalidBundleStructure(format!(
-            "ZIP 条目数量异常: {}",
-            dir_info.total_entries
-        )));
+fn local_data_offset(file: &File, file_len: u64, local_offset: u64) -> VerifyResult<u64> {
+    let header_end = zip_range(local_offset, 30, file_len, "ZIP 本地文件头偏移越界")?;
+    let header = zip_header::<30>(
+        file,
+        local_offset,
+        ZIP_LOCAL_HEADER_SIG,
+        "ZIP 本地文件头签名无效",
+    )?;
+    let length = |offset| u64::from(read_u16_le(&header, offset).unwrap_or_default());
+    let data_offset = header_end
+        .checked_add(length(26) + length(28))
+        .ok_or_else(|| invalid_bundle("ZIP 本地数据偏移溢出"))?;
+    require_bundle(data_offset <= file_len, "ZIP 本地文件头越界")?;
+    if header[18..22] == [0xff; 4] || header[22..26] == [0xff; 4] {
+        let mut extra = vec![0; length(28) as usize];
+        file.read_exact_at(&mut extra, header_end + length(26))?;
+        require_bundle(
+            zip64_field(&extra)?.len() >= 16,
+            "ZIP64 本地文件头大小字段缺失",
+        )?;
     }
-    if dir_info.cd_size > MAX_ZIP_CENTRAL_DIR_BYTES {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 中央目录体积超过安全上限".into(),
-        ));
-    }
-    if dir_info
-        .cd_offset
-        .checked_add(dir_info.cd_size)
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 中央目录偏移越界".into(),
-        ));
-    }
-
-    file.seek(SeekFrom::Start(dir_info.cd_offset))?;
-    let mut cd_buf = vec![0u8; dir_info.cd_size as usize];
-    file.read_exact(&mut cd_buf)?;
-
-    let mut cursor = 0usize;
-    let mut total_uncompressed: u64 = 0;
-
-    for _ in 0..dir_info.total_entries {
-        if cursor + 46 > cd_buf.len() || cd_buf[cursor..cursor + 4] != ZIP_CD_HEADER_SIG {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP 中央目录头损坏".into(),
-            ));
-        }
-        let version_made_by = read_u16_le(&cd_buf, cursor + 4).unwrap_or(0);
-        let compression_method = read_u16_le(&cd_buf, cursor + 10).unwrap_or(0);
-        let mut compressed_size = u64::from(read_u32_le(&cd_buf, cursor + 20).unwrap_or(0));
-        let mut uncompressed_size = u64::from(read_u32_le(&cd_buf, cursor + 24).unwrap_or(0));
-        let name_len = read_u16_le(&cd_buf, cursor + 28).unwrap_or(0) as usize;
-        let extra_len = read_u16_le(&cd_buf, cursor + 30).unwrap_or(0) as usize;
-        let comment_len = read_u16_le(&cd_buf, cursor + 32).unwrap_or(0) as usize;
-        let external_attrs = read_u32_le(&cd_buf, cursor + 38).unwrap_or(0);
-        let mut local_offset = u64::from(read_u32_le(&cd_buf, cursor + 42).unwrap_or(0));
-
-        let name_start = cursor + 46;
-        let Some(extra_start) = name_start.checked_add(name_len) else {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP 条目名称溢出".into(),
-            ));
-        };
-        let Some(comment_start) = extra_start.checked_add(extra_len) else {
-            return Err(VerifyError::InvalidBundleStructure("ZIP 扩展区溢出".into()));
-        };
-        let Some(next_cursor) = comment_start.checked_add(comment_len) else {
-            return Err(VerifyError::InvalidBundleStructure("ZIP 注释区溢出".into()));
-        };
-        if next_cursor > cd_buf.len() {
-            return Err(VerifyError::InvalidBundleStructure(
-                "ZIP 中央目录条目越界".into(),
-            ));
-        }
-
-        if uncompressed_size == u64::from(u32::MAX)
-            || compressed_size == u64::from(u32::MAX)
-            || local_offset == u64::from(u32::MAX)
-        {
-            parse_zip64_extra(
-                &cd_buf[extra_start..comment_start],
-                &mut uncompressed_size,
-                &mut compressed_size,
-                &mut local_offset,
-            )?;
-        }
-
-        let name = std::str::from_utf8(&cd_buf[name_start..extra_start]).map_err(|_| {
-            VerifyError::InvalidBundleStructure("ZIP 条目文件名不是有效 UTF-8".into())
-        })?;
-        let parts = validate_zip_entry_path(name)?;
-
-        total_uncompressed = total_uncompressed
-            .checked_add(uncompressed_size)
-            .ok_or_else(|| {
-                VerifyError::InvalidBundleStructure("ZIP 解压总大小溢出安全上限".into())
-            })?;
-        if total_uncompressed > MAX_UNCOMPRESSED_ARCHIVE_BYTES {
-            return Err(VerifyError::InvalidBundleStructure(format!(
-                "ZIP 解压总大小超过安全上限 ({MAX_UNCOMPRESSED_ARCHIVE_BYTES} 字节)"
-            )));
-        }
-
-        let host_os = version_made_by >> 8;
-        if host_os == 3 || host_os == 19 {
-            let unix_mode = (external_attrs >> 16) & 0o170_000;
-            match unix_mode {
-                0 | 0o040_000 | 0o100_000 => {}
-                0o120_000 => {
-                    if parts.first().copied() != Some("Meowoo.app") || parts.len() < 2 {
-                        return Err(VerifyError::InvalidBundleStructure(format!(
-                            "ZIP 含有非法位置的符号链接: {name}"
-                        )));
-                    }
-                    if compression_method != 0
-                        || uncompressed_size > MAX_SYMLINK_TARGET_BYTES
-                        || compressed_size > MAX_SYMLINK_TARGET_BYTES
-                    {
-                        return Err(VerifyError::InvalidBundleStructure(format!(
-                            "ZIP 符号链接条目格式异常: {name}"
-                        )));
-                    }
-                    let target = read_stored_local_entry(
-                        file,
-                        file_len,
-                        local_offset,
-                        uncompressed_size as usize,
-                    )?;
-                    validate_relative_symlink_within_bundle(&parts[1..], &target)?;
-                }
-                _ => {
-                    return Err(VerifyError::InvalidBundleStructure(format!(
-                        "ZIP 包含不允许的特殊文件类型: {name}"
-                    )));
-                }
-            }
-        }
-
-        cursor = next_cursor;
-    }
-
-    Ok(())
+    Ok(data_offset)
 }
 
 fn read_stored_local_entry(
-    file: &mut File,
+    file: &File,
     file_len: u64,
     local_offset: u64,
     expected_len: usize,
-) -> Result<String, VerifyError> {
-    if local_offset
-        .checked_add(30)
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 本地文件头偏移越界".into(),
-        ));
-    }
-    file.seek(SeekFrom::Start(local_offset))?;
-    let mut header = [0u8; 30];
-    file.read_exact(&mut header)?;
-    if header[0..4] != ZIP_LOCAL_HEADER_SIG {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 本地文件头签名无效".into(),
-        ));
-    }
-    let name_len = u64::from(read_u16_le(&header, 26).unwrap_or(0));
-    let extra_len = u64::from(read_u16_le(&header, 28).unwrap_or(0));
-    let data_offset = local_offset
-        .checked_add(30)
-        .and_then(|v| v.checked_add(name_len))
-        .and_then(|v| v.checked_add(extra_len))
-        .ok_or_else(|| VerifyError::InvalidBundleStructure("ZIP 本地数据偏移溢出".into()))?;
-    if data_offset
-        .checked_add(expected_len as u64)
-        .is_none_or(|end| end > file_len)
-    {
-        return Err(VerifyError::InvalidBundleStructure(
-            "ZIP 符号链接数据区越界".into(),
-        ));
-    }
-    file.seek(SeekFrom::Start(data_offset))?;
+) -> VerifyResult<String> {
+    let data_offset = local_data_offset(file, file_len, local_offset)?;
+    let len = expected_len as u64;
+    zip_range(data_offset, len, file_len, "ZIP 符号链接数据区越界")?;
     let mut target_bytes = vec![0u8; expected_len];
-    file.read_exact(&mut target_bytes)?;
-    String::from_utf8(target_bytes)
-        .map_err(|_| VerifyError::InvalidBundleStructure("ZIP 符号链接目标不是有效 UTF-8".into()))
+    file.read_exact_at(&mut target_bytes, data_offset)?;
+    String::from_utf8(target_bytes).map_err(|_| invalid_bundle("ZIP 符号链接目标不是有效 UTF-8"))
 }
 
-fn copy_archive_into_private_dir(
-    zip_path: &Path,
-    extract_dir: &Path,
-) -> Result<PathBuf, VerifyError> {
-    let mut src = open_file_no_follow(zip_path).map_err(|err| {
-        if err.kind() == io::ErrorKind::InvalidInput {
-            VerifyError::InvalidBundleStructure("安装包路径不是普通文件".into())
-        } else {
-            VerifyError::Io(err)
-        }
-    })?;
-
+fn copy_archive_into_private_dir(zip_path: &Path, extract_dir: &Path) -> VerifyResult<PathBuf> {
+    let src = open_archive(zip_path, "安装包路径不是普通文件")?;
     let private_zip = extract_dir.join(".archive.zip");
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.mode(0o600);
-    }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.custom_flags(crate::util::O_NOFOLLOW);
-    }
-    let mut dst = open.open(&private_zip)?;
-    let mut buf = [0u8; 64 * 1024];
-    let mut copied: u64 = 0;
-    loop {
-        let n = src.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        copied = copied.saturating_add(n as u64);
-        if copied > MAX_UNCOMPRESSED_ARCHIVE_BYTES {
-            drop(dst);
-            let _ = fs::remove_file(&private_zip);
-            return Err(VerifyError::InvalidBundleStructure(
-                "安装包体积超过安全上限".into(),
-            ));
-        }
-        dst.write_all(&buf[..n])?;
-    }
+    let mut dst = crate::util::exclusive_file_options(0o600).open(&private_zip)?;
+    let mut bounded = src.take(MAX_UNCOMPRESSED_ARCHIVE_BYTES + 1);
+    let copied = io::copy(&mut bounded, &mut dst)?;
+    require_bundle(
+        copied <= MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+        "安装包体积超过安全上限",
+    )?;
     dst.flush()?;
     Ok(private_zip)
-}
-
-fn create_private_extract_dir(unpack_parent: &Path) -> Result<PathBuf, VerifyError> {
-    fs::create_dir_all(unpack_parent)?;
-    let nonce = UNPACK_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let extract_dir = unpack_parent.join(format!("unpacked-{}-{nonce}", std::process::id()));
-
-    let mut dir_builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        dir_builder.mode(0o700);
-    }
-    dir_builder.create(&extract_dir)?;
-    Ok(extract_dir)
-}
-
-fn extract_private_zip_and_validate(
-    private_zip: &Path,
-    extract_dir: &Path,
-    expected_version: &str,
-    codesign_policy: &BundleCodeSignPolicy,
-) -> Result<PathBuf, VerifyError> {
-    inspect_zip_archive_safety(private_zip)?;
-
-    let ditto_output = run_command_with_timeout(
-        Command::new("/usr/bin/ditto")
-            .args(["-x", "-k"])
-            .arg(private_zip)
-            .arg(extract_dir),
-        None,
-        DITTO_TIMEOUT,
-    )
-    .map_err(|err| VerifyError::UnpackFailed(err.to_string()))?;
-
-    let _ = fs::remove_file(private_zip);
-
-    if !ditto_output.status.success() {
-        let stderr = String::from_utf8_lossy(&ditto_output.stderr)
-            .trim()
-            .to_string();
-        return Err(VerifyError::UnpackFailed(if stderr.is_empty() {
-            format!("ditto exited with {}", ditto_output.status)
-        } else {
-            stderr
-        }));
-    }
-
-    let app_path = extract_dir.join("Meowoo.app");
-    validate_unpacked_bundle(&app_path, expected_version, codesign_policy)?;
-    Ok(app_path)
 }
 
 /// Copies an archive (`O_NOFOLLOW`) into a private `0700` directory, verifies its SHA-256 + Ed25519
@@ -947,23 +660,14 @@ pub fn verify_and_unpack_app_bundle(
     expectation: &ArchiveExpectation<'_>,
     unpack_parent: &Path,
     codesign_policy: &BundleCodeSignPolicy,
-) -> Result<(VerifiedArchiveDigest, PathBuf), VerifyError> {
-    let extract_dir = create_private_extract_dir(unpack_parent)?;
-    let result = (|| {
-        let private_zip = copy_archive_into_private_dir(archive_path, &extract_dir)?;
-        let digest = verify_archive_file(&private_zip, expectation)?;
-        let app_path = extract_private_zip_and_validate(
-            &private_zip,
-            &extract_dir,
-            expectation.expected_version,
-            codesign_policy,
-        )?;
-        Ok((digest, app_path))
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
-    result
+) -> VerifyResult<(VerifiedArchiveDigest, PathBuf)> {
+    unpack_archive(
+        archive_path,
+        unpack_parent,
+        expectation.expected_version,
+        codesign_policy,
+        |zip| verify_archive_file(zip, expectation),
+    )
 }
 
 /// Unpacks a verified macOS ZIP archive via `/usr/bin/ditto -x -k` into a private `0700` directory,
@@ -977,103 +681,99 @@ pub fn unpack_and_verify_app_bundle(
     unpack_parent: &Path,
     expected_version: &str,
     codesign_policy: &BundleCodeSignPolicy,
-) -> Result<PathBuf, VerifyError> {
-    let extract_dir = create_private_extract_dir(unpack_parent)?;
-    let result = (|| {
-        let private_zip = copy_archive_into_private_dir(zip_path, &extract_dir)?;
-        extract_private_zip_and_validate(
-            &private_zip,
-            &extract_dir,
-            expected_version,
-            codesign_policy,
-        )
-    })();
-    if result.is_err() {
-        let _ = fs::remove_dir_all(&extract_dir);
-    }
-    result
+) -> VerifyResult<PathBuf> {
+    let (_, app) = unpack_archive(
+        zip_path,
+        unpack_parent,
+        expected_version,
+        codesign_policy,
+        |_| Ok(()),
+    )?;
+    Ok(app)
 }
 
-pub(crate) fn validate_bundle_tree(app_path: &Path) -> Result<(), VerifyError> {
+fn unpack_archive<T>(
+    zip_path: &Path,
+    unpack_parent: &Path,
+    expected_version: &str,
+    codesign_policy: &BundleCodeSignPolicy,
+    verify: impl FnOnce(&Path) -> VerifyResult<T>,
+) -> VerifyResult<(T, PathBuf)> {
+    fs::create_dir_all(unpack_parent)?;
+    let extract_dir = util::temp_path(unpack_parent, "unpacked");
+    util::with_private_dir(&extract_dir, || {
+        let zip = copy_archive_into_private_dir(zip_path, &extract_dir)?;
+        let digest = verify(&zip)?;
+        inspect_zip_archive_safety(&zip)?;
+        let mut ditto = Command::new("/usr/bin/ditto");
+        ditto.args(["-x", "-k"]).arg(&zip).arg(&extract_dir);
+        let output = run_command_with_timeout(&mut ditto, None, DITTO_TIMEOUT)
+            .map_err(|err| VerifyError::UnpackFailed(err.to_string()))?;
+        let _ = fs::remove_file(zip);
+        checked_stdout(output, "ditto exited with").map_err(VerifyError::UnpackFailed)?;
+        let app = extract_dir.join("Meowoo.app");
+        validate_unpacked_bundle(&app, expected_version, codesign_policy)?;
+        Ok((digest, app))
+    })
+}
+
+pub(crate) fn validate_bundle_tree(app_path: &Path) -> VerifyResult<()> {
     let canon_root = fs::canonicalize(app_path)?;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(app_path.to_path_buf(), 0)];
+    let mut stack = vec![(app_path.to_path_buf(), 0)];
     let mut seen_entries: u64 = 0;
     let mut total_bytes: u64 = 0;
 
     while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_BUNDLE_WALK_DEPTH {
-            return Err(VerifyError::InvalidBundleStructure(
-                "应用包目录层级超过安全上限".into(),
-            ));
-        }
-        for entry_res in fs::read_dir(&dir)? {
-            let entry = entry_res?;
-            let entry_path = entry.path();
+        require_bundle(depth <= MAX_BUNDLE_WALK_DEPTH, "应用包目录层级超过安全上限")?;
+        for entry in fs::read_dir(&dir)? {
+            let entry_path = entry?.path();
             seen_entries = seen_entries.saturating_add(1);
-            if seen_entries > MAX_ZIP_ENTRIES {
-                return Err(VerifyError::InvalidBundleStructure(
-                    "解压产物文件数量超过安全上限".into(),
-                ));
-            }
+            require_bundle(
+                seen_entries <= MAX_ZIP_ENTRIES,
+                "解压产物文件数量超过安全上限",
+            )?;
 
             let meta = fs::symlink_metadata(&entry_path)?;
-            let file_type = meta.file_type();
-            if file_type.is_symlink() {
+            if meta.is_symlink() {
                 let target = fs::read_link(&entry_path)?;
-                let target_str = target.to_str().ok_or_else(|| {
-                    VerifyError::InvalidBundleStructure("符号链接目标不是有效 UTF-8".into())
-                })?;
-                let rel = entry_path.strip_prefix(app_path).map_err(|_| {
-                    VerifyError::InvalidBundleStructure("符号链接路径超出应用包范围".into())
-                })?;
-                let rel_parts: Vec<&str> = rel
+                let target_str = target
+                    .to_str()
+                    .ok_or_else(|| invalid_bundle("符号链接目标不是有效 UTF-8"))?;
+                let rel = entry_path
+                    .strip_prefix(app_path)
+                    .map_err(|_| invalid_bundle("符号链接路径超出应用包范围"))?;
+                require_bundle(!rel.as_os_str().is_empty(), "符号链接不能位于应用包根目录")?;
+                let normal = rel
                     .components()
-                    .map(|c| match c {
-                        Component::Normal(s) => s.to_str().ok_or_else(|| {
-                            VerifyError::InvalidBundleStructure("路径不是有效 UTF-8".into())
-                        }),
-                        _ => Err(VerifyError::InvalidBundleStructure("非法相对路径".into())),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                validate_relative_symlink_within_bundle(&rel_parts, target_str)?;
-
+                    .all(|part| matches!(part, Component::Normal(_)));
+                require_bundle(normal, "非法相对路径")?;
+                let rel = rel
+                    .to_str()
+                    .ok_or_else(|| invalid_bundle("路径不是有效 UTF-8"))?;
+                validate_relative_symlink_within_bundle(depth, target_str)?;
                 match fs::canonicalize(&entry_path) {
-                    Ok(resolved) => {
-                        if !resolved.starts_with(&canon_root) {
-                            return Err(VerifyError::InvalidBundleStructure(format!(
-                                "符号链接解析结果逃逸应用包根目录: {}",
-                                rel.display()
-                            )));
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        if let Some(parent) = entry_path.parent() {
-                            let canon_parent = fs::canonicalize(parent)?;
-                            if !canon_parent.starts_with(&canon_root) {
-                                return Err(VerifyError::InvalidBundleStructure(
-                                    "符号链接父目录超出应用包范围".into(),
-                                ));
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        return Err(VerifyError::InvalidBundleStructure(format!(
-                            "无法解析应用包内符号链接 {}: {err}",
-                            rel.display()
-                        )));
-                    }
-                }
-            } else if file_type.is_dir() {
+                    Ok(target) => require_bundle(
+                        target.starts_with(&canon_root),
+                        format_args!("符号链接解析结果逃逸应用包根目录: {rel}"),
+                    ),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => require_bundle(
+                        fs::canonicalize(&dir)?.starts_with(&canon_root),
+                        "符号链接父目录超出应用包范围",
+                    ),
+                    Err(err) => Err(invalid_bundle(format!(
+                        "无法解析应用包内符号链接 {rel}: {err}"
+                    ))),
+                }?;
+            } else if meta.is_dir() {
                 stack.push((entry_path, depth + 1));
-            } else if file_type.is_file() {
+            } else if meta.is_file() {
                 total_bytes = total_bytes.saturating_add(meta.len());
-                if total_bytes > MAX_UNCOMPRESSED_ARCHIVE_BYTES {
-                    return Err(VerifyError::InvalidBundleStructure(
-                        "解压产物总大小超过安全上限".into(),
-                    ));
-                }
+                require_bundle(
+                    total_bytes <= MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+                    "解压产物总大小超过安全上限",
+                )?;
             } else {
-                return Err(VerifyError::InvalidBundleStructure(format!(
+                return Err(invalid_bundle(format!(
                     "应用包包含不允许的特殊文件: {}",
                     entry_path.display()
                 )));
@@ -1088,123 +788,372 @@ pub(crate) fn validate_unpacked_bundle(
     app_path: &Path,
     expected_version: &str,
     codesign_policy: &BundleCodeSignPolicy,
-) -> Result<(), VerifyError> {
-    let app_meta = fs::symlink_metadata(app_path).map_err(|_| {
-        VerifyError::InvalidBundleStructure("压缩包中缺少 Meowoo.app 根目录".into())
-    })?;
-    if app_meta.file_type().is_symlink() || !app_meta.is_dir() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "Meowoo.app 必须是普通目录且不能为符号链接".into(),
-        ));
-    }
-
+) -> VerifyResult<()> {
+    let require = |path: &Path, kind: fn(&fs::Metadata) -> bool, label: &str| {
+        let meta =
+            fs::symlink_metadata(path).map_err(|e| invalid_bundle(format!("缺少 {label}: {e}")))?;
+        require_bundle(kind(&meta), format_args!("{label} 类型错误或为符号链接"))?;
+        Ok::<_, VerifyError>(meta)
+    };
+    let directory = fs::Metadata::is_dir;
+    let file = fs::Metadata::is_file;
+    require(app_path, directory, "Meowoo.app 根目录")?;
     validate_bundle_tree(app_path)?;
-
     let contents = app_path.join("Contents");
-    let contents_meta = fs::symlink_metadata(&contents)
-        .map_err(|_| VerifyError::InvalidBundleStructure("Meowoo.app 缺少 Contents 目录".into()))?;
-    if contents_meta.file_type().is_symlink() || !contents_meta.is_dir() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "Contents 必须是普通目录".into(),
-        ));
-    }
-
+    require(&contents, directory, "Contents 目录")?;
     let plist_path = contents.join("Info.plist");
-    let plist_meta = fs::symlink_metadata(&plist_path).map_err(|_| {
-        VerifyError::InvalidBundleStructure("Meowoo.app 缺少 Contents/Info.plist".into())
-    })?;
-    if plist_meta.file_type().is_symlink() || !plist_meta.is_file() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "Info.plist 必须是普通文件".into(),
-        ));
-    }
-
-    let plist_json = read_plist_as_json(&plist_path)?;
-    let bundle_id = plist_json
-        .get("CFBundleIdentifier")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if bundle_id != EXPECTED_BUNDLE_IDENTIFIER {
-        return Err(VerifyError::InvalidInfoPlist(format!(
-            "CFBundleIdentifier 不匹配: 预期 {EXPECTED_BUNDLE_IDENTIFIER}，实际 {bundle_id}"
-        )));
-    }
-
-    let short_ver = plist_json
-        .get("CFBundleShortVersionString")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if short_ver != expected_version {
-        return Err(VerifyError::InvalidInfoPlist(format!(
-            "CFBundleShortVersionString 不匹配: 预期 {expected_version}，实际 {short_ver}"
-        )));
-    }
-
-    let bundle_exe = plist_json
-        .get("CFBundleExecutable")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
-    if bundle_exe != EXPECTED_BUNDLE_EXECUTABLE {
-        return Err(VerifyError::InvalidInfoPlist(format!(
-            "CFBundleExecutable 不匹配: 预期 {EXPECTED_BUNDLE_EXECUTABLE}，实际 {bundle_exe}"
-        )));
-    }
-
-    let macos_dir = contents.join("MacOS");
-    let macos_meta = fs::symlink_metadata(&macos_dir).map_err(|_| {
-        VerifyError::InvalidBundleStructure("Meowoo.app 缺少 Contents/MacOS 目录".into())
-    })?;
-    if macos_meta.file_type().is_symlink() || !macos_meta.is_dir() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "Contents/MacOS 必须是普通目录".into(),
-        ));
-    }
-
-    let exe_path = macos_dir.join(bundle_exe);
-    let exe_meta = fs::symlink_metadata(&exe_path).map_err(|_| {
-        VerifyError::InvalidBundleStructure(format!("缺少主可执行文件 {bundle_exe}"))
-    })?;
-    if exe_meta.file_type().is_symlink() || !exe_meta.is_file() {
-        return Err(VerifyError::InvalidBundleStructure(
-            "主可执行文件必须为普通文件".into(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if exe_meta.permissions().mode() & 0o111 == 0 {
-            return Err(VerifyError::InvalidBundleStructure(
-                "主可执行文件缺少执行权限".into(),
-            ));
+    require(&plist_path, file, "Contents/Info.plist 普通文件")?;
+    let plist = read_plist_as_json(&plist_path)?;
+    for (key, expected) in [
+        ("CFBundleIdentifier", EXPECTED_BUNDLE_IDENTIFIER),
+        ("CFBundleShortVersionString", expected_version),
+        ("CFBundleExecutable", EXPECTED_BUNDLE_EXECUTABLE),
+    ] {
+        let actual = plist[key].as_str().unwrap_or_default();
+        if actual != expected {
+            return Err(VerifyError::InvalidInfoPlist(format!(
+                "{key} 不匹配: 预期 {expected}，实际 {actual}"
+            )));
         }
     }
 
-    verify_bundle_codesign(app_path, codesign_policy)?;
-    Ok(())
+    let macos = contents.join("MacOS");
+    require(&macos, directory, "Contents/MacOS 目录")?;
+    let executable = macos.join(EXPECTED_BUNDLE_EXECUTABLE);
+    let label = format!("主可执行文件 {EXPECTED_BUNDLE_EXECUTABLE}");
+    let exe_meta = require(&executable, file, &label)?;
+    require_bundle(
+        exe_meta.permissions().mode() & 0o111 != 0,
+        "主可执行文件缺少执行权限",
+    )?;
+    verify_bundle_codesign(app_path, codesign_policy)
 }
 
-pub(crate) fn read_plist_as_json(plist_path: &Path) -> Result<serde_json::Value, VerifyError> {
-    let output = run_command_with_timeout(
-        Command::new("/usr/bin/plutil")
-            .args(["-convert", "json", "-o", "-"])
-            .arg(plist_path),
-        None,
-        PLUTIL_TIMEOUT,
-    )?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(VerifyError::InvalidInfoPlist(stderr));
-    }
-    serde_json::from_slice(&output.stdout).map_err(|e| VerifyError::InvalidInfoPlist(e.to_string()))
+pub(crate) fn read_plist_as_json(plist_path: &Path) -> VerifyResult<serde_json::Value> {
+    let mut convert = util::plist_json_command(plist_path);
+    let output = run_command_with_timeout(&mut convert, None, PLUTIL_TIMEOUT)?;
+    let json = checked_stdout(output, "").map_err(VerifyError::InvalidInfoPlist)?;
+    serde_json::from_slice(&json).map_err(|e| VerifyError::InvalidInfoPlist(e.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::io::Seek as _;
+    use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn mandatory_bundle_entries_cannot_be_redirected_even_to_valid_internal_copies() {
+        for (relative, label) in [
+            ("Contents", "Contents"),
+            ("Contents/Info.plist", "Info.plist"),
+            ("Contents/MacOS", "MacOS"),
+            ("Contents/MacOS/meowoo", EXPECTED_BUNDLE_EXECUTABLE),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let app = write_minimal_bundle(tmp.path(), "0.3.0");
+            let entry = app.join(relative);
+            fs::rename(&entry, entry.with_file_name("original")).unwrap();
+            symlink("original", &entry).unwrap();
+            validate_bundle_tree(&app).unwrap();
+            let err =
+                validate_unpacked_bundle(&app, "0.3.0", &BundleCodeSignPolicy::Skip).unwrap_err();
+            assert!(
+                matches!(err, VerifyError::InvalidBundleStructure(ref msg) if msg.contains(label)),
+                "{relative}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stored_symlinks_bound_both_sizes_before_reading_the_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("link.zip");
+        let max = MAX_SYMLINK_TARGET_BYTES as usize;
+        for (stored, declared) in [(max, max), (max, max + 1), (max + 1, max)] {
+            let link = vec![b'x'; stored];
+            let zip =
+                build_synthetic_zip(&[("Meowoo.app/link", &link, 0o120777, Some(declared as u32))]);
+            fs::write(&archive, zip).unwrap();
+            let result = inspect_zip_archive_safety(&archive);
+            if stored == max && declared == max {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result, Err(VerifyError::InvalidBundleStructure(msg))
+                    if msg == "ZIP 符号链接条目格式异常: Meowoo.app/link")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signature_decoder_requires_exact_size_after_base64_decoding() {
+        let len = Signature::BYTE_SIZE;
+        for size in [0, len - 1, len, len + 1, 8192] {
+            let encoded = BASE64.encode(vec![17; size]);
+            let result = parse_signature_base64(&format!(" {encoded}\n"));
+            if size == len {
+                assert_eq!(result.unwrap().to_bytes(), [17; Signature::BYTE_SIZE]);
+            } else {
+                assert!(matches!(result, Err(VerifyError::InvalidSignatureEncoding)));
+            }
+        }
+    }
+
+    #[test]
+    fn end_record_requires_the_exact_comment_length_and_ignores_false_signatures() {
+        for len in [0, 1, 22, 4074, 4075, u16::MAX] {
+            let mut record = [0u8; 22];
+            record[..4].copy_from_slice(&ZIP_EOCD_SIG);
+            record[20..].copy_from_slice(&len.to_le_bytes());
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&record).unwrap();
+            let mut comment = vec![0; usize::from(len)];
+            if let Some(fake) = comment.last_chunk_mut::<22>() {
+                fake[..4].copy_from_slice(&ZIP_EOCD_SIG);
+                fake[20] = 2;
+            }
+            file.write_all(&comment).unwrap();
+            let size = file.stream_position().unwrap();
+            assert_eq!(
+                locate_zip_central_directory(&file, size).unwrap(),
+                (0, 0, 0)
+            );
+            file.write_all(&[1]).unwrap();
+            assert!(locate_zip_central_directory(&file, size + 1).is_err());
+        }
+    }
+
+    #[test]
+    fn zip_records_reject_bad_ranges_and_invalid_local_headers() {
+        let tmp = tempfile::tempfile().unwrap();
+        tmp.set_len(30).unwrap();
+        let mut file = tmp;
+        for (offset, size, error) in [
+            (u64::MAX, 0, "ZIP 本地文件头偏移越界"),
+            (1, 0, "ZIP 本地文件头偏移越界"),
+            (0, 0, "ZIP 本地文件头签名无效"),
+        ] {
+            assert!(matches!(read_stored_local_entry(&file, 30, offset, size),
+                Err(VerifyError::InvalidBundleStructure(msg)) if msg == error));
+        }
+        file.rewind().unwrap();
+        file.write_all(&ZIP_LOCAL_HEADER_SIG).unwrap();
+        assert!(matches!(read_stored_local_entry(&file, 30, 0, 1),
+            Err(VerifyError::InvalidBundleStructure(msg)) if msg == "ZIP 符号链接数据区越界"));
+    }
+
+    #[test]
+    fn zip64_directory_uses_full_width_fields_and_rejects_split_or_out_of_range_records() {
+        let parse = |disk: u32, offset: u64| {
+            let mut record = [0u8; 56];
+            record[..4].copy_from_slice(&ZIP64_EOCD_SIG);
+            record[4..12].copy_from_slice(&44u64.to_le_bytes());
+            record[16..20].copy_from_slice(&disk.to_le_bytes());
+            record[24..32].copy_from_slice(&65536u64.to_le_bytes());
+            record[32..40].copy_from_slice(&65536u64.to_le_bytes());
+            record[40..48].copy_from_slice(&(1u64 << 33).to_le_bytes());
+            record[48..56].copy_from_slice(&(1u64 << 34).to_le_bytes());
+            let mut locator = [0u8; 20];
+            locator[..4].copy_from_slice(&ZIP64_LOCATOR_SIG);
+            locator[8..16].copy_from_slice(&offset.to_le_bytes());
+            locator[16..20].copy_from_slice(&1u32.to_le_bytes());
+            let mut end = [0u8; 22];
+            end[..4].copy_from_slice(&ZIP_EOCD_SIG);
+            end[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(&record).unwrap();
+            file.write_all(&locator).unwrap();
+            file.write_all(&end).unwrap();
+            let len = file.stream_position().unwrap();
+            locate_zip_central_directory(&file, len)
+        };
+        assert_eq!(parse(0, 0).unwrap(), (65536, 1 << 33, 1 << 34));
+        for (disk, offset, error) in [
+            (1, 0, "不支持分卷 ZIP 压缩包"),
+            (0, u64::MAX, "ZIP64 中央目录偏移越界"),
+        ] {
+            assert!(
+                matches!(parse(disk, offset), Err(VerifyError::InvalidBundleStructure(msg)) if msg == error)
+            );
+        }
+    }
+
+    fn complete_zip64() -> Vec<u8> {
+        let name = b"Meowoo.app/Contents/example";
+        let mut zip = build_synthetic_zip(&[(
+            std::str::from_utf8(name).unwrap(),
+            b"123456789",
+            0o100644,
+            None,
+        )]);
+        zip.truncate(zip.len() - 22);
+        let mut central = zip.split_off(30 + name.len() + 9);
+        let crc = 0xcbf43926u32.to_le_bytes();
+        zip[4] = 45;
+        zip[14..18].copy_from_slice(&crc);
+        zip[18..26].fill(0xff);
+        zip[28] = 20;
+        let data = zip.split_off(30 + name.len());
+        zip.extend([1, 0, 16, 0]);
+        zip.extend(9u64.to_le_bytes());
+        zip.extend(9u64.to_le_bytes());
+        zip.extend(data);
+        let cd_start = zip.len() as u64;
+
+        central[6] = 45;
+        central[16..20].copy_from_slice(&crc);
+        central[20..28].fill(0xff);
+        central[30] = 32;
+        central[34..36].fill(0xff);
+        central[42..46].fill(0xff);
+        central.extend([1, 0, 28, 0]);
+        central.extend(9u64.to_le_bytes());
+        central.extend(9u64.to_le_bytes());
+        central.extend(0u64.to_le_bytes());
+        central.extend(0u32.to_le_bytes());
+        zip.extend(&central);
+
+        let record = zip.len() as u64;
+        zip.extend(ZIP64_EOCD_SIG);
+        zip.extend(44u64.to_le_bytes());
+        zip.extend([45, 3, 45, 0]);
+        zip.extend([0; 8]);
+        zip.extend(1u64.to_le_bytes());
+        zip.extend(1u64.to_le_bytes());
+        zip.extend((central.len() as u64).to_le_bytes());
+        zip.extend(cd_start.to_le_bytes());
+        zip.extend(ZIP64_LOCATOR_SIG);
+        zip.extend(0u32.to_le_bytes());
+        zip.extend(record.to_le_bytes());
+        zip.extend(1u32.to_le_bytes());
+        zip.extend(ZIP_EOCD_SIG);
+        zip.extend([0xff; 16]);
+        zip.extend([0; 2]);
+        zip
+    }
+
+    #[test]
+    fn complete_zip64_accepts_single_volume_and_requires_every_sentinel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("archive.zip");
+        let valid = complete_zip64();
+        let inspect = |bytes: &[u8]| {
+            fs::write(&path, bytes).unwrap();
+            inspect_zip_archive_safety(&path)
+        };
+        inspect(&valid).unwrap();
+        let record = valid.len() - 22 - 20 - 56;
+        let central = read_u64_le(&valid, record + 48).unwrap() as usize;
+        let extra = record - 32;
+        let local_extra = 30 + usize::from(read_u16_le(&valid, 26).unwrap());
+        let mut partial = valid.clone();
+        partial[central + 34..central + 36].fill(0);
+        partial[central + 42..central + 46].fill(0);
+        partial[extra + 2] = 16;
+        partial[extra + 20..record].fill(0);
+        let end = partial.len() - 22;
+        partial[end + 4..end + 8].fill(0);
+        partial[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
+        inspect(&partial).unwrap();
+        for (index, value) in [
+            (local_extra, 2),
+            (local_extra + 2, 15),
+            (28, 0),
+            (record + 56, 0),
+            (extra, 2),
+            (extra + 2, 7),
+            (extra + 2, 15),
+            (extra + 2, 23),
+            (extra + 2, 27),
+            (record - 4, 1),
+            (record + 4, 43),
+            (record + 56 + 4, 1),
+            (record + 56 + 16, 2),
+            (central + 34, 1),
+        ] {
+            let mut broken = valid.clone();
+            broken[index] = value;
+            assert!(
+                inspect(&broken).is_err(),
+                "accepted invalid byte at {index}"
+            );
+        }
+        let mut local_only = valid[..extra].to_vec();
+        local_only[central + 20..central + 28].copy_from_slice(&[9, 0, 0, 0, 9, 0, 0, 0]);
+        local_only[central + 30..central + 36].fill(0);
+        local_only[central + 42..central + 46].fill(0);
+        local_only.extend(ZIP_EOCD_SIG);
+        local_only.extend([0, 0, 0, 0, 1, 0, 1, 0]);
+        local_only.extend(((extra - central) as u32).to_le_bytes());
+        local_only.extend((central as u32).to_le_bytes());
+        local_only.extend([0, 0]);
+        inspect(&local_only).unwrap();
+        local_only[local_extra + 2] = 8;
+        assert!(inspect(&local_only).is_err());
+
+        local_only[central + 6] = 20;
+        assert!(inspect(&local_only).is_err());
+        local_only[local_extra + 2] = 16;
+        inspect(&local_only).unwrap();
+
+        let mut classic = build_synthetic_zip(&[("Meowoo.app/x", b"", 0o100644, None)]);
+        let end = classic.len() - 22;
+        classic[end + 8..end + 10].fill(0xff);
+        assert!(inspect(&classic).is_err());
+    }
+
+    #[test]
+    fn zip64_requires_all_and_only_sentinel_fields_in_order() {
+        let sentinel = u64::from(u32::MAX);
+        let parse = |extra: &[u8]| {
+            let [size, compressed, offset] = parse_zip64_extra(extra, [sentinel, 17, sentinel], 0)?;
+            Ok::<_, VerifyError>((size, compressed, offset))
+        };
+        let mut extra = vec![7, 0, 1, 0, 0, 1, 0, 16, 0];
+        extra.extend_from_slice(&23u64.to_le_bytes());
+        extra.extend_from_slice(&45u64.to_le_bytes());
+        assert_eq!(parse(&extra).unwrap(), (23, 17, 45));
+        for end in 0..extra.len() {
+            assert!(parse(&extra[..end]).is_err());
+        }
+        extra[7] = 8;
+        assert!(parse(&extra).is_err());
+    }
+
+    #[test]
+    fn only_app_children_can_host_symlinks_and_failed_unpack_leaves_no_private_copy() {
+        for path in [
+            "../Meowoo.app",
+            "D:/Meowoo.app",
+            "unrelated/../x",
+            "Meowoo.app/a//b",
+        ] {
+            assert!(matches!(
+                zip_entry_parent_depth(path),
+                Err(VerifyError::InvalidBundleStructure(msg)) if msg == format!("ZIP 包含路径遍历或非法段: {path}")
+            ));
+        }
+        assert_eq!(zip_entry_parent_depth("Meowoo.app").unwrap(), None);
+        assert_eq!(zip_entry_parent_depth("__MACOSX/a").unwrap(), None);
+        assert_eq!(zip_entry_parent_depth("Meowoo.app/a").unwrap(), Some(0));
+        assert_eq!(zip_entry_parent_depth("Meowoo.app/a/b").unwrap(), Some(1));
+        assert!(validate_relative_symlink_within_bundle(0, "../escape").is_err());
+        assert!(validate_relative_symlink_within_bundle(1, "../sibling").is_ok());
+        let tmp = tempfile::tempdir().unwrap();
+        let zip = tmp.path().join("bad.zip");
+        fs::write(&zip, b"invalid").unwrap();
+        let out = tmp.path().join("out");
+        assert!(
+            unpack_and_verify_app_bundle(&zip, &out, "1.0.0", &BundleCodeSignPolicy::Skip).is_err()
+        );
+        assert_eq!(fs::read_dir(out).unwrap().count(), 0);
+        assert_eq!(fs::read(zip).unwrap(), b"invalid");
+    }
 
     fn test_keypair() -> ([u8; 32], String) {
         let seed = [7u8; 32];
@@ -1415,6 +1364,16 @@ mod tests {
             expected_vk
         );
         assert_eq!(parse_verifying_key_base64(&pem).unwrap(), expected_vk);
+        for invalid in [
+            format!("{PEM_PUBLIC_KEY_BEGIN}\n{raw_b64}\n{PEM_PUBLIC_KEY_END}"),
+            format!("junk\n{pem}"),
+            format!("{pem}\njunk"),
+        ] {
+            assert!(matches!(
+                parse_verifying_key_base64(&invalid),
+                Err(VerifyError::InvalidPublicKey)
+            ));
+        }
 
         assert!(matches!(
             parse_verifying_key_base64(""),

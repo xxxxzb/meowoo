@@ -368,21 +368,72 @@ fn check_transition_invariants(
         format_trace(trace)
     );
 
-    // A2: Stale op_id events ALWAYS leave state unchanged and emit ZERO effects.
-    if is_stale_op {
+    // A2: The operation ID and the callback phase are independent fences.
+    let wrong_phase = match event {
+        AppUpdateEvent::CheckFoundUpToDate { .. }
+        | AppUpdateEvent::CheckFoundNewer { .. }
+        | AppUpdateEvent::CheckFailed { .. } => {
+            !matches!(before.status, AppUpdateStatus::Checking { .. })
+        }
+        AppUpdateEvent::DownloadProgress { .. } | AppUpdateEvent::DownloadFinished { .. } => {
+            !matches!(before.status, AppUpdateStatus::Downloading { .. })
+        }
+        AppUpdateEvent::VerifySucceeded { .. } => {
+            !matches!(before.status, AppUpdateStatus::Verifying { .. })
+        }
+        AppUpdateEvent::DownloadOrVerifyFailed { .. } => !matches!(
+            before.status,
+            AppUpdateStatus::Downloading { .. } | AppUpdateStatus::Verifying { .. }
+        ),
+        _ => false,
+    };
+    if is_stale_op || wrong_phase {
+        assert_eq!(
+            before.active_op_id(),
+            after.active_op_id(),
+            "A2 violated: rejected event {ev_name} changed operation ID\nTrace: {}",
+            format_trace(trace)
+        );
         assert_eq!(
             state_key(before),
             state_key(after),
-            "A2 violated: stale event {ev_name} mutated state from {:?} to {:?}\nTrace: {}",
+            "A2 violated: rejected event {ev_name} mutated state from {:?} to {:?}\nTrace: {}",
             before.status,
             after.status,
             format_trace(trace)
         );
         assert!(
             effects.is_empty(),
-            "A2 violated: stale event {ev_name} emitted effects {effects:?}\nTrace: {}",
+            "A2 violated: rejected event {ev_name} emitted effects {effects:?}\nTrace: {}",
             format_trace(trace)
         );
+    }
+
+    match effects {
+        [
+            AppUpdateEffect::StartCheck { op_id, .. }
+            | AppUpdateEffect::StartDownloadAndVerify { op_id, .. },
+        ] => {
+            assert_eq!(
+                after.active_op_id(),
+                Some(*op_id),
+                "effect ID mismatch: {}",
+                format_trace(trace)
+            );
+            assert_ne!(
+                before.active_op_id(),
+                Some(*op_id),
+                "reused active ID: {}",
+                format_trace(trace)
+            );
+        }
+        _ if after.active_op_id().is_some() => assert_eq!(
+            before.active_op_id(),
+            after.active_op_id(),
+            "unexpected ID change: {}",
+            format_trace(trace)
+        ),
+        _ => {}
     }
 
     // A3: ManualOnly NEVER enters Downloading/Verifying/ReadyToRestart/Installing and NEVER starts download/apply.

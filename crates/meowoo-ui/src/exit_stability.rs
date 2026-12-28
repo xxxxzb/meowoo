@@ -33,32 +33,22 @@ impl ExitStability {
 
     fn track_exit(&mut self, name: &str) {
         if self.node != name {
-            *self = Self {
-                node: name.to_owned(),
-                since: self.since,
-                ..Self::default()
-            };
+            self.reset(self.since, false);
+            self.node = name.to_owned();
         }
     }
 
     pub(crate) fn observe(&mut self, app: &AppState, event: &BackendEvent, now: u64) {
+        use BackendEvent::*;
         match event {
-            BackendEvent::CoreStatus(status) if status != &app.core_status => {
-                self.reset(now, false);
-            }
-            BackendEvent::Subscriptions(_, active)
-                if self.switching || active != &app.settings.active_subscription_id =>
-            {
-                self.reset(now, false);
-            }
-            BackendEvent::Settings(settings)
-                if self.switching
-                    || settings.active_subscription_id != app.settings.active_subscription_id =>
+            CoreStatus(status) if status != &app.core_status => self.reset(now, false),
+            Subscriptions(..) | Settings(_)
+                if self.switching || crate::state::subscription_changed(app, event) =>
             {
                 self.reset(now, false);
             }
             _ if self.switching => {}
-            BackendEvent::Statistics(stats) => {
+            Statistics(stats) => {
                 let name = app.resolved_exit().name;
                 self.track_exit(&name);
                 if !can_observe(app, &name) || app.settings.log_level > LogLevel::Warning {
@@ -66,36 +56,33 @@ impl ExitStability {
                     self.last_flow = None;
                     return;
                 }
-                let Some(total) = stats.proxies.get(&self.node) else {
-                    if self
-                        .download
-                        .is_none_or(|(sampled, previous)| previous == 0 || !recent(sampled, now))
-                    {
-                        self.download = Some((now, 0));
+                let previous = self.download.filter(|(sampled, _)| recent(*sampled, now));
+                if let Some(total) = stats.proxies.get(&self.node) {
+                    if previous.is_some_and(|(_, bytes)| total.download > bytes) {
+                        self.last_flow = Some(now);
                     }
-                    return;
-                };
-                if let Some((sampled, previous)) = self.download
-                    && recent(sampled, now)
-                    && total.download > previous
-                {
-                    self.last_flow = Some(now);
+                    self.download = Some((now, total.download));
+                } else if previous.is_none_or(|(_, bytes)| bytes == 0) {
+                    self.download = Some((now, 0));
                 }
-                self.download = Some((now, total.download));
             }
-            BackendEvent::LogsBatch(entries) => {
+            LogsBatch(entries) => {
                 let mut exit = None;
                 for entry in entries {
                     let Some(node) = failed_node(app, entry) else {
                         continue;
                     };
-                    let name = exit.get_or_insert_with(|| app.resolved_exit().name);
+                    let Some(name) = exit.get_or_insert_with(|| {
+                        let name = app.resolved_exit().name;
+                        can_observe(app, &name).then_some(name)
+                    }) else {
+                        return;
+                    };
+                    if node != name.as_str() {
+                        continue;
+                    }
                     let second = log_second(&entry.timestamp, now);
-                    if node == name.as_str()
-                        && can_observe(app, name)
-                        && second >= self.since
-                        && recent(second, now)
-                    {
+                    if second >= self.since && recent(second, now) {
                         self.track_exit(name);
                         *self.failures.entry(second).or_default() += 1;
                     }
@@ -107,22 +94,16 @@ impl ExitStability {
 
     pub(crate) fn expire(&mut self, now: u64) -> bool {
         let previous = (self.last_flow, self.failures.len());
-        if self.last_flow.is_some_and(|second| !recent(second, now)) {
-            self.last_flow = None;
-        }
-        while self
-            .failures
+        self.last_flow = self.last_flow.filter(|&second| recent(second, now));
+        let failures = &mut self.failures;
+        while failures
             .first_key_value()
-            .is_some_and(|(&second, _)| !recent(second, now))
+            .is_some_and(|(&t, _)| !recent(t, now))
         {
-            self.failures.pop_first();
+            failures.pop_first();
         }
-        while self
-            .failures
-            .last_key_value()
-            .is_some_and(|(&second, _)| second > now)
-        {
-            self.failures.pop_last();
+        while failures.last_key_value().is_some_and(|(&t, _)| t > now) {
+            failures.pop_last();
         }
         previous != (self.last_flow, self.failures.len())
     }
@@ -179,6 +160,7 @@ fn failed_node<'a>(app: &AppState, entry: &'a LogEntry) -> Option<&'a str> {
         return None;
     }
     let (_, detail) = entry.message.split_once(" dial error using ")?;
+    let nodes = &app.proxies.proxies;
     let delimiter = " → ";
     for (end, _) in detail.rmatch_indices(": ") {
         let route = &detail[..end];
@@ -189,15 +171,102 @@ fn failed_node<'a>(app: &AppState, entry: &'a LogEntry) -> Option<&'a str> {
             if name == "DIRECT" {
                 return None;
             }
-            if app
-                .proxies
-                .proxies
-                .get(name)
-                .is_some_and(|proxy| !proxy.is_group())
-            {
+            if nodes.get(name).is_some_and(|proxy| !proxy.is_group()) {
                 return Some(name);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meowoo_model::{StatisticsSnapshot, ThemePreference};
+
+    #[test]
+    fn missing_totals_preserve_only_a_recent_nonzero_baseline() {
+        let app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let node = app.resolved_exit().name;
+        let mut monitor = ExitStability::default();
+        let mut stats = StatisticsSnapshot::default();
+        stats.proxies.entry(node.clone()).or_default().download = 10;
+        let empty = BackendEvent::Statistics(StatisticsSnapshot::default());
+        monitor.observe(&app, &BackendEvent::Statistics(stats.clone()), 10);
+        monitor.observe(&app, &empty, 309);
+        assert_eq!(monitor.download, Some((10, 10)));
+        monitor.observe(&app, &empty, 310);
+        assert_eq!(monitor.download, Some((310, 0)));
+        monitor.observe(&app, &empty, 311);
+        assert_eq!(monitor.download, Some((311, 0)));
+        monitor.observe(&app, &BackendEvent::Statistics(stats), 312);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Flowing));
+        assert!(monitor.expire(311));
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Waiting));
+    }
+
+    #[test]
+    fn settings_confirmation_resumes_observation_even_when_switch_was_rejected() {
+        let app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let node = app.resolved_exit().name;
+        let mut monitor = ExitStability::default();
+        let failure = |timestamp: &str| LogEntry {
+            level: LogLevel::Warning,
+            message: format!("Tun example.org:443 dial error using {node}: timed out"),
+            timestamp: timestamp.into(),
+            ..Default::default()
+        };
+        let batch = BackendEvent::LogsBatch(vec![
+            failure("00:00:19"),
+            failure("00:00:20"),
+            failure("00:00:20"),
+        ]);
+        let same = BackendEvent::Settings(Box::new(app.settings.clone()));
+        monitor.reset(10, true);
+        monitor.observe(&app, &batch, 20);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Waiting));
+        monitor.observe(&app, &same, 20);
+        monitor.observe(&app, &batch, 21);
+        monitor.observe(&app, &same, 22);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Failures(2)));
+        let mut settings = app.settings.clone();
+        settings.active_subscription_id = Some("other".into());
+        monitor.observe(&app, &BackendEvent::Settings(Box::new(settings)), 23);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Waiting));
+    }
+
+    #[test]
+    fn resuming_observation_requires_fresh_flow_and_ignores_offline_failures() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let node = app.resolved_exit().name;
+        let mut monitor = ExitStability::default();
+        let sample = |bytes| {
+            let mut stats = StatisticsSnapshot::default();
+            stats.proxies.entry(node.clone()).or_default().download = bytes;
+            BackendEvent::Statistics(stats)
+        };
+        monitor.observe(&app, &sample(10), 1);
+        monitor.observe(&app, &sample(20), 2);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Flowing));
+
+        app.settings.log_level = LogLevel::Error;
+        monitor.observe(&app, &sample(30), 3);
+        assert_eq!(monitor.status(&app, &node), None);
+        app.settings.log_level = LogLevel::Warning;
+        let running = std::mem::replace(&mut app.core_status, meowoo_model::CoreStatus::Stopped);
+        let failure = BackendEvent::LogsBatch(vec![LogEntry {
+            level: LogLevel::Error,
+            message: format!("Tun example.test:443 dial error using {node}: timed out"),
+            timestamp: "00:00:04".into(),
+            ..Default::default()
+        }]);
+        monitor.observe(&app, &failure, 4);
+        app.core_status = running;
+        monitor.observe(&app, &sample(40), 5);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Waiting));
+        monitor.observe(&app, &sample(41), 6);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Flowing));
+        monitor.observe(&app, &failure, 7);
+        assert_eq!(monitor.status(&app, &node), Some(Observation::Failures(1)));
+    }
 }

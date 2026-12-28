@@ -121,7 +121,7 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
         }
     });
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(128);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -182,7 +182,7 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     let refused_url =
         format!("http://127.0.0.1:{closed_port}/api/v1/subscribe?token=super-secret-xyz");
     cmd_tx
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "sub-refused".into(),
             url: refused_url.clone(),
         })
@@ -202,7 +202,7 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     assert!(!d1.contains("/api/v1/subscribe"));
 
     cmd_tx
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "sub-refused".into(),
             url: refused_url,
         })
@@ -214,7 +214,7 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     assert!(!d2.contains("super-secret-xyz"));
 
     cmd_tx
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "sub-502".into(),
             url: format!("http://127.0.0.1:{http_port}/profile?token=secret-502"),
         })
@@ -230,7 +230,7 @@ async fn backend_subscription_download_failure_and_retry_emit_chinese_summary_an
     assert!(!d3.contains("secret-502"));
     assert!(!d3.contains("/profile"));
 
-    cmd_tx.send(UiCommand::Quit).expect("quit actor");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit actor");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")
@@ -249,7 +249,7 @@ fn profile_or_notify_keeps_raw_io_error_out_of_collapsed_summary() {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(8);
     let emit = Emitter {
         tx: ev_tx.into(),
-        waker: Arc::new(Mutex::new(None)),
+        waker: Some(Default::default()),
     };
 
     assert!(profile_or_notify(&dirs, &settings, &emit).is_err());
@@ -294,4 +294,75 @@ async fn read_local_profile_bounded_rejects_oversized_files_and_reads_valid_ones
         .await
         .expect_err("oversized profile must be rejected");
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn suffix_selection_matches_linear_search_for_dense_and_malformed_ids() {
+    let meta = |id: String| SubscriptionMeta {
+        id,
+        ..Default::default()
+    };
+    let mut existing = vec![meta("links".into())];
+    for raw in [
+        "-01",
+        "-+1",
+        "-0",
+        "-1-",
+        "--1",
+        "-18446744073709551616",
+        "1-1",
+    ] {
+        existing.push(meta(format!("links{raw}")));
+    }
+    for n in (1..=128).rev() {
+        existing.push(meta(format!("links-{n}")));
+        let expected = (1..)
+            .map(|i| format!("links-{i}"))
+            .find(|id| !existing.iter().any(|s| s.id == *id))
+            .unwrap();
+        assert_eq!(available_id("links".into(), &existing), expected);
+    }
+    let dense: Vec<_> = (1..=10000)
+        .rev()
+        .map(|i| meta(format!("links-{i}")))
+        .chain([meta("links".into())])
+        .collect();
+    assert_eq!(available_id("links".into(), &dense), "links-10001");
+    for missing in [1, 63, 127, 128, 129, 255, 256, 257, 488, 512] {
+        let mut shuffled: Vec<_> = (0..512)
+            .map(|n| (n * 173) % 512 + 1)
+            .filter(|&n| n != missing)
+            .map(|n| meta(format!("links-{n}")))
+            .collect();
+        shuffled.extend([meta("links".into()), meta("links-0512".into())]);
+        let expected = (1..)
+            .map(|n| format!("links-{n}"))
+            .find(|id| !shuffled.iter().any(|s| s.id == *id))
+            .unwrap();
+        assert_eq!(available_id("links".into(), &shuffled), expected);
+    }
+}
+
+#[test]
+fn suffix_selection_finds_first_hole_even_if_subscriptions_are_out_of_order() {
+    for (ids, expected) in [
+        (vec!["local-123-1"], "local-123"),
+        (
+            vec!["local-123-2", "local-123-1", "local-123", "local-123-4"],
+            "local-123-3",
+        ),
+        (
+            vec!["local-123", "local-123-01", "local-123-2", "local-1234-1"],
+            "local-123-1",
+        ),
+    ] {
+        let existing: Vec<_> = ids
+            .into_iter()
+            .map(|id| SubscriptionMeta {
+                id: id.into(),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(available_id("local-123".into(), &existing), expected);
+    }
 }

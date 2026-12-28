@@ -3,11 +3,12 @@
 //! Supports `ss://`, `trojan://`, `vless://`, `vmess://`, `hysteria2://`, `hy2://`, and `anytls://`
 //! without sending credentials to any third-party conversion server.
 
-use std::collections::{BTreeMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use url::Url;
 
 const RESERVED_PROXY_NAMES: &[&str] = &[
@@ -24,526 +25,322 @@ const RESERVED_PROXY_NAMES: &[&str] = &[
 /// Returns true if `input` starts with a recognized proxy share link scheme.
 #[must_use]
 pub fn looks_like_proxy_uri(input: &str) -> bool {
-    let lower = input
-        .trim_start_matches('\u{feff}')
-        .trim()
-        .to_ascii_lowercase();
-    meowoo_model::PROXY_URI_SCHEMES
-        .iter()
-        .any(|s| lower.starts_with(s))
+    proxy_scheme(clean_link(input)).is_some()
 }
 
-/// Attempts to parse plaintext or Base64-encoded proxy URI lines into a Clash YAML profile.
-/// Returns `(yaml, node_count)` when at least one valid node is extracted.
+fn clean_link(line: &str) -> &str {
+    line.trim_start_matches('\u{feff}').trim()
+}
+
+fn proxy_scheme(uri: &str) -> Option<&'static str> {
+    meowoo_model::PROXY_URI_SCHEMES
+        .iter()
+        .copied()
+        .find(|scheme| {
+            uri.get(..scheme.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+        })
+}
+
+/// Converts plaintext or Base64 share links to a Clash YAML profile and node count.
 #[must_use]
 pub fn convert_uri_subscription_to_yaml(raw: &str) -> Option<(String, usize)> {
-    let text = raw.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
-        return None;
-    }
+    let (value, count) = subscription_from_uris(raw)?;
+    Some((serde_saphyr::to_string(&value).ok()?, count))
+}
 
-    let decoded_raw = if text.lines().any(looks_like_proxy_uri) {
-        text.to_string()
+pub(crate) fn subscription_from_uris(raw: &str) -> Option<(serde_json::Map<String, Value>, usize)> {
+    let text = clean_link(raw);
+    let lines = if text.contains(':') {
+        Cow::Borrowed(text)
     } else {
-        decode_base64_utf8(text)?
+        Cow::Owned(decode_base64_utf8(text)?)
     };
-    let decoded = decoded_raw.trim_start_matches('\u{feff}');
-
-    let mut proxies: Vec<Value> = Vec::new();
-    let mut used_names: HashSet<String> = RESERVED_PROXY_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
+    let mut proxies: Vec<_> = lines
+        .lines()
+        .map(clean_link)
+        .filter_map(parse_single_uri)
+        .filter(|node| !crate::config_gen::is_notice_entry(node))
         .collect();
-
-    for line in decoded.lines() {
-        let trimmed = line.trim_start_matches('\u{feff}').trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(mut node) = parse_single_uri(trimmed) {
-            let base_name = node
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Node")
-                .to_string();
-            if crate::config_gen::is_subscription_notice(&base_name) {
-                continue;
-            }
-            let unique_name = deduplicate_name(&base_name, &mut used_names);
-            if let Some(obj) = node.as_object_mut() {
-                obj.insert("name".into(), Value::String(unique_name));
-            }
-            proxies.push(node);
-        }
-    }
-
-    if proxies.is_empty() {
+    drop(lines);
+    let count = proxies.len();
+    if count == 0 {
         return None;
     }
-
-    let names: Vec<Value> = proxies
-        .iter()
-        .filter_map(|p| p.get("name").cloned())
-        .collect();
-    let mut select_members = vec![Value::String("自动选择".into())];
-    select_members.extend(names.clone());
-    select_members.push(Value::String("DIRECT".into()));
-
-    let mut root: BTreeMap<String, Value> = BTreeMap::new();
-    root.insert("proxies".into(), Value::Array(proxies));
-    root.insert(
-        "proxy-groups".into(),
-        json!([
-            {
-                "name": "节点选择",
-                "type": "select",
-                "proxies": select_members,
-            },
+    let mut members = Vec::with_capacity(count + 2);
+    members.push("自动选择");
+    let mut next_suffix = HashMap::with_capacity(count);
+    for node in &mut proxies {
+        let Value::String(name) = &mut node["name"] else {
+            return None;
+        };
+        members.push(deduplicate_name(name, &mut next_suffix));
+    }
+    drop(next_suffix);
+    members.push("DIRECT");
+    let mut root = json!({
+        "proxy-groups": [
+            {"name": "节点选择", "type": "select", "proxies": members},
             {
                 "name": "自动选择",
                 "type": "url-test",
-                "proxies": names,
+                "proxies": &members[1..=count],
                 "url": "https://www.gstatic.com/generate_204",
                 "interval": 300,
             }
-        ]),
-    );
-    root.insert("rules".into(), json!(["MATCH,节点选择"]));
-
-    let count = root["proxies"].as_array().map_or(0, Vec::len);
-    let yaml = serde_saphyr::to_string(&root).ok()?;
-    Some((yaml, count))
+        ],
+        "rules": ["MATCH,节点选择"],
+    });
+    root["proxies"] = Value::Array(proxies);
+    let Value::Object(profile) = root else {
+        return None;
+    };
+    Some((profile, count))
 }
 
-fn is_reserved_proxy_name(name: &str) -> bool {
-    RESERVED_PROXY_NAMES
-        .iter()
-        .any(|reserved| reserved.eq_ignore_ascii_case(name))
-}
-
-fn deduplicate_name(base: &str, used: &mut HashSet<String>) -> String {
-    if !is_reserved_proxy_name(base) && used.insert(base.to_string()) {
-        return base.to_string();
+fn deduplicate_name<'a>(name: &'a mut String, next: &mut HashMap<&'a str, u16>) -> &'a str {
+    let trimmed = name.trim();
+    let base = if trimmed.is_empty() { "Node" } else { trimmed };
+    let start = next.get(base).copied().or_else(|| {
+        RESERVED_PROXY_NAMES
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(base))
+            .then_some(2)
+    });
+    if let Some(start) = start {
+        let len = base.len();
+        let Some((n, unique)) = (start..=9999)
+            .map(|n| (n, format!("{base} ({n})")))
+            .find(|(_, s)| !next.contains_key(s.as_str()))
+        else {
+            *name = format!("{base}-dup");
+            return name;
+        };
+        *name = unique;
+        next.insert(&name[..len], n + 1);
+    } else if trimmed.is_empty() || trimmed.len() != name.len() {
+        *name = base.to_owned();
     }
-    for n in 2..=9999 {
-        let candidate = format!("{base} ({n})");
-        if used.insert(candidate.clone()) {
-            return candidate;
-        }
-    }
-    format!("{base}-dup")
+    next.insert(name, 2);
+    name
 }
 
 fn decode_base64_utf8(input: &str) -> Option<String> {
-    let compact: String = input.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty() {
+    let input = if input.contains(char::is_whitespace) {
+        Cow::Owned(input.split_whitespace().collect::<String>())
+    } else {
+        Cow::Borrowed(input)
+    };
+    if input.is_empty() {
         return None;
     }
-    let bytes = STANDARD
-        .decode(&compact)
-        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
-        .or_else(|_| URL_SAFE.decode(&compact))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
-        .ok()?;
-    String::from_utf8(bytes).ok()
-}
-
-fn parse_single_uri(uri: &str) -> Option<Value> {
-    let lower = uri.to_ascii_lowercase();
-    if lower.starts_with("ss://") {
-        parse_ss(uri)
-    } else if lower.starts_with("trojan://") {
-        parse_trojan(uri)
-    } else if lower.starts_with("vless://") {
-        parse_vless(uri)
-    } else if lower.starts_with("vmess://") {
-        parse_vmess(uri)
-    } else if lower.starts_with("hysteria2://") || lower.starts_with("hy2://") {
-        parse_hysteria2(uri)
-    } else if lower.starts_with("anytls://") {
-        parse_anytls(uri)
-    } else {
-        None
-    }
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
+    let engine = match (input.contains(['-', '_']), input.ends_with('=')) {
+        (false, true) => STANDARD,
+        (false, false) => STANDARD_NO_PAD,
+        (true, true) => URL_SAFE,
+        (true, false) => URL_SAFE_NO_PAD,
+    };
+    String::from_utf8(engine.decode(input.as_bytes()).ok()?).ok()
 }
 
 fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+    if !s.contains('%') {
+        return s.to_owned();
+    }
+    let mut parts = s.split('%');
+    let mut out = Vec::with_capacity(s.len());
+    out.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
+    for part in parts {
+        let mut decoded = [0];
+        if let Some((pair, rest)) = part.as_bytes().split_at_checked(2)
+            && hex::decode_to_slice(pair, &mut decoded).is_ok()
         {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
+            out.push(decoded[0]);
+            out.extend_from_slice(rest);
+        } else {
+            out.push(b'%');
+            out.extend_from_slice(part.as_bytes());
         }
-        out.push(bytes[i]);
-        i += 1;
     }
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-fn strip_scheme_ci<'a>(uri: &'a str, scheme: &str) -> Option<&'a str> {
-    let prefix = uri.get(..scheme.len())?;
-    prefix
-        .eq_ignore_ascii_case(scheme)
-        .then(|| &uri[scheme.len()..])
+fn clean_host(host: &str) -> Option<&str> {
+    let host = crate::unbracketed(host.trim());
+    (!host.is_empty()).then_some(host)
 }
 
-fn clean_host(host: &str) -> Option<String> {
-    let trimmed = host.trim();
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    (!unbracketed.is_empty()).then(|| unbracketed.to_string())
-}
-
-fn extract_userinfo_password(url: &Url) -> String {
-    let user = percent_decode(url.username());
-    match url.password() {
-        Some(pass) => format!("{user}:{}", percent_decode(pass)),
-        None => user,
+fn proxy_node(kind: &str, label: &str, server: &str, port: u16, name: Option<String>) -> Value {
+    let mut node = json!({"type":kind, "server":server, "port":port});
+    node["name"] = name
+        .unwrap_or_else(|| format!("{label} {server}:{port}"))
+        .into();
+    if kind != "hysteria2" {
+        node["udp"] = true.into();
     }
+    node
 }
 
-fn parse_ss_host_port(hostport: &str) -> Option<(String, u16)> {
-    let authority = hostport.trim().trim_end_matches('/');
-    // Use non-special `ss://` scheme so `url::Url` never drops default HTTP/HTTPS ports like 80/443.
-    let parsed = Url::parse(&format!("ss://{authority}")).ok()?;
-    let server = parsed.host_str().and_then(clean_host)?;
-    let port = parsed.port()?;
-    Some((server, port))
-}
-
-fn query_map(url: &Url) -> BTreeMap<String, String> {
-    url.query_pairs()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.into_owned()))
-        .collect()
-}
-
-fn is_truthy(val: Option<&String>) -> bool {
-    matches!(
-        val.map(|s| s.to_ascii_lowercase()).as_deref(),
-        Some("1" | "true" | "yes")
-    )
-}
-
-fn parse_ss(uri: &str) -> Option<Value> {
-    let rest = strip_scheme_ci(uri, "ss://")?;
-    let (main, frag) = match rest.split_once('#') {
-        Some((m, f)) => (m, Some(percent_decode(f))),
-        None => (rest, None),
-    };
-    let (main_no_q, _q) = main.split_once('?').unwrap_or((main, ""));
-
-    let (method, password, server, port) = if let Some((userinfo, hostport)) =
-        main_no_q.split_once('@')
-    {
-        let decoded_ui = decode_base64_utf8(userinfo).unwrap_or_else(|| percent_decode(userinfo));
-        let (m, p) = decoded_ui.split_once(':')?;
-        let (server, port) = parse_ss_host_port(hostport)?;
-        (m.to_string(), p.to_string(), server, port)
+fn parse_ss(rest: &str) -> Option<Value> {
+    let (main, frag) = rest
+        .split_once('#')
+        .map_or((rest, None), |(m, f)| (m, Some(percent_decode(f))));
+    let main = main.split_once('?').map_or(main, |(m, _)| m);
+    let decoded;
+    let (userinfo, authority) = if let Some((user, host)) = main.split_once('@') {
+        decoded = decode_base64_utf8(user).unwrap_or_else(|| percent_decode(user));
+        (decoded.as_str(), host)
     } else {
-        let decoded = decode_base64_utf8(main_no_q)?;
-        let (ui, hostport) = decoded.rsplit_once('@')?;
-        let (m, p) = ui.split_once(':')?;
-        let (server, port) = parse_ss_host_port(hostport)?;
-        (m.to_string(), p.to_string(), server, port)
+        decoded = decode_base64_utf8(main)?;
+        decoded.rsplit_once('@')?
     };
-
-    let name = frag.unwrap_or_else(|| format!("SS {server}:{port}"));
-    Some(json!({
-        "name": name,
-        "type": "ss",
-        "server": server,
-        "port": port,
-        "cipher": method,
-        "password": password,
-        "udp": true,
-    }))
+    let (method, password) = userinfo.split_once(':')?;
+    // Non-special scheme preserves explicit ports 80 and 443.
+    let authority = authority.trim().trim_end_matches('/');
+    let url = Url::parse(&format!("ss://{authority}")).ok()?;
+    let server = clean_host(url.host_str()?)?;
+    let port = url.port()?;
+    let mut node = proxy_node("ss", "SS", server, port, frag);
+    node["cipher"] = method.into();
+    node["password"] = password.into();
+    Some(node)
 }
 
-fn parse_trojan(uri: &str) -> Option<Value> {
-    let url = Url::parse(uri).ok()?;
-    let server = url.host_str().and_then(clean_host)?;
-    let port = url.port().unwrap_or(443);
-    let password = extract_userinfo_password(&url);
-    if password.is_empty() {
-        return None;
-    }
-    let q = query_map(&url);
-    let name = url
-        .fragment()
-        .map(percent_decode)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("Trojan {server}:{port}"));
-
-    let mut obj = Map::new();
-    obj.insert("name".into(), json!(name));
-    obj.insert("type".into(), json!("trojan"));
-    obj.insert("server".into(), json!(server));
-    obj.insert("port".into(), json!(port));
-    obj.insert("password".into(), json!(password));
-    obj.insert("udp".into(), json!(true));
-    if let Some(sni) = q.get("sni").or_else(|| q.get("peer"))
-        && !sni.is_empty()
-    {
-        obj.insert("sni".into(), json!(sni));
-    }
-    if is_truthy(q.get("allowinsecure").or_else(|| q.get("insecure"))) {
-        obj.insert("skip-cert-verify".into(), json!(true));
-    }
-    if let Some(fp) = q.get("fp")
-        && !fp.is_empty()
-    {
-        obj.insert("client-fingerprint".into(), json!(fp));
-    }
-    apply_transport_opts(&mut obj, &q);
-    Some(Value::Object(obj))
-}
-
-fn parse_vless(uri: &str) -> Option<Value> {
-    let url = Url::parse(uri).ok()?;
-    let server = url.host_str().and_then(clean_host)?;
-    let port = url.port().unwrap_or(443);
-    let uuid = percent_decode(url.username());
-    if uuid.is_empty() {
-        return None;
-    }
-    let q = query_map(&url);
-    let name = url
-        .fragment()
-        .map(percent_decode)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("VLESS {server}:{port}"));
-
-    let security = q.get("security").map(String::as_str).unwrap_or("none");
-    let mut obj = Map::new();
-    obj.insert("name".into(), json!(name));
-    obj.insert("type".into(), json!("vless"));
-    obj.insert("server".into(), json!(server));
-    obj.insert("port".into(), json!(port));
-    obj.insert("uuid".into(), json!(uuid));
-    obj.insert("udp".into(), json!(true));
-    obj.insert("tls".into(), json!(matches!(security, "tls" | "reality")));
-
-    if let Some(sni) = q.get("sni").or_else(|| q.get("servername"))
-        && !sni.is_empty()
-    {
-        obj.insert("servername".into(), json!(sni));
-    }
-    if let Some(flow) = q.get("flow")
-        && !flow.is_empty()
-    {
-        obj.insert("flow".into(), json!(flow));
-    }
-    if let Some(fp) = q.get("fp")
-        && !fp.is_empty()
-    {
-        obj.insert("client-fingerprint".into(), json!(fp));
-    }
-    if is_truthy(q.get("allowinsecure").or_else(|| q.get("insecure"))) {
-        obj.insert("skip-cert-verify".into(), json!(true));
-    }
-    if security == "reality" {
-        let mut ropts = Map::new();
-        if let Some(pbk) = q.get("pbk") {
-            ropts.insert("public-key".into(), json!(pbk));
-        }
-        if let Some(sid) = q.get("sid") {
-            ropts.insert("short-id".into(), json!(sid));
-        }
-        if !ropts.is_empty() {
-            obj.insert("reality-opts".into(), Value::Object(ropts));
-        }
-    }
-    apply_transport_opts(&mut obj, &q);
-    Some(Value::Object(obj))
-}
-
-fn parse_vmess(uri: &str) -> Option<Value> {
-    let payload = strip_scheme_ci(uri, "vmess://")?;
-    let decoded = decode_base64_utf8(payload)?;
-    let v: Value = serde_json::from_str(&decoded).ok()?;
-    let server = v.get("add").and_then(Value::as_str).and_then(clean_host)?;
-    let port: u16 = match v.get("port")? {
-        Value::Number(n) => n.as_u64()?.try_into().ok()?,
-        Value::String(s) => s.trim().parse().ok()?,
+fn parse_single_uri(uri: &str) -> Option<Value> {
+    let scheme = proxy_scheme(uri)?;
+    let payload = &uri[scheme.len()..];
+    let (kind, label) = match scheme {
+        "ss://" => return parse_ss(payload),
+        "vmess://" => return parse_vmess(payload),
+        "trojan://" => ("trojan", "Trojan"),
+        "vless://" => ("vless", "VLESS"),
+        "hysteria2://" | "hy2://" => ("hysteria2", "Hysteria2"),
+        "anytls://" => ("anytls", "AnyTLS"),
         _ => return None,
     };
-    let uuid = v.get("id").and_then(Value::as_str)?.to_string();
-    let alter_id: u64 = match v.get("aid") {
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
-        _ => 0,
-    };
-    let name = v
-        .get("ps")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("VMess {server}:{port}"));
-
-    let mut obj = Map::new();
-    obj.insert("name".into(), json!(name));
-    obj.insert("type".into(), json!("vmess"));
-    obj.insert("server".into(), json!(server));
-    obj.insert("port".into(), json!(port));
-    obj.insert("uuid".into(), json!(uuid));
-    obj.insert("alterId".into(), json!(alter_id));
-    obj.insert(
-        "cipher".into(),
-        json!(v.get("scy").and_then(Value::as_str).unwrap_or("auto")),
-    );
-    obj.insert("udp".into(), json!(true));
-
-    if v.get("tls").and_then(Value::as_str) == Some("tls") {
-        obj.insert("tls".into(), json!(true));
-        if let Some(sni) = v
-            .get("sni")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            obj.insert("servername".into(), json!(sni));
-        }
-    }
-    if let Some(net) = v.get("net").and_then(Value::as_str)
-        && net == "ws"
-    {
-        obj.insert("network".into(), json!("ws"));
-        let mut ws = Map::new();
-        if let Some(path) = v
-            .get("path")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            ws.insert("path".into(), json!(path));
-        }
-        if let Some(host) = v
-            .get("host")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            ws.insert("headers".into(), json!({ "Host": host }));
-        }
-        obj.insert("ws-opts".into(), Value::Object(ws));
-    }
-    Some(Value::Object(obj))
-}
-
-fn parse_hysteria2(uri: &str) -> Option<Value> {
-    let normalized = if let Some(rest) = strip_scheme_ci(uri, "hy2://") {
-        format!("hysteria2://{rest}")
-    } else {
-        uri.to_string()
-    };
-    let url = Url::parse(&normalized).ok()?;
-    let server = url.host_str().and_then(clean_host)?;
-    let port = url.port().unwrap_or(443);
-    let password = extract_userinfo_password(&url);
-    let q = query_map(&url);
-    let name = url
-        .fragment()
-        .map(percent_decode)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("Hysteria2 {server}:{port}"));
-
-    let mut obj = Map::new();
-    obj.insert("name".into(), json!(name));
-    obj.insert("type".into(), json!("hysteria2"));
-    obj.insert("server".into(), json!(server));
-    obj.insert("port".into(), json!(port));
-    obj.insert("password".into(), json!(password));
-    if let Some(sni) = q.get("sni")
-        && !sni.is_empty()
-    {
-        obj.insert("sni".into(), json!(sni));
-    }
-    if is_truthy(q.get("insecure").or_else(|| q.get("allowinsecure"))) {
-        obj.insert("skip-cert-verify".into(), json!(true));
-    }
-    if let Some(obfs) = q.get("obfs")
-        && !obfs.is_empty()
-    {
-        obj.insert("obfs".into(), json!(obfs));
-        if let Some(pw) = q.get("obfs-password") {
-            obj.insert("obfs-password".into(), json!(pw));
-        }
-    }
-    Some(Value::Object(obj))
-}
-
-fn parse_anytls(uri: &str) -> Option<Value> {
     let url = Url::parse(uri).ok()?;
-    let server = url.host_str().and_then(clean_host)?;
+    let server = clean_host(url.host_str()?)?;
     let port = url.port().unwrap_or(443);
-    let password = extract_userinfo_password(&url);
-    let q = query_map(&url);
-    let name = url
-        .fragment()
-        .map(percent_decode)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("AnyTLS {server}:{port}"));
-
-    let mut obj = Map::new();
-    obj.insert("name".into(), json!(name));
-    obj.insert("type".into(), json!("anytls"));
-    obj.insert("server".into(), json!(server));
-    obj.insert("port".into(), json!(port));
-    obj.insert("password".into(), json!(password));
-    obj.insert("udp".into(), json!(true));
-    if let Some(sni) = q.get("sni")
-        && !sni.is_empty()
-    {
-        obj.insert("sni".into(), json!(sni));
+    let vless = kind == "vless";
+    let transport = vless || kind == "trojan";
+    let mut credential = percent_decode(url.username());
+    if !vless && let Some(pass) = url.password() {
+        credential.push(':');
+        credential.push_str(&percent_decode(pass));
     }
-    if is_truthy(q.get("insecure").or_else(|| q.get("allowinsecure"))) {
-        obj.insert("skip-cert-verify".into(), json!(true));
+    if transport && credential.is_empty() {
+        return None;
     }
-    Some(Value::Object(obj))
-}
-
-fn apply_transport_opts(obj: &mut Map<String, Value>, q: &BTreeMap<String, String>) {
-    match q.get("type").map(String::as_str) {
-        Some("ws") => {
-            obj.insert("network".into(), json!("ws"));
-            let mut ws = Map::new();
-            if let Some(path) = q.get("path")
-                && !path.is_empty()
-            {
-                ws.insert("path".into(), json!(path));
-            }
-            if let Some(host) = q.get("host")
-                && !host.is_empty()
-            {
-                ws.insert("headers".into(), json!({ "Host": host }));
-            }
-            obj.insert("ws-opts".into(), Value::Object(ws));
+    let name = url.fragment().filter(|s| !s.is_empty()).map(percent_decode);
+    let mut node = proxy_node(kind, label, server, port, name);
+    node[if vless { "uuid" } else { "password" }] = credential.into();
+    // Keep only fields this protocol understands. Later values replace earlier ones, even when empty.
+    let (mut sni, mut alias, mut allow, mut insecure) = Default::default();
+    let (mut tls, mut flow, mut pbk, mut sid) = Default::default();
+    let (mut network, mut path, mut host, mut service, mut fp) = Default::default();
+    let (mut obfs, mut password) = Default::default();
+    for (mut key, value) in url.query_pairs() {
+        if key.bytes().any(|b| b.is_ascii_uppercase()) {
+            key.to_mut().make_ascii_lowercase();
         }
+        let slot = match key.as_ref() {
+            "sni" => &mut sni,
+            "peer" if kind == "trojan" => &mut alias,
+            "servername" if vless => &mut alias,
+            "allowinsecure" => &mut allow,
+            "insecure" => &mut insecure,
+            "security" if vless => &mut tls,
+            "flow" if vless => &mut flow,
+            "pbk" if vless => &mut pbk,
+            "sid" if vless => &mut sid,
+            "fp" if transport => &mut fp,
+            "type" if transport => &mut network,
+            "path" if transport => &mut path,
+            "host" if transport => &mut host,
+            "servicename" if transport => &mut service,
+            "obfs" if kind == "hysteria2" => &mut obfs,
+            "obfs-password" if kind == "hysteria2" => &mut password,
+            _ => continue,
+        };
+        *slot = Some(value);
+    }
+    let sni_key = if vless { "servername" } else { "sni" };
+    put(&mut node, sni_key, sni.or(alias));
+    let skip = if transport {
+        allow.or(insecure)
+    } else {
+        insecure.or(allow)
+    };
+    if skip.is_some_and(|s| {
+        s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes")
+    }) {
+        node["skip-cert-verify"] = true.into();
+    }
+    if vless {
+        node["tls"] = matches!(tls.as_deref(), Some("tls" | "reality")).into();
+        put(&mut node, "flow", flow);
+        if tls.as_deref() == Some("reality") {
+            for (key, value) in [("public-key", pbk), ("short-id", sid)] {
+                if let Some(value) = value {
+                    node["reality-opts"][key] = value.into();
+                }
+            }
+        }
+    }
+    put(&mut node, "client-fingerprint", fp);
+    match network.as_deref() {
+        Some("ws") => apply_ws(&mut node, path, host),
         Some("grpc") => {
-            obj.insert("network".into(), json!("grpc"));
-            if let Some(svc) = q.get("servicename")
-                && !svc.is_empty()
-            {
-                obj.insert("grpc-opts".into(), json!({ "grpc-service-name": svc }));
+            node["network"] = "grpc".into();
+            if let Some(svc) = service.filter(|s| !s.is_empty()) {
+                node["grpc-opts"]["grpc-service-name"] = svc.into();
             }
         }
         _ => {}
+    }
+    if let Some(obfs) = obfs.filter(|s| !s.is_empty()) {
+        node["obfs"] = obfs.into();
+        if let Some(password) = password {
+            node["obfs-password"] = password.into();
+        }
+    }
+    Some(node)
+}
+
+fn parse_vmess(payload: &str) -> Option<Value> {
+    let decoded = decode_base64_utf8(payload)?;
+    let v: Value = serde_json::from_str(&decoded).ok()?;
+    let string = |key: &str| v[key].as_str().filter(|s| !s.is_empty());
+    let server = clean_host(v["add"].as_str()?)?;
+    let number = |key: &str| v[key].as_u64().or_else(|| string(key)?.trim().parse().ok());
+    let port = u16::try_from(number("port")?).ok()?;
+    let name = string("ps").map(str::to_owned);
+    let mut node = proxy_node("vmess", "VMess", server, port, name);
+    node["uuid"] = v["id"].as_str()?.into();
+    node["alterId"] = number("aid").unwrap_or_default().into();
+    node["cipher"] = v["scy"].as_str().unwrap_or("auto").into();
+    if string("tls") == Some("tls") {
+        node["tls"] = true.into();
+        put(&mut node, "servername", string("sni"));
+    }
+    if string("net") == Some("ws") {
+        apply_ws(&mut node, string("path"), string("host"));
+    }
+    Some(node)
+}
+
+fn apply_ws<S: AsRef<str> + Into<String>>(node: &mut Value, path: Option<S>, host: Option<S>) {
+    node["network"] = "ws".into();
+    node["ws-opts"] = json!({});
+    put(&mut node["ws-opts"], "path", path);
+    if let Some(host) = host.filter(|s| !s.as_ref().is_empty()) {
+        node["ws-opts"]["headers"]["Host"] = Value::String(host.into());
+    }
+}
+
+fn put(node: &mut Value, key: &str, value: Option<impl AsRef<str> + Into<String>>) {
+    if let Some(value) = value.filter(|s| !s.as_ref().is_empty()) {
+        node[key] = Value::String(value.into());
     }
 }
 
@@ -656,5 +453,160 @@ mod tests {
         let (_, b64_count) = convert_uri_subscription_to_yaml(&format!("\u{feff}{b64_with_bom}"))
             .expect("base64 with BOM");
         assert_eq!(b64_count, 7);
+    }
+
+    #[test]
+    fn query_aliases_and_transport_options_stay_protocol_specific() {
+        for scheme in ["trojan", "vless"] {
+            assert!(parse_single_uri(&format!("{scheme}://host.test")).is_none());
+            let link = format!(
+                "{scheme}://user:pass@host.test?insecure=1&allowInsecure=false&SNI=&peer=ignored&servername=ignored&fp=first&FP=last&type=grpc&serviceName=svc"
+            );
+            let node = parse_single_uri(&link).unwrap();
+            assert_eq!(node["port"], 443);
+            assert!(node.get("skip-cert-verify").is_none());
+            assert!(node.get("sni").is_none());
+            assert!(node.get("servername").is_none());
+            assert_eq!(node["client-fingerprint"], "last");
+            assert_eq!(node["grpc-opts"]["grpc-service-name"], "svc");
+            if scheme == "trojan" {
+                assert_eq!(node["password"], "user:pass");
+            } else {
+                assert_eq!(node["uuid"], "user");
+                assert_eq!(node["tls"], false);
+            }
+        }
+        for scheme in ["Hy2", "HYSTERIA2", "anytls"] {
+            let node = parse_single_uri(&format!("{scheme}://host.test?insecure=Yes&allowInsecure=false&type=ws&fp=ignored&obfs=salamander&obfs-password=")).unwrap();
+            assert_eq!(node["password"], "");
+            assert_eq!(node["skip-cert-verify"], true);
+            assert!(node.get("network").is_none());
+            assert!(node.get("client-fingerprint").is_none());
+            if scheme == "anytls" {
+                assert!(node.get("obfs").is_none());
+                assert_eq!(node["udp"], true);
+            } else {
+                assert_eq!(node["obfs-password"], "");
+                assert!(node.get("udp").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn conversion_preserves_ws_options_and_order_of_both_groups() {
+        let vmess = STANDARD.encode(r#"{"add":"host.test","port":" 80 ","id":"id","aid":"12","net":"ws","host":"cdn","path":"/a+b","ps":"same"}"#);
+        let links = format!(
+            "vmess://{vmess}\nvless://id@host.test?type=ws&host=cdn&path=%2Fa%2Bb&security=reality&sid=#same"
+        );
+        let (yaml, count) = convert_uri_subscription_to_yaml(&links).unwrap();
+        let profile: Value = serde_saphyr::from_str(&yaml).unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(profile["proxies"][0]["alterId"], 12);
+        assert_eq!(profile["proxies"][1]["reality-opts"]["short-id"], "");
+        for node in profile["proxies"].as_array().unwrap() {
+            assert_eq!(
+                node["ws-opts"],
+                json!({"headers":{"Host":"cdn"},"path":"/a+b"})
+            );
+        }
+        assert_eq!(
+            profile["proxy-groups"][0]["proxies"],
+            json!(["自动选择", "same", "same (2)", "DIRECT"])
+        );
+        assert_eq!(
+            profile["proxy-groups"][1]["proxies"],
+            json!(["same", "same (2)"])
+        );
+    }
+
+    #[test]
+    fn suffixes_skip_explicit_names_and_keep_case_sensitive_counters() {
+        let mut names = [
+            "A (2)", "A", "A", "A (3)", "A", "DIRECT", "direct", "DIRECT", " ", " Node ",
+        ]
+        .map(str::to_owned);
+        let mut next = HashMap::new();
+        for name in &mut names {
+            deduplicate_name(name, &mut next);
+        }
+        assert_eq!(
+            names,
+            [
+                "A (2)",
+                "A",
+                "A (3)",
+                "A (3) (2)",
+                "A (4)",
+                "DIRECT (2)",
+                "direct (2)",
+                "DIRECT (3)",
+                "Node",
+                "Node (2)"
+            ]
+        );
+    }
+
+    #[test]
+    fn component_decoding_preserves_literal_delimiters_and_invalid_escapes() {
+        assert_eq!(percent_decode("a+%2B%26=b%3D%23"), "a++&=b=#");
+        assert_eq!(percent_decode("%+1%z%%41%4%"), "%+1%z%A%4%");
+        assert_eq!(percent_decode("%E8%8A%82点%FF%猫"), "节点�%猫");
+        for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+            for text in ["\u{ffff}", "节?/", "节点>>", "node"] {
+                let encoded = engine.encode(text);
+                let (start, end) = encoded.split_at(2);
+                assert_eq!(
+                    decode_base64_utf8(&format!(" {start} \n{end} ")).as_deref(),
+                    Some(text)
+                );
+            }
+        }
+        assert!(decode_base64_utf8("YWJj-/+/").is_none());
+    }
+
+    #[test]
+    fn query_decoding_keeps_last_case_insensitive_value_and_empty_aliases() {
+        let uri = "vless://id@host.test?SNI=first&%73ni=&servername=other&type=ws&path=A+B&%50ATH=%2F%2B&HOST=one&host=two";
+        let node = parse_single_uri(uri).unwrap();
+        assert!(node.get("servername").is_none());
+        assert_eq!(
+            node["ws-opts"],
+            json!({"path":"/+","headers":{"Host":"two"}})
+        );
+        assert_eq!(
+            parse_single_uri("ss://YWVzOnB3@host.test:80#").unwrap()["name"],
+            ""
+        );
+        assert_eq!(
+            parse_single_uri("hy2://host.test#").unwrap()["name"],
+            "Hysteria2 host.test:443"
+        );
+    }
+
+    #[test]
+    fn unused_query_fields_do_not_change_credentials_or_duplicate_precedence() {
+        use std::fmt::Write as _;
+        let mut noisy = String::from("vless://id@host.test?sni=old&type=grpc&fp=foo&sid=first");
+        for i in 0..4096 {
+            write!(noisy, "&unused{i}=%2B%20").unwrap();
+        }
+        noisy.push_str("&%53NI=&servername=old&%46P=&type=ws&path=%2F%E8%8A%82&HOST=a%2Bb&security=reality&pbk=&sid=");
+        let node = parse_single_uri(&noisy).unwrap();
+        assert_eq!(
+            node,
+            json!({
+                "type":"vless", "server":"host.test", "port":443, "uuid":"id",
+                "name":"VLESS host.test:443", "udp":true, "network":"ws", "tls":true,
+                "ws-opts":{"path":"/节", "headers":{"Host":"a+b"}},
+                "reality-opts":{"public-key":"", "short-id":""}
+            })
+        );
+        let hy = parse_single_uri(
+            "hy2://u@h?obfs=foo&obfs-password=%2B&OBFS=&insecure=&allowinsecure=1",
+        )
+        .unwrap();
+        for key in ["obfs", "obfs-password", "skip-cert-verify"] {
+            assert!(hy.get(key).is_none());
+        }
     }
 }

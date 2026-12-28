@@ -322,3 +322,86 @@ fn menubar_preview_renders_all_tun_states_and_syncs_toggle() {
         ]
     );
 }
+
+#[test]
+fn each_outbound_control_dispatches_the_same_mode_in_both_windows() {
+    let (mut main, main_rx) = make_runtime(Page::Overview);
+    let app = AppState::demo_fixture(ThemePreference::Dark, false);
+    let (mut menu, menu_rx) = make_menubar_preview_runtime(app, (340.0, 800.0), true);
+    for (idx, (slug, mode)) in [
+        ("global", OutboundMode::Global),
+        ("direct", OutboundMode::Direct),
+        ("rule", OutboundMode::Rule),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = (idx + 1) as f64 * 0.1;
+        click_key(&mut main, &format!("tb-{slug}"), t);
+        click_key(&mut menu, &format!("mb-mode-{slug}"), t);
+        assert_eq!(main.state.app.mode, mode);
+        assert_eq!(menu.state.app.mode, mode);
+        for rx in [&main_rx, &menu_rx] {
+            let sent: Vec<_> = rx
+                .try_iter()
+                .filter_map(|cmd| {
+                    if let UiCommand::SetMode(value) = cmd {
+                        Some(value)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            assert_eq!(sent, [mode]);
+        }
+    }
+}
+
+#[test]
+fn open_preview_keeps_restore_conflict_and_tun_priorities_when_state_changes() {
+    use meowoo_model::UpdateRestore;
+
+    for (theme, dark) in [
+        (ThemePreference::Dark, true),
+        (ThemePreference::Light, false),
+    ] {
+        let mut app = AppState::demo_fixture(theme, false);
+        app.active_port = Some(Port::try_new(17890).unwrap());
+        app.system_proxy = SystemProxyState::OtherApp {
+            endpoint: PAC_AUTO_CONFIG_ENDPOINT.into(),
+        };
+        app.tun_status = TunStatus::InstallingHelper;
+        app.helper_service = HelperServiceState::Installing;
+        app.update_restore = UpdateRestore::WaitingForPort;
+        let (mut rt, commands) = make_menubar_preview_runtime(app, (340.0, 920.0), dark);
+        let header = |rt: &Runtime<UiState>| texts_under_key(rt, "menubar-flyout")[1].clone();
+        assert_eq!(header(&rt), "等待端口 17890 释放");
+        assert!(texts_under_key(&rt, "mb-sysproxy-other-notice")[0].contains("自动代理配置 (PAC)"));
+        assert!(rt.find("mb-tun-notice").is_none());
+
+        rt.update(|s, _| s.app.update_restore = UpdateRestore::Idle);
+        rt.frame(0.1);
+        assert_eq!(header(&rt), "系统代理由其他应用控制");
+        rt.update(|s, _| s.app.system_proxy = SystemProxyState::Off);
+        rt.frame(0.2);
+        assert_eq!(header(&rt), "正在安装 TUN 特权助手…");
+        assert!(rt.find("mb-tun-notice").is_some());
+        assert!(rt.find("mb-sysproxy-other-notice").is_none());
+        click_key(&mut rt, "mb-tun-sw", 0.3);
+        assert!(commands.try_recv().is_err());
+
+        rt.update(|s, _| {
+            s.app.helper_service = HelperServiceState::Installed;
+            s.app.tun_status = TunStatus::Running;
+        });
+        rt.frame(0.4);
+        assert!(header(&rt).starts_with("正在接管流量 · "));
+        assert!(switch_checked(&rt, "mb-tun-sw"));
+        assert!(rt.find("mb-tun-notice").is_none());
+        click_key(&mut rt, "mb-tun-sw", 0.5);
+        assert_eq!(
+            commands.try_iter().collect::<Vec<_>>(),
+            [UiCommand::ToggleTun]
+        );
+    }
+}

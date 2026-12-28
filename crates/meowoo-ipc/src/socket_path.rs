@@ -13,7 +13,7 @@ pub const MACOS_SUN_PATH_LIMIT: usize = 104;
 /// Maximum valid byte length for a Unix domain socket path on macOS (`sun_path` minus NUL byte).
 pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = MACOS_SUN_PATH_LIMIT - 1;
 
-const FALLBACK_HASH_HEX_LEN: usize = 16;
+const FALLBACK_HASH_BYTES: usize = 8;
 
 /// Returns the encoded OS-byte length of `path`.
 #[must_use]
@@ -38,7 +38,11 @@ pub fn resolve_ui_socket_path(data_dir: &Path) -> PathBuf {
 /// Includes the current effective UID in the fallback filename to prevent naming collisions between users.
 #[must_use]
 pub fn resolve_ui_socket_path_with_fallback_dir(data_dir: &Path, fallback_dir: &Path) -> PathBuf {
-    resolve_ui_socket_path_for_uid(data_dir, fallback_dir, current_uid_prefix())
+    #[cfg(unix)]
+    let uid = Some(nix::unistd::geteuid().as_raw());
+    #[cfg(not(unix))]
+    let uid = None;
+    resolve_ui_socket_path_for_uid(data_dir, fallback_dir, uid)
 }
 
 fn resolve_ui_socket_path_for_uid(
@@ -46,42 +50,26 @@ fn resolve_ui_socket_path_for_uid(
     fallback_dir: &Path,
     uid: Option<u32>,
 ) -> PathBuf {
-    let normalized_dir = normalize_path_components(data_dir);
-    let candidate = normalized_dir.join(UI_SOCKET_FILENAME);
+    // Strip redundant separators without following symlinks or resolving "..".
+    let normalized: PathBuf = data_dir.components().collect();
+    let candidate = normalized.join(UI_SOCKET_FILENAME);
     if encoded_path_len(&candidate) <= MAX_UNIX_SOCKET_PATH_BYTES {
         return candidate;
     }
 
-    let short_name = hashed_socket_filename(&normalized_dir, uid);
-    let normalized_fallback = normalize_path_components(fallback_dir);
-    let in_fallback = normalized_fallback.join(&short_name);
-    if encoded_path_len(&in_fallback) <= MAX_UNIX_SOCKET_PATH_BYTES {
-        return in_fallback;
+    let short_name = hashed_socket_filename(&normalized, uid);
+    let mut fallback: PathBuf = fallback_dir.components().collect();
+    fallback.push(&short_name);
+    if encoded_path_len(&fallback) <= MAX_UNIX_SOCKET_PATH_BYTES {
+        fallback
+    } else {
+        Path::new("/tmp").join(short_name)
     }
-
-    Path::new("/tmp").join(short_name)
-}
-
-#[cfg(unix)]
-fn current_uid_prefix() -> Option<u32> {
-    Some(nix::unistd::geteuid().as_raw())
-}
-
-#[cfg(not(unix))]
-fn current_uid_prefix() -> Option<u32> {
-    None
-}
-
-fn normalize_path_components(path: &Path) -> PathBuf {
-    // Rebuilding from `components()` strips redundant trailing/duplicate separators so
-    // `/a/b/c/` and `/a/b/c` hash identically without touching the filesystem.
-    path.components().collect()
 }
 
 fn hashed_socket_filename(normalized_data_dir: &Path, uid: Option<u32>) -> String {
     let digest = Sha256::digest(normalized_data_dir.as_os_str().as_encoded_bytes());
-    let full_hex = hex::encode(digest);
-    let short_hex = &full_hex[..FALLBACK_HASH_HEX_LEN];
+    let short_hex = hex::encode(&digest[..FALLBACK_HASH_BYTES]);
     match uid {
         Some(uid) => format!("mw-{uid}-{short_hex}.sock"),
         None => format!("mw-{short_hex}.sock"),
@@ -91,6 +79,15 @@ fn hashed_socket_filename(normalized_data_dir: &Path, uid: Option<u32>) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unicode_paths_keep_the_existing_normalized_socket_name() {
+        let data = PathBuf::from(format!("/tmp//{}/", "猫".repeat(45)));
+        let path = resolve_ui_socket_path_for_uid(&data, Path::new("/tmp//ipc/"), Some(501));
+        assert_eq!(path.as_os_str(), "/tmp/ipc/mw-501-e3821252093784d8.sock");
+        let fallback = resolve_ui_socket_path_for_uid(&data, &data, None);
+        assert_eq!(fallback.as_os_str(), "/tmp/mw-e3821252093784d8.sock");
+    }
 
     #[test]
     fn fallback_socket_path_includes_uid_and_stays_under_sun_path_limit() {

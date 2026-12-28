@@ -4,56 +4,42 @@ use rune::TextEdit;
 use super::UiState;
 use crate::pages::proxies::NodeFilter;
 
-pub(crate) struct ProxyState {
-    pub selected_group: Option<String>,
-    pub region: RegionFilter,
-    pub sort: ProxySort,
-    pub search: TextEdit,
-    pub node_filter: NodeFilter,
-    pub names_expanded: bool,
-    pub focus_group: bool,
-    pub drag: Option<GroupDrag>,
-    pub drop_swallows_press: bool,
+state_fields! {
+    pub(crate) struct ProxyState(group: Option<&ProxyNode>) {
+        pub selected_group: Option<String> = group.map(|g| g.name.clone()),
+        pub region: RegionFilter = RegionFilter::All,
+        pub sort: ProxySort = ProxySort::ConfigOrder,
+        pub search: TextEdit = TextEdit::new(""),
+        pub node_filter: NodeFilter = NodeFilter::All,
+        pub names_expanded: bool,
+        pub focus_group: bool,
+        pub drag: Option<GroupDrag>,
+        pub drop_swallows_press: bool,
+    }
 }
 
 impl ProxyState {
-    pub(super) fn new(group: Option<&ProxyNode>) -> Self {
-        Self {
-            selected_group: group.map(|g| g.name.clone()),
-            region: RegionFilter::All,
-            sort: ProxySort::ConfigOrder,
-            search: TextEdit::new(""),
-            node_filter: NodeFilter::All,
-            names_expanded: false,
-            focus_group: false,
-            drag: None,
-            drop_swallows_press: false,
-        }
-    }
-
     pub(crate) fn demo(app: &AppState) -> Self {
-        Self::new(
+        Self::init(
             app.proxy_page_group("自动选择")
                 .or_else(|| app.default_proxy_group()),
         )
     }
 
-    pub(crate) fn group<'a>(&self, app: &'a AppState) -> Option<&'a ProxyNode> {
+    fn selected<'a>(&self, app: &'a AppState) -> Option<&'a ProxyNode> {
         self.selected_group
             .as_deref()
             .and_then(|name| app.proxy_page_group(name))
-            .or_else(|| app.default_proxy_group())
+    }
+
+    pub(crate) fn group<'a>(&self, app: &'a AppState) -> Option<&'a ProxyNode> {
+        self.selected(app).or_else(|| app.default_proxy_group())
     }
 
     pub(super) fn reconcile(&mut self, app: &AppState, had_global: bool) {
         if !had_global && app.global_proxy_group().is_some() {
             self.selected_group = Some("GLOBAL".into());
-        } else if self
-            .selected_group
-            .as_deref()
-            .and_then(|name| app.proxy_page_group(name))
-            .is_none()
-        {
+        } else if self.selected(app).is_none() {
             self.selected_group = app.default_proxy_group().map(|g| g.name.clone());
         }
     }
@@ -73,7 +59,7 @@ impl ProxyState {
 const GROUP_DRAG_SLOP: f32 = 4.0;
 
 /// A strategy group row held on the Proxies page: a press until it travels
-/// [`GROUP_DRAG_SLOP`], then a drag carrying it from index `from` to `to`, rows `pitch` apart.
+/// `GROUP_DRAG_SLOP`, then a drag carrying it from index `from` to `to`, rows `pitch` apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GroupDrag {
     pub from: usize,
@@ -128,23 +114,53 @@ impl GroupDrag {
 }
 
 impl UiState {
+    pub(crate) fn test_proxy_action(&self, name: &str) -> impl Fn(&mut Self) + use<> {
+        let group = name.to_owned();
+        let subscription_id = self.app.settings.active_subscription_id.clone();
+        move |st| {
+            let app = &st.app;
+            let nodes = || app.proxies.proxies.get(&group)?.all.as_ref();
+            if app.testing_group.as_ref() != Some(&group)
+                && app.core_status.is_running()
+                && nodes().is_some_and(|list| !list.is_empty())
+                && st.dispatch(UiCommand::TestGroupDelay {
+                    subscription_id: subscription_id.clone(),
+                    group: group.clone(),
+                })
+            {
+                st.app.testing_group = Some(group.clone());
+            }
+        }
+    }
+
+    pub(crate) fn select_proxy_action(
+        &self,
+        group: &str,
+        node: String,
+    ) -> impl Fn(&mut Self) + use<> {
+        let subscription_id = self.app.settings.active_subscription_id.clone();
+        let group = group.to_owned();
+        move |st| {
+            st.dispatch(UiCommand::SelectProxy {
+                subscription_id: subscription_id.clone(),
+                group: group.clone(),
+                node: node.clone(),
+            });
+        }
+    }
+
     /// Moves the strategy group at `from` to `to` in the visible order and saves that order
     /// for the active subscription.
     pub fn move_proxy_group(&mut self, from: usize, to: usize) {
-        let mut names: Vec<String> = self
-            .app
-            .ordered_groups()
-            .iter()
-            .map(|g| g.name.clone())
-            .collect();
-        if from == to || from >= names.len() || to >= names.len() {
+        let mut groups = self.app.ordered_groups();
+        if from == to || from.max(to) >= groups.len() {
             return;
         }
-        let moved = names.remove(from);
-        names.insert(to, moved);
+        let moved = groups.remove(from);
+        groups.insert(to, moved);
         self.dispatch(UiCommand::SetProxyGroupOrder {
             subscription_id: self.app.settings.active_subscription_id.clone(),
-            order: names,
+            order: groups.into_iter().map(|g| g.name.clone()).collect(),
         });
     }
 }

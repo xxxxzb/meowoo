@@ -26,3 +26,4 @@ pub use sysproxy::{
     probe_loopback_endpoint_alive, resolve_system_proxy_policy,
     resolve_system_proxy_policy_from_env,
 };
+pub use util::{command_diagnostic, open_regular_file, validate_absolute_path};

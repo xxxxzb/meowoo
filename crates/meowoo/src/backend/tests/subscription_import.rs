@@ -5,22 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 type Runtime = BackendRuntime<InMemorySystemProxy, MacHelperInstaller, InMemoryCredentialStore>;
 
-fn fixture() -> (tempfile::TempDir, Runtime, mpsc::Receiver<BackendEvent>) {
-    let temp = tempfile::tempdir().unwrap();
-    let dirs = AppDirs::from_root(temp.path().join("app"));
-    dirs.ensure_layout().unwrap();
-    let validator = temp.path().join("validate");
-    std::fs::write(
-        &validator,
-        "#!/bin/sh\ntest \"$1\" = -t && test -s \"$6\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&validator, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (emit, events) = test_emitter();
-    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
-    rt.store = CoreStore::new(dirs, Some(validator));
-    (temp, rt, events)
-}
+use super::validated_runtime as fixture;
 
 async fn preview(
     rt: &mut Runtime,
@@ -78,10 +63,9 @@ const NODE: &str = "trojan://demo-password@node.invalid:443#Tokyo%2001";
 const YAML: &str =
     "proxies:\n  - {name: Tokyo 01, type: socks5, server: node.invalid, port: 1234}\n";
 
-fn remote_profile(received_at_unix: u64) -> meowoo_core_manager::SubscriptionFetchResult {
-    meowoo_core_manager::SubscriptionFetchResult {
+fn remote_profile(received_at_unix: u64) -> meowoo_core_manager::config_gen::SubscriptionDownload {
+    meowoo_core_manager::config_gen::SubscriptionDownload {
         body: YAML.into(),
-        node_count: 1,
         userinfo: meowoo_core_manager::config_gen::SubscriptionUserInfo {
             used_bytes: Some(920),
             total_bytes: Some(1000),
@@ -99,8 +83,8 @@ fn utc_month_start(now: u64) -> u64 {
 
 async fn finish_download_at(rt: &mut Runtime, downloaded_at_unix: u64) {
     let mut result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
-    let (_, response) = result.as_mut().unwrap();
-    response.downloaded_at_unix = downloaded_at_unix;
+    let (_, (_, received)) = result.as_mut().unwrap();
+    *received = downloaded_at_unix;
     let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
     rt.finish_subscription(download).await;
 }
@@ -119,8 +103,8 @@ async fn usage_alerts_confirm_preview_uses_header_cycle_and_claims_current_usage
     ] {
         let (_temp, mut rt, events) = fixture();
         rt.subscriptions
-            .start(SubscriptionRequest::Preview(31), async move {
-                Download::Import {
+            .start(SubscriptionRequest::Import(Some(31)), async move {
+                Download::Profile {
                     name: String::new(),
                     url: "https://example.invalid/sub".into(),
                     result: Ok(remote_profile(received)),
@@ -173,6 +157,53 @@ async fn usage_alerts_confirm_preview_uses_header_cycle_and_claims_current_usage
 }
 
 #[tokio::test]
+async fn refreshing_and_syncing_preserve_their_quota_fallback_rules() {
+    for sync_only in [false, true] {
+        for total in [None, Some(0), Some(3333)] {
+            let (_temp, mut rt, _events) = fixture();
+            rt.settings.subscriptions.push(SubscriptionMeta {
+                id: "remote".into(),
+                name: "Provider".into(),
+                kind: SubscriptionKind::Remote,
+                total_bytes: Some(2222),
+                expire_date: Some("2030-03-01".into()),
+                usage_sync_error: Some("old error".into()),
+                ..Default::default()
+            });
+            let at = unix_now() - 10;
+            let mut doc = remote_profile(at);
+            doc.userinfo.total_bytes = total;
+            let (request, response) = if sync_only {
+                (usage_request("remote"), Download::Usage(Ok(doc.userinfo)))
+            } else {
+                (
+                    SubscriptionRequest::Refresh("remote".into()),
+                    Download::Profile {
+                        name: String::new(),
+                        url: String::new(),
+                        result: Ok(doc),
+                    },
+                )
+            };
+            rt.subscriptions.start(request, async move { response });
+            finish_download_at(&mut rt, at + 5).await;
+            let saved = crate::load_settings_with_env(&rt.dirs, false, None);
+            let sub = saved.subscription("remote").unwrap();
+            let expected = total.filter(|&t| !sync_only || t != 0).unwrap_or(2222);
+            assert_eq!(
+                sub.total_bytes,
+                Some(expected),
+                "sync {sync_only} / {total:?}"
+            );
+            assert_eq!(sub.used_bytes, Some(920));
+            assert_eq!(sub.userinfo_synced_at_unix, Some(at));
+            assert_eq!(sub.expire_date.as_deref(), Some("2030-03-01"));
+            assert_eq!(sub.usage_sync_error, None);
+        }
+    }
+}
+
+#[tokio::test]
 async fn usage_sync_clears_expiry_only_when_the_provider_explicitly_returns_zero() {
     use meowoo_core_manager::config_gen::parse_subscription_userinfo;
 
@@ -203,20 +234,15 @@ async fn usage_sync_clears_expiry_only_when_the_provider_explicitly_returns_zero
             info.received_at_unix = unix_now();
             let id = "remote".to_owned();
             let (request, response) = if sync_only {
-                (
-                    SubscriptionRequest::Usage(id.clone()),
-                    Download::Usage {
-                        id,
-                        result: Ok(info),
-                    },
-                )
+                (usage_request(&id), Download::Usage(Ok(info)))
             } else {
                 let mut profile = remote_profile(info.received_at_unix);
                 profile.userinfo = info;
                 (
                     SubscriptionRequest::Refresh(id.clone()),
-                    Download::Refresh {
-                        id,
+                    Download::Profile {
+                        name: String::new(),
+                        url: String::new(),
                         result: Ok(profile),
                     },
                 )
@@ -259,8 +285,7 @@ async fn remote_edit_discards_late_refresh_and_usage_only_after_source_change_co
         let now = unix_now();
         rt.subscriptions
             .start(SubscriptionRequest::Edit("remote".into()), async move {
-                Download::Edit {
-                    id: "remote".into(),
+                Download::Profile {
                     name: "Updated".into(),
                     url: url.into(),
                     result: Ok(remote_profile(now)),
@@ -269,22 +294,19 @@ async fn remote_edit_discards_late_refresh_and_usage_only_after_source_change_co
         let edit = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
 
         // Queue both requests before the backend handles the edit response.
-        rt.subscriptions
-            .start(SubscriptionRequest::Usage("remote".into()), async move {
-                let mut info = remote_profile(now).userinfo;
-                info.used_bytes = Some(42);
-                Download::Usage {
-                    id: "remote".into(),
-                    result: Ok(info),
-                }
-            });
+        rt.subscriptions.start(usage_request("remote"), async move {
+            let mut info = remote_profile(now).userinfo;
+            info.used_bytes = Some(42);
+            Download::Usage(Ok(info))
+        });
         let old_body = YAML.replace("Tokyo 01", "Old node");
         let mut refresh = remote_profile(now);
         refresh.body = old_body.clone();
         rt.subscriptions
             .start(SubscriptionRequest::Refresh("remote".into()), async move {
-                Download::Refresh {
-                    id: "remote".into(),
+                Download::Profile {
+                    name: String::new(),
+                    url: String::new(),
                     result: Ok(refresh),
                 }
             });
@@ -294,7 +316,20 @@ async fn remote_edit_discards_late_refresh_and_usage_only_after_source_change_co
         }
         let download = rt.subscriptions.complete(edit, &rt.emit).unwrap();
         rt.finish_subscription(download).await;
-        let edit_ok = events.try_iter().find_map(|event| match event {
+        let sequence: Vec<_> = events.try_iter().collect();
+        if fail_save {
+            assert!(
+                matches!(sequence.as_slice(),[..,BackendEvent::Settings(settings),BackendEvent::Subscriptions(subs,_),BackendEvent::SubscriptionEditFinished{ok:false,..}]
+                if settings.subscriptions[0].name=="Original" && subs[0].name=="Original"),
+                "{sequence:?}"
+            );
+            assert_eq!(
+                rt.keychain.load("subscription:remote").unwrap().as_deref(),
+                Some(OLD)
+            );
+            assert!(!rt.dirs.profile_path("remote").exists());
+        }
+        let edit_ok = sequence.into_iter().find_map(|event| match event {
             BackendEvent::SubscriptionEditFinished { ok, .. } => Some(ok),
             _ => None,
         });
@@ -332,23 +367,20 @@ async fn sync_refresh_and_edit_keep_the_header_cycle_across_month_rollover() {
     let (received, downloaded) = (reset - 1, reset + 1);
     for (request, response) in [
         (
-            SubscriptionRequest::Usage("remote".into()),
-            Download::Usage {
-                id: "remote".into(),
-                result: Ok(remote_profile(received).userinfo),
-            },
+            usage_request("remote"),
+            Download::Usage(Ok(remote_profile(received).userinfo)),
         ),
         (
             SubscriptionRequest::Refresh("remote".into()),
-            Download::Refresh {
-                id: "remote".into(),
+            Download::Profile {
+                name: String::new(),
+                url: String::new(),
                 result: Ok(remote_profile(received)),
             },
         ),
         (
             SubscriptionRequest::Edit("remote".into()),
-            Download::Edit {
-                id: "remote".into(),
+            Download::Profile {
                 name: "Updated".into(),
                 url: "https://example.invalid/updated".into(),
                 result: Ok(remote_profile(received)),
@@ -413,13 +445,9 @@ async fn usage_alerts_sync_and_threshold_changes_report_each_crossing_once() {
             .collect::<Vec<_>>()
     };
     for first in [true, false] {
-        rt.subscriptions
-            .start(SubscriptionRequest::Usage("remote".into()), async {
-                Download::Usage {
-                    id: "remote".into(),
-                    result: Ok(remote_profile(unix_now()).userinfo),
-                }
-            });
+        rt.subscriptions.start(usage_request("remote"), async {
+            Download::Usage(Ok(remote_profile(unix_now()).userinfo))
+        });
         let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
         let download = rt.subscriptions.complete(result, &rt.emit).unwrap();
         rt.finish_subscription(download).await;
@@ -511,7 +539,8 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
         popover_visible: false,
     };
     let cycle = meowoo_model::billing_cycle_key_utc(unix_now(), 1);
-    *rt.emit.waker.lock().unwrap() = Some(Box::new(|| panic!("background telemetry woke the UI")));
+    *rt.emit.waker.as_ref().unwrap().lock().unwrap() =
+        Some(Box::new(|| panic!("background telemetry woke the UI")));
     rt.handle_command(visibility(false)).await;
     assert!(events.try_recv().is_err());
     assert_eq!(tray.try_recv().unwrap(), ("first".into(), 810));
@@ -522,7 +551,7 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
             .fired_alerts_by_cycle[&cycle],
         [80]
     );
-    *rt.emit.waker.lock().unwrap() = None;
+    *rt.emit.waker.as_ref().unwrap().lock().unwrap() = None;
 
     let mut state =
         meowoo_model::AppState::demo_fixture(meowoo_model::ThemePreference::Dark, false);
@@ -560,7 +589,8 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
     );
     assert!(state.proxies.proxies.is_empty());
     assert!(state.quick_switch_nodes().is_empty());
-    *rt.emit.waker.lock().unwrap() = Some(Box::new(|| panic!("hidden snapshot woke the UI")));
+    *rt.emit.waker.as_ref().unwrap().lock().unwrap() =
+        Some(Box::new(|| panic!("hidden snapshot woke the UI")));
     rt.handle_command(UiCommand::CalibrateSubscriptionUsage {
         subscription_id: "second".into(),
         used_bytes: 830,
@@ -575,7 +605,7 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
         [80]
     );
     assert!(events.try_recv().is_err());
-    *rt.emit.waker.lock().unwrap() = None;
+    *rt.emit.waker.as_ref().unwrap().lock().unwrap() = None;
     rt.handle_command(visibility(true)).await;
     let reopened = drain_events(&events);
     assert!(!reopened.iter().any(|e| matches!(e, BackendEvent::Toast(_))));
@@ -610,6 +640,48 @@ async fn usage_alerts_hidden_close_switch_and_calibration_claim_the_right_interv
             .fired_alerts_by_cycle[&cycle],
         [80, 90]
     );
+}
+
+#[tokio::test]
+async fn linked_import_and_failed_refresh_preserve_raw_yaml_and_cancel_old_probes() {
+    let (tmp, mut rt, events) = fixture();
+    let path = tmp.path().join("original.yaml");
+    let original = format!("# private comment\n{YAML}\n");
+    std::fs::write(&path, &original).unwrap();
+    preview(&mut rt, &events, 70, path.to_str().unwrap())
+        .await
+        .unwrap();
+    let updated = original.replace("1234", "4321");
+    std::fs::write(&path, &updated).unwrap();
+    let id = confirm(&mut rt, &events, 70, true).await.unwrap();
+    let profile = rt.dirs.profile_path(&id);
+    assert_eq!(std::fs::read_to_string(&profile).unwrap(), original);
+    let config = std::fs::read(&rt.dirs.config_yaml).unwrap();
+    let before = rt.settings.clone();
+    let exit = rt.streams.begin_exit_probe();
+    let site = rt.streams.begin_site_probe();
+    std::fs::rename(&rt.dirs.settings_json, tmp.path().join("saved.json")).unwrap();
+    std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+    rt.handle_command(UiCommand::RefreshSubscription(id.clone()))
+        .await;
+    assert!(exit.is_cancelled() && site.is_cancelled());
+    assert_eq!(rt.settings, before);
+    assert_eq!(std::fs::read(&rt.dirs.config_yaml).unwrap(), config);
+    assert_eq!(std::fs::read_to_string(profile).unwrap(), original);
+    assert_eq!(read_local_profile_source(&rt.dirs, &id), Some(path));
+    let notices: Vec<_> = events
+        .try_iter()
+        .filter_map(|ev| match ev {
+            BackendEvent::Toast(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|t| t.title == "保存设置失败，已撤销变更")
+    );
+    assert!(!notices.iter().any(|t| t.level == ToastLevel::Success));
 }
 
 #[tokio::test]
@@ -806,8 +878,8 @@ async fn preview_rejects_untrusted_core_pointer_for_all_sources_without_blaming_
         assert!(!message.contains(temp.path().to_str().unwrap()));
     }
     rt.subscriptions
-        .start(SubscriptionRequest::Preview(2), async {
-            Download::Import {
+        .start(SubscriptionRequest::Import(Some(2)), async {
+            Download::Profile {
                 name: String::new(),
                 url: "https://example.invalid/private-path".into(),
                 result: Ok(remote_profile(unix_now())),
@@ -1042,8 +1114,8 @@ async fn remote_host_resembling_a_credential_uses_a_valid_default_name() {
     for host in ["key:8080", "psk:8080"] {
         let (_temp, mut rt, events) = fixture();
         rt.subscriptions
-            .start(SubscriptionRequest::Preview(1), async move {
-                Download::Import {
+            .start(SubscriptionRequest::Import(Some(1)), async move {
+                Download::Profile {
                     name: String::new(),
                     url: format!("http://{host}/sub"),
                     result: Ok(remote_profile(unix_now())),
@@ -1078,4 +1150,169 @@ async fn local_credential_filename_remains_private_when_imported() {
             .unwrap()
             .contains("auth-str")
     );
+}
+
+#[tokio::test]
+async fn failed_remote_replacement_preserves_linked_file_and_removes_new_credential() {
+    let (temp, mut rt, events) = fixture();
+    let original = temp.path().join("local.yaml");
+    std::fs::write(&original, YAML).unwrap();
+    let source = original.to_str().unwrap();
+    preview(&mut rt, &events, 42, source).await.unwrap();
+    let id = confirm(&mut rt, &events, 42, false).await.unwrap();
+    let before = rt.settings.clone();
+    let path = rt.dirs.profile_path(&id);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&rt.dirs.settings_json).unwrap();
+    std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+
+    let mut response = remote_profile(unix_now());
+    response.body = YAML.replace("Tokyo 01", "New name");
+    let download = Download::Profile {
+        name: "New subscription".into(),
+        url: "https://example.invalid/new".into(),
+        result: Ok(response),
+    };
+    rt.subscriptions.start(
+        SubscriptionRequest::Edit(id.clone()),
+        async move { download },
+    );
+    finish_download_at(&mut rt, unix_now()).await;
+
+    assert_eq!(rt.settings, before);
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert_eq!(read_local_profile_source(&rt.dirs, &id), Some(original));
+    assert_eq!(
+        rt.keychain.load(&format!("subscription:{id}")).unwrap(),
+        None
+    );
+    let replies: Vec<_> = events
+        .try_iter()
+        .filter_map(|event| match event {
+            BackendEvent::SubscriptionEditFinished { id, ok, error } => Some((id, ok, error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        replies,
+        [(id, false, Some("保存或应用订阅配置失败".into()))]
+    );
+}
+
+#[tokio::test]
+async fn shutdown_before_validation_discards_every_download_without_touching_existing_sources() {
+    let (_temp, mut rt, events) = fixture();
+    let id = "remote";
+    let url = "https://example.invalid/original";
+    rt.settings.subscriptions.push(SubscriptionMeta {
+        id: id.into(),
+        name: "Saved".into(),
+        kind: SubscriptionKind::Remote,
+        ..Default::default()
+    });
+    rt.keychain.store("subscription:remote", url).unwrap();
+    let saved = rt.settings.clone();
+    let path = rt.dirs.profile_path(id);
+    std::fs::write(&path, "original").unwrap();
+    let now = unix_now();
+    rt.shutdown.cancel();
+    for (request, download) in [
+        (
+            SubscriptionRequest::Import(None),
+            Download::Profile {
+                name: "Imported".into(),
+                url: url.into(),
+                result: Ok(remote_profile(now)),
+            },
+        ),
+        (
+            SubscriptionRequest::Refresh(id.into()),
+            Download::Profile {
+                name: String::new(),
+                url: String::new(),
+                result: Ok(remote_profile(now)),
+            },
+        ),
+        (
+            SubscriptionRequest::Edit(id.into()),
+            Download::Profile {
+                name: "Replacement".into(),
+                url: "https://example.invalid/changed".into(),
+                result: Ok(remote_profile(now)),
+            },
+        ),
+    ] {
+        let candidate = rt.dirs.root.join("config.candidate.yaml");
+        std::fs::write(&candidate, "temporary").unwrap();
+        rt.subscriptions.start(request, async move { download });
+        finish_download_at(&mut rt, now).await;
+        assert!(!candidate.exists());
+        assert_eq!(rt.settings, saved);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(
+            rt.keychain.load("subscription:remote").unwrap().as_deref(),
+            Some(url)
+        );
+        assert!(drain_events(&events).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn switch_only_commits_selection_after_settings_save_and_keeps_queued_imports_on_failure() {
+    for fail in [true, false] {
+        let (_temp, mut rt, events) = fixture();
+        preview(&mut rt, &events, 76, YAML).await.unwrap();
+        let id = confirm(&mut rt, &events, 76, false).await.unwrap();
+        let previous = rt.settings.clone();
+        std::fs::write(&rt.dirs.config_yaml, "previous").unwrap();
+        if fail {
+            std::fs::remove_file(&rt.dirs.settings_json).unwrap();
+            std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+        }
+        rt.subscriptions
+            .start(SubscriptionRequest::Import(None), async {
+                Download::Profile {
+                    name: "waiting".into(),
+                    url: String::new(),
+                    result: Ok(remote_profile(unix_now())),
+                }
+            });
+        rt.handle_command(UiCommand::SwitchSubscription(id.clone()))
+            .await;
+        let result = rt.subscriptions.tasks.join_next_with_id().await.unwrap();
+        assert_eq!(
+            rt.subscriptions
+                .complete(result, &rt.emit)
+                .unwrap()
+                .activate,
+            fail
+        );
+        let replies: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::Settings(_) => Some("settings"),
+                BackendEvent::Subscriptions(_, selected) => {
+                    assert_eq!(selected.as_ref(), (!fail).then_some(&id));
+                    Some("subscriptions")
+                }
+                BackendEvent::Toast(t) if t.title == "保存设置失败，已撤销变更" => {
+                    Some("failed")
+                }
+                BackendEvent::Toast(t) if t.title == "已切换订阅" => Some("switched"),
+                _ => None,
+            })
+            .collect();
+        if fail {
+            assert_eq!(rt.settings, previous);
+            assert_eq!(
+                std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(),
+                "previous"
+            );
+            assert_eq!(replies, ["failed", "subscriptions"]);
+        } else {
+            assert_eq!(rt.settings.active_subscription_id, Some(id));
+            assert_eq!(replies, ["settings", "subscriptions", "switched"]);
+        }
+        assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
+    }
 }

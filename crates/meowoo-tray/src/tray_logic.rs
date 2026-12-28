@@ -2,7 +2,8 @@
 //! blur/re-click suppression state machine, status-bar presentation diffing, and
 //! 2x Retina template RGBA rasterization.
 
-use std::sync::OnceLock;
+use std::iter::zip;
+use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
 use meowoo_model::format::format_rate_compact;
@@ -11,8 +12,7 @@ use meowoo_model::{
     SystemProxyState, TunStatus,
 };
 
-use crate::bridge::TrayInputs;
-use crate::quick_actions::{TrayQuickActions, menu_name};
+use crate::quick_actions::{TrayQuickActions, menu_label, menu_name};
 
 /// Default logical width (in points) of the Meowoo menu bar flyout popover.
 pub const DEFAULT_POPOVER_WIDTH_PT: f32 = 340.0;
@@ -101,14 +101,6 @@ pub struct AnchorPoint {
     pub top_y: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct LogicalRect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
 /// Resolves a raw `tray-icon` physical rect back into global top-down logical points,
 /// centers a popover of `popover_width_pt` beneath the status item, and clamps within the matched display.
 #[must_use]
@@ -118,99 +110,68 @@ pub fn compute_popover_anchor(
     popover_width_pt: f32,
     taking_over: bool,
 ) -> AnchorPoint {
-    let popover_w = f64::from(popover_width_pt);
-    let est_h = if taking_over {
-        ACTIVE_ESTIMATED_HEIGHT_PT
-    } else {
-        INACTIVE_ESTIMATED_HEIGHT_PT
+    let width = f64::from(popover_width_pt);
+    let logical = |scale: f64| {
+        let center = raw.x / scale + raw.width / scale * 0.5;
+        (center, raw.y / scale, raw.height / scale)
     };
-
-    let (logical, matched_display) = resolve_tray_logical_rect(raw, displays);
-
-    let raw_x = logical.x + logical.width * 0.5 - popover_w * 0.5;
-    let raw_y = logical.y + logical.height + ANCHOR_GAP_PT;
-
-    if let Some(d) = matched_display {
-        let min_x = d.x + SCREEN_MARGIN_PT;
-        let max_x = (d.x + d.width - popover_w - SCREEN_MARGIN_PT).max(min_x);
-        let left_x = raw_x.clamp(min_x, max_x);
-
-        let min_y = d.y + logical.height.max(24.0) + 2.0;
-        let max_y = (d.y + d.height - est_h - SCREEN_MARGIN_PT).max(min_y);
-        let top_y = raw_y.clamp(min_y, max_y);
-
-        AnchorPoint {
-            left_x: left_x as f32,
-            top_y: top_y as f32,
-        }
-    } else {
-        AnchorPoint {
-            left_x: raw_x as f32,
-            top_y: raw_y as f32,
-        }
-    }
-}
-
-fn resolve_tray_logical_rect(
-    raw: RawTrayRect,
-    displays: &[DisplayBounds],
-) -> (LogicalRect, Option<DisplayBounds>) {
-    let mut best: Option<(f64, LogicalRect, DisplayBounds)> = None;
-
-    for &d in displays {
+    let mut best = None;
+    let mut score = f64::INFINITY;
+    for d in displays {
         if d.scale <= 0.0 || d.width <= 0.0 || d.height <= 0.0 {
             continue;
         }
-        let rect = LogicalRect {
-            x: raw.x / d.scale,
-            y: raw.y / d.scale,
-            width: raw.width / d.scale,
-            height: raw.height / d.scale,
-        };
-        let cx = rect.x + rect.width * 0.5;
-        let in_x = cx >= d.x - 4.0 && cx <= d.x + d.width + 4.0;
-        let near_top = (rect.y - d.y).abs() <= 20.0;
-        let plausible_bar_h = (20.0..=50.0).contains(&rect.height);
-
-        if in_x && near_top && plausible_bar_h {
-            // Standard macOS menu bar heights are 24pt (classic) and 37pt (notch).
-            let bar_dist = (rect.height - 24.0).abs().min((rect.height - 37.0).abs());
-            let top_dist = (rect.y - d.y).abs();
-            let score = bar_dist * 4.0 + top_dist;
-            if best.is_none_or(|(best_score, _, _)| score < best_score) {
-                best = Some((score, rect, d));
+        let rect @ (center, top, bar) = logical(d.scale);
+        let offset = (top - d.y).abs();
+        if (d.x - 4.0..=d.x + d.width + 4.0).contains(&center)
+            && offset <= 20.0
+            && (20.0..=50.0).contains(&bar)
+        {
+            // Classic and notched menu bars are 24pt and 37pt respectively.
+            let error = (bar - 24.0).abs().min((bar - 37.0).abs()) * 4.0 + offset;
+            if error < score {
+                score = error;
+                best = Some((rect, d));
             }
         }
     }
-
-    if let Some((_, rect, display)) = best {
-        return (rect, Some(display));
-    }
-
-    // Fallback when displays list is empty or monitor topology changed.
-    let inferred_scale = if raw.height >= RETINA_BAR_HEIGHT_THRESHOLD_PX {
-        2.0
+    let ((center, top, bar), display) = if let Some((rect, d)) = best {
+        (rect, Some(d))
     } else {
-        1.0
+        let scale = if raw.height >= RETINA_BAR_HEIGHT_THRESHOLD_PX {
+            2.0
+        } else {
+            1.0
+        };
+        let rect @ (center, top, bar) = logical(scale);
+        let display = displays.iter().find(|d| {
+            d.width > 0.0
+                && d.height > 0.0
+                && (d.x..=d.x + d.width).contains(&center)
+                && (d.y..=d.y + d.height).contains(&(top + bar * 0.5))
+        });
+        (rect, display)
     };
-    let rect = LogicalRect {
-        x: raw.x / inferred_scale,
-        y: raw.y / inferred_scale,
-        width: raw.width / inferred_scale,
-        height: raw.height / inferred_scale,
-    };
-    let cx = rect.x + rect.width * 0.5;
-    let cy = rect.y + rect.height * 0.5;
-    let fallback_display = displays.iter().copied().find(|d| {
-        d.width > 0.0
-            && d.height > 0.0
-            && cx >= d.x
-            && cx <= d.x + d.width
-            && cy >= d.y
-            && cy <= d.y + d.height
-    });
-
-    (rect, fallback_display)
+    let mut x = center - width * 0.5;
+    let mut y = top + bar + ANCHOR_GAP_PT;
+    if let Some(d) = display {
+        let height = if taking_over {
+            ACTIVE_ESTIMATED_HEIGHT_PT
+        } else {
+            INACTIVE_ESTIMATED_HEIGHT_PT
+        };
+        let min_x = d.x + SCREEN_MARGIN_PT;
+        let min_y = d.y + bar.max(24.0) + 2.0;
+        x = x.clamp(min_x, (d.x + d.width - width - SCREEN_MARGIN_PT).max(min_x));
+        y = y.clamp(
+            min_y,
+            (d.y + d.height - height - SCREEN_MARGIN_PT).max(min_y),
+        );
+    }
+    AnchorPoint {
+        left_x: x as f32,
+        top_y: y as f32,
+    }
 }
 
 /// Lifecycle phase of the floating menubar popover.
@@ -268,54 +229,35 @@ impl PopoverToggleGate {
     /// Handles a tray primary-button press (`MouseButtonState::Down`).
     #[must_use]
     pub fn on_tray_left_down(&mut self, now: Instant) -> PopoverAction {
-        match self.phase {
-            PopoverPhase::Open => {
-                self.phase = PopoverPhase::Closed;
-                PopoverAction::Hide
-            }
-            PopoverPhase::BlurSuppressed { at }
-                if now.saturating_duration_since(at) < self.suppress_window =>
-            {
-                self.phase = PopoverPhase::Closed;
-                PopoverAction::None
-            }
-            PopoverPhase::BlurSuppressed { .. } | PopoverPhase::Closed => {
-                self.phase = PopoverPhase::Open;
-                PopoverAction::Open
-            }
+        let suppressed = matches!(self.phase, PopoverPhase::BlurSuppressed { at }
+            if now.saturating_duration_since(at) < self.suppress_window);
+        if self.is_open() || suppressed {
+            return self.on_explicit_dismiss();
         }
+        self.phase = PopoverPhase::Open;
+        PopoverAction::Open
     }
 
-    /// Handles a tray secondary-button press (`MouseButtonState::Down`), closing an open popover
-    /// before AppKit tracks the native context menu.
+    /// Closes an open popover before AppKit tracks the native context menu.
     #[must_use]
     pub fn on_tray_right_down(&mut self) -> PopoverAction {
-        let was_open = self.is_open();
-        self.phase = PopoverPhase::Closed;
-        if was_open {
-            PopoverAction::Hide
-        } else {
-            PopoverAction::None
-        }
+        self.on_explicit_dismiss()
     }
 
     /// Handles `on_focus(false)` on the popover window.
     #[must_use]
     pub fn on_focus_lost(&mut self, now: Instant) -> PopoverAction {
-        if self.is_open() {
-            self.phase = PopoverPhase::BlurSuppressed { at: now };
-            PopoverAction::Hide
-        } else {
-            PopoverAction::None
+        if !self.is_open() {
+            return PopoverAction::None;
         }
+        self.phase = PopoverPhase::BlurSuppressed { at: now };
+        PopoverAction::Hide
     }
 
     /// Handles an explicit user dismissal (`Escape`, `Cmd+O`, `Cmd+,`, or navigation button).
     #[must_use]
     pub fn on_explicit_dismiss(&mut self) -> PopoverAction {
-        let was_open = self.is_open();
-        self.phase = PopoverPhase::Closed;
-        if was_open {
+        if std::mem::replace(&mut self.phase, PopoverPhase::Closed) == PopoverPhase::Open {
             PopoverAction::Hide
         } else {
             PopoverAction::None
@@ -346,8 +288,8 @@ impl StatusBarPresentation {
     pub fn from_rates_with_idle(taking_over: bool, up_bps: u64, down_bps: u64, idle: bool) -> Self {
         if taking_over {
             Self::Active {
-                up: format!("{}↑", format_rate_compact(up_bps)),
-                down: format!("{}↓", format_rate_compact(down_bps)),
+                up: format_rate_compact(up_bps) + "↑",
+                down: format_rate_compact(down_bps) + "↓",
                 idle,
             }
         } else {
@@ -372,16 +314,14 @@ struct RateChannel {
 }
 
 impl RateChannel {
-    fn update(&mut self, raw_bps: u64) -> u64 {
+    fn update(&mut self, raw_bps: u64) {
         if raw_bps < StatusBarRateSmoother::NOISE_FLOOR_BPS {
             self.zero_streak = self.zero_streak.saturating_add(1);
-            if self.zero_streak >= StatusBarRateSmoother::ZERO_SNAP_TICKS {
+            self.ema *= 1.0 - StatusBarRateSmoother::FALL_ALPHA;
+            if self.zero_streak >= StatusBarRateSmoother::ZERO_SNAP_TICKS
+                || self.ema < StatusBarRateSmoother::NOISE_FLOOR_BPS as f64
+            {
                 self.ema = 0.0;
-            } else {
-                self.ema *= 1.0 - StatusBarRateSmoother::FALL_ALPHA;
-                if self.ema < StatusBarRateSmoother::NOISE_FLOOR_BPS as f64 {
-                    self.ema = 0.0;
-                }
             }
         } else {
             self.zero_streak = 0;
@@ -393,7 +333,6 @@ impl RateChannel {
             };
             self.ema += alpha * (sample - self.ema);
         }
-        self.bps()
     }
 
     fn bps(self) -> u64 {
@@ -427,15 +366,13 @@ impl StatusBarRateSmoother {
 
     #[must_use]
     pub const fn new() -> Self {
+        let zero = RateChannel {
+            ema: 0.0,
+            zero_streak: 0,
+        };
         Self {
-            up: RateChannel {
-                ema: 0.0,
-                zero_streak: 0,
-            },
-            down: RateChannel {
-                ema: 0.0,
-                zero_streak: 0,
-            },
+            up: zero,
+            down: zero,
             idle_streak: 0,
             active: false,
         }
@@ -443,10 +380,7 @@ impl StatusBarRateSmoother {
 
     /// Resets both directional channels and idle tracking to zero.
     pub fn reset(&mut self) {
-        self.up = RateChannel::default();
-        self.down = RateChannel::default();
-        self.idle_streak = 0;
-        self.active = false;
+        *self = Self::new();
     }
 
     /// Advances the smoother by one traffic tick and returns the resulting presentation.
@@ -462,29 +396,21 @@ impl StatusBarRateSmoother {
             return StatusBarPresentation::Inactive;
         }
         self.active = true;
-        let smoothed_up = self.up.update(up_bps);
-        let smoothed_down = self.down.update(down_bps);
-        if smoothed_up < Self::NOISE_FLOOR_BPS && smoothed_down < Self::NOISE_FLOOR_BPS {
-            self.idle_streak = self.idle_streak.saturating_add(1);
+        self.up.update(up_bps);
+        self.down.update(down_bps);
+        self.idle_streak = if self.up.bps().max(self.down.bps()) < Self::NOISE_FLOOR_BPS {
+            self.idle_streak.saturating_add(1)
         } else {
-            self.idle_streak = 0;
-        }
-        StatusBarPresentation::from_rates_with_idle(
-            true,
-            smoothed_up,
-            smoothed_down,
-            self.idle_streak >= Self::IDLE_DIM_AFTER_TICKS,
-        )
+            0
+        };
+        self.current_presentation(true)
     }
 
     /// Formats the current smoothed state without advancing ticks or mutating internal state.
     #[must_use]
     pub fn current_presentation(&self, taking_over: bool) -> StatusBarPresentation {
-        if !taking_over {
-            return StatusBarPresentation::Inactive;
-        }
         StatusBarPresentation::from_rates_with_idle(
-            true,
+            taking_over,
             self.up.bps(),
             self.down.bps(),
             self.idle_streak >= Self::IDLE_DIM_AFTER_TICKS,
@@ -500,14 +426,10 @@ impl StatusBarRateSmoother {
         up_bps: u64,
         down_bps: u64,
     ) -> StatusBarPresentation {
-        if !taking_over {
-            self.reset();
-            StatusBarPresentation::Inactive
-        } else if !self.active {
-            self.reset();
-            self.on_traffic_tick(true, up_bps, down_bps)
-        } else {
+        if taking_over && self.active {
             self.current_presentation(true)
+        } else {
+            self.on_traffic_tick(taking_over, up_bps, down_bps)
         }
     }
 }
@@ -526,37 +448,19 @@ pub struct TrayMenuSnapshot {
 impl TrayMenuSnapshot {
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
-        Self::with_inputs(app, &TrayInputs::from_app(app))
-    }
-
-    pub(crate) fn with_inputs(app: &AppState, inputs: &TrayInputs<'_>) -> Self {
-        let mut tun = TrayTunItem::from_status(&app.tun_status, app.helper_service);
-        if app.update_restore.is_active() {
-            tun.enabled = false;
-            tun.title = "TUN 模式（恢复中）".into();
-        }
-        let update = if (app.core_update_in_progress() || app.update_restore.is_active())
-            && matches!(app.app_update, AppUpdateStatus::ReadyToRestart { .. })
-        {
-            TrayAppUpdateItem {
-                title: if app.update_restore.is_active() {
-                    "代理恢复后可重启应用".into()
-                } else {
-                    "内核更新完成后可重启应用".into()
-                },
-                enabled: false,
-            }
-        } else {
-            TrayAppUpdateItem::from_status(&app.app_update)
-        };
+        let restoring = app.update_restore.is_active();
         Self {
             status_line: TrayStatusLine::from_app(app),
-            quick: TrayQuickActions::from_app(app, inputs),
+            quick: TrayQuickActions::from_app(app),
             checks: TrayMenuChecks::from_app(app),
-            tun,
+            tun: TrayTunItem::new(&app.tun_status, app.helper_service, restoring),
             mode: app.mode,
-            groups: TrayProxyGroupsSnapshot::with_privacy(app, inputs.privacy),
-            update,
+            groups: TrayProxyGroupsSnapshot::from_app(app),
+            update: TrayAppUpdateItem::project(
+                &app.app_update,
+                restoring,
+                app.core_update_in_progress(),
+            ),
         }
     }
 }
@@ -600,39 +504,23 @@ pub struct TrayTunItem {
 impl TrayTunItem {
     #[must_use]
     pub fn from_status(status: &TunStatus, helper: HelperServiceState) -> Self {
-        if helper == HelperServiceState::Uninstalling {
-            return Self {
-                title: "正在卸载特权助手…".into(),
-                checked: false,
-                enabled: false,
-            };
-        }
-        match status {
-            TunStatus::Off => Self {
-                title: "TUN 模式".into(),
-                checked: false,
-                enabled: true,
-            },
-            TunStatus::InstallingHelper => Self {
-                title: "正在安装特权助手…".into(),
-                checked: false,
-                enabled: false,
-            },
-            TunStatus::Running => Self {
-                title: "TUN 模式".into(),
-                checked: true,
-                enabled: true,
-            },
-            TunStatus::BlockedByOther { .. } => Self {
-                title: "TUN 模式（被占用）".into(),
-                checked: false,
-                enabled: true,
-            },
-            TunStatus::HelperVersionMismatch { .. } => Self {
-                title: "TUN 模式（助手需修复）".into(),
-                checked: false,
-                enabled: true,
-            },
+        Self::new(status, helper, false)
+    }
+
+    fn new(status: &TunStatus, helper: HelperServiceState, restoring: bool) -> Self {
+        let removing = helper == HelperServiceState::Uninstalling;
+        let title = match status {
+            _ if restoring => "TUN 模式（恢复中）",
+            _ if removing => "正在卸载特权助手…",
+            TunStatus::Off | TunStatus::Running => "TUN 模式",
+            TunStatus::InstallingHelper => "正在安装特权助手…",
+            TunStatus::BlockedByOther { .. } => "TUN 模式（被占用）",
+            TunStatus::HelperVersionMismatch { .. } => "TUN 模式（助手需修复）",
+        };
+        Self {
+            title: title.into(),
+            checked: !removing && status.is_active(),
+            enabled: !restoring && !removing && !status.is_busy(),
         }
     }
 }
@@ -647,38 +535,23 @@ pub struct TrayAppUpdateItem {
 impl TrayAppUpdateItem {
     #[must_use]
     pub fn from_status(status: &AppUpdateStatus) -> Self {
-        match status {
-            AppUpdateStatus::ReadyToRestart { version, .. } => Self {
-                title: format!("重启更新 Meowoo v{version}"),
-                enabled: true,
-            },
-            AppUpdateStatus::ManualDownloadRequired { version, .. } => Self {
-                title: format!("下载新版本 v{version}…"),
-                enabled: true,
-            },
-            AppUpdateStatus::Checking { .. } => Self {
-                title: "正在检查应用更新…".into(),
-                enabled: false,
-            },
-            AppUpdateStatus::Downloading { version, .. } => Self {
-                title: format!("正在下载 Meowoo v{version}…"),
-                enabled: false,
-            },
-            AppUpdateStatus::Verifying { version } => Self {
-                title: format!("正在校验 Meowoo v{version}…"),
-                enabled: false,
-            },
-            AppUpdateStatus::Installing { version } => Self {
-                title: format!("正在安装 Meowoo v{version}…"),
-                enabled: false,
-            },
-            AppUpdateStatus::Idle
-            | AppUpdateStatus::UpToDate { .. }
-            | AppUpdateStatus::Failed { .. } => Self {
-                title: "检查应用更新…".into(),
-                enabled: true,
-            },
-        }
+        Self::project(status, false, false)
+    }
+
+    fn project(status: &AppUpdateStatus, restoring: bool, upgrading: bool) -> Self {
+        use AppUpdateStatus::*;
+        let (title, enabled) = match status {
+            ReadyToRestart { .. } if restoring => ("代理恢复后可重启应用".into(), false),
+            ReadyToRestart { .. } if upgrading => ("内核更新完成后可重启应用".into(), false),
+            ReadyToRestart { version, .. } => (format!("重启更新 Meowoo v{version}"), true),
+            ManualDownloadRequired { version, .. } => (format!("下载新版本 v{version}…"), true),
+            Checking { .. } => ("正在检查应用更新…".into(), false),
+            Downloading { version, .. } => (format!("正在下载 Meowoo v{version}…"), false),
+            Verifying { version } => (format!("正在校验 Meowoo v{version}…"), false),
+            Installing { version } => (format!("正在安装 Meowoo v{version}…"), false),
+            Idle | UpToDate { .. } | Failed { .. } => ("检查应用更新…".into(), true),
+        };
+        Self { title, enabled }
     }
 }
 
@@ -694,41 +567,34 @@ impl TrayStatusLine {
         if let Some(title) = app.update_restore_message() {
             return Self { title };
         }
-        let mode_label = match app.mode {
-            OutboundMode::Rule => "规则模式",
-            OutboundMode::Global => "全局模式",
-            OutboundMode::Direct => "直连模式",
-        };
-        let takeover_label = match (app.system_proxy.is_ours(), app.tun_status.is_active()) {
-            (true, true) => "系统代理 + TUN",
-            (true, false) => "系统代理",
-            (false, true) => "TUN 模式",
-            (false, false) => match &app.system_proxy {
-                SystemProxyState::OtherApp { .. } => "系统代理被占用",
-                _ => "未接管流量",
-            },
+        use CoreStatus::*;
+        let mode_label = app.mode.label();
+        let takeover_label = match (&app.system_proxy, app.tun_status.is_active()) {
+            (SystemProxyState::Ours { .. }, true) => "系统代理 + TUN",
+            (SystemProxyState::Ours { .. }, false) => "系统代理",
+            (_, true) => "TUN 模式",
+            (SystemProxyState::OtherApp { .. }, false) => "系统代理被占用",
+            (SystemProxyState::Off, false) => "未接管流量",
         };
         let title = match &app.core_status {
-            CoreStatus::Running { .. } => {
+            Running { .. } => {
                 let port = app
                     .active_port
                     .map_or_else(|| "端口待确认".into(), |p| format!(":{p}"));
-                format!("内核运行中 · {mode_label} · {takeover_label} · {port}")
+                format!("内核运行中 · {mode_label}模式 · {takeover_label} · {port}")
             }
-            CoreStatus::Starting { .. } => "内核启动中…".to_string(),
-            CoreStatus::Stopped => format!("内核已停止 · {mode_label}"),
-            CoreStatus::Backoff { .. } => "内核异常，等待重试…".to_string(),
-            CoreStatus::GaveUp { .. } => "内核启动失败".to_string(),
-            CoreStatus::Upgrading { stage, .. }
-                if stage.is_pre_swap() && !app.core_is_serving() =>
-            {
+            Starting { .. } => "内核启动中…".into(),
+            Stopped => format!("内核已停止 · {mode_label}模式"),
+            Backoff { .. } => "内核异常，等待重试…".into(),
+            GaveUp { .. } => "内核启动失败".into(),
+            Upgrading { stage, .. } if stage.is_pre_swap() && !app.core_is_serving() => {
                 format!("原内核已退出 · {}", stage.label())
             }
-            CoreStatus::Upgrading { stage, .. } => match app.active_port {
+            Upgrading { stage, .. } => match app.active_port {
                 Some(port) => format!("{} · 端口 {port}", stage.label()),
                 None => stage.label().into(),
             },
-            CoreStatus::RollingBack { .. } => "正在回滚代理内核…".to_string(),
+            RollingBack { .. } => "正在回滚代理内核…".into(),
         };
         Self { title }
     }
@@ -761,6 +627,32 @@ pub enum ProxyMenuSyncAction {
     Rebuild,
 }
 
+impl ProxyMenuSyncAction {
+    pub(crate) fn rows<T: Eq, K: Eq>(
+        old: &[T],
+        new: &[T],
+        changed: bool,
+        key: fn(&T) -> &K,
+    ) -> Self {
+        if old.len() != new.len() {
+            return Self::Rebuild;
+        }
+        // The equal prefix already has matching targets. Check only keys from the first edit on.
+        let first = if changed {
+            0
+        } else if let Some(i) = zip(old, new).position(|(a, b)| a != b) {
+            i
+        } else {
+            return Self::Noop;
+        };
+        if zip(&old[first..], &new[first..]).all(|(a, b)| key(a) == key(b)) {
+            Self::UpdateInPlace
+        } else {
+            Self::Rebuild
+        }
+    }
+}
+
 /// Diffable snapshot of selectable proxy groups for the native tray `策略组` submenu.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TrayProxyGroupsSnapshot {
@@ -772,105 +664,116 @@ impl TrayProxyGroupsSnapshot {
     #[must_use]
     pub fn has_same_structure(&self, other: &Self) -> bool {
         self.subscription_id == other.subscription_id
-            && self.groups.len() == other.groups.len()
-            && self.groups.iter().zip(&other.groups).all(|(a, b)| {
-                a.name == b.name
-                    && a.nodes.len() == b.nodes.len()
-                    && a.nodes
-                        .iter()
-                        .zip(&b.nodes)
-                        .all(|(na, nb)| na.name == nb.name)
-            })
+            && self.diff_action(other, true) != ProxyMenuSyncAction::Rebuild
     }
 
     #[must_use]
     pub fn diff_action(&self, next: &Self, force_checks: bool) -> ProxyMenuSyncAction {
+        use ProxyMenuSyncAction::*;
         if self.groups.is_empty() && next.groups.is_empty() {
-            return ProxyMenuSyncAction::Noop;
+            return Noop;
         }
-        if !self.has_same_structure(next) {
-            return ProxyMenuSyncAction::Rebuild;
+        if self.subscription_id != next.subscription_id || self.groups.len() != next.groups.len() {
+            return Rebuild;
         }
-        if force_checks || self != next {
-            ProxyMenuSyncAction::UpdateInPlace
-        } else {
-            ProxyMenuSyncAction::Noop
+        let mut action = Noop;
+        for (a, b) in zip(&self.groups, &next.groups) {
+            if a.name != b.name {
+                return Rebuild;
+            }
+            let changed = force_checks || action == UpdateInPlace || a.title != b.title;
+            action = ProxyMenuSyncAction::rows(&a.nodes, &b.nodes, changed, |n| &n.name);
+            if action == Rebuild {
+                break;
+            }
         }
+        action
     }
 
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
-        Self::with_privacy(app, TrayInputs::from_app(app).privacy)
-    }
-
-    fn with_privacy(app: &AppState, privacy: bool) -> Self {
-        let mut ordered: Vec<&ProxyNode> = Vec::new();
-        if app.mode == OutboundMode::Global
-            && let Some(global) = app.proxies.proxies.get("GLOBAL")
-            && global.is_selectable()
-        {
-            ordered.push(global);
-        }
-        for group in app.ordered_groups() {
-            if group.is_selectable() {
-                ordered.push(group);
-            }
-        }
-
-        let groups = ordered
+        let privacy = app.settings.privacy_mode;
+        let mut groups = Vec::new();
+        let ordered = app
+            .global_proxy_group()
             .into_iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                let candidates = group.all.as_ref()?;
-                if candidates.is_empty() {
-                    return None;
-                }
-                let title = if privacy {
-                    format!("策略组 {}", index + 1)
-                } else if let Some(now) = group.now.as_deref().filter(|s| !s.is_empty()) {
-                    format!("{} ({})", menu_name(&group.name), menu_name(now))
-                } else {
-                    menu_name(&group.name)
-                };
-                let nodes = candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, node_name)| {
-                        let selected = group.now.as_deref() == Some(node_name.as_str());
-                        let delay_ms = app
-                            .proxies
-                            .proxies
-                            .get(node_name)
-                            .and_then(ProxyNode::latest_delay_ms);
-                        let display = if privacy {
-                            format!("选项 {}", index + 1)
-                        } else {
-                            menu_name(node_name)
-                        };
-                        let label = match delay_ms {
-                            Some(ms) => format!("{display}  ({ms} ms)"),
-                            None => display,
-                        };
-                        TrayProxyNodeItem {
-                            name: node_name.clone(),
-                            label,
-                            selected,
-                        }
-                    })
-                    .collect();
-                Some(TrayProxyGroupItem {
-                    name: group.name.clone(),
-                    title,
-                    nodes,
-                })
-            })
-            .collect();
-
+            .chain(app.ordered_groups());
+        for (index, group) in ordered.filter(|g| g.is_selectable()).enumerate() {
+            let Some(candidates) = group.all.as_ref().filter(|nodes| !nodes.is_empty()) else {
+                continue;
+            };
+            let title = if privacy {
+                format!("策略组 {}", index + 1)
+            } else if let Some(now) = group.now.as_deref().filter(|s| !s.is_empty()) {
+                format!("{} ({})", menu_name(&group.name), menu_name(now))
+            } else {
+                menu_name(&group.name)
+            };
+            groups.push(TrayProxyGroupItem {
+                name: group.name.clone(),
+                title,
+                nodes: menu_nodes(app, candidates, group.now.as_ref()),
+            });
+        }
         Self {
             subscription_id: app.settings.active_subscription_id.clone(),
             groups,
         }
     }
+}
+
+fn menu_nodes(
+    app: &AppState,
+    candidates: &[String],
+    selected: Option<&String>,
+) -> Vec<TrayProxyNodeItem> {
+    let proxies = &app.proxies.proxies;
+    let dense = candidates.len() >= proxies.len().div_ceil(2);
+    let mut entries = proxies.iter().peekable();
+    let mut scan_delay = |name: &String| {
+        while entries.next_if(|(key, _)| *key < name).is_some() {}
+        entries
+            .peek()
+            .filter(|(key, _)| *key == name)
+            .and_then(|(_, node)| node.latest_delay_ms())
+    };
+    let sorted = dense && candidates.is_sorted();
+    // Sort positions only. Store delays in menu order, including duplicate and missing names.
+    let mut delays = Vec::new();
+    if dense
+        && !sorted
+        && proxies.len() > 128
+        && let Ok(count) = u16::try_from(candidates.len())
+    {
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| &candidates[usize::from(i)]);
+        delays.resize(candidates.len(), None);
+        for i in order {
+            let i = usize::from(i);
+            delays[i] = scan_delay(&candidates[i]).and_then(NonZeroU16::new);
+        }
+    }
+    let mut nodes = Vec::with_capacity(candidates.len());
+    for (index, name) in candidates.iter().enumerate() {
+        let delay = if sorted {
+            scan_delay(name)
+        } else if let Some(&delay) = delays.get(index) {
+            delay.map(NonZeroU16::get)
+        } else {
+            proxies.get(name).and_then(ProxyNode::latest_delay_ms)
+        };
+        let label = match (app.settings.privacy_mode, delay) {
+            (false, _) => menu_label(name, delay),
+            (true, Some(ms)) => format!("选项 {}  ({ms} ms)", index + 1),
+            (true, None) => format!("选项 {}", index + 1),
+        };
+        nodes.push(TrayProxyNodeItem {
+            name: name.clone(),
+            label,
+            selected: selected == Some(name),
+        });
+    }
+    nodes
 }
 
 /// Straight-RGBA 2x Retina bitmap for macOS template `NSStatusItem` imagery.
@@ -884,354 +787,116 @@ pub struct StatusBarBitmap {
 /// Rasterizes the macOS menu bar template icon at 2x Retina resolution (22pt logical height).
 #[must_use]
 pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> StatusBarBitmap {
-    match presentation {
-        StatusBarPresentation::Inactive => {
-            let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
-            composite_cached_brand_paw(&mut canvas, 4, 4, INACTIVE_ALPHA_SCALE);
-            canvas.into_template_bitmap()
-        }
-        StatusBarPresentation::Active { up, down, idle } => {
-            let up_w = measure_line(up);
-            let down_w = measure_line(down);
-            let rate_col_w = up_w.max(down_w).max(ACTIVE_RATE_WIDTH_PX);
-            let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
-
-            let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
-            composite_cached_brand_paw(&mut canvas, 0, 4, 1.0);
-
-            let text_alpha = if *idle {
-                IDLE_RATE_TEXT_ALPHA_SCALE
-            } else {
-                RATE_TEXT_ALPHA_SCALE
-            };
-            let right_edge = (width - ACTIVE_RIGHT_PAD_PX) as f32;
-            draw_rate_line(&mut canvas, up, right_edge - up_w as f32, 4.0, text_alpha);
-            draw_rate_line(
-                &mut canvas,
-                down,
-                right_edge - down_w as f32,
-                25.0,
-                text_alpha,
-            );
-
-            canvas.into_template_bitmap()
-        }
+    let StatusBarPresentation::Active { up, down, idle } = presentation else {
+        return StatusBarBitmap::with_paw(INACTIVE_WIDTH_PX, 4, INACTIVE_ALPHA_SCALE);
+    };
+    let lines = [
+        (up, measure_line(up), 4.0),
+        (down, measure_line(down), 25.0),
+    ];
+    let right = ACTIVE_LEFT_BLOCK_PX + ACTIVE_RATE_WIDTH_PX.max(lines[0].1).max(lines[1].1);
+    let mut bitmap = StatusBarBitmap::with_paw(right + ACTIVE_RIGHT_PAD_PX, 0, 1.0);
+    let opacity = if *idle {
+        IDLE_RATE_TEXT_ALPHA_SCALE
+    } else {
+        RATE_TEXT_ALPHA_SCALE
+    };
+    for (text, width, y) in lines {
+        draw_rate_line(&mut bitmap, text, right as f32 - width as f32, y, opacity);
     }
+    bitmap
 }
 
-struct AlphaCanvas {
-    width: u32,
-    height: u32,
-    alpha: Vec<f32>,
-}
+// Fixed 2x template, cropped to its ink bounds. Space is clear, A..P are
+// 1..16 covered samples from the original 4x4 supersampled paw (548a3715).
+const PAW: [&[u8; 28]; 24] = [
+    b"         CD      DC         ",
+    b"        JPPNC  CNPPJ        ",
+    b"       FPPPPM  MPPPPF       ",
+    b"       KPPPPPEEPPPPPK       ",
+    b"       LPPPPPHHPPPPPL       ",
+    b"       LPPPPPLLPPPPPL       ",
+    b"  BD   JPPPPPHHPPPPPJ   DB  ",
+    b" FPPNC BPPPPPDDPPPPPB CNPPF ",
+    b"BPPPPOB FPPPJ  JPPPF BOPPPPB",
+    b"EPPPPPJ  DHF    FHD  JPPPPPE",
+    b"FPPPPPN              NPPPPPF",
+    b"CPPPPPP    BGHHGB    PPPPPPC",
+    b" MPPPPN  CLPPPPPPLC  NPPPPM ",
+    b" COPPPH FPPPPPPPPPPF HPPPOC ",
+    b"  CKLH FPPPPPPPPPPPPF HLKC  ",
+    b"      BOPPPPPPPPPPPPOB      ",
+    b"      JPPPPPPPPPPPPPPJ      ",
+    b"      OPPPPPPPPPPPPPPO      ",
+    b"      PPPPPPPPPPPPPPPP      ",
+    b"      PPPPPPPPPPPPPPPP      ",
+    b"      NPPPPPPPPPPPPPPN      ",
+    b"      GPPPPPPPPPPPPPPG      ",
+    b"       HPPPPNIINPPPPH       ",
+    b"        ADDC    CDDA        ",
+];
+type Point = (f32, f32);
 
-impl AlphaCanvas {
+impl StatusBarBitmap {
     fn new(width: u32, height: u32) -> Self {
         Self {
             width,
             height,
-            alpha: vec![0.0; (width * height) as usize],
+            rgba: vec![0; width as usize * height as usize * 4],
         }
     }
 
-    fn blend_pixel(&mut self, x: i32, y: i32, coverage: f32) {
-        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
-            return;
+    fn with_paw(width: u32, left: usize, opacity: f32) -> Self {
+        let mut bitmap = Self::new(width, ICON_HEIGHT_PX);
+        let (pixels, _) = bitmap.rgba.as_chunks_mut::<4>();
+        let rows = pixels.chunks_exact_mut(width as usize).skip(10);
+        for (row, line) in PAW.into_iter().zip(rows) {
+            for (&sample, pixel) in row.iter().zip(&mut line[left + 4..]) {
+                pixel[3] = paw_alpha(sample.saturating_sub(b'@'), opacity);
+            }
         }
-        let c = coverage.clamp(0.0, 1.0);
-        if c <= 0.0 {
-            return;
-        }
-        let idx = (y as u32 * self.width + x as u32) as usize;
-        // Max-coverage union avoids dark double-blending at stroke joins.
-        if c > self.alpha[idx] {
-            self.alpha[idx] = c;
-        }
+        bitmap
     }
 
-    fn draw_segment(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, opacity: f32) {
-        let min_x = (x0.min(x1) - radius - 1.5).floor() as i32;
-        let max_x = (x0.max(x1) + radius + 1.5).ceil() as i32;
-        let min_y = (y0.min(y1) - radius - 1.5).floor() as i32;
-        let max_y = (y0.max(y1) + radius + 1.5).ceil() as i32;
+    fn blend_pixel(&mut self, x: usize, y: usize, coverage: u8) {
+        let alpha = &mut self.rgba[(y * self.width as usize + x) * 4 + 3];
+        *alpha = (*alpha).max(coverage);
+    }
 
+    fn draw_segment(&mut self, (x0, y0): Point, (x1, y1): Point, radius: f32, opacity: f32) {
+        let bounds = |a: f32, b: f32, limit: u32| {
+            // Pixel centers lie at n + 0.5. Outside this interval coverage is zero.
+            let lo = (a.min(b) - radius - 0.6).round() as usize;
+            let hi = (a.max(b) + radius + 0.6).round() as usize;
+            lo..hi.min(limit as usize)
+        };
+        let xs = bounds(x0, x1, self.width);
         let dx = x1 - x0;
         let dy = y1 - y0;
-        let len_sq = dx * dx + dy * dy;
-
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let cx = px as f32 + 0.5;
-                let cy = py as f32 + 0.5;
-                let dist = if len_sq <= 1e-6 {
-                    (cx - x0).hypot(cy - y0)
-                } else {
+        let len_sq = (dx * dx + dy * dy).max(1e-6);
+        for py in bounds(y0, y1, self.height) {
+            let cy = py as f32 + 0.5;
+            for start in xs.clone().step_by(4) {
+                // Compute four independent samples so LLVM can vectorize the stroke math.
+                let alphas: [u8; 4] = std::array::from_fn(|offset| {
+                    let cx = (start + offset) as f32 + 0.5;
                     let t = (((cx - x0) * dx + (cy - y0) * dy) / len_sq).clamp(0.0, 1.0);
-                    (cx - (x0 + t * dx)).hypot(cy - (y0 + t * dy))
-                };
-                let cov = (0.6 - (dist - radius)).clamp(0.0, 1.0) * opacity;
-                self.blend_pixel(px, py, cov);
-            }
-        }
-    }
-
-    fn draw_circle(&mut self, cx0: f32, cy0: f32, radius: f32, opacity: f32) {
-        let min_x = (cx0 - radius - 1.5).floor() as i32;
-        let max_x = (cx0 + radius + 1.5).ceil() as i32;
-        let min_y = (cy0 - radius - 1.5).floor() as i32;
-        let max_y = (cy0 + radius + 1.5).ceil() as i32;
-
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let dist = (px as f32 + 0.5 - cx0).hypot(py as f32 + 0.5 - cy0);
-                let cov = (0.6 - (dist - radius)).clamp(0.0, 1.0) * opacity;
-                self.blend_pixel(px, py, cov);
-            }
-        }
-    }
-
-    fn fill_rotated_ellipse(
-        &mut self,
-        center: (f32, f32),
-        radii: (f32, f32),
-        angle_deg: f32,
-        opacity: f32,
-    ) {
-        const SS: usize = 4;
-        const INV_SS_SQ: f32 = 1.0 / ((SS * SS) as f32);
-
-        let (cx, cy) = center;
-        let (rx, ry) = radii;
-        if rx <= 0.0 || ry <= 0.0 {
-            return;
-        }
-        let max_r = rx.max(ry);
-        let rad = (-angle_deg).to_radians();
-        let (sin_a, cos_a) = rad.sin_cos();
-
-        let min_x = (cx - max_r - 1.5).floor() as i32;
-        let max_x = (cx + max_r + 1.5).ceil() as i32;
-        let min_y = (cy - max_r - 1.5).floor() as i32;
-        let max_y = (cy + max_r + 1.5).ceil() as i32;
-
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let mut hits = 0u32;
-                for sy in 0..SS {
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32 - cy;
-                    for sx in 0..SS {
-                        let x = px as f32 + (sx as f32 + 0.5) / SS as f32 - cx;
-                        let lx = (x * cos_a - y * sin_a) / rx;
-                        let ly = (x * sin_a + y * cos_a) / ry;
-                        if lx * lx + ly * ly <= 1.0 {
-                            hits += 1;
-                        }
-                    }
-                }
-                if hits > 0 {
-                    self.blend_pixel(px, py, hits as f32 * INV_SS_SQ * opacity);
+                    let x = cx - (x0 + t * dx);
+                    let y = cy - (y0 + t * dy);
+                    let dist = (x * x + y * y).sqrt();
+                    let cov = (0.6 - (dist - radius)).clamp(0.0, 1.0) * opacity;
+                    (cov * 255.0).round() as u8
+                });
+                for (i, alpha) in alphas.into_iter().take(xs.end - start).enumerate() {
+                    self.blend_pixel(start + i, py, alpha);
                 }
             }
         }
     }
-
-    fn fill_closed_polygon(&mut self, poly: &[(f32, f32)], opacity: f32) {
-        const SS: usize = 4;
-        const INV_SS_SQ: f32 = 1.0 / ((SS * SS) as f32);
-
-        if poly.len() < 3 {
-            return;
-        }
-        let mut min_fx = f32::INFINITY;
-        let mut max_fx = f32::NEG_INFINITY;
-        let mut min_fy = f32::INFINITY;
-        let mut max_fy = f32::NEG_INFINITY;
-        for &(x, y) in poly {
-            min_fx = min_fx.min(x);
-            max_fx = max_fx.max(x);
-            min_fy = min_fy.min(y);
-            max_fy = max_fy.max(y);
-        }
-
-        let min_x = (min_fx - 1.0).floor() as i32;
-        let max_x = (max_fx + 1.0).ceil() as i32;
-        let min_y = (min_fy - 1.0).floor() as i32;
-        let max_y = (max_fy + 1.0).ceil() as i32;
-
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let mut hits = 0u32;
-                for sy in 0..SS {
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
-                    for sx in 0..SS {
-                        let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                        if point_in_polygon(x, y, poly) {
-                            hits += 1;
-                        }
-                    }
-                }
-                if hits > 0 {
-                    self.blend_pixel(px, py, hits as f32 * INV_SS_SQ * opacity);
-                }
-            }
-        }
-    }
-
-    fn draw_arc(
-        &mut self,
-        center: (f32, f32),
-        radii: (f32, f32),
-        angles_deg: (f32, f32),
-        radius: f32,
-        opacity: f32,
-    ) {
-        const STEPS: usize = 12;
-        let (cx, cy) = center;
-        let (rx, ry) = radii;
-        let (start_deg, end_deg) = angles_deg;
-        let mut prev: Option<(f32, f32)> = None;
-        for i in 0..=STEPS {
-            let t = i as f32 / STEPS as f32;
-            let rad = (start_deg + (end_deg - start_deg) * t).to_radians();
-            let pt = (cx + rx * rad.cos(), cy + ry * rad.sin());
-            if let Some(p) = prev {
-                self.draw_segment(p.0, p.1, pt.0, pt.1, radius, opacity);
-            }
-            prev = Some(pt);
-        }
-    }
-
-    fn into_template_bitmap(self) -> StatusBarBitmap {
-        let mut rgba = Vec::with_capacity((self.width * self.height * 4) as usize);
-        for a in self.alpha {
-            let alpha_u8 = (a.clamp(0.0, 1.0) * 255.0).round() as u8;
-            rgba.extend_from_slice(&[0, 0, 0, alpha_u8]);
-        }
-        StatusBarBitmap {
-            width: self.width,
-            height: self.height,
-            rgba,
-        }
-    }
 }
 
-fn point_in_polygon(x: f32, y: f32, poly: &[(f32, f32)]) -> bool {
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        let crosses = (yi > y) != (yj > y);
-        if crosses && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-fn eval_cubic(
-    p0: (f32, f32),
-    p1: (f32, f32),
-    p2: (f32, f32),
-    p3: (f32, f32),
-    t: f32,
-) -> (f32, f32) {
-    let u = 1.0 - t;
-    let tt = t * t;
-    let uu = u * u;
-    let uuu = uu * u;
-    let ttt = tt * t;
-    let x = uuu * p0.0 + 3.0 * uu * t * p1.0 + 3.0 * u * tt * p2.0 + ttt * p3.0;
-    let y = uuu * p0.1 + 3.0 * uu * t * p1.1 + 3.0 * u * tt * p2.1 + ttt * p3.1;
-    (x, y)
-}
-
-const BRAND_PAW_BOX_PX: u32 = 36;
-
-struct BrandPawMask {
-    size: u32,
-    alpha: Vec<f32>,
-}
-
-static CACHED_BRAND_PAW_36: OnceLock<BrandPawMask> = OnceLock::new();
-
-fn cached_brand_paw_36() -> &'static BrandPawMask {
-    CACHED_BRAND_PAW_36.get_or_init(|| {
-        let mut canvas = AlphaCanvas::new(BRAND_PAW_BOX_PX, BRAND_PAW_BOX_PX);
-        draw_brand_paw(&mut canvas, 0.0, 0.0, BRAND_PAW_BOX_PX as f32, 1.0);
-        BrandPawMask {
-            size: BRAND_PAW_BOX_PX,
-            alpha: canvas.alpha,
-        }
-    })
-}
-
-fn composite_cached_brand_paw(
-    canvas: &mut AlphaCanvas,
-    origin_x: u32,
-    origin_y: u32,
-    opacity: f32,
-) {
-    let mask = cached_brand_paw_36();
-    for y in 0..mask.size {
-        let row_off = (y * mask.size) as usize;
-        let dst_y = (origin_y + y) as i32;
-        for x in 0..mask.size {
-            let cov = mask.alpha[row_off + x as usize];
-            if cov > 0.0 {
-                canvas.blend_pixel((origin_x + x) as i32, dst_y, cov * opacity);
-            }
-        }
-    }
-}
-
-/// Draws the Meowoo rounded cat paw template icon in a 24×24 viewBox.
-fn draw_brand_paw(
-    canvas: &mut AlphaCanvas,
-    origin_x: f32,
-    origin_y: f32,
-    box_px: f32,
-    opacity: f32,
-) {
-    let scale = box_px / 24.0;
-    let pt = |x: f32, y: f32| (origin_x + x * scale, origin_y + y * scale);
-
-    const TOES: [(f32, f32, f32, f32, f32); 4] = [
-        (5.2, 11.2, 2.05, 2.75, -18.0),
-        (9.6, 7.4, 2.15, 2.95, -7.0),
-        (14.4, 7.4, 2.15, 2.95, 7.0),
-        (18.8, 11.2, 2.05, 2.75, 18.0),
-    ];
-    for (cx, cy, rx, ry, angle) in TOES {
-        canvas.fill_rotated_ellipse(pt(cx, cy), (rx * scale, ry * scale), angle, opacity);
-    }
-
-    // Plump bean-shaped main palm pad defined as a closed cubic Bézier chain.
-    type Point = (f32, f32);
-    const PALM_SEGMENTS: [(Point, Point, Point); 6] = [
-        ((14.7, 11.6), (17.5, 14.0), (17.4, 16.8)),
-        ((17.3, 18.9), (15.6, 19.9), (13.8, 19.5)),
-        ((12.9, 19.3), (12.4, 19.0), (12.0, 19.0)),
-        ((11.6, 19.0), (11.1, 19.3), (10.2, 19.5)),
-        ((8.4, 19.9), (6.7, 18.9), (6.6, 16.8)),
-        ((6.5, 14.0), (9.3, 11.6), (12.0, 11.6)),
-    ];
-    const STEPS_PER_CURVE: usize = 16;
-
-    let mut poly = Vec::with_capacity(PALM_SEGMENTS.len() * STEPS_PER_CURVE);
-    let mut curr = pt(12.0, 11.6);
-    for &(c1, c2, end) in &PALM_SEGMENTS {
-        let p1 = pt(c1.0, c1.1);
-        let p2 = pt(c2.0, c2.1);
-        let p3 = pt(end.0, end.1);
-        for step in 0..STEPS_PER_CURVE {
-            let t = step as f32 / STEPS_PER_CURVE as f32;
-            poly.push(eval_cubic(curr, p1, p2, p3, t));
-        }
-        curr = p3;
-    }
-    canvas.fill_closed_polygon(&poly, opacity);
+fn paw_alpha(hits: u8, opacity: f32) -> u8 {
+    (f32::from(hits) / 16.0 * opacity * 255.0).round() as u8
 }
 
 fn glyph_advance(ch: char) -> u32 {
@@ -1248,8 +913,7 @@ fn measure_line(text: &str) -> u32 {
     text.chars().map(glyph_advance).sum()
 }
 
-fn draw_rate_line(canvas: &mut AlphaCanvas, text: &str, start_x: f32, top_y: f32, opacity: f32) {
-    let mut x = start_x;
+fn draw_rate_line(canvas: &mut StatusBarBitmap, text: &str, mut x: f32, top_y: f32, opacity: f32) {
     for ch in text.chars() {
         draw_glyph(canvas, ch, x, top_y, opacity);
         x += glyph_advance(ch) as f32;
@@ -1257,100 +921,111 @@ fn draw_rate_line(canvas: &mut AlphaCanvas, text: &str, start_x: f32, top_y: f32
 }
 
 /// Renders a crisp 2x-Retina rounded-stroke glyph in a ~`10×15 px` cell (`5×7.5 pt`).
-fn draw_glyph(canvas: &mut AlphaCanvas, ch: char, ox: f32, oy: f32, op: f32) {
+fn draw_glyph(canvas: &mut StatusBarBitmap, ch: char, ox: f32, oy: f32, op: f32) {
     let r = 1.05_f32;
-    let seg = |c: &mut AlphaCanvas, x0: f32, y0: f32, x1: f32, y1: f32| {
-        c.draw_segment(ox + x0, oy + y0, ox + x1, oy + y1, r, op);
+    let line = |c: &mut StatusBarBitmap, points: &[Point]| {
+        for &[(x, y), (u, v)] in points.array_windows() {
+            c.draw_segment((ox + x, oy + y), (ox + u, oy + v), r, op);
+        }
     };
-    let arc = |c: &mut AlphaCanvas, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32| {
-        c.draw_arc((ox + cx, oy + cy), (rx, ry), (a0, a1), r, op);
+    let arc = |c: &mut StatusBarBitmap, cx: f32, cy: f32, rx: f32, ry: f32, a0: f32, a1: f32| {
+        const STEPS: usize = 12;
+        let point = |i| {
+            let t = i as f32 / STEPS as f32;
+            let rad = (a0 + (a1 - a0) * t).to_radians();
+            (ox + cx + rx * rad.cos(), oy + cy + ry * rad.sin())
+        };
+        let mut prev = point(0);
+        for next in (1..=STEPS).map(point) {
+            c.draw_segment(prev, next, r, op);
+            prev = next;
+        }
     };
 
     match ch {
         '0' => {
             arc(canvas, 5.0, 4.5, 3.3, 3.3, 180.0, 360.0);
             arc(canvas, 5.0, 10.5, 3.3, 3.3, 0.0, 180.0);
-            seg(canvas, 1.7, 4.5, 1.7, 10.5);
-            seg(canvas, 8.3, 4.5, 8.3, 10.5);
+            line(canvas, &[(1.7, 4.5), (1.7, 10.5)]);
+            line(canvas, &[(8.3, 4.5), (8.3, 10.5)]);
         }
         '1' => {
-            seg(canvas, 5.5, 1.3, 5.5, 13.7);
-            seg(canvas, 2.7, 3.6, 5.5, 1.3);
-            seg(canvas, 2.6, 13.7, 8.2, 13.7);
+            line(canvas, &[(2.7, 3.6), (5.5, 1.3), (5.5, 13.7)]);
+            line(canvas, &[(2.6, 13.7), (8.2, 13.7)]);
         }
         '2' => {
             arc(canvas, 5.0, 4.4, 3.2, 3.1, 195.0, 385.0);
-            seg(canvas, 7.9, 5.7, 1.8, 13.7);
-            seg(canvas, 1.8, 13.7, 8.4, 13.7);
+            line(canvas, &[(7.9, 5.7), (1.8, 13.7), (8.4, 13.7)]);
         }
         '3' => {
             arc(canvas, 4.9, 4.3, 3.2, 3.0, 200.0, 450.0);
             arc(canvas, 4.9, 10.5, 3.4, 3.3, 270.0, 520.0);
         }
         '4' => {
-            seg(canvas, 6.8, 1.3, 1.5, 9.8);
-            seg(canvas, 1.5, 9.8, 8.8, 9.8);
-            seg(canvas, 6.8, 1.3, 6.8, 13.7);
+            line(canvas, &[(6.8, 1.3), (1.5, 9.8), (8.8, 9.8)]);
+            line(canvas, &[(6.8, 1.3), (6.8, 13.7)]);
         }
         '5' => {
-            seg(canvas, 8.0, 1.4, 2.3, 1.4);
-            seg(canvas, 2.3, 1.4, 2.0, 6.9);
+            line(canvas, &[(8.0, 1.4), (2.3, 1.4), (2.0, 6.9)]);
             arc(canvas, 4.9, 10.2, 3.4, 3.6, 235.0, 515.0);
         }
         '6' => {
             arc(canvas, 5.2, 4.6, 3.3, 3.3, 180.0, 330.0);
-            seg(canvas, 1.9, 4.6, 1.9, 10.3);
+            line(canvas, &[(1.9, 4.6), (1.9, 10.3)]);
             arc(canvas, 5.1, 10.3, 3.2, 3.5, 0.0, 360.0);
         }
-        '7' => {
-            seg(canvas, 1.7, 1.4, 8.4, 1.4);
-            seg(canvas, 8.4, 1.4, 3.8, 13.7);
-        }
+        '7' => line(canvas, &[(1.7, 1.4), (8.4, 1.4), (3.8, 13.7)]),
         '8' => {
             arc(canvas, 5.0, 4.3, 3.0, 3.0, 0.0, 360.0);
             arc(canvas, 5.0, 10.5, 3.4, 3.3, 0.0, 360.0);
         }
         '9' => {
             arc(canvas, 4.9, 4.7, 3.2, 3.4, 0.0, 360.0);
-            seg(canvas, 8.1, 4.7, 8.1, 10.4);
+            line(canvas, &[(8.1, 4.7), (8.1, 10.4)]);
             arc(canvas, 4.8, 10.4, 3.3, 3.3, 0.0, 150.0);
         }
         '.' => {
-            canvas.draw_circle(ox + 3.0, oy + 13.2, 1.35, op);
+            let dot = (ox + 3.0, oy + 13.2);
+            canvas.draw_segment(dot, dot, 1.35, op);
         }
         'B' => {
-            seg(canvas, 2.0, 1.4, 2.0, 13.7);
-            seg(canvas, 2.0, 1.4, 5.8, 1.4);
+            line(canvas, &[(2.0, 1.4), (2.0, 13.7)]);
+            line(canvas, &[(2.0, 1.4), (5.8, 1.4)]);
             arc(canvas, 5.8, 4.4, 2.8, 3.0, 270.0, 450.0);
-            seg(canvas, 2.0, 7.4, 6.1, 7.4);
+            line(canvas, &[(2.0, 7.4), (6.1, 7.4)]);
             arc(canvas, 6.1, 10.55, 3.1, 3.15, 270.0, 450.0);
-            seg(canvas, 2.0, 13.7, 6.1, 13.7);
+            line(canvas, &[(2.0, 13.7), (6.1, 13.7)]);
         }
         'K' => {
-            seg(canvas, 2.0, 1.4, 2.0, 13.7);
-            seg(canvas, 8.8, 1.4, 2.2, 8.0);
-            seg(canvas, 4.3, 6.0, 9.0, 13.7);
+            line(canvas, &[(2.0, 1.4), (2.0, 13.7)]);
+            line(canvas, &[(8.8, 1.4), (2.2, 8.0)]);
+            line(canvas, &[(4.3, 6.0), (9.0, 13.7)]);
         }
-        'M' => {
-            seg(canvas, 1.8, 13.7, 1.8, 1.4);
-            seg(canvas, 1.8, 1.4, 6.0, 9.2);
-            seg(canvas, 6.0, 9.2, 10.2, 1.4);
-            seg(canvas, 10.2, 1.4, 10.2, 13.7);
-        }
+        'M' => line(
+            canvas,
+            &[
+                (1.8, 13.7),
+                (1.8, 1.4),
+                (6.0, 9.2),
+                (10.2, 1.4),
+                (10.2, 13.7),
+            ],
+        ),
         'G' => {
             arc(canvas, 5.5, 7.55, 3.8, 6.2, 20.0, 330.0);
-            seg(canvas, 5.8, 7.8, 9.1, 7.8);
-            seg(canvas, 9.1, 7.8, 9.1, 13.2);
+            line(canvas, &[(5.8, 7.8), (9.1, 7.8), (9.1, 13.2)]);
         }
-        '↑' => {
-            seg(canvas, 5.2, 1.8, 5.2, 13.5);
-            seg(canvas, 2.1, 5.0, 5.2, 1.8);
-            seg(canvas, 8.3, 5.0, 5.2, 1.8);
-        }
-        '↓' => {
-            seg(canvas, 5.2, 1.5, 5.2, 13.2);
-            seg(canvas, 2.1, 10.0, 5.2, 13.2);
-            seg(canvas, 8.3, 10.0, 5.2, 13.2);
+        '↑' | '↓' => {
+            let (top, bottom, wing) = if ch == '↑' {
+                (1.8, 13.5, 5.0)
+            } else {
+                (1.5, 13.2, 10.0)
+            };
+            let tip = if ch == '↑' { top } else { bottom };
+            line(canvas, &[(5.2, top), (5.2, bottom)]);
+            for x in [2.1, 8.3] {
+                line(canvas, &[(x, wing), (5.2, tip)]);
+            }
         }
         _ => {}
     }
@@ -1360,6 +1035,30 @@ fn draw_glyph(canvas: &mut AlphaCanvas, ch: char, ox: f32, oy: f32, op: f32) {
 mod tests {
     use super::*;
     use meowoo_model::{SystemProxyState, ThemePreference, TunStatus};
+
+    #[test]
+    fn template_pixels_cover_every_rate_glyph_in_both_opacities() {
+        let active = |idle| StatusBarPresentation::Active {
+            up: "0123456789.↑".into(),
+            down: "BKMG↓".into(),
+            idle,
+        };
+        let fingerprints =
+            [StatusBarPresentation::Inactive, active(false), active(true)].map(|p| {
+                let bitmap = rasterize_status_bar_icon(&p);
+                bitmap.rgba.iter().fold(0xcbf29ce484222325_u64, |hash, &b| {
+                    (hash ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                })
+            });
+        assert_eq!(
+            fingerprints,
+            [
+                6363700458513070117,
+                12765077681606175379,
+                18108057374196101209
+            ]
+        );
+    }
 
     #[test]
     fn popover_anchor_centers_and_clamps_on_primary_display() {
@@ -2291,6 +1990,40 @@ mod tests {
 
     #[test]
     fn cached_brand_paw_matches_fresh_rasterization_pixel_for_pixel() {
+        // Independent left-half coverage from the 548a3715 renderer, mirrored about x = 18.
+        const REFERENCE: [[u8; 14]; 24] = [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 4, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0, 10, 16, 16, 14, 3, 0],
+            [0, 0, 0, 0, 0, 0, 0, 6, 16, 16, 16, 16, 13, 0],
+            [0, 0, 0, 0, 0, 0, 0, 11, 16, 16, 16, 16, 16, 5],
+            [0, 0, 0, 0, 0, 0, 0, 12, 16, 16, 16, 16, 16, 8],
+            [0, 0, 0, 0, 0, 0, 0, 12, 16, 16, 16, 16, 16, 12],
+            [0, 0, 2, 4, 0, 0, 0, 10, 16, 16, 16, 16, 16, 8],
+            [0, 6, 16, 16, 14, 3, 0, 2, 16, 16, 16, 16, 16, 4],
+            [2, 16, 16, 16, 16, 15, 2, 0, 6, 16, 16, 16, 10, 0],
+            [5, 16, 16, 16, 16, 16, 10, 0, 0, 4, 8, 6, 0, 0],
+            [6, 16, 16, 16, 16, 16, 14, 0, 0, 0, 0, 0, 0, 0],
+            [3, 16, 16, 16, 16, 16, 16, 0, 0, 0, 0, 2, 7, 8],
+            [0, 13, 16, 16, 16, 16, 14, 0, 0, 3, 12, 16, 16, 16],
+            [0, 3, 15, 16, 16, 16, 8, 0, 6, 16, 16, 16, 16, 16],
+            [0, 0, 3, 11, 12, 8, 0, 6, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 2, 15, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 10, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 15, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 16, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 16, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 14, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 7, 16, 16, 16, 16, 16, 16, 16],
+            [0, 0, 0, 0, 0, 0, 0, 8, 16, 16, 16, 16, 14, 9],
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 4, 4, 3, 0, 0],
+        ];
+        let draw_brand_paw = |canvas: &mut StatusBarBitmap, left: usize, opacity: f32| {
+            for (y, row) in REFERENCE.into_iter().enumerate() {
+                for (x, hits) in row.into_iter().chain(row.into_iter().rev()).enumerate() {
+                    canvas.blend_pixel(left + x + 4, y + 10, paw_alpha(hits, opacity));
+                }
+            }
+        };
         let cases = [
             StatusBarPresentation::Inactive,
             StatusBarPresentation::Active {
@@ -2309,17 +2042,17 @@ mod tests {
             let cached = rasterize_status_bar_icon(pres);
             let fresh = match pres {
                 StatusBarPresentation::Inactive => {
-                    let mut canvas = AlphaCanvas::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
-                    draw_brand_paw(&mut canvas, 4.0, 4.0, 36.0, INACTIVE_ALPHA_SCALE);
-                    canvas.into_template_bitmap()
+                    let mut canvas = StatusBarBitmap::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
+                    draw_brand_paw(&mut canvas, 4, INACTIVE_ALPHA_SCALE);
+                    canvas
                 }
                 StatusBarPresentation::Active { up, down, idle } => {
                     let up_w = measure_line(up);
                     let down_w = measure_line(down);
                     let rate_col_w = up_w.max(down_w).max(ACTIVE_RATE_WIDTH_PX);
                     let width = ACTIVE_LEFT_BLOCK_PX + rate_col_w + ACTIVE_RIGHT_PAD_PX;
-                    let mut canvas = AlphaCanvas::new(width, ICON_HEIGHT_PX);
-                    draw_brand_paw(&mut canvas, 0.0, 4.0, 36.0, 1.0);
+                    let mut canvas = StatusBarBitmap::new(width, ICON_HEIGHT_PX);
+                    draw_brand_paw(&mut canvas, 0, 1.0);
                     let text_alpha = if *idle {
                         IDLE_RATE_TEXT_ALPHA_SCALE
                     } else {
@@ -2334,7 +2067,7 @@ mod tests {
                         25.0,
                         text_alpha,
                     );
-                    canvas.into_template_bitmap()
+                    canvas
                 }
             };
             assert_eq!(cached, fresh, "cached paw diverged for {pres:?}");

@@ -48,7 +48,7 @@ fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup
     let (tx, rx) = mpsc::sync_channel::<BackendEvent>(1);
     let emit = Emitter {
         tx: tx.into(),
-        waker: Arc::new(Mutex::new(None)),
+        waker: Some(Default::default()),
     };
     let mut last = None;
     assert!(emit_memory_if_changed(&mut last, stopped, &emit));
@@ -67,6 +67,27 @@ fn process_memory_sampler_handles_stopped_dead_pid_os_priority_and_channel_dedup
     assert_eq!(last, Some(fallback));
 }
 
+#[tokio::test]
+async fn cancellation_priority_and_superseded_probe_results_are_distinct() {
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(cancel_first(&cancelled, async { 1 }).await, None);
+
+    let shutdown = CancellationToken::new();
+    let complete = async {
+        shutdown.cancel();
+        2
+    };
+    assert_eq!(cancel_first(&shutdown, complete).await, Some(2));
+
+    let probe = CancellationToken::new();
+    let superseded = async {
+        probe.cancel();
+        3
+    };
+    assert_eq!(while_current(&probe, superseded).await, None);
+}
+
 #[test]
 fn coalesce_visibility_commands_collapses_rapid_transitions_and_respects_quit() {
     let open = UiCommand::SetUiVisibility {
@@ -82,6 +103,29 @@ fn coalesce_visibility_commands_collapses_rapid_transitions_and_respects_quit() 
         popover_visible: false,
     };
 
+    let batch = vec![
+        UiCommand::ReloadConfig,
+        open.clone(),
+        UiCommand::SetIpv6(true),
+        close.clone(),
+        UiCommand::Quit,
+        open.clone(),
+        close.clone(),
+    ];
+    let buffer = batch.as_ptr();
+    let coalesced = coalesce_visibility_commands(batch);
+    assert_eq!(coalesced.as_ptr(), buffer);
+    assert_eq!(
+        coalesced,
+        [
+            UiCommand::ReloadConfig,
+            close.clone(),
+            UiCommand::SetIpv6(true),
+            UiCommand::Quit,
+            open.clone(),
+            close.clone()
+        ]
+    );
     assert_eq!(
         coalesce_visibility_commands(vec![open.clone(), close.clone()]),
         vec![close.clone()]
@@ -165,9 +209,9 @@ async fn bootstrap_main_visible_state_cancels_mid_flight_without_leaking_or_mark
     let wake_counter = Arc::clone(&wake_count);
     let emit = Arc::new(Emitter {
         tx: ev_tx.into(),
-        waker: Arc::new(Mutex::new(Some(Box::new(move || {
+        waker: Some(Arc::new(Mutex::new(Some(Box::new(move || {
             wake_counter.fetch_add(1, Ordering::Relaxed);
-        })))),
+        }))))),
     });
     let cancel = CancellationToken::new();
     let done = Arc::new(AtomicBool::new(false));
@@ -297,55 +341,60 @@ async fn privileged_helper_reopen_preserves_cached_ws_memory_and_wakes_on_fresh_
     let client = CoreClient::new(ControlEndpoint::Tcp(addr), None);
     let (emit, ev_rx) = test_emitter();
     let mut streams = StreamSupervisor::new();
-    let mut last_emitted = None;
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: true,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
     tokio::time::timeout(Duration::from_secs(2), streams.ws_memory_ready.notified())
         .await
         .expect("first /memory WS frame notification");
-    sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
-    assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(12_345_678));
+    sample_and_emit_memory(true, Some(1), &mut streams, &emit);
+    assert_eq!(
+        streams.last_emitted_memory.and_then(|m| m.core_bytes),
+        Some(12_345_678)
+    );
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
     let _ = drain_events(&ev_rx);
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: true,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
-    last_emitted = None;
-    sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
-    assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(12_345_678));
+    streams.last_emitted_memory = None;
+    sample_and_emit_memory(true, Some(1), &mut streams, &emit);
+    assert_eq!(
+        streams.last_emitted_memory.and_then(|m| m.core_bytes),
+        Some(12_345_678)
+    );
 
     tokio::time::timeout(Duration::from_secs(1), streams.ws_memory_ready.notified())
         .await
         .expect("reconnected /memory WS frame must wake promptly");
-    sample_and_emit_memory(true, Some(1), &streams, &mut last_emitted, &emit);
-    assert_eq!(last_emitted.and_then(|m| m.core_bytes), Some(23_456_789));
+    sample_and_emit_memory(true, Some(1), &mut streams, &emit);
+    assert_eq!(
+        streams.last_emitted_memory.and_then(|m| m.core_bytes),
+        Some(23_456_789)
+    );
 
     let emitted: Vec<ProcessMemorySnapshot> = drain_events(&ev_rx)
         .into_iter()
@@ -384,7 +433,7 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
     let emit = Arc::new(Emitter {
         tx: ev_tx.into(),
-        waker: Arc::new(Mutex::new(None)),
+        waker: Some(Default::default()),
     });
     let shutdown = CancellationToken::new();
     let (internal_tx, _internal_rx) = async_mpsc::channel(8);
@@ -414,8 +463,7 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
         mode: OutboundMode::Rule,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: Some(CoreClient::new(ControlEndpoint::Tcp(addr), None)),
         streams,
@@ -425,8 +473,8 @@ async fn root_shutdown_token_cancels_spawned_tasks_so_emitter_channel_closes_pro
         internal_tx,
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
-        subscriptions: SubscriptionJobs::with_shutdown(shutdown.clone()),
-        rule_provider_refresh: None,
+        subscriptions: SubscriptionJobs::default(),
+        queries: QueryJobs::default(),
         shutdown: shutdown.clone(),
         emit,
     };
@@ -486,6 +534,162 @@ async fn opening_and_immediate_close_in_separate_bridge_wakes_stay_hidden() {
             tx.try_send(UiCommand::ReloadConfig).unwrap();
         },
     );
-    assert_eq!(batch, [close, UiCommand::ReloadConfig]);
-    assert_eq!(command_batch(open.clone(), &mut rx, false).await, [open]);
+    assert!(batch.eq([close, UiCommand::ReloadConfig]));
+    assert!(command_batch(open.clone(), &mut rx, false).await.eq([open]));
+}
+
+#[tokio::test]
+async fn startup_bridge_preserves_the_bounded_prefix_and_drains_visibility_after_overflow() {
+    for (count, cancelled) in [(127, true), (128, true), (129, false)] {
+        let (tx, rx) = async_mpsc::channel(256);
+        for id in 0..count {
+            tx.try_send(UiCommand::DiscardSubscriptionPreview(id))
+                .unwrap();
+        }
+        tx.try_send(UiCommand::Quit).unwrap();
+        tx.try_send(UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: true,
+        })
+        .unwrap();
+        let shutdown = CancellationToken::new();
+        let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
+        let mut commands = streams.command_bridge(rx);
+        assert_eq!(shutdown.is_cancelled(), cancelled);
+        assert_eq!(
+            streams.visibility,
+            UiVisibility {
+                main_visible: false,
+                popover_visible: true
+            }
+        );
+        for id in 0..count.min(128) {
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                UiCommand::DiscardSubscriptionPreview(id)
+            );
+        }
+        if count < 128 {
+            assert_eq!(commands.try_recv().unwrap(), UiCommand::Quit);
+        }
+        assert!(commands.is_empty());
+        if !cancelled {
+            tx.try_send(UiCommand::Quit).unwrap();
+            assert_eq!(commands.recv().await, Some(UiCommand::Quit));
+            assert!(shutdown.is_cancelled());
+        }
+    }
+}
+
+#[test]
+fn replacing_a_probe_cancels_only_its_own_request_and_shutdown_reaches_both() {
+    let root = CancellationToken::new();
+    let mut streams = StreamSupervisor::with_shutdown(root.clone());
+    let exit = streams.begin_exit_probe();
+    let site = streams.begin_site_probe();
+    let next = streams.begin_exit_probe();
+    assert!(exit.is_cancelled());
+    assert!(!next.is_cancelled() && !site.is_cancelled());
+    root.cancel();
+    assert!(next.is_cancelled() && site.is_cancelled());
+}
+
+#[tokio::test]
+async fn offline_exit_refresh_only_completes_the_latest_request() {
+    let (_temp, mut rt, events) = validated_runtime();
+    rt.client = None;
+    rt.handle_command(UiCommand::RefreshExit).await;
+    rt.handle_command(UiCommand::RefreshExit).await;
+    let BackendEvent::ExitChecking(first) = events.try_recv().unwrap() else {
+        panic!("missing first request");
+    };
+    let BackendEvent::ExitChecking(second) = events.try_recv().unwrap() else {
+        panic!("missing replacement request");
+    };
+    assert_ne!(first, second);
+    let _keep_probe = rt.streams.exit_probe.take();
+    drop(rt);
+    let results = tokio::task::spawn_blocking(move || events.into_iter().collect::<Vec<_>>());
+    let results = tokio::time::timeout(Duration::from_secs(2), results)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(results.as_slice(), [BackendEvent::ExitIp {
+        request, ip: None, location: None, country: None, ..
+    }] if *request == second));
+}
+
+#[tokio::test]
+async fn startup_bridge_keeps_a_full_queue_and_the_backlog_in_order() {
+    let (tx, rx) = async_mpsc::channel(128);
+    for id in 0..128 {
+        tx.try_send(UiCommand::DiscardSubscriptionPreview(id))
+            .unwrap();
+    }
+    let mut streams = StreamSupervisor::new();
+    let mut commands = streams.command_bridge(rx);
+    let send = async move {
+        for id in 128..513 {
+            tx.send(UiCommand::DiscardSubscriptionPreview(id))
+                .await
+                .unwrap();
+        }
+    };
+    let receive = async {
+        for id in 0..513 {
+            assert_eq!(
+                commands.recv().await,
+                Some(UiCommand::DiscardSubscriptionPreview(id))
+            );
+        }
+        assert_eq!(commands.recv().await, None);
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(send, receive)
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn command_bridge_releases_an_idle_input_when_the_actor_exits() {
+    let (tx, rx) = async_mpsc::channel(1);
+    let mut streams = StreamSupervisor::new();
+    let commands = streams.command_bridge(rx);
+    tokio::task::yield_now().await;
+    drop(commands);
+    tokio::time::timeout(Duration::from_secs(1), tx.closed())
+        .await
+        .unwrap();
+    assert!(tx.try_send(UiCommand::ReloadConfig).is_err());
+}
+
+#[tokio::test]
+async fn command_bridge_cancels_before_a_blocked_quit_and_preserves_fifo() {
+    let shutdown = CancellationToken::new();
+    let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
+    let (tx, rx) = async_mpsc::channel(1);
+    let mut commands = streams.command_bridge(rx);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for id in 0..128 {
+            tx.send(UiCommand::DiscardSubscriptionPreview(id))
+                .await
+                .unwrap();
+        }
+        tx.send(UiCommand::Quit).await.unwrap();
+        shutdown.cancelled().await;
+        assert_eq!(commands.len(), 128);
+        tx.send(UiCommand::ReloadConfig).await.unwrap();
+        for id in 0..128 {
+            assert_eq!(
+                commands.recv().await,
+                Some(UiCommand::DiscardSubscriptionPreview(id))
+            );
+        }
+        assert_eq!(commands.recv().await, Some(UiCommand::Quit));
+        assert!(commands.recv().await.is_none());
+        assert!(tx.is_closed());
+    })
+    .await
+    .unwrap();
 }

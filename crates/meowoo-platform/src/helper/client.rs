@@ -4,19 +4,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use HelperClientError::{Connect, SocketMissing, Timeout, UntrustedPeer, VersionMismatch};
 use meowoo_helper_proto::{
     HelperRequest, HelperResponse, HelperStatus, PROTOCOL_VERSION, ProtoError, decode_response,
-    encode_request, encode_request_with_version,
+    encode_request_with_version,
 };
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::UnixStream;
+use tokio::time::{Instant, sleep_until, timeout_at};
 
 use crate::helper::install::{HelperEndpointPolicy, current_effective_uid};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const APPLY_CORE_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_LINE_BYTES: usize = 1024 * 1024;
+
+type ClientResult<T> = Result<T, HelperClientError>;
 
 #[derive(Debug, Error)]
 pub enum HelperClientError {
@@ -49,11 +53,11 @@ impl HelperClientError {
 
     #[must_use]
     pub fn version_mismatch(&self) -> Option<(u32, u32)> {
-        match self {
-            Self::VersionMismatch {
+        match *self {
+            VersionMismatch {
                 installed,
                 expected,
-            } => Some((*installed, *expected)),
+            } => Some((installed, expected)),
             _ => None,
         }
     }
@@ -85,21 +89,14 @@ impl HelperClient {
     /// expected peer UID to the current user in debug/test builds (`cfg!(debug_assertions)`).
     #[must_use]
     pub fn for_policy(policy: &HelperEndpointPolicy) -> Option<Self> {
-        match policy {
-            HelperEndpointPolicy::Production { socket_path, .. } => {
-                Some(Self::new(socket_path.clone()))
-            }
-            HelperEndpointPolicy::IsolatedOverride(socket_path) => {
-                let mut client = Self::new(socket_path.clone());
-                if cfg!(debug_assertions)
-                    && let Ok(uid) = current_effective_uid()
-                {
-                    client.expected_peer_uid = uid;
-                }
-                Some(client)
-            }
-            HelperEndpointPolicy::DisabledForIsolation { .. } => None,
+        let mut client = Self::new(policy.socket_path()?.to_owned());
+        if cfg!(debug_assertions)
+            && matches!(policy, HelperEndpointPolicy::IsolatedOverride(_))
+            && let Ok(uid) = current_effective_uid()
+        {
+            client.expected_peer_uid = uid;
         }
+        Some(client)
     }
 
     /// Overrides the required Unix peer UID (defaults to `0` / `root`).
@@ -122,10 +119,6 @@ impl HelperClient {
         self
     }
 
-    fn effective_timeout(&self, default_timeout: Duration) -> Duration {
-        self.custom_timeout.unwrap_or(default_timeout)
-    }
-
     #[must_use]
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
@@ -135,10 +128,8 @@ impl HelperClient {
     ///
     /// # Errors
     /// Returns [`HelperClientError`] on socket absence, connect failure, timeout, I/O, or decode errors.
-    pub async fn send(&self, request: HelperRequest) -> Result<HelperResponse, HelperClientError> {
-        let bytes = encode_request(request)?;
-        self.send_encoded(bytes, self.effective_timeout(DEFAULT_TIMEOUT))
-            .await
+    pub async fn send(&self, request: HelperRequest) -> ClientResult<HelperResponse> {
+        self.send_with_version(PROTOCOL_VERSION, request).await
     }
 
     /// Sends a request with an explicit `protocol_version` header (useful for version-mismatch tests).
@@ -149,82 +140,75 @@ impl HelperClient {
         &self,
         protocol_version: u32,
         request: HelperRequest,
-    ) -> Result<HelperResponse, HelperClientError> {
-        let bytes = encode_request_with_version(protocol_version, request)?;
-        self.send_encoded(bytes, self.effective_timeout(DEFAULT_TIMEOUT))
+    ) -> ClientResult<HelperResponse> {
+        self.exchange(protocol_version, request, DEFAULT_TIMEOUT)
             .await
     }
 
-    async fn send_encoded(
+    async fn exchange(
         &self,
-        payload: Vec<u8>,
+        version: u32,
+        request: HelperRequest,
         timeout: Duration,
-    ) -> Result<HelperResponse, HelperClientError> {
-        if !self.socket_path.exists() {
-            return Err(HelperClientError::SocketMissing(self.socket_path.clone()));
+    ) -> ClientResult<HelperResponse> {
+        let payload = encode_request_with_version(version, request)?;
+        let timeout = self.custom_timeout.unwrap_or(timeout);
+        let path = &self.socket_path;
+        if !path.exists() {
+            return Err(SocketMissing(path.clone()));
         }
-        let socket_path = self.socket_path.clone();
-        let expected_peer_uid = self.expected_peer_uid;
-        tokio::time::timeout(timeout, async move {
-            let stream = UnixStream::connect(&socket_path).await.map_err(|e| {
-                if e.kind() == io::ErrorKind::NotFound {
-                    HelperClientError::SocketMissing(socket_path.clone())
-                } else {
-                    HelperClientError::Connect(e.to_string())
-                }
-            })?;
-            #[cfg(unix)]
-            {
-                let peer_uid = stream.peer_cred().ok().map(|cred| cred.uid());
-                if peer_uid != Some(expected_peer_uid) {
-                    return Err(HelperClientError::UntrustedPeer {
-                        actual_uid: peer_uid,
-                        expected_uid: expected_peer_uid,
-                    });
-                }
+        let exchange = async move {
+            let mut stream = UnixStream::connect(path)
+                .await
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::NotFound => SocketMissing(path.clone()),
+                    _ => Connect(e.to_string()),
+                })?;
+            let expected_uid = self.expected_peer_uid;
+            let actual_uid = stream.peer_cred().ok().map(|cred| cred.uid());
+            if actual_uid != Some(expected_uid) {
+                return Err(UntrustedPeer {
+                    actual_uid,
+                    expected_uid,
+                });
             }
-            let (read_half, mut write_half) = stream.into_split();
-            write_half.write_all(&payload).await?;
-            write_half.flush().await?;
-            let _ = write_half.shutdown().await;
-
-            let mut reader = BufReader::new(read_half);
+            stream.write_all(&payload).await?;
+            drop(payload);
+            stream.flush().await?;
+            let _ = stream.shutdown().await;
             let mut line = Vec::new();
-            let n = read_bounded_line(&mut reader, &mut line, MAX_RESPONSE_LINE_BYTES).await?;
-            if n == 0 {
-                return Err(HelperClientError::Connect(
-                    "helper closed connection without response".into(),
-                ));
+            let overflow = "helper response exceeded maximum frame size";
+            let mut reader = BufReader::new(stream);
+            read_bounded_line(&mut reader, &mut line, MAX_RESPONSE_LINE_BYTES, overflow).await?;
+            if line.is_empty() {
+                return Err(Connect("helper closed connection without response".into()));
             }
             Ok(decode_response(&line)?)
-        })
-        .await
-        .map_err(|_| HelperClientError::Timeout(timeout))?
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| Timeout(timeout))?
     }
 
     /// Sends `Ping` and verifies protocol version compatibility.
     ///
     /// # Errors
     /// Returns [`HelperClientError`] if unreachable, mismatched, or rejected.
-    pub async fn ping(&self) -> Result<HelperStatus, HelperClientError> {
+    pub async fn ping(&self) -> ClientResult<HelperStatus> {
         self.call_status(HelperRequest::Ping).await
     }
 
-    pub async fn wait_for_ready(
-        &self,
-        timeout: Duration,
-    ) -> Result<HelperStatus, HelperClientError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut last_error = HelperClientError::Timeout(timeout);
+    pub async fn wait_for_ready(&self, timeout: Duration) -> ClientResult<HelperStatus> {
+        let deadline = Instant::now() + timeout;
+        let mut last_error = Timeout(timeout);
         let mut retry = Duration::from_millis(10);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout_at(deadline, self.ping()).await {
-                Ok(Ok(status)) => return Ok(status),
-                Ok(Err(err @ HelperClientError::VersionMismatch { .. })) => return Err(err),
+        while Instant::now() < deadline {
+            match timeout_at(deadline, self.ping()).await {
+                Ok(result @ (Ok(_) | Err(VersionMismatch { .. }))) => return result,
                 Ok(Err(err)) => last_error = err,
                 Err(_) => break,
             }
-            tokio::time::sleep_until((tokio::time::Instant::now() + retry).min(deadline)).await;
+            sleep_until((Instant::now() + retry).min(deadline)).await;
             retry = (retry * 2).min(Duration::from_millis(120));
         }
         Err(last_error)
@@ -234,7 +218,7 @@ impl HelperClient {
     ///
     /// # Errors
     /// Returns [`HelperClientError`] if unreachable, mismatched, or rejected.
-    pub async fn status(&self) -> Result<HelperStatus, HelperClientError> {
+    pub async fn status(&self) -> ClientResult<HelperStatus> {
         self.call_status(HelperRequest::Status).await
     }
 
@@ -247,14 +231,11 @@ impl HelperClient {
         &self,
         config_yaml: String,
         tun_enabled: bool,
-    ) -> Result<HelperStatus, HelperClientError> {
-        self.call_status_with_timeout(
-            HelperRequest::ApplyCore {
-                config_yaml,
-                tun_enabled,
-            },
-            self.effective_timeout(APPLY_CORE_TIMEOUT),
-        )
+    ) -> ClientResult<HelperStatus> {
+        self.call_status(HelperRequest::ApplyCore {
+            config_yaml,
+            tun_enabled,
+        })
         .await
     }
 
@@ -262,7 +243,7 @@ impl HelperClient {
     ///
     /// # Errors
     /// Returns [`HelperClientError`] if rollback fails or IPC is unreachable.
-    pub async fn rollback_core(&self) -> Result<HelperStatus, HelperClientError> {
+    pub async fn rollback_core(&self) -> ClientResult<HelperStatus> {
         self.call_status(HelperRequest::RollbackCore).await
     }
 
@@ -276,7 +257,7 @@ impl HelperClient {
         archive_path: &Path,
         expected_sha256: String,
         proxy_port: Option<u16>,
-    ) -> Result<HelperStatus, HelperClientError> {
+    ) -> ClientResult<HelperStatus> {
         self.call_status(HelperRequest::InstallCoreArchive {
             version,
             archive_path: archive_path.to_string_lossy().into_owned(),
@@ -290,71 +271,87 @@ impl HelperClient {
     ///
     /// # Errors
     /// Returns [`HelperClientError`] on IPC failure.
-    pub async fn stop_core(&self) -> Result<HelperStatus, HelperClientError> {
+    pub async fn stop_core(&self) -> ClientResult<HelperStatus> {
         self.call_status(HelperRequest::StopCore).await
     }
 
-    async fn call_status(&self, request: HelperRequest) -> Result<HelperStatus, HelperClientError> {
-        self.call_status_with_timeout(request, self.effective_timeout(DEFAULT_TIMEOUT))
-            .await
-    }
-
-    async fn call_status_with_timeout(
-        &self,
-        request: HelperRequest,
-        timeout: Duration,
-    ) -> Result<HelperStatus, HelperClientError> {
-        let bytes = encode_request(request)?;
-        match self.send_encoded(bytes, timeout).await? {
-            HelperResponse::Ok { status } => {
-                if status.protocol_version != PROTOCOL_VERSION {
-                    return Err(HelperClientError::VersionMismatch {
-                        installed: status.protocol_version,
-                        expected: PROTOCOL_VERSION,
-                    });
-                }
-                Ok(status)
-            }
-            HelperResponse::VersionMismatch {
+    async fn call_status(&self, request: HelperRequest) -> ClientResult<HelperStatus> {
+        let timeout = match request {
+            HelperRequest::ApplyCore { .. } => APPLY_CORE_TIMEOUT,
+            _ => DEFAULT_TIMEOUT,
+        };
+        use HelperResponse as Reply;
+        let mismatch = |installed, expected| VersionMismatch {
+            installed,
+            expected,
+        };
+        match self.exchange(PROTOCOL_VERSION, request, timeout).await? {
+            Reply::Ok { status } if status.protocol_version == PROTOCOL_VERSION => Ok(status),
+            Reply::Ok { status } => Err(mismatch(status.protocol_version, PROTOCOL_VERSION)),
+            Reply::VersionMismatch {
                 installed,
                 expected,
-            } => Err(HelperClientError::VersionMismatch {
-                installed,
-                expected,
-            }),
-            HelperResponse::Error { code, message } => {
-                Err(HelperClientError::Remote { code, message })
-            }
+            } => Err(mismatch(installed, expected)),
+            Reply::Error { code, message } => Err(HelperClientError::Remote { code, message }),
         }
     }
 }
 
-async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+/// Reads one newline-delimited helper frame, counting the delimiter against the byte limit.
+/// The same limit applies when the peer closes without sending a final newline.
+pub async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     out: &mut Vec<u8>,
     max_bytes: usize,
+    too_large: &'static str,
 ) -> io::Result<usize> {
-    let mut total = 0;
+    read_frame(reader, out, max_bytes, Overflow::RetryChunk(too_large)).await
+}
+
+pub const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+pub async fn read_request_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+) -> io::Result<usize> {
+    read_frame(reader, out, MAX_REQUEST_LINE_BYTES, Overflow::Close).await
+}
+
+enum Overflow {
+    RetryChunk(&'static str),
+    Close,
+}
+
+async fn read_frame(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    overflow: Overflow,
+) -> io::Result<usize> {
+    out.clear();
     loop {
         let buf = reader.fill_buf().await?;
         if buf.is_empty() {
-            return Ok(total);
+            return Ok(out.len());
         }
-        let (take, done) = match buf.iter().position(|&b| b == b'\n') {
-            Some(idx) => (idx + 1, true),
-            None => (buf.len(), false),
-        };
-        if total + take > max_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "helper response exceeded maximum frame size",
-            ));
+        let available = max_bytes - out.len();
+        let mut prefix = &buf[..buf.len().min(available)];
+        let take = std::io::BufRead::skip_until(&mut prefix, b'\n')?;
+        let done = take > 0 && buf[take - 1] == b'\n';
+        let too_long = !done && buf.len() > available;
+        if too_long && let Overflow::RetryChunk(message) = overflow {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, message));
         }
         out.extend_from_slice(&buf[..take]);
         reader.consume(take);
-        total += take;
+        if too_long {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "request line exceeded maximum frame size",
+            ));
+        }
         if done {
-            return Ok(total);
+            return Ok(out.len());
         }
     }
 }
@@ -367,6 +364,171 @@ mod tests {
     use meowoo_helper_proto::encode_response;
     use tokio::io::AsyncReadExt as _;
     use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn client_rejects_wrong_version_even_in_success_and_preserves_remote_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session");
+        let listener = UnixListener::bind(&path).unwrap();
+        let client =
+            HelperClient::new(path).with_expected_peer_uid(current_effective_uid().unwrap());
+        let peer = async {
+            for reply in [
+                HelperResponse::Ok {
+                    status: HelperStatus {
+                        protocol_version: 0,
+                        core_running: false,
+                        core_version: None,
+                        core_pid: None,
+                        tun_enabled: false,
+                        restart_count: 0,
+                        gave_up: false,
+                        control_socket_path: None,
+                    },
+                },
+                HelperResponse::Error {
+                    code: "denied".into(),
+                    message: "policy".into(),
+                },
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut body = Vec::new();
+                stream.read_to_end(&mut body).await.unwrap();
+                assert_eq!(
+                    meowoo_helper_proto::decode_request(&body).unwrap(),
+                    HelperRequest::Status
+                );
+                stream
+                    .write_all(&encode_response(&reply).unwrap())
+                    .await
+                    .unwrap();
+            }
+        };
+        let calls = async {
+            assert_eq!(
+                client.status().await.unwrap_err().version_mismatch(),
+                Some((0, PROTOCOL_VERSION))
+            );
+            assert!(
+                matches!(client.status().await,Err(HelperClientError::Remote{code,message}) if code=="denied" && message=="policy")
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(peer, calls) })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_limit_requires_eof_or_an_included_newline_even_at_zero() {
+        for capacity in 1..=5 {
+            for data in [b"abc".as_slice(), b"ab\nnext", b"abc\nnext", b"", b"\n"] {
+                let limit = if data.len() < 2 { 0 } else { 3 };
+                let mut reader = BufReader::with_capacity(capacity, data);
+                let mut out = vec![42];
+                let result = read_frame(&mut reader, &mut out, limit, Overflow::Close).await;
+                let (expected, rest) = data.split_at(limit);
+                assert_eq!(out, expected);
+                if rest.is_empty() || expected.ends_with(b"\n") {
+                    assert_eq!(result.unwrap(), limit);
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+                    assert_eq!(
+                        error.to_string(),
+                        "request line exceeded maximum frame size"
+                    );
+                }
+                let mut remaining = Vec::new();
+                reader.read_to_end(&mut remaining).await.unwrap();
+                assert_eq!(remaining, rest);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overflow_policy_only_consumes_the_bounded_request_prefix() {
+        for policy in [Overflow::RetryChunk("over"), Overflow::Close] {
+            let keep = matches!(policy, Overflow::Close);
+            let mut reader = BufReader::with_capacity(3, &b"12345\nnext\n"[..]);
+            let mut out = Vec::new();
+            let err = read_frame(&mut reader, &mut out, 4, policy)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(out, if keep { &b"1234"[..] } else { b"123" });
+            assert_eq!(
+                reader.fill_buf().await.unwrap(),
+                if keep { &b"5\n"[..] } else { b"45\n" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn full_size_frame_keeps_the_following_frame_intact() {
+        let mut bytes = vec![b'x'; MAX_RESPONSE_LINE_BYTES - 1];
+        bytes.extend_from_slice(b"\nnext\n");
+        let mut out = Vec::new();
+        for capacity in [8192, 65536] {
+            let mut reader = BufReader::with_capacity(capacity, bytes.as_slice());
+            assert_eq!(
+                read_bounded_line(&mut reader, &mut out, MAX_RESPONSE_LINE_BYTES, "too long")
+                    .await
+                    .unwrap(),
+                MAX_RESPONSE_LINE_BYTES
+            );
+            assert_eq!(out, &bytes[..MAX_RESPONSE_LINE_BYTES]);
+            assert_eq!(
+                read_bounded_line(&mut reader, &mut out, 5, "too long")
+                    .await
+                    .unwrap(),
+                5
+            );
+            assert_eq!(out, b"next\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn overflowing_chunk_can_be_retried_without_losing_its_delimiter() {
+        let mut reader = BufReader::new(&b"large\nnext\n"[..]);
+        let mut out = vec![0; 16];
+        assert_eq!(
+            read_bounded_line(&mut reader, &mut out, 5, "large")
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(out.is_empty());
+        for frame in [&b"large\n"[..], b"next\n"] {
+            read_bounded_line(&mut reader, &mut out, frame.len(), "large")
+                .await
+                .unwrap();
+            assert_eq!(out, frame);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_frames_preserve_next_line_and_count_newline_even_across_reads() {
+        let mut reader = BufReader::with_capacity(2, &b"123\n4\n5678"[..]);
+        let mut out = vec![0; 8];
+        for expected in [&b"123\n"[..], b"4\n", b"5678", b""] {
+            let n = read_bounded_line(&mut reader, &mut out, 4, "too long")
+                .await
+                .unwrap();
+            assert_eq!(n, expected.len());
+            assert_eq!(out, expected);
+        }
+        for input in [b"1234\n", b"12345"] {
+            let mut reader = BufReader::with_capacity(2, input.as_slice());
+            let err = read_bounded_line(&mut reader, &mut out, 4, "too long")
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(err.to_string(), "too long");
+            assert_eq!(out, b"1234");
+            assert_eq!(reader.fill_buf().await.unwrap(), &input[4..]);
+        }
+    }
 
     #[tokio::test]
     async fn client_verifies_peer_uid_before_writing_config_payload() {

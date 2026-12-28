@@ -681,3 +681,47 @@ fn icon_only_buttons_expose_button_role_and_descriptive_labels() {
     assert_icon_btn(&mb_rt, "mb-open-win");
     assert_icon_btn(&mb_rt, "mb-open-settings");
 }
+
+#[test]
+fn sidebar_and_open_menu_track_same_version_changing_update_action() {
+    let (mut main, main_commands) = make_runtime(Page::Overview);
+    let (mut menu, menu_commands) =
+        make_menubar_preview_runtime(main.state.app.clone(), (340.0, 820.0), true);
+    let url = "https://example.org/releases/v0.3.0";
+    let ready = AppUpdateStatus::ReadyToRestart {
+        version: "0.3.0".into(),
+        release_url: url.into(),
+        notes: None,
+    };
+    let manual = AppUpdateStatus::ManualDownloadRequired {
+        version: "0.3.0".into(),
+        release_url: url.into(),
+        reason: ManualUpdateReason::ReadOnlyDirectory,
+        notes: None,
+    };
+    for (time, status, pill, title, hint) in [
+        (0.1, ready, "v0.3.0 更新就绪", "重启更新 v0.3.0", "已就绪"),
+        (
+            0.6,
+            manual,
+            "发现新版本 v0.3.0",
+            "下载新版本 v0.3.0",
+            "前往下载",
+        ),
+    ] {
+        for rt in [&mut main, &mut menu] {
+            rt.update(|s, _| s.app.app_update = status.clone());
+            rt.frame(time);
+        }
+        assert_eq!(texts_under_key(&main, "sb-app-update-pill"), [pill]);
+        assert_eq!(texts_under_key(&menu, "mb-app-update"), [title, hint]);
+    }
+    click_key(&mut main, "sb-app-update-pill", 1.1);
+    assert_eq!(main.state.app.page, Page::Settings);
+    assert!(main_commands.try_recv().is_err());
+    click_key(&mut menu, "mb-app-update", 1.1);
+    assert_eq!(
+        menu_commands.try_iter().collect::<Vec<_>>(),
+        [UiCommand::OpenAppReleasePage(url.into())]
+    );
+}

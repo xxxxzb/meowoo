@@ -64,6 +64,32 @@ fn sample_proxies_snapshot() -> ProxiesSnapshot {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_launcher_welcomes_exclude_window_state_and_obey_each_servers_frame_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hello = IpcMessage::hello(ClientRole::Launcher);
+    let expected = IpcMessage::welcome(AppState::default());
+    let size = meowoo_ipc::encode_frame(&expected).unwrap().len() - meowoo_ipc::FRAME_HEADER_LEN;
+    for (name, limit) in [("ok", size), ("small", size - 1), ("again", size)] {
+        let path = tmp.path().join(name);
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut config = IpcServerConfig::new(path.clone());
+        config.max_frame_bytes = limit;
+        let mut state = AppState::default();
+        state.config_path_display = "private-path".into();
+        state.mode = OutboundMode::Global;
+        let server = spawn_ipc_server(config, state, tx, None).unwrap();
+        for _ in 0..3 {
+            let mut conn = StdUnixStream::connect(&path).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write_frame(&mut conn, &hello).unwrap();
+            let reply = read_frame(&mut conn).unwrap();
+            assert_eq!(reply.as_ref(), (limit == size).then_some(&expected));
+        }
+        server.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handshake_success_and_version_rejection_both_directions() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let sock = tmp.path().join("ui.sock");
@@ -648,6 +674,33 @@ async fn ipc_shutdown_preserves_replacement_socket() {
     let _replacement = StdUnixListener::bind(&path).unwrap();
     server.shutdown().await;
     assert!(StdUnixStream::connect(path).is_ok());
+}
+
+#[test]
+fn reusing_a_lock_rewrites_the_whole_pid_on_the_original_inode() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join(meowoo::ipc::LOCK_FILENAME);
+    fs::write(&path, b"12345678901234567890\n").unwrap();
+    let original = fs::File::open(&path).unwrap();
+    let SingleInstanceOutcome::Acquired(guard) = acquire_single_instance(tmp.path(), None).unwrap()
+    else {
+        panic!("a stale PID must not prevent acquisition");
+    };
+    assert_eq!(
+        fs::metadata(&path).unwrap().ino(),
+        original.metadata().unwrap().ino()
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{}\n", std::process::id())
+    );
+    assert!(matches!(
+        original.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(guard);
+    original.try_lock().unwrap();
 }
 
 #[test]
@@ -1589,4 +1642,37 @@ async fn deferred_visibility_downgrade_does_not_overwrite_newer_reconnected_wind
 
     conn2.disconnect_and_join();
     server.shutdown().await;
+}
+
+#[test]
+fn secondary_takes_over_only_after_owner_releases_its_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = resolve_ui_socket_path(dir.path());
+    let primary =
+        acquire_single_instance_with_socket(dir.path(), &socket, None, Duration::MAX).unwrap();
+    assert!(matches!(primary, SingleInstanceOutcome::Acquired(_)));
+    std::thread::scope(|scope| {
+        let secondary = scope.spawn(|| {
+            acquire_single_instance_with_socket(
+                dir.path(),
+                &socket,
+                Some(Page::Stats),
+                Duration::from_secs(2),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(!secondary.is_finished());
+        drop(primary);
+        let takeover = secondary.join().unwrap().unwrap();
+        let SingleInstanceOutcome::Acquired(guard) = takeover else {
+            panic!("secondary did not take over")
+        };
+        let file = std::fs::File::open(guard.lock_path()).unwrap();
+        assert!(matches!(
+            file.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        file.try_lock().unwrap();
+    });
 }

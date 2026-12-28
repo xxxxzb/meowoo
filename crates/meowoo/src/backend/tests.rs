@@ -22,7 +22,7 @@ mod live_backend_profiles;
 mod live_backend_rules;
 mod live_backend_runtime;
 mod live_backend_session;
-mod live_backend_update_rules;
+pub(super) mod live_backend_update_rules;
 mod live_backend_visibility;
 mod profiles;
 mod proxy_selection;
@@ -161,13 +161,18 @@ fn drain_events(rx: &mpsc::Receiver<BackendEvent>) -> Vec<BackendEvent> {
     out
 }
 
+fn usage_request(id: &str) -> SubscriptionRequest {
+    let (emit, _events) = test_emitter();
+    SubscriptionRequest::Usage(usage::SyncReceipt::new(&emit, 1, id.to_owned()))
+}
+
 fn test_emitter() -> (Arc<Emitter>, mpsc::Receiver<BackendEvent>) {
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(64);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     (
         Arc::new(Emitter {
             tx: ev_tx.into(),
-            waker,
+            waker: Some(waker),
         }),
         ev_rx,
     )
@@ -216,6 +221,32 @@ async fn dispatch_isolated_with_client(
     *jobs = rt.core_updates;
 }
 
+pub(super) fn validated_runtime() -> (
+    tempfile::TempDir,
+    BackendRuntime<
+        meowoo_platform::InMemorySystemProxy,
+        MacHelperInstaller,
+        meowoo_platform::InMemoryCredentialStore,
+    >,
+    mpsc::Receiver<BackendEvent>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let validator = temp.path().join("validate");
+    std::fs::write(
+        &validator,
+        "#!/bin/sh\ntest \"$1\" = -t && test -s \"$6\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&validator, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    rt.store = CoreStore::new(dirs, Some(validator));
+    (temp, rt, events)
+}
+
 fn isolated_runtime(
     dirs: &AppDirs,
     settings: &AppSettings,
@@ -226,6 +257,7 @@ fn isolated_runtime(
     MacHelperInstaller,
     meowoo_platform::InMemoryCredentialStore,
 > {
+    let shutdown = CancellationToken::new();
     let mut machine = CoreMachine::new();
     let _ = step_supervision_running(&mut machine, "0.30.0".into(), Some(1), false);
     let (tx, _rx) = async_mpsc::channel(8);
@@ -245,11 +277,10 @@ fn isolated_runtime(
         mode: OutboundMode::Rule,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: None,
-        streams: StreamSupervisor::new(),
+        streams: StreamSupervisor::with_shutdown(shutdown.clone()),
         accounting: TrafficAccountingRuntime::load(dirs.traffic_ledger_json.clone(), unix_now()),
         delay_test: None,
         backoff_deadline: None,
@@ -257,8 +288,8 @@ fn isolated_runtime(
         app_updater: AppUpdateRuntime::new(dirs, false, false, emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
-        shutdown: CancellationToken::new(),
+        queries: QueryJobs::default(),
+        shutdown,
         emit: Arc::clone(emit),
     }
 }
@@ -268,7 +299,7 @@ async fn drive_coord_until_idle<B: SystemProxyBackend + 'static>(
     emit: &Emitter,
 ) {
     while coord.is_busy() {
-        let done = tokio::time::timeout(Duration::from_secs(3), coord.done_rx.recv())
+        let done = tokio::time::timeout(Duration::from_secs(3), coord.writes.join_next())
             .await
             .expect("sysproxy task timed out")
             .expect("sysproxy done channel closed");
@@ -487,7 +518,7 @@ async fn sysproxy_isolation_sentinel_child() {
         ..AppSettings::default()
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
@@ -550,7 +581,7 @@ async fn sysproxy_isolation_sentinel_child() {
         // Toggle in-memory system proxy ON so port rebind, periodic inspect, and shutdown
         // `disable_sysproxy_if_ours` all exercise active write/follow/clear paths.
         cmd_tx
-            .send(UiCommand::ToggleSystemProxy)
+            .try_send(UiCommand::ToggleSystemProxy)
             .expect("send toggle on");
         let toggle_dl = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut saw_ours_a = false;
@@ -580,7 +611,7 @@ async fn sysproxy_isolation_sentinel_child() {
                 "real meow core did not reach Running (last_core_status={last_core_status:?})"
             );
             cmd_tx
-                .send(UiCommand::SetMixedPort(port_b))
+                .try_send(UiCommand::SetMixedPort(port_b))
                 .expect("send port rebind");
             // Wait for port rebind (`settle_for_port_change` -> 1st Ours(port_b)) AND at least
             // one 4s periodic inspect (`request_periodic_inspect` -> 2nd Ours(port_b)).
@@ -621,7 +652,7 @@ async fn sysproxy_isolation_sentinel_child() {
         // enabling Meowoo's in-memory proxy, then quit to prove shutdown never disables host.
         for target_port in [port_b, port_a] {
             cmd_tx
-                .send(UiCommand::SetMixedPort(target_port))
+                .try_send(UiCommand::SetMixedPort(target_port))
                 .expect("send port switch");
             let dl = tokio::time::Instant::now() + Duration::from_secs(8);
             let mut synced = false;
@@ -642,7 +673,7 @@ async fn sysproxy_isolation_sentinel_child() {
         }
     }
 
-    cmd_tx.send(UiCommand::Quit).expect("send quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("isolated backend shutdown timed out")

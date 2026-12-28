@@ -176,7 +176,7 @@ rules:
         ..BackendIntervals::PRODUCTION
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
@@ -257,7 +257,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::AddLocalProfile {
+        .try_send(UiCommand::AddLocalProfile {
             name: "Split Test".into(),
             path: local_yaml_path.to_string_lossy().into_owned(),
         })
@@ -290,7 +290,7 @@ rules:
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(usage_save(
+        .try_send(usage_save(
             &sub_id,
             &meowoo_model::StatsUsageConfig {
                 quota_bytes: Some(100_000_000),
@@ -300,7 +300,7 @@ rules:
         ))
         .expect("send SaveUsagePreferences");
     cmd_tx
-        .send(UiCommand::CalibrateSubscriptionUsage {
+        .try_send(UiCommand::CalibrateSubscriptionUsage {
             subscription_id: sub_id.clone(),
             used_bytes: 5_000_000,
         })
@@ -335,7 +335,7 @@ rules:
     assert_eq!(cal_active.estimated_used_bytes, 5_000_000);
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -412,7 +412,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
@@ -449,7 +449,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::SetMixedPort(port2))
+        .try_send(UiCommand::SetMixedPort(port2))
         .expect("rebind mixed port to restart core");
     let port_dl = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut saw_port2 = false;
@@ -508,7 +508,7 @@ rules:
             .saturating_sub(proxy_at_calibration)
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit first actor");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit first actor");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("first actor shutdown timeout")
@@ -528,7 +528,7 @@ rules:
         Some(sub_id.as_str())
     );
 
-    let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx2, cmd_rx2) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let sysproxy2 = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
         &SystemProxyPolicy::DisabledForIsolation {
@@ -613,7 +613,9 @@ rules:
                 .saturating_sub(proxy_at_calibration)
     );
 
-    cmd_tx2.send(UiCommand::Quit).expect("quit second actor");
+    cmd_tx2
+        .try_send(UiCommand::Quit)
+        .expect("quit second actor");
     tokio::time::timeout(Duration::from_secs(6), actor2)
         .await
         .expect("second actor shutdown timeout")
@@ -786,7 +788,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
             mixed_port,
             ..AppSettings::default()
         };
-        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+        let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
         let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
         let actor = tokio::spawn(run_backend_with_deps(
             BackendDeps {
@@ -827,7 +829,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         assert!(app.core_status.is_running());
 
         cmd_tx
-            .send(UiCommand::AddRemoteSubscription {
+            .try_send(UiCommand::AddRemoteSubscription {
                 name: "MockAirport".into(),
                 url: sub_url.clone(),
             })
@@ -857,7 +859,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
         let hits_before = sub_hits.load(Ordering::SeqCst);
         app.toast = None;
         cmd_tx
-            .send(UiCommand::SyncSubscriptionUsage {
+            .try_send(UiCommand::SyncSubscriptionUsage {
                 request_id: 1,
                 subscription_id: sub_id.clone(),
             })
@@ -931,7 +933,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
             after_traffic.used_bytes
         );
 
-        cmd_tx.send(UiCommand::Quit).expect("quit session 1");
+        cmd_tx.try_send(UiCommand::Quit).expect("quit session 1");
         tokio::time::timeout(Duration::from_secs(6), actor)
             .await
             .expect("session 1 shutdown timeout")
@@ -947,7 +949,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     keychain2
         .store(&format!("subscription:{sub_id}"), &sub_url)
         .expect("seed keychain for session 2");
-    let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx2, cmd_rx2) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let actor2 = tokio::spawn(run_backend_with_deps(
         BackendDeps {
@@ -1003,7 +1005,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
 
     sub_mode.store(2, Ordering::SeqCst);
     cmd_tx2
-        .send(UiCommand::SyncSubscriptionUsage {
+        .try_send(UiCommand::SyncSubscriptionUsage {
             request_id: 1,
             subscription_id: sub_id.clone(),
         })
@@ -1035,7 +1037,7 @@ async fn live_backend_sync_subscription_usage_dead_url_errors_degrades_accumulat
     assert_eq!(recovered.used_bytes, 50 * GIB);
     assert_eq!(recovered.post_anchor_delta_bytes, 0);
 
-    cmd_tx2.send(UiCommand::Quit).expect("quit session 2");
+    cmd_tx2.try_send(UiCommand::Quit).expect("quit session 2");
     tokio::time::timeout(Duration::from_secs(6), actor2)
         .await
         .expect("session 2 shutdown timeout")

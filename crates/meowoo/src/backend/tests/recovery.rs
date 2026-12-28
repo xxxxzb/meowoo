@@ -21,12 +21,47 @@ async fn deferred_restore_accepts_explicit_enable_then_cancel_before_retry() {
 }
 
 #[tokio::test]
+async fn superseded_subscription_edits_keep_one_receipt_per_id_even_after_download() {
+    let mut jobs = SubscriptionJobs::default();
+    let (emit, events) = test_emitter();
+    let edit = |id: &str| SubscriptionRequest::Edit(id.into());
+    let finished = || async {
+        Download::Profile {
+            name: "ignored".into(),
+            url: String::new(),
+            result: Err(meowoo_core_manager::ConfigGenError::NotAMapping),
+        }
+    };
+    jobs.start(edit("a"), finished());
+    let ready = jobs.tasks.join_next_with_id().await.unwrap();
+    jobs.start(edit("b"), finished());
+    jobs.cancel_edit("a", &emit);
+    jobs.cancel_edit("a", &emit);
+    assert!(jobs.complete(ready, &emit).is_none());
+    assert!(
+        matches!(events.try_recv(), Ok(BackendEvent::SubscriptionEditFinished{id,ok:false,error:Some(message)}) if id=="a" && message=="编辑已取消")
+    );
+    assert!(events.try_recv().is_err());
+    let b = jobs.tasks.join_next_with_id().await.unwrap();
+    assert!(jobs.complete(b, &emit).is_some());
+    assert!(events.try_recv().is_err());
+    jobs.start(edit("a"), async { panic!("intentional aborted edit") });
+    let failed = jobs.tasks.join_next_with_id().await.unwrap();
+    assert!(jobs.complete(failed, &emit).is_none());
+    assert!(
+        matches!(events.try_recv(), Ok(BackendEvent::SubscriptionEditFinished{id,ok:false,error:Some(message)}) if id=="a" && message=="订阅请求异常中断")
+    );
+    assert!(matches!(events.try_recv(),Ok(BackendEvent::Toast(t)) if t.level==ToastLevel::Error));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn independent_imports_finish_without_overriding_a_later_choice() {
     let mut jobs = SubscriptionJobs::default();
     let (emit, _events) = test_emitter();
     for name in ["first", "second"] {
-        jobs.start(SubscriptionRequest::Import, async move {
-            Download::Import {
+        jobs.start(SubscriptionRequest::Import(None), async move {
+            Download::Profile {
                 name: name.into(),
                 url: String::new(),
                 result: Err(meowoo_core_manager::ConfigGenError::NotAMapping),
@@ -38,7 +73,7 @@ async fn independent_imports_finish_without_overriding_a_later_choice() {
     while let Some(result) = jobs.tasks.join_next_with_id().await {
         let completed = jobs.complete(result, &emit).unwrap();
         assert!(!completed.activate);
-        if let Download::Import { name, .. } = completed.download {
+        if let Download::Profile { name, .. } = completed.download {
             names.push(name);
         }
     }
@@ -54,17 +89,15 @@ async fn explicit_usage_sync_supersedes_headers_without_cancelling_profile_refre
         for sync in [usage_first, !usage_first] {
             if sync {
                 jobs.cancel_usage("active");
-                jobs.start(SubscriptionRequest::Usage("active".into()), async {
-                    Download::Usage {
-                        id: "active".into(),
-                        result: Ok(Default::default()),
-                    }
+                jobs.start(usage_request("active"), async {
+                    Download::Usage(Ok(Default::default()))
                 });
             } else {
                 jobs.cancel_refresh("active");
                 jobs.start(SubscriptionRequest::Refresh("active".into()), async {
-                    Download::Refresh {
-                        id: "active".into(),
+                    Download::Profile {
+                        name: String::new(),
+                        url: String::new(),
                         result: Err(meowoo_core_manager::ConfigGenError::NotAMapping),
                     }
                 });
@@ -75,7 +108,7 @@ async fn explicit_usage_sync_supersedes_headers_without_cancelling_profile_refre
             let completed = jobs.complete(result, &emit).unwrap();
             assert_eq!(
                 completed.update_usage,
-                matches!(completed.download, Download::Usage { .. })
+                matches!(completed.download, Download::Usage(_))
             );
             count += 1;
         }
@@ -124,7 +157,7 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
     };
     let mode = OutboundMode::Rule;
     runtime
-        .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+        .sample_interval(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
         .await;
     runtime
         .finish_subscription_interval(&client, mode, &settings, now)
@@ -132,7 +165,7 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
     settings.active_subscription_id = Some("second".into());
     for _ in 0..2 {
         runtime
-            .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .sample_interval(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
             .await;
     }
     let summary = runtime
@@ -169,7 +202,7 @@ async fn failed_counter_read_at_switch_preserves_global_bytes_without_billing_ne
         .await;
     settings.active_subscription_id = Some("third".into());
     after_update
-        .sample_from_client(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
+        .sample_interval(&client, mode, &settings, now, ACCOUNTING_RPC_TIMEOUT)
         .await;
     let summary = after_update
         .next_summary_to_emit(true, true, now, &settings)
@@ -214,7 +247,7 @@ async fn missing_profile_does_not_redirect_traffic_during_startup() {
         active_subscription_id: Some("missing".into()),
         ..Default::default()
     };
-    let (commands, receiver) = mpsc::sync_channel(16);
+    let (commands, receiver) = async_mpsc::channel::<UiCommand>(16);
     let (sender, events) = mpsc::sync_channel(64);
     let service = Arc::new(SystemProxyService::new(InMemorySystemProxy::new()));
     let task = tokio::spawn(run_backend_with_deps(
@@ -253,7 +286,7 @@ async fn missing_profile_does_not_redirect_traffic_during_startup() {
     .await
     .unwrap();
     assert_eq!(service.inspect(port.get()).unwrap(), SystemProxyState::Off);
-    commands.send(UiCommand::Quit).unwrap();
+    commands.try_send(UiCommand::Quit).unwrap();
     task.await.unwrap();
 }
 
@@ -311,9 +344,9 @@ async fn stale_enable_completion_cannot_replace_the_last_disable_on_disk() {
     let mut coordinator = SysproxyCoordinator::new(service, SystemProxyState::Off);
     for intended in [true, false] {
         coordinator.request_toggle(17890);
-        persist_session_proxy_expectation_value(&mut settings, intended, &dirs, &emit);
+        LAST_PROXY.save(&mut settings, &dirs, &emit, intended);
     }
-    let first = coordinator.done_rx.recv().await.unwrap();
+    let first = coordinator.writes.join_next().await.unwrap();
     coordinator.finish_task(first, &mut settings, &dirs, &emit);
     assert!(coordinator.is_busy());
     coordinator.drain_for_shutdown().await;
@@ -328,7 +361,7 @@ async fn pending_subscription_never_delays_quit() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(temp.path().into());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (commands, receiver) = mpsc::sync_channel(16);
+    let (commands, receiver) = async_mpsc::channel::<UiCommand>(16);
     let (events, _rx) = mpsc::sync_channel(64);
     let settings = AppSettings {
         mixed_port: pick_free_port(),
@@ -352,7 +385,7 @@ async fn pending_subscription_never_delays_quit() {
         Arc::new(Mutex::new(None)),
     ));
     commands
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "slow".into(),
             url: format!("http://{}/slow", listener.local_addr().unwrap()),
         })
@@ -361,7 +394,7 @@ async fn pending_subscription_never_delays_quit() {
         .await
         .unwrap()
         .unwrap();
-    commands.send(UiCommand::Quit).unwrap();
+    commands.try_send(UiCommand::Quit).unwrap();
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .unwrap()
@@ -372,11 +405,8 @@ async fn pending_subscription_never_delays_quit() {
 async fn cancelled_subscription_result_cannot_reappear_after_delete() {
     let mut jobs = SubscriptionJobs::default();
     let (emit, _events) = test_emitter();
-    jobs.start(SubscriptionRequest::Usage("gone".to_string()), async {
-        Download::Usage {
-            id: "gone".into(),
-            result: Ok(Default::default()),
-        }
+    jobs.start(usage_request("gone"), async {
+        Download::Usage(Ok(Default::default()))
     });
     let completed = jobs.tasks.join_next_with_id().await.unwrap();
     jobs.cancel_usage("gone");
@@ -430,8 +460,7 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
         mode: OutboundMode::Rule,
         machine: CoreMachine::new(),
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: Some(client),
         streams: StreamSupervisor::new(),
@@ -442,7 +471,7 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
@@ -477,12 +506,9 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
         });
         Err(HelperInstallError::UserCanceled)
     });
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        rt.await_helper_install(&settings, cancel),
-    )
-    .await
-    .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), rt.await_helper_install(cancel))
+        .await
+        .unwrap();
     assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
     let summary = rt
         .accounting
@@ -518,7 +544,7 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
         .unwrap();
         finish.send(()).unwrap();
     };
-    let (result, ()) = tokio::join!(biased; rt.await_helper_install(&settings, install), observe);
+    let (result, ()) = tokio::join!(biased; rt.await_helper_install(install), observe);
     assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
     assert!(!rt.machine.has_live_core());
     rt.handle_core_event(CoreEvent::UpgradeCanceled).await;
@@ -545,7 +571,7 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
             .unwrap();
     });
     rt.accounting
-        .sample_from_client(
+        .sample_interval(
             &next,
             OutboundMode::Global,
             &settings,
@@ -566,7 +592,7 @@ async fn authorization_completion_does_not_drop_a_pending_accounting_sample_or_h
     });
     rt.helper.core_pid = old_pid;
     let canceled = tokio::spawn(async { Err(HelperInstallError::UserCanceled) });
-    let result = rt.await_helper_install(&settings, canceled).await;
+    let result = rt.await_helper_install(canceled).await;
     assert!(matches!(result, Err(HelperInstallError::UserCanceled)));
     assert!(rt.helper.core_pid.is_none());
     assert!(!rt.machine.has_live_core());
@@ -608,8 +634,7 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
         mode: OutboundMode::Rule,
         machine: CoreMachine::new(),
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: None,
         streams,
@@ -620,11 +645,11 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
-    rt.prepare_and_spawn_core(&settings).await.unwrap();
+    rt.prepare_and_spawn_core().await.unwrap();
     let control = rt.client.as_ref().unwrap().clone();
     let version = health_check(&control, port.get(), Duration::from_secs(5))
         .await
@@ -649,16 +674,18 @@ async fn live_backend_upgrade_keeps_live_config_and_failed_port_write_keeps_old_
     std::fs::copy(&binary, &staged_binary).unwrap();
     let actual_version = validate_version(&staged_binary).await.unwrap();
     let candidate = PreparedCore {
-        channel: UpdateChannel::Stable,
-        version,
-        actual_version,
-        sha: "fixture".into(),
+        release: CoreRelease {
+            channel: UpdateChannel::Stable,
+            version,
+            actual_version,
+            sha: "fixture".into(),
+        },
         binary: staged_binary,
     };
     rt.run_upgrade_flow(candidate).await;
     let completed = receiver.recv().await.unwrap();
     assert!(
-        matches!(completed, CoreEvent::UpgradeSucceeded { .. }),
+        matches!(completed, CoreEvent::UpgradeSucceeded(..)),
         "{completed:?}"
     );
     rt.machine.step(completed);

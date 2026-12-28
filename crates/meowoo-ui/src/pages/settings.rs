@@ -1,5 +1,10 @@
 //! Settings page: Appearance thumbnails, Subscriptions, Network, DNS, Core updates, and General.
 
+use std::rc::Rc;
+
+use crate::layout::{
+    ElementExt, flex_col, full_row, inline_row, row_strip, split_row, stack, styled_text,
+};
 use meowoo_model::format::format_bytes;
 use meowoo_model::{
     AppUpdateStatus, CompatibilityStatus, CoreStatus, DnsConfigStrategy, DnsMode,
@@ -8,15 +13,15 @@ use meowoo_model::{
     WindowMaterial, default_system_proxy_bypass, parse_system_proxy_bypass_input,
     summarize_system_proxy_bypass,
 };
-use rune::{Cursor, El, Shadow, TextEdit, Transition, col, el, icon, row, text};
+use rune::{Color, El, col, el, row};
 
+use super::subscription_import;
 use crate::icons;
-use crate::state::{SubscriptionFormErrorField, UiState};
+use crate::state::UiState;
 use crate::theme::{Palette, mono, motion, sans};
+use crate::widgets::ButtonStyle::Tonal;
 use crate::widgets::{
-    button_ghost, button_primary, button_primary_busy, button_tonal, card, pill, progress_bar,
-    progress_bar_fluid, seg_container, seg_item, shimmer_bar, switch_control, tag,
-    themed_text_input, usage_source_badge_colors,
+    pill, progress_bar, progress_bar_fluid, shimmer_bar, switch_control, tag, themed_text_input,
 };
 
 const UPSTREAM_PRESETS: &[&str] = &[
@@ -30,89 +35,79 @@ const APP_UPDATE_SECTION_KEY: &str = "settings-app-update-section";
 pub(crate) const APP_UPDATE_ROW_KEY: &str = "app-update-row";
 
 pub fn view(s: &UiState, p: &Palette) -> El {
-    let mut inner = col()
-        .w_full()
-        .max_w(760.0)
-        .min_w(0.0)
-        .gap(26.0)
-        .pb(72.0)
-        .child(appearance_section(s, p))
-        .child(subscriptions_section(s, p))
-        .child(network_section(s, p))
-        .child(dns_section(s, p))
-        .child(update_section(s, p))
-        .child(general_section(s, p));
+    let mut inner = stack(26.0).max_w(760.0).min_w(0.0).pb(72.0).children([
+        appearance_section(s, p),
+        subscriptions_section(s, p),
+        network_section(s, p),
+        dns_section(s, p),
+        update_section(s, p),
+        general_section(s, p),
+    ]);
 
-    if let Some(reason) = match &s.app.core_status {
-        meowoo_model::CoreStatus::GaveUp { reason } => Some(reason.as_str()),
-        _ => None,
-    } {
-        inner = inner.child(
-            card(p)
-                .key("set-core-gaveup-card")
-                .w_full()
+    if let CoreStatus::GaveUp { reason } = &s.app.core_status {
+        let retry = p.primary("core-retry", "重试启动", |st| {
+            st.send_action(UiCommand::RetryCore)
+        });
+        let details = col().gap(4.0).children([
+            p.title("内核已停止重试").color(p.bad_ink),
+            p.mono_caption(reason),
+        ]);
+        inner.push_child(
+            col()
                 .padding(16.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            col()
-                                .gap(4.0)
-                                .child(
-                                    text("内核已停止重试")
-                                        .font(sans(13.0, 500.0))
-                                        .color(p.bad_ink),
-                                )
-                                .child(text(reason).font(mono(11.0, 400.0)).color(p.ink3)),
-                        )
-                        .child(button_primary("core-retry", None, "重试启动", p, |st| {
-                            st.dispatch(UiCommand::RetryCore);
-                        })),
-                )
-                .into_el(),
+                .child(split_row(0.0).children([details, retry]))
+                .in_page_card("set-core-gaveup-card", p),
         );
     }
 
     row().w_full().justify_center().child(inner)
 }
 
-fn section(title: &str, trailing: Option<El>, body: El, p: &Palette) -> El {
-    let mut head = row()
-        .w_full()
-        .px(4.0)
-        .items_center()
-        .justify_between()
-        .child(text(title).font(sans(12.0, 500.0)).color(p.ink2));
-    if let Some(tr) = trailing {
-        head = head.child(tr);
+impl Palette {
+    fn section(&self, title: &str, key: &str, body: El, trailing: Option<El>) -> El {
+        let head = split_row(0.0)
+            .px(4.0)
+            .child(self.label(title))
+            .children(trailing);
+        stack(10.0).child(head).child(body.in_page_card(key, self))
     }
-    col().w_full().gap(10.0).child(head).child(body)
+
+    fn service_title(&self, title: &str, key: &str, badge: Option<El>) -> El {
+        inline_row(8.0)
+            .child(self.title(title))
+            .children(badge.map(|badge| el().key(key).child(badge)))
+    }
+
+    fn setting_selector<T: Copy + PartialEq + 'static, const N: usize>(
+        &self,
+        scope: &str,
+        current: T,
+        options: [(&str, T); N],
+        label: fn(T) -> &'static str,
+        command: impl Fn(T) -> UiCommand + Copy + 'static,
+    ) -> El {
+        let choices = options.map(|(key, value)| (key, label(value), value));
+        self.segments(scope, current, choices, move |st, value| {
+            st.send_action(command(value))
+        })
+    }
+
+    fn setting(&self, title: &str, subtitle: &str, control: El, last: bool) -> El {
+        let description = flex_col(3.0)
+            .shrink()
+            .child(self.title(title))
+            .child(self.note(subtitle).wrap());
+        setting_line(description, last, self).child(control)
+    }
+
+    fn preference(&self, key: &str, on: bool, command: impl Fn(bool) -> UiCommand + 'static) -> El {
+        switch_control(key, on, false, self, move |st| st.send_action(command(!on)))
+    }
 }
 
-fn setting_row(title: &str, subtitle: &str, control: El, last: bool, p: &Palette) -> El {
-    let mut r = row()
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .child(text(title).font(sans(13.0, 500.0)).color(p.ink))
-                .child(text(subtitle).font(sans(12.0, 400.0)).color(p.ink3).wrap()),
-        )
-        .child(control);
-    if !last {
-        r = r.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
-    }
-    r
+fn setting_line(content: El, last: bool, p: &Palette) -> El {
+    let line = split_row(16.0).insets(18.0, 14.0).child(content);
+    if last { line } else { line.bottom_divider(p) }
 }
 
 fn appearance_section(s: &UiState, p: &Palette) -> El {
@@ -120,60 +115,42 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
     let light_p = Palette::light();
     let swatch = |pref: ThemePreference, label: &str| {
         let active = s.app.settings.theme == pref;
-        let (bg, side_bg, accent_bar, bar_bg) = match pref {
-            ThemePreference::Dark => (
-                dark_p.win,
-                dark_p.side_top,
-                dark_p.accent_fill,
-                dark_p.seg_on,
-            ),
-            ThemePreference::Light => (
-                light_p.win,
-                light_p.side_top,
-                light_p.accent_fill,
-                light_p.line2,
-            ),
-            ThemePreference::System => (dark_p.win, light_p.win, dark_p.accent_fill, dark_p.seg_on),
+        let (palette, side_bg, bar_bg) = match pref {
+            ThemePreference::Dark => (&dark_p, dark_p.side_top, dark_p.seg_on),
+            ThemePreference::Light => (&light_p, light_p.side_top, light_p.line2),
+            ThemePreference::System => (&dark_p, light_p.win, dark_p.seg_on),
         };
 
         let mut preview = el()
             .size(84.0, 56.0)
-            .radius(8.0)
-            .continuous_corners()
+            .rounded(8.0)
             .padding(2.0)
             .border(1.0, if active { p.accent_line } else { p.line2 })
             .child(
                 row()
                     .w_full()
                     .h_full()
-                    .radius(6.0)
-                    .continuous_corners()
-                    .fill(bg)
-                    .child(
+                    .rounded(6.0)
+                    .fill(palette.win)
+                    .children([
                         el().w(24.0)
                             .h_full()
                             .corners([6.0, 0.0, 0.0, 6.0])
                             .fill(side_bg)
                             .border_sides([0.0, 1.0, 0.0, 0.0], p.line),
-                    )
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .px(6.0)
-                            .py(7.0)
-                            .gap(4.0)
-                            .child(el().size(28.0, 5.0).radius(2.0).fill(accent_bar))
-                            .child(el().w_full().h(5.0).radius(2.0).fill(bar_bg))
-                            .child(el().w_full().h(5.0).radius(2.0).fill(bar_bg)),
-                    ),
+                        col().grow(1.0).insets(6.0, 7.0).gap(4.0).children([
+                            el().size(28.0, 5.0).radius(2.0).fill(palette.accent_fill),
+                            el().w_full().h(5.0).radius(2.0).fill(bar_bg),
+                            el().w_full().h(5.0).radius(2.0).fill(bar_bg),
+                        ]),
+                    ]),
             );
         if active {
-            preview = preview.child(
+            preview.push_child(
                 el().key("settings-theme-ring")
                     .matched("settings-theme-active")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(8.0)
-                    .continuous_corners()
+                    .rounded(8.0)
                     .border(2.0, p.accent_fill)
                     .motion(motion::INDICATOR)
                     .a11y_hidden(),
@@ -184,306 +161,140 @@ fn appearance_section(s: &UiState, p: &Palette) -> El {
             .key(format!("theme-{label}"))
             .items_center()
             .gap(8.0)
-            .press_scale(0.97)
-            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-            .cursor(Cursor::Pointer)
-            .on_press(move |st: &mut UiState| {
-                st.dispatch(UiCommand::SetTheme(pref));
-            })
-            .child(preview)
-            .child(
-                text(label)
-                    .font(sans(12.0, if active { 500.0 } else { 400.0 }))
-                    .color(if active { p.ink } else { p.ink2 }),
-            )
-    };
-
-    let mode_picker = row()
-        .gap(12.0)
-        .child(swatch(ThemePreference::System, "跟随系统"))
-        .child(swatch(ThemePreference::Dark, "深色"))
-        .child(swatch(ThemePreference::Light, "浅色"));
-
-    let mat = s.app.settings.window_material;
-    let material_seg = seg_container(
-        "set-window-material-seg",
-        p,
-        vec![
-            seg_item(
-                "mat-solid",
-                WindowMaterial::Solid.label(),
-                mat == WindowMaterial::Solid,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Solid));
-                },
-            ),
-            seg_item(
-                "mat-glass",
-                WindowMaterial::Glass.label(),
-                mat == WindowMaterial::Glass,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetWindowMaterial(WindowMaterial::Glass));
-                },
-            ),
-        ],
-    );
-
-    section(
-        "外观",
-        None,
-        card(p)
-            .key("set-appearance-card")
-            .w_full()
-            .child(setting_row(
-                "明暗模式",
-                "深色适合长时间盯着流量，浅色在白天更清爽",
-                mode_picker,
-                false,
-                p,
-            ))
-            .child(setting_row(
-                "窗口材质",
-                "开启后整窗透出 macOS 原生通透玻璃层次",
-                material_seg,
-                true,
-                p,
-            ))
-            .into_el(),
-        p,
-    )
-}
-
-struct SubscriptionFormSpec<'a> {
-    form_key: &'a str,
-    name_key: &'a str,
-    url_key: &'a str,
-    save_key: &'a str,
-    cancel_key: &'a str,
-    error_key: &'a str,
-    name_edit: &'a TextEdit,
-    source_edit: &'a TextEdit,
-    source_placeholder: &'a str,
-    error: Option<&'a str>,
-    error_field: Option<SubscriptionFormErrorField>,
-    saving: bool,
-    top_divider: bool,
-    bottom_divider: bool,
-    name_accessor: fn(&mut UiState) -> &mut TextEdit,
-    source_accessor: fn(&mut UiState) -> &mut TextEdit,
-    on_name_change: fn(&mut UiState),
-    on_source_change: fn(&mut UiState),
-    on_submit: fn(&mut UiState),
-    on_cancel: fn(&mut UiState),
-}
-
-fn subscription_form_row(spec: SubscriptionFormSpec<'_>, p: &Palette) -> El {
-    let name_has_err =
-        spec.error.is_some() && spec.error_field == Some(SubscriptionFormErrorField::Name);
-    let url_has_err =
-        spec.error.is_some() && spec.error_field != Some(SubscriptionFormErrorField::Name);
-    let on_submit = spec.on_submit;
-    let on_name_change = spec.on_name_change;
-    let on_source_change = spec.on_source_change;
-    let on_cancel = spec.on_cancel;
-    let mut name_box = el()
-        .w(160.0)
-        .h(32.0)
-        .px(10.0)
-        .radius(7.0)
-        .continuous_corners()
-        .clip_rounded(7.0)
-        .fill(p.field_bg)
-        .border(1.0, if name_has_err { p.bad } else { p.line2 })
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-        .items_center()
-        .child(
-            themed_text_input(spec.name_edit, sans(12.0, 400.0), p)
-                .key(spec.name_key)
-                .single_line()
-                .w_full()
-                .min_w(0.0)
-                .placeholder("订阅名称", p.ink3)
-                .on_edit(spec.name_accessor)
-                .on_input_paste(|st: &mut UiState, clip, _| {
-                    if let Err(message) =
-                        meowoo_model::settings::validate_subscription_name(clip.text())
-                    {
-                        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Name);
-                        st.subscriptions.edit_error = Some(message.into());
-                        return true;
-                    }
-                    false
-                })
-                .on_input_change(move |st: &mut UiState, _| on_name_change(st))
-                .on_submit(move |st: &mut UiState, _| on_submit(st)),
-        );
-    if name_has_err {
-        name_box = name_box.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: p.bad_soft,
-            inset: false,
-        });
-    }
-    let mut sub_url_box = el()
-        .grow(1.0)
-        .shrink()
-        .h(32.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.field_bg)
-        .border(1.0, if url_has_err { p.bad } else { p.line2 })
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-        .items_center()
-        .child(
-            row()
-                .w_full()
-                .h_full()
-                .pl(10.0)
-                .pr(2.0)
-                .clip_rounded(6.0)
-                .items_center()
-                .child(
-                    themed_text_input(spec.source_edit, mono(12.0, 400.0), p)
-                        .key(spec.url_key)
-                        .single_line()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .placeholder(spec.source_placeholder, p.ink3)
-                        .on_edit(spec.source_accessor)
-                        .on_input_paste(|st: &mut UiState, content, _| {
-                            if !content.text().contains('\n') {
-                                return false;
-                            }
-                            st.subscriptions.edit_source.set_revealed(false);
-                            st.subscriptions
-                                .edit_source
-                                .replace_text(content.text().trim());
-                            st.subscriptions.edit_source_dirty = true;
-                            st.subscriptions.edit_error = None;
-                            true
-                        })
-                        .on_input_change(move |st: &mut UiState, _| on_source_change(st))
-                        .on_submit(move |st: &mut UiState, _| on_submit(st)),
-                )
-                .child(super::subscription_import::reveal_button(
-                    spec.source_edit,
-                    true,
-                    p,
-                )),
-        );
-    if url_has_err {
-        sub_url_box = sub_url_box.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: p.bad_soft,
-            inset: false,
-        });
-    }
-
-    let save_btn = if spec.saving {
-        button_primary_busy(
-            spec.save_key,
-            &icons::REFRESH,
-            "保存中…",
-            true,
-            false,
-            p,
-            |_| {},
-        )
-    } else {
-        button_primary(spec.save_key, None, "保存", p, on_submit)
-    };
-
-    let mut form = col()
-        .key(spec.form_key)
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(8.0)
-        .border_sides(
-            [
-                if spec.top_divider { 1.0 } else { 0.0 },
-                0.0,
-                if spec.bottom_divider { 1.0 } else { 0.0 },
-                0.0,
-            ],
-            p.line,
-        )
-        .transition(
-            Transition::offset(0.0, -8.0)
-                .combined(Transition::opacity())
-                .springs(motion::OVERLAY_SPRINGS),
-        )
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(10.0)
-                .child(name_box)
-                .child(sub_url_box)
-                .child(save_btn)
-                .child(button_tonal(spec.cancel_key, None, "取消", p, move |st| {
-                    on_cancel(st);
-                })),
-        );
-    if let Some(err) = spec.error {
-        form = form.child(
-            row()
-                .key(spec.error_key)
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(6.0)
-                .transition(
-                    Transition::offset(0.0, -4.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::OVERLAY_SPRINGS),
-                )
-                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
-                .child(
-                    text(err)
-                        .font(sans(11.5, 500.0).lh(16.0))
-                        .color(p.bad_ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
+            .pressable(0.97)
+            .on_press(move |st: &mut UiState| st.send_action(UiCommand::SetTheme(pref)))
+            .children([
+                preview,
+                styled_text(
+                    label,
+                    sans(12.0, if active { 500.0 } else { 400.0 }),
+                    if active { p.ink } else { p.ink2 },
                 ),
-        );
-    }
-    form
+            ])
+    };
+
+    let mode_picker = row().gap(12.0).children([
+        swatch(ThemePreference::System, "跟随系统"),
+        swatch(ThemePreference::Dark, "深色"),
+        swatch(ThemePreference::Light, "浅色"),
+    ]);
+
+    let material_seg = p.setting_selector(
+        "set-window-material-seg",
+        s.app.settings.window_material,
+        [
+            ("mat-solid", WindowMaterial::Solid),
+            ("mat-glass", WindowMaterial::Glass),
+        ],
+        WindowMaterial::label,
+        UiCommand::SetWindowMaterial,
+    );
+    let body = col().children([
+        p.setting(
+            "明暗模式",
+            "深色适合长时间盯着流量，浅色在白天更清爽",
+            mode_picker,
+            false,
+        ),
+        p.setting(
+            "窗口材质",
+            "开启后整窗透出 macOS 原生通透玻璃层次",
+            material_seg,
+            true,
+        ),
+    ]);
+    p.section("外观", "set-appearance-card", body, None)
 }
 
-fn edit_source_placeholder(sub: &SubscriptionMeta) -> String {
-    match sub.kind {
-        SubscriptionKind::Remote => {
-            if sub.source_label.is_empty() {
-                "新订阅链接 https://…（留空保持原链接）".into()
-            } else {
-                format!("新链接，留空保持 {}", sub.source_label)
-            }
-        }
-        SubscriptionKind::LocalFile if sub.has_local_source => {
-            if sub.source_label.is_empty() {
-                "新链接或路径（留空保持原文件）".into()
-            } else {
-                format!("新链接或路径，留空保持 {}", sub.source_label)
-            }
-        }
-        SubscriptionKind::LocalFile => {
-            "留空仅改名，或输入订阅链接 / 节点链接 / 本地 YAML 路径".into()
-        }
+impl Palette {
+    pub(super) fn editor_panel(
+        &self,
+        (form_key, error_key): (&str, &str),
+        gap: f32,
+        bottom: bool,
+        fields: impl IntoIterator<Item = El>,
+        error: Option<&str>,
+    ) -> El {
+        stack(gap)
+            .key(form_key)
+            .insets(18.0, 14.0)
+            .border_sides([1.0, 0.0, if bottom { 1.0 } else { 0.0 }, 0.0], self.line)
+            .transition(crate::layout::slide_in(-8.0))
+            .children(fields)
+            .children(error.map(|message| {
+                field_error(error_key, message, self).transition(crate::layout::slide_in(-4.0))
+            }))
     }
+}
+
+fn field_error(key: &str, err: &str, p: &Palette) -> El {
+    full_row(6.0).key(key).min_w(0.0).children([
+        crate::layout::dot(5.0, p.bad),
+        styled_text(err, sans(11.5, 500.0).lh(16.0), p.bad_ink)
+            .flexible()
+            .wrap(),
+    ])
+}
+
+fn subscription_summary(s: &UiState, sub: &SubscriptionMeta, active: bool, p: &Palette) -> El {
+    let line = || full_row(8.0).min_w(0.0).flex_wrap();
+    let mut title = line().child(
+        p.title(s.app.settings.subscription_label(sub))
+            .min_w(0.0)
+            .truncate_middle(),
+    );
+    if active {
+        title.push_child(p.success_badge("使用中"));
+    }
+    let local = sub.kind == SubscriptionKind::LocalFile;
+    if local {
+        let kind = if sub.has_local_source {
+            "本地文件"
+        } else {
+            "本地快照"
+        };
+        title.push_child(tag(kind, p));
+    }
+
+    let usage = s.app.resolve_subscription_usage_view(Some(sub));
+    let configured = usage.source_state != UsageSourceState::Unconfigured;
+    if configured {
+        let badge_key = if usage.source_state == UsageSourceState::LocalEstimate {
+            format!("sub-est-{}", sub.id)
+        } else {
+            format!("sub-source-{}", sub.id)
+        };
+        title.push_child(p.usage_source(badge_key, &usage));
+    }
+    let mut summary = line();
+    if configured && let Some(total) = usage.quota_bytes {
+        let ratio = super::usage_ratio(usage.used_bytes, total);
+        summary.extend_children([
+            progress_bar(ratio, 148.0, !active, p),
+            p.mono_caption(crate::state::quota_label(usage.used_bytes, total))
+                .key(format!("sub-usage-{}", sub.id)),
+        ]);
+    } else {
+        summary.push_child(p.caption(format!("{} 个节点", sub.node_count)));
+    }
+    let mut detail = |item| {
+        summary.extend_children([p.caption("·"), item]);
+    };
+    if local && sub.has_local_source && !sub.source_label.is_empty() {
+        detail(p.mono_caption(&sub.source_label).truncate_to_fit());
+    }
+    if let Some(exp) = &sub.expire_date {
+        detail(p.caption(format!("{exp} 到期")));
+    }
+    if let Some(upd) = sub.updated_display(crate::state::unix_now()) {
+        detail(p.caption(upd));
+    }
+
+    flex_col(7.0).child(title).child(summary)
 }
 
 fn subscriptions_section(s: &UiState, p: &Palette) -> El {
-    let add_btn = button_tonal("sub-add-btn", Some(&icons::PLUS), "添加订阅", p, |st| {
+    let add_btn = p.button("sub-add-btn", Tonal, &icons::PLUS, "添加订阅", |st| {
         if st.subscriptions.add_open {
             st.cancel_subscription_import();
         } else {
@@ -494,287 +305,99 @@ fn subscriptions_section(s: &UiState, p: &Palette) -> El {
         }
     });
 
-    let mut cards_col = card(p).key("set-subscriptions-card").w_full();
-    if s.subscriptions.add_open {
-        cards_col = cards_col.child(super::subscription_import::form(s, p, false));
-    } else if let Some(success) = super::subscription_import::success(s, p) {
-        cards_col = cards_col.child(success);
-    }
-
-    if s.app.settings.subscriptions.is_empty() && !s.subscriptions.add_open {
-        cards_col = cards_col.child(
-            el().key("sub-empty").w_full().px(18.0).py(20.0).child(
-                text("尚未添加订阅。当前使用内置默认配置运行，点击右上角「添加订阅」导入链接或本地 YAML。")
-                    .font(sans(12.0, 400.0))
-                    .color(p.ink3),
-            ),
-        );
+    let settings = &s.app.settings;
+    let form = &s.subscriptions;
+    let mut cards_col = col();
+    if form.add_open {
+        cards_col.push_child(subscription_import::form(s, p, false));
     } else {
-        let len = s.app.settings.subscriptions.len();
-        for (i, sub) in s.app.settings.subscriptions.iter().enumerate() {
-            let active = s.app.settings.active_subscription_id.as_deref() == Some(sub.id.as_str());
-            let sub_id = sub.id.clone();
-            let sub_ic = match sub.kind {
-                SubscriptionKind::Remote => &icons::REFRESH,
-                SubscriptionKind::LocalFile => &icons::FILE,
-            };
-            let mut l1 = row()
-                .w_full()
-                .min_w(0.0)
-                .flex_wrap()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(s.app.settings.subscription_label(sub))
-                        .font(sans(13.0, 500.0))
-                        .color(p.ink)
-                        .min_w(0.0)
-                        .truncate_middle(),
-                );
-            if active {
-                l1 = l1.child(pill("使用中", p.good_ink, p.good_soft, false));
-            }
-            if sub.kind == SubscriptionKind::LocalFile {
-                l1 = l1.child(tag(
-                    if sub.has_local_source {
-                        "本地文件"
-                    } else {
-                        "本地快照"
-                    },
-                    p,
-                ));
-            }
-
-            let usage = s.app.resolve_subscription_usage_view(Some(sub));
-            if usage.source_state != UsageSourceState::Unconfigured {
-                let (src_fg, src_bg) = usage_source_badge_colors(&usage, p);
-                let badge_key = if usage.source_state == UsageSourceState::LocalEstimate {
-                    format!("sub-est-{}", sub.id)
-                } else {
-                    format!("sub-source-{}", sub.id)
-                };
-                l1 = l1.child(el().key(badge_key).child(pill(
-                    usage.source_badge_label(),
-                    src_fg,
-                    src_bg,
-                    false,
-                )));
-            }
-            let mut l2 = row()
-                .w_full()
-                .min_w(0.0)
-                .flex_wrap()
-                .items_center()
-                .gap(8.0);
-            if usage.source_state != UsageSourceState::Unconfigured
-                && let Some(total) = usage.quota_bytes
-            {
-                let ratio = if total > 0 {
-                    (usage.used_bytes as f32 / total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                l2 = l2.child(progress_bar(ratio, 148.0, !active, p)).child(
-                    text(format!(
-                        "{} / {}",
-                        format_bytes(usage.used_bytes),
-                        format_bytes(total)
-                    ))
-                    .key(format!("sub-usage-{}", sub.id))
-                    .font(mono(11.0, 400.0))
-                    .color(p.ink3),
-                );
-            } else {
-                l2 = l2.child(
-                    text(format!("{} 个节点", sub.node_count))
-                        .font(sans(11.0, 400.0))
-                        .color(p.ink3),
-                );
-            }
-            if sub.kind == SubscriptionKind::LocalFile
-                && sub.has_local_source
-                && !sub.source_label.is_empty()
-            {
-                l2 = l2
-                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
-                    .child(
-                        text(&sub.source_label)
-                            .font(mono(11.0, 400.0))
-                            .color(p.ink3)
-                            .truncate()
-                            .min_w(0.0),
-                    );
-            }
-            if let Some(exp) = &sub.expire_date {
-                l2 = l2
-                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
-                    .child(
-                        text(format!("{exp} 到期"))
-                            .font(sans(11.0, 400.0))
-                            .color(p.ink3),
-                    );
-            }
-            if let Some(upd) = sub.updated_display(crate::state::unix_now()) {
-                l2 = l2
-                    .child(text("·").font(sans(11.0, 400.0)).color(p.ink3))
-                    .child(text(upd).font(sans(11.0, 400.0)).color(p.ink3));
-            }
-
-            let more_id = sub.id.clone();
-            let more_open = s.subscriptions.more_id.as_ref() == Some(&sub.id);
-            let editing_this = s.subscriptions.editing_id.as_deref() == Some(sub.id.as_str());
-            let sub_for_edit = sub.clone();
-            let mut actions = row()
-                .items_center()
-                .gap(4.0)
-                .group_opacity(if editing_this { 1.0 } else { 0.60 }, 1.0);
-            if active && sub.can_refresh() {
-                actions = actions.child(button_ghost(
-                    format!("sub-ref-{}", sub.id),
-                    None,
-                    "更新",
-                    false,
-                    false,
-                    p,
-                    move |st| {
-                        st.dispatch(UiCommand::RefreshSubscription(sub_id.clone()));
-                    },
-                ));
-            } else if !active {
-                actions = actions.child(button_ghost(
-                    format!("sub-use-{}", sub.id),
-                    None,
-                    "使用",
-                    false,
-                    false,
-                    p,
-                    move |st| {
-                        st.dispatch(UiCommand::SwitchSubscription(sub_id.clone()));
-                    },
-                ));
-            }
-            let edit_btn = button_ghost(
-                format!("sub-edit-{}", sub.id),
-                None,
-                "编辑",
-                editing_this,
-                false,
-                p,
-                move |st| {
-                    if st.subscriptions.editing_id.as_deref() == Some(sub_for_edit.id.as_str()) {
-                        st.subscriptions.close_edit();
-                    } else {
-                        st.begin_subscription_edit(&sub_for_edit);
-                    }
-                },
-            );
-            actions = actions.child(edit_btn).child(button_ghost(
-                format!("sub-more-{}", sub.id),
-                None,
-                "更多",
-                more_open,
-                false,
-                p,
-                move |st| {
-                    st.subscriptions.more_id = (!more_open).then(|| more_id.clone());
-                },
+        cards_col.extend_children(subscription_import::success(s, p));
+        if settings.subscriptions.is_empty() {
+            cards_col.push_child(el().key("sub-empty").w_full().insets(18.0, 20.0).child(
+                p.note("尚未添加订阅。当前使用内置默认配置运行，点击右上角「添加订阅」导入链接或本地 YAML。"),
             ));
-
-            let mut row_el = row()
-                .key(format!("sub-row-{}", sub.id))
-                .w_full()
-                .px(18.0)
-                .py(15.0)
-                .gap(14.0)
-                .items_center()
-                .hover_group()
-                .hover(p.row_hover)
-                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-                .child(
-                    el().size(36.0, 36.0)
-                        .radius(9.0)
-                        .continuous_corners()
-                        .fill(if active { p.accent_soft } else { p.tag_bg })
-                        .border(1.0, if active { p.accent_line } else { p.line })
-                        .center()
-                        .child(icon(sub_ic, 16.0).color(if active { p.accent } else { p.ink2 })),
-                )
-                .child(col().grow(1.0).min_w(0.0).gap(7.0).child(l1).child(l2))
-                .child(actions);
-            if !editing_this && !more_open && i + 1 < len {
-                row_el = row_el.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
-            }
-            cards_col = cards_col.child(row_el);
-            if more_open {
-                let id = sub.id.clone();
-                cards_col = cards_col.child(
-                    row()
-                        .key(format!("sub-actions-{id}"))
-                        .w_full()
-                        .px(18.0)
-                        .pb(8.0)
-                        .justify_end()
-                        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-                        .child(button_ghost(
-                            format!("sub-del-{id}"),
-                            None,
-                            "删除订阅…",
-                            false,
-                            true,
-                            p,
-                            move |st| {
-                                st.subscriptions.more_id = None;
-                                st.subscriptions.delete_id = Some(id.clone());
-                            },
-                        )),
-                );
-            }
-            if editing_this {
-                let placeholder = edit_source_placeholder(sub);
-                let edit_form = subscription_form_row(
-                    SubscriptionFormSpec {
-                        form_key: "sub-edit-form",
-                        name_key: "sub-edit-name-in",
-                        url_key: "sub-edit-url-in",
-                        save_key: "sub-edit-save",
-                        cancel_key: "sub-edit-cancel",
-                        error_key: "sub-edit-error",
-                        name_edit: &s.subscriptions.edit_name,
-                        source_edit: &s.subscriptions.edit_source,
-                        source_placeholder: &placeholder,
-                        error: s.subscriptions.edit_error.as_deref(),
-                        error_field: s.subscriptions.edit_error_field,
-                        saving: s.subscriptions.edit_saving,
-                        top_divider: true,
-                        bottom_divider: i + 1 < len,
-                        name_accessor: |st| &mut st.subscriptions.edit_name,
-                        source_accessor: |st| &mut st.subscriptions.edit_source,
-                        on_name_change: |st| {
-                            st.subscriptions.edit_error = None;
-                            st.subscriptions.edit_error_field = None;
-                        },
-                        on_source_change: |st| {
-                            st.subscriptions.edit_source_dirty = true;
-                            st.subscriptions.edit_error = None;
-                            st.subscriptions.edit_error_field = None;
-                        },
-                        on_submit: submit_subscription_edit,
-                        on_cancel: |st| st.subscriptions.close_edit(),
-                    },
-                    p,
-                );
-                cards_col = cards_col.child(edit_form);
-            }
         }
     }
-
-    section("订阅", Some(add_btn), cards_col.into_el(), p)
+    for (i, sub) in settings.subscriptions.iter().enumerate() {
+        let active = settings.active_subscription_id.as_ref() == Some(&sub.id);
+        let editing = form.editing_id.as_ref() == Some(&sub.id);
+        let more = form.more_id.as_ref() == Some(&sub.id);
+        let divider = i + 1 < settings.subscriptions.len();
+        let icon = match sub.kind {
+            SubscriptionKind::Remote => &icons::REFRESH,
+            SubscriptionKind::LocalFile => &icons::FILE,
+        };
+        let key = |part: &str| ["sub-", part, "-", &sub.id].concat();
+        let id = Rc::<str>::from(sub.id.as_str());
+        let mut actions = inline_row(4.0).group_opacity(if editing { 1.0 } else { 0.60 }, 1.0);
+        let refresh = sub.can_refresh();
+        if !active || refresh {
+            let id = Rc::clone(&id);
+            let (action, label, command): (_, _, fn(String) -> UiCommand) = if active {
+                ("ref", "更新", UiCommand::RefreshSubscription)
+            } else {
+                ("use", "使用", UiCommand::SwitchSubscription)
+            };
+            actions.push_child(p.ghost(key(action), label, false, move |st| {
+                st.send_action(command(id.to_string()))
+            }));
+        }
+        let edit_id = Rc::clone(&id);
+        let name = sub.name.clone();
+        let more_id = Rc::clone(&id);
+        actions.extend_children([
+            p.ghost(key("edit"), "编辑", editing, move |st| {
+                if st.subscriptions.editing_id.as_deref() == Some(edit_id.as_ref()) {
+                    st.subscriptions.close_edit();
+                } else {
+                    st.open_subscription_edit(&edit_id, &name, refresh);
+                }
+            }),
+            p.ghost(key("more"), "更多", more, move |st| {
+                st.subscriptions.more_id = (!more).then(|| more_id.to_string());
+            }),
+        ]);
+        let mut line = full_row(14.0)
+            .key(key("row"))
+            .insets(18.0, 15.0)
+            .hover_row(p)
+            .children([
+                p.selection_icon(icon, active, 36.0, 16.0)
+                    .border(1.0, if active { p.accent_line } else { p.line }),
+                subscription_summary(s, sub, active, p),
+                actions,
+            ]);
+        if !editing && !more && divider {
+            line = line.bottom_divider(p);
+        }
+        cards_col.push_child(line);
+        if more {
+            let delete = p.danger(key("del"), "删除订阅…", move |st| {
+                st.subscriptions.more_id = None;
+                st.subscriptions.delete_id = Some(id.to_string());
+            });
+            cards_col.push_child(
+                row()
+                    .key(key("actions"))
+                    .w_full()
+                    .px(18.0)
+                    .pb(8.0)
+                    .justify_end()
+                    .bottom_divider(p)
+                    .child(delete),
+            );
+        }
+        if editing {
+            cards_col.push_child(subscription_import::edit_form(s, sub, divider, p));
+        }
+    }
+    p.section("订阅", "set-subscriptions-card", cards_col, Some(add_btn))
 }
 
 pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
     let id = s.subscriptions.delete_id.as_deref()?;
     let settings = &s.app.settings;
-    let sub = settings.subscriptions.iter().find(|sub| sub.id == id)?;
+    let sub = s.subscription(id)?;
     let name = settings.subscription_label(sub);
     let next = settings.subscription_after_deletion(id);
     let target = next.map_or_else(|| "默认配置".into(), |sub| settings.subscription_label(sub));
@@ -792,48 +415,60 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
     } else {
         "请先保留原始链接或配置，删除后无法撤销。"
     };
-    let cancel = button_tonal("sub-delete-cancel", None, "取消", p, |st| {
-        st.subscriptions.delete_id = None
-    })
-    .focusable(true)
-    .autofocus()
-    .default_button();
-    let confirm = button_ghost(
-        "sub-delete-confirm",
-        None,
-        "确认删除",
-        false,
-        true,
-        p,
-        |st| {
+    let dismiss = |st: &mut UiState| st.subscriptions.delete_id = None;
+    let cancel = p
+        .tonal("sub-delete-cancel", "取消", dismiss)
+        .focusable(true)
+        .autofocus()
+        .default_button();
+    let confirm = p
+        .danger("sub-delete-confirm", "确认删除", |st| {
             let Some(id) = st.subscriptions.delete_id.take() else {
                 return;
             };
-            if st.dispatch(UiCommand::DeleteSubscription(id.clone())) {
-                if st.subscriptions.editing_id.as_ref() == Some(&id) {
-                    st.subscriptions.close_edit();
-                }
-                if st.subscriptions.imported_id.as_ref() == Some(&id) {
-                    st.subscriptions.imported_id = None;
-                }
+            if !st.dispatch(UiCommand::DeleteSubscription(id.clone())) {
+                st.submission_failed("无法连接后台，订阅未删除。");
             } else {
-                st.show_toast(
-                    meowoo_model::ToastLevel::Error,
-                    "无法连接后台，订阅未删除。",
-                    None,
-                );
+                let form = &mut st.subscriptions;
+                if form.editing_id.as_ref() == Some(&id) {
+                    form.close_edit();
+                }
+                form.imported_id.take_if(|current| *current == id);
             }
-        },
-    )
-    .fill(p.bad_soft)
-    .focusable(true);
-    let dialog = card(p).key("sub-delete-dialog").w(446.0).padding(22.0).gap(12.0)
-        .child(text(format!("删除「{name}」？")).key("sub-delete-name").font(sans(16.0, 600.0)).color(p.ink).w_full().max_lines(3))
-        .child(text(format!("将移除本地副本（{} 个节点）、规则调整、用量校准与设置、收藏、最近使用、策略组排序和链式代理覆盖。{source}", sub.node_count))
-            .key("sub-delete-impact").font(sans(13.0, 400.0).lh(21.0)).color(p.ink2).w_full().wrap())
-        .child(text(change).key("sub-delete-target").font(sans(13.0, 500.0)).color(p.ink).w_full().max_lines(3))
-        .child(row().w_full().justify_end().gap(8.0).pt(6.0).child(cancel).child(confirm))
-        .into_el().modal(true, |st: &mut UiState| st.subscriptions.delete_id = None).focus_return(format!("sub-more-{id}"));
+        })
+        .fill(p.bad_soft)
+        .focusable(true);
+    let impact = format!(
+        "将移除本地副本（{} 个节点）、规则调整、用量校准与设置、收藏、最近使用、策略组排序和链式代理覆盖。{source}",
+        sub.node_count
+    );
+    let dialog = col()
+        .padding(22.0)
+        .gap(12.0)
+        .children([
+            styled_text(format!("删除「{name}」？"), sans(16.0, 600.0), p.ink)
+                .key("sub-delete-name")
+                .w_full()
+                .max_lines(3),
+            styled_text(impact, sans(13.0, 400.0).lh(21.0), p.ink2)
+                .key("sub-delete-impact")
+                .w_full()
+                .wrap(),
+            p.title(change)
+                .key("sub-delete-target")
+                .w_full()
+                .max_lines(3),
+            row_strip(8.0)
+                .justify_end()
+                .pt(6.0)
+                .child(cancel)
+                .child(confirm),
+        ])
+        .in_card(p)
+        .key("sub-delete-dialog")
+        .w(446.0)
+        .modal(true, dismiss)
+        .focus_return(format!("sub-more-{id}"));
     Some(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(p.shadow_color(if p.dark { 0.48 } else { 0.22 }))
@@ -842,206 +477,76 @@ pub(crate) fn delete_confirmation(s: &UiState, p: &Palette) -> Option<El> {
     )
 }
 
-fn submit_subscription_edit(st: &mut UiState) {
-    if st.subscriptions.edit_saving {
-        return;
-    }
-    let Some(id) = st.subscriptions.editing_id.clone() else {
-        return;
-    };
-    let Some(existing) = st
-        .app
-        .settings
-        .subscriptions
-        .iter()
-        .find(|s| s.id == id)
-        .cloned()
-    else {
-        st.subscriptions.close_edit();
-        return;
-    };
-    let name = st.subscriptions.edit_name.text.trim().to_string();
-    st.subscriptions.edit_source.set_revealed(false);
-    let raw_src = st.subscriptions.edit_source.text.trim().to_string();
-    let source_change = if raw_src.is_empty()
-        || st.subscriptions.edit_loaded_source.as_deref() == Some(raw_src.as_str())
-    {
-        None
-    } else {
-        Some(raw_src)
-    };
+fn status_text(message: impl Into<String>, color: Color) -> El {
+    styled_text(message, sans(12.0, 400.0).lh(17.0), color).paragraph()
+}
 
-    if let Err(message) = existing.validate_edit_name(&name, source_change.is_some()) {
-        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Name);
-        st.subscriptions.edit_error = Some(message.into());
-        return;
-    }
-    if let Some(source) = &source_change
-        && let Err(message) = meowoo_model::validate_subscription_input(source)
-    {
-        st.subscriptions.edit_error_field = Some(SubscriptionFormErrorField::Source);
-        st.subscriptions.edit_error = Some(message.into());
-        return;
-    }
-    if source_change.is_none() && name == existing.name {
-        st.subscriptions.close_edit();
-        return;
-    }
-    st.subscriptions.edit_error = None;
-    st.subscriptions.edit_error_field = None;
-    if source_change.is_none() {
-        if st.dispatch(UiCommand::EditSubscription {
-            id,
-            name,
-            source: None,
-        }) {
-            st.subscriptions.close_edit();
-        }
-    } else if st.dispatch(UiCommand::EditSubscription {
-        id: id.clone(),
-        name,
-        source: source_change,
-    }) {
-        st.subscriptions.edit_saving = true;
-        if let Some(session) = st.subscriptions.edit_active_session {
-            st.subscriptions.edit_inflight.push_back((id, session));
-        }
+fn status_detail(key: &str, message: impl Into<String>, color: Color) -> El {
+    el().key(key)
+        .w_full()
+        .min_w(0.0)
+        .child(status_text(message, color))
+}
+
+fn status_line(title: El, detail: El, last: bool, p: &Palette) -> El {
+    setting_line(flex_col(4.0).children([title, detail]), last, p)
+}
+
+fn network_switch(s: &UiState, p: &Palette, key: &str, on: bool, action: fn(&mut UiState)) -> El {
+    if s.app.update_restore.is_active() {
+        tag("恢复中", p)
+    } else {
+        switch_control(key, on, false, p, action)
     }
 }
 
 fn system_proxy_row(s: &UiState, p: &Palette) -> El {
     let sys_on = s.app.system_proxy.is_ours();
-    let active_port = s.app.active_mixed_port().get();
-
-    let mut title_row = row()
-        .items_center()
-        .gap(8.0)
-        .child(text("系统代理").font(sans(13.0, 500.0)).color(p.ink));
-
+    let mut badge = None;
     let subtitle_el = match &s.app.system_proxy {
-        SystemProxyState::Off => text("让浏览器和大多数应用经 Meowoo 上网")
-            .font(sans(12.0, 400.0))
-            .color(p.ink3)
-            .w_full()
-            .min_w(0.0)
-            .wrap(),
-        SystemProxyState::Ours { port } => {
-            text(format!("已接管系统代理 · 指向 Meowoo 当前监听端口 {port}"))
-                .font(sans(12.0, 400.0))
-                .color(p.ink3)
-                .w_full()
-                .min_w(0.0)
-                .wrap()
-        }
+        SystemProxyState::Off => p.note("让浏览器和大多数应用经 Meowoo 上网").paragraph(),
+        SystemProxyState::Ours { port } => p
+            .note(format!("已接管系统代理 · 指向 Meowoo 当前监听端口 {port}"))
+            .paragraph(),
         SystemProxyState::OtherApp { .. } => {
+            let active_port = s.app.active_mixed_port().get();
             let ep = s.app.system_proxy.other_app_display().unwrap_or_default();
-            title_row = title_row.child(el().key("set-sysproxy-other-badge").child(pill(
-                "其他应用控制",
+            badge = Some(p.warning_badge("其他应用控制"));
+            status_detail(
+                "set-sysproxy-other-status",
+                format!("当前由其他应用控制（{ep}）· Meowoo 当前监听端口 {active_port}"),
                 p.warn_ink,
-                p.warn_soft,
-                false,
-            )));
-            el().key("set-sysproxy-other-status")
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    text(format!(
-                        "当前由其他应用控制（{ep}）· Meowoo 当前监听端口 {active_port}"
-                    ))
-                    .font(sans(12.0, 400.0).lh(17.0))
-                    .color(p.warn_ink)
-                    .w_full()
-                    .min_w(0.0)
-                    .wrap(),
-                )
+            )
         }
     };
 
-    row()
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(title_row)
-                .child(subtitle_el),
-        )
-        .child(if s.app.update_restore.is_active() {
-            tag("恢复中", p)
-        } else {
-            switch_control("set-sysproxy", sys_on, false, p, |st| {
-                st.dispatch(UiCommand::ToggleSystemProxy);
-            })
-        })
+    let control = network_switch(s, p, "set-sysproxy", sys_on, UiState::toggle_system_proxy);
+    let title = p.service_title("系统代理", "set-sysproxy-other-badge", badge);
+    status_line(title, subtitle_el, false, p).child(control)
 }
 
 fn system_proxy_bypass_row(s: &UiState, p: &Palette) -> El {
     let editing = s.sysproxy_bypass_open;
-    let count = s.app.settings.system_proxy_bypass.len();
-    let summary = summarize_system_proxy_bypass(&s.app.settings.system_proxy_bypass);
+    let entries = &s.app.settings.system_proxy_bypass;
+    let summary = summarize_system_proxy_bypass(entries);
+    let count = tag(format!("{} 项", entries.len()), p);
 
-    let title_row = row()
-        .items_center()
-        .gap(8.0)
-        .child(text("绕过系统代理").font(sans(13.0, 500.0)).color(p.ink))
-        .child(
-            el().key("set-sysproxy-bypass-count")
-                .child(tag(format!("{count} 项"), p)),
-        );
-
-    let subtitle_el = el()
-        .key("set-sysproxy-bypass-summary")
-        .w_full()
-        .min_w(0.0)
-        .child(
-            text(format!("{summary} · 默认优先遵循系统 /etc/hosts"))
-                .font(sans(12.0, 400.0).lh(17.0))
-                .color(p.ink3)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
-
-    let mut header = row()
+    let subtitle_el = status_detail(
+        "set-sysproxy-bypass-summary",
+        format!("{summary} · 默认优先遵循系统 /etc/hosts"),
+        p.ink3,
+    );
+    let title = p.service_title("绕过系统代理", "set-sysproxy-bypass-count", Some(count));
+    let header = status_line(title, subtitle_el, editing, p)
         .key("set-sysproxy-bypass-row")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(title_row)
-                .child(subtitle_el),
-        )
-        .child(button_ghost(
-            "set-sysproxy-bypass-edit",
-            None,
-            "编辑",
-            editing,
-            false,
-            p,
-            |st| {
-                if st.sysproxy_bypass_open {
-                    st.close_sysproxy_bypass_edit();
-                } else {
-                    st.open_sysproxy_bypass_edit();
-                }
-            },
-        ));
+        .child(p.ghost("set-sysproxy-bypass-edit", "编辑", editing, |st| {
+            if st.sysproxy_bypass_open {
+                st.close_sysproxy_bypass_edit();
+            } else {
+                st.open_sysproxy_bypass_edit();
+            }
+        }));
     if !editing {
-        header = header.border_sides([0.0, 0.0, 1.0, 0.0], p.line);
         return header;
     }
 
@@ -1052,138 +557,52 @@ fn system_proxy_bypass_row(s: &UiState, p: &Palette) -> El {
         .min_w(0.0)
         .placeholder("例如：127.0.0.1, localhost, *.local, 10.0.0.0/8", p.ink3)
         .on_edit(|st: &mut UiState| &mut st.sysproxy_bypass_edit)
-        .on_input_change(|st: &mut UiState, _| {
-            st.sysproxy_bypass_error = None;
-        })
+        .on_input_change(|st: &mut UiState, _| st.sysproxy_bypass_error = None)
         .on_submit(|st: &mut UiState, _| {
             st.sysproxy_bypass_edit.insert("\n");
             st.sysproxy_bypass_error = None;
         });
 
-    let mut input_box = el()
+    let input_box = p
+        .input_frame(el(), has_err.then_some(3.0))
         .w_full()
         .min_w(0.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.field_bg)
-        .border(1.0, if has_err { p.bad } else { p.line2 })
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
         .child(
             el().w_full()
                 .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
+                .insets(10.0, 8.0)
                 .clip_rounded(6.0)
                 .child(rune::auto_grow(field, 3, 6)),
         );
-    if has_err {
-        input_box = input_box.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: p.bad_soft,
-            inset: false,
-        });
-    }
 
-    let mut form = col()
-        .key("set-sysproxy-bypass-form")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(10.0)
-        .border_sides([1.0, 0.0, 1.0, 0.0], p.line)
-        .transition(
-            Transition::offset(0.0, -8.0)
-                .combined(Transition::opacity())
-                .springs(motion::OVERLAY_SPRINGS),
-        )
-        .child(
-            text("支持每行一条、逗号或分号分隔（域名、通配符或 CIDR）；留空可清空绕过列表。默认优先遵循系统 /etc/hosts。")
-                .font(sans(11.5, 400.0).lh(16.0))
-                .color(p.ink3)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        )
-        .child(input_box);
-
-    if let Some(err) = &s.sysproxy_bypass_error {
-        form = form.child(
-            row()
-                .key("set-sysproxy-bypass-error")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(6.0)
-                .transition(
-                    Transition::offset(0.0, -4.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::OVERLAY_SPRINGS),
-                )
-                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
-                .child(
-                    text(err)
-                        .font(sans(11.5, 500.0).lh(16.0))
-                        .color(p.bad_ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                ),
-        );
-    }
-
-    form = form.child(
-        row()
-            .w_full()
-            .items_center()
-            .justify_between()
-            .gap(8.0)
-            .child(button_ghost(
-                "set-sysproxy-bypass-reset",
-                None,
-                "恢复默认",
-                false,
-                false,
-                p,
-                reset_sysproxy_bypass,
-            ))
-            .child(
-                row()
-                    .items_center()
-                    .gap(8.0)
-                    .child(button_tonal(
-                        "set-sysproxy-bypass-cancel",
-                        None,
-                        "取消",
-                        p,
-                        UiState::close_sysproxy_bypass_edit,
-                    ))
-                    .child(button_primary(
-                        "set-sysproxy-bypass-save",
-                        None,
-                        "保存",
-                        p,
-                        submit_sysproxy_bypass,
-                    )),
-            ),
+    let help = "支持每行一条、逗号或分号分隔（域名、通配符或 CIDR）；留空可清空绕过列表。默认优先遵循系统 /etc/hosts。";
+    let help = styled_text(help, sans(11.5, 400.0).lh(16.0), p.ink3).paragraph();
+    let form = p.editor_panel(
+        ("set-sysproxy-bypass-form", "set-sysproxy-bypass-error"),
+        10.0,
+        true,
+        [help, input_box],
+        s.sysproxy_bypass_error.as_deref(),
     );
-
+    let reset = p.ghost("set-sysproxy-bypass-reset", "恢复默认", false, |st| {
+        apply_sysproxy_bypass(st, default_system_proxy_bypass())
+    });
+    let actions =
+        inline_row(8.0).children([
+            p.tonal(
+                "set-sysproxy-bypass-cancel",
+                "取消",
+                UiState::close_sysproxy_bypass_edit,
+            ),
+            p.primary("set-sysproxy-bypass-save", "保存", |st| {
+                match parse_system_proxy_bypass_input(&st.sysproxy_bypass_edit.text) {
+                    Ok(entries) => apply_sysproxy_bypass(st, entries),
+                    Err(err) => st.sysproxy_bypass_error = Some(err.user_summary_zh()),
+                }
+            }),
+        ]);
+    let form = form.child(split_row(8.0).children([reset, actions]));
     col().w_full().min_w(0.0).child(header).child(form)
-}
-
-fn submit_sysproxy_bypass(st: &mut UiState) {
-    match parse_system_proxy_bypass_input(&st.sysproxy_bypass_edit.text) {
-        Ok(entries) => apply_sysproxy_bypass(st, entries),
-        Err(err) => {
-            st.sysproxy_bypass_error = Some(err.user_summary_zh());
-        }
-    }
-}
-
-fn reset_sysproxy_bypass(st: &mut UiState) {
-    apply_sysproxy_bypass(st, default_system_proxy_bypass());
 }
 
 fn apply_sysproxy_bypass(st: &mut UiState, entries: Vec<String>) {
@@ -1195,52 +614,37 @@ fn apply_sysproxy_bypass(st: &mut UiState, entries: Vec<String>) {
 }
 
 fn tun_row(s: &UiState, p: &Palette) -> El {
-    let tun_on = s.app.tun_status.is_active();
-    let busy = s.app.tun_status.is_busy() || s.app.helper_service.is_busy();
+    let app = &s.app;
+    let tun_on = app.tun_status.is_active();
 
-    let mut title_row = row()
-        .items_center()
-        .gap(8.0)
-        .child(text("TUN 模式").font(sans(13.0, 500.0)).color(p.ink));
-
-    let (badge, subtitle_text, subtitle_color) = match &s.app.tun_status {
+    let (badge, message, ink) = match &app.tun_status {
+        TunStatus::Off if app.helper_service == HelperServiceState::Uninstalling => (
+            Some(p.warning_badge("卸载中…")),
+            "正在卸载特权助手并平滑迁回普通用户态内核…".into(),
+            p.ink2,
+        ),
         TunStatus::Off => {
-            if s.app.helper_service == HelperServiceState::Uninstalling {
-                (
-                    Some(pill("卸载中…", p.warn_ink, p.warn_soft, false)),
-                    "正在卸载特权助手并平滑迁回普通用户态内核…".to_string(),
-                    p.ink2,
-                )
-            } else if s.app.helper_service.is_installed() || s.app.core_status.is_under_helper() {
-                (
-                    None,
-                    "接管所有应用与命令行流量 · 特权助手已就绪，开关 TUN 仅热重载配置且不中断连接"
-                        .to_string(),
-                    p.ink3,
-                )
+            let message = if app.helper_service.is_installed() || app.core_status.is_under_helper()
+            {
+                "接管所有应用与命令行流量 · 特权助手已就绪，开关 TUN 仅热重载配置且不中断连接"
             } else {
-                (
-                    None,
-                    "接管所有应用的流量，包括不认系统代理的命令行工具（首次开启需管理员授权安装特权助手）"
-                        .to_string(),
-                    p.ink3,
-                )
-            }
+                "接管所有应用的流量，包括不认系统代理的命令行工具（首次开启需管理员授权安装特权助手）"
+            };
+            (None, message.into(), p.ink3)
         }
         TunStatus::InstallingHelper => (
             Some(pill("安装助手中…", p.accent_text, p.accent_soft, false)),
-            "正在通过 macOS 管理员授权安装特权助手（meowoo-helper），请在系统弹窗中确认…"
-                .to_string(),
+            "正在通过 macOS 管理员授权安装特权助手（meowoo-helper），请在系统弹窗中确认…".into(),
             p.ink2,
         ),
         TunStatus::Running => (
-            Some(pill("已开启", p.good_ink, p.good_soft, false)),
+            Some(p.success_badge("已开启")),
             "正在接管全部应用与命令行流量 · 内核由特权助手托管，关闭或退出时自动恢复路由与 DNS"
-                .to_string(),
+                .into(),
             p.ink2,
         ),
         TunStatus::BlockedByOther { reason } => (
-            Some(pill("被占用", p.warn_ink, p.warn_soft, false)),
+            Some(p.warning_badge("被占用")),
             format!("TUN 启动受阻：{reason}"),
             p.warn_ink,
         ),
@@ -1248,308 +652,139 @@ fn tun_row(s: &UiState, p: &Palette) -> El {
             installed,
             expected,
         } => (
-            Some(pill("版本不匹配", p.warn_ink, p.warn_soft, false)),
+            Some(p.warning_badge("版本不匹配")),
             format!(
                 "已安装的特权助手协议版本为 v{installed}，当前客户端需要 v{expected}，请点击下方「升级修复」"
             ),
             p.warn_ink,
         ),
     };
-
-    if let Some(badge_el) = badge {
-        title_row = title_row.child(el().key("set-tun-status-badge").child(badge_el));
-    }
-
-    let subtitle_el = el().key("set-tun-status-detail").w_full().min_w(0.0).child(
-        text(subtitle_text)
-            .font(sans(12.0, 400.0).lh(17.0))
-            .color(subtitle_color)
-            .w_full()
-            .min_w(0.0)
-            .wrap(),
-    );
-
-    let control = if s.app.update_restore.is_active() {
-        tag("恢复中", p)
-    } else {
-        switch_control("set-tun", tun_on, false, p, move |st| {
-            if !busy {
-                st.dispatch(UiCommand::ToggleTun);
-            }
-        })
-    };
-
-    row()
+    let subtitle = status_detail("set-tun-status-detail", message, ink);
+    let control = network_switch(s, p, "set-tun", tun_on, UiState::toggle_tun);
+    let title = p.service_title("TUN 模式", "set-tun-status-badge", badge);
+    status_line(title, subtitle, false, p)
         .key("set-tun-row")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(title_row)
-                .child(subtitle_el),
-        )
         .child(control)
 }
 
 fn helper_service_row(s: &UiState, p: &Palette) -> El {
-    let under_helper = s.app.core_status.is_under_helper();
-    let effective_state = match &s.app.tun_status {
-        TunStatus::InstallingHelper => HelperServiceState::Installing,
+    use HelperServiceState::*;
+    let effective_state = match s.app.tun_status {
+        TunStatus::InstallingHelper => Installing,
         TunStatus::HelperVersionMismatch {
             installed,
             expected,
-        } => HelperServiceState::VersionMismatch {
-            installed: *installed,
-            expected: *expected,
+        } => VersionMismatch {
+            installed,
+            expected,
         },
         _ => s.app.helper_service,
     };
 
-    let (badge_el, status_text, status_color, actions_el) = match effective_state {
-        HelperServiceState::NotInstalled => (
+    let install = |st: &mut UiState| st.send_action(UiCommand::InstallHelper);
+    let uninstall = |label: &str| {
+        p.danger("set-helper-uninstall", label, |st| {
+            st.send_action(UiCommand::UninstallHelper)
+        })
+    };
+    let busy = |label: &str| el().key("set-helper-busy").child(tag(label, p));
+    let (badge, message, ink) = match effective_state {
+        NotInstalled => (
             tag("未安装", p),
             "作为 macOS LaunchDaemon 托管 TUN 与内核；仅在安装或卸载时请求一次系统授权，日常绝不调用 sudo"
-                .to_string(),
+                .into(),
             p.ink3,
-            button_tonal("set-helper-install", None, "安装特权助手", p, |st| {
-                st.dispatch(UiCommand::InstallHelper);
-            }),
         ),
-        HelperServiceState::Installing => (
+        Installing => (
             pill("安装中…", p.accent_text, p.accent_soft, false),
-            "正在配置 root:wheel LaunchDaemon 并校验特权助手协议…".to_string(),
+            "正在配置 root:wheel LaunchDaemon 并校验特权助手协议…".into(),
             p.ink2,
-            el().key("set-helper-busy").child(tag("正在安装…", p)),
         ),
-        HelperServiceState::Installed => {
-            let (badge_label, detail) = if under_helper {
-                (
-                    "已安装 · 托管内核",
-                    "meow 内核当前统一由特权助手托管；卸载后将清理系统服务并平滑迁回普通用户态内核",
-                )
-            } else {
-                (
-                    "已安装",
-                    "特权助手已就绪；开启 TUN 模式后内核将由特权助手托管",
-                )
-            };
-            (
-                pill(badge_label, p.good_ink, p.good_soft, false),
-                detail.to_string(),
-                p.ink3,
-                button_ghost(
-                    "set-helper-uninstall",
-                    None,
-                    "卸载特权助手",
-                    false,
-                    true,
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::UninstallHelper);
-                    },
-                ),
-            )
-        }
-        HelperServiceState::Uninstalling => (
-            pill("卸载中…", p.warn_ink, p.warn_soft, false),
-            "正在移除 LaunchDaemon、清理套接字与数据目录，并将内核平滑迁回普通模式…".to_string(),
+        Installed if s.app.core_status.is_under_helper() => (
+            p.success_badge("已安装 · 托管内核"),
+            "meow 内核当前统一由特权助手托管；卸载后将清理系统服务并平滑迁回普通用户态内核".into(),
+            p.ink3,
+        ),
+        Installed => (
+            p.success_badge("已安装"),
+            "特权助手已就绪；开启 TUN 模式后内核将由特权助手托管".into(),
+            p.ink3,
+        ),
+        Uninstalling => (
+            p.warning_badge("卸载中…"),
+            "正在移除 LaunchDaemon、清理套接字与数据目录，并将内核平滑迁回普通模式…".into(),
             p.ink2,
-            el().key("set-helper-busy").child(tag("正在卸载…", p)),
         ),
-        HelperServiceState::VersionMismatch {
+        VersionMismatch {
             installed,
             expected,
         } => (
-            pill(format!("v{installed} → v{expected}"), p.warn_ink, p.warn_soft, false),
+            p.warning_badge(format!("v{installed} → v{expected}")),
             format!(
                 "检测到已安装的特权助手协议为 v{installed}（需要 v{expected}），建议一键升级修复以恢复 TUN 托管"
             ),
             p.warn_ink,
-            row()
-                .items_center()
-                .gap(6.0)
-                .child(button_primary(
-                    "set-helper-repair",
-                    None,
-                    "升级修复",
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::InstallHelper);
-                    },
-                ))
-                .child(button_ghost(
-                    "set-helper-uninstall",
-                    None,
-                    "卸载",
-                    false,
-                    true,
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::UninstallHelper);
-                    },
-                )),
         ),
     };
 
-    let title_row = row()
-        .items_center()
-        .gap(8.0)
-        .child(text("特权助手").font(sans(13.0, 500.0)).color(p.ink))
-        .child(el().key("set-helper-badge").child(badge_el));
-
-    let subtitle_el = el().key("set-helper-status").w_full().min_w(0.0).child(
-        text(status_text)
-            .font(sans(12.0, 400.0).lh(17.0))
-            .color(status_color)
-            .w_full()
-            .min_w(0.0)
-            .wrap(),
-    );
-
-    row()
+    let subtitle_el = status_detail("set-helper-status", message, ink);
+    let controls = match effective_state {
+        _ if s.app.update_restore.is_active() || s.app.core_update_in_progress() => busy("请稍候"),
+        NotInstalled => p.tonal("set-helper-install", "安装特权助手", install),
+        Installing => busy("正在安装…"),
+        Installed => uninstall("卸载特权助手"),
+        Uninstalling => busy("正在卸载…"),
+        VersionMismatch { .. } => inline_row(6.0)
+            .child(p.primary("set-helper-repair", "升级修复", install))
+            .child(uninstall("卸载")),
+    };
+    let title = p.service_title("特权助手", "set-helper-badge", Some(badge));
+    status_line(title, subtitle_el, false, p)
         .key("set-helper-row")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(title_row)
-                .child(subtitle_el),
-        )
-        .child(
-            if s.app.update_restore.is_active() || s.app.core_update_in_progress() {
-                el().key("set-helper-busy").child(tag("请稍候", p))
-            } else {
-                actions_el
-            },
-        )
+        .child(controls)
 }
 
 fn port_row(s: &UiState, p: &Palette) -> El {
     let has_err = s.port_error.is_some();
-    let mut left_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(4.0)
-        .child(text("代理端口").font(sans(13.0, 500.0)).color(p.ink))
-        .child(
-            text("HTTP 与 SOCKS5 共用（回车应用）")
-                .font(sans(12.0, 400.0))
-                .color(p.ink3)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
+    let mut left_col = flex_col(4.0)
+        .child(p.title("代理端口"))
+        .child(p.note("HTTP 与 SOCKS5 共用（回车应用）").paragraph());
     if let Some(err) = &s.port_error {
-        left_col = left_col.child(
-            row()
-                .key("set-port-error")
-                .w_full()
-                .min_w(0.0)
-                .items_center()
-                .gap(6.0)
-                .child(el().size(5.0, 5.0).radius(2.5).fill(p.bad))
-                .child(
-                    text(err)
-                        .font(sans(11.5, 500.0).lh(16.0))
-                        .color(p.bad_ink)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap(),
-                ),
-        );
+        left_col.push_child(field_error("set-port-error", err, p));
     }
-
-    let mut port_box = el()
-        .w(96.0)
-        .h(28.0)
-        .radius(7.0)
-        .continuous_corners()
-        .fill(p.field_bg)
-        .border(1.0, if has_err { p.bad } else { p.line2 })
-        .focus_within_ring(2.5, 1.0, p.focus_ring_color())
-        .items_center()
-        .child(
-            el().w_full()
-                .h_full()
-                .px(10.0)
-                .clip_rounded(6.0)
-                .items_center()
-                .child(
-                    themed_text_input(&s.port_edit, mono(12.0, 400.0), p)
-                        .key("set-port-in")
-                        .single_line()
-                        .w_full()
-                        .min_w(0.0)
-                        .on_edit(|st: &mut UiState| &mut st.port_edit)
-                        .on_input_change(|st: &mut UiState, _| {
-                            st.port_error = None;
-                        })
-                        .on_submit(|st: &mut UiState, _| apply_port(st)),
-                ),
-        );
-    if has_err {
-        port_box = port_box.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: 3.0,
-            color: p.bad_soft,
-            inset: false,
-        });
-    }
-
-    row()
+    let port_box = p.number_field(
+        themed_text_input(&s.port_edit, mono(12.0, 400.0), p)
+            .key("set-port-in")
+            .on_edit(|st: &mut UiState| &mut st.port_edit)
+            .on_input_change(|st: &mut UiState, _| st.port_error = None)
+            .on_submit(|st: &mut UiState, _| apply_port(st)),
+        96.0,
+        10.0,
+        has_err.then_some(3.0),
+    );
+    setting_line(left_col, false, p)
         .key("set-port-row")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(left_col)
         .child(port_box)
 }
 
 fn network_section(s: &UiState, p: &Palette) -> El {
     let lan_on = s.app.settings.allow_lan;
 
-    let body = card(p)
-        .key("set-network-card")
-        .w_full()
-        .child(system_proxy_row(s, p))
-        .child(system_proxy_bypass_row(s, p))
-        .child(tun_row(s, p))
-        .child(helper_service_row(s, p))
-        .child(port_row(s, p))
-        .child(setting_row(
+    let body = col().children([
+        system_proxy_row(s, p),
+        system_proxy_bypass_row(s, p),
+        tun_row(s, p),
+        helper_service_row(s, p),
+        port_row(s, p),
+        p.setting(
             "允许局域网连接",
             "同一网络内的手机、电视可以把这台电脑当代理（仅限内网段）",
-            switch_control("set-lan", lan_on, false, p, move |st| {
-                st.dispatch(UiCommand::SetAllowLan(!lan_on));
-            }),
+            p.preference("set-lan", lan_on, UiCommand::SetAllowLan),
             true,
-            p,
-        ))
-        .into_el();
+        ),
+    ]);
 
-    section("网络", None, body, p)
+    p.section("网络", "set-network-card", body, None)
 }
 
 fn validate_port_input(raw: &str) -> Result<Port, &'static str> {
@@ -1557,14 +792,11 @@ fn validate_port_input(raw: &str) -> Result<Port, &'static str> {
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
         return Err("端口号格式不正确，请输入纯数字端口（1024–65535）");
     }
-    match trimmed
+    trimmed
         .parse::<u16>()
         .ok()
         .and_then(|n| Port::try_new(n).ok())
-    {
-        Some(port) => Ok(port),
-        None => Err("端口号超出范围，请输入 1024–65535 之间的非特权端口"),
-    }
+        .ok_or("端口号超出范围，请输入 1024–65535 之间的非特权端口")
 }
 
 fn apply_port(st: &mut UiState) {
@@ -1582,8 +814,9 @@ fn apply_port(st: &mut UiState) {
 }
 
 fn dns_section(s: &UiState, p: &Palette) -> El {
-    let override_enabled = s.app.settings.dns_strategy.is_override();
-    let ipv6_enabled = s.app.settings.ipv6;
+    use DnsConfigStrategy::{Override, Subscription};
+    let settings = &s.app.settings;
+    let override_enabled = settings.dns_strategy.is_override();
 
     let override_sub = if override_enabled {
         "已开启，使用下方 Meowoo 配置覆盖订阅 DNS 并忽略订阅 hosts"
@@ -1591,72 +824,43 @@ fn dns_section(s: &UiState, p: &Palette) -> El {
         "已关闭，优先保留订阅自带的 DNS 与 hosts 配置（缺省时自动回退内置）"
     };
 
-    let mut card_el = card(p)
-        .key("set-dns-card")
-        .w_full()
-        .child(setting_row(
+    let mut card_el = col().children([
+        p.setting(
             "DNS 覆写",
             override_sub,
-            switch_control("set-dns-override", override_enabled, false, p, move |st| {
-                let next = if override_enabled {
-                    DnsConfigStrategy::Subscription
-                } else {
-                    DnsConfigStrategy::Override
-                };
-                st.dispatch(UiCommand::SetDnsStrategy(next));
+            p.preference("set-dns-override", override_enabled, |enabled| {
+                UiCommand::SetDnsStrategy(if enabled { Override } else { Subscription })
             }),
             false,
-            p,
-        ))
-        .child(setting_row(
+        ),
+        p.setting(
             "IPv6",
             "关闭可避免部分网络与订阅因 IPv6 解析引发连接异常",
-            switch_control("set-ipv6", ipv6_enabled, false, p, move |st| {
-                st.dispatch(UiCommand::SetIpv6(!ipv6_enabled));
-            }),
+            p.preference("set-ipv6", settings.ipv6, UiCommand::SetIpv6),
             !override_enabled,
-            p,
-        ));
+        ),
+    ]);
 
     if override_enabled {
-        let mode_seg = seg_container(
+        let mode_seg = p.setting_selector(
             "settings:dns-mode-seg",
-            p,
-            vec![
-                seg_item(
-                    "dns-mode-fakeip",
-                    "Fake-IP",
-                    s.app.settings.dns_mode == DnsMode::FakeIp,
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::SetDnsMode(DnsMode::FakeIp));
-                    },
-                ),
-                seg_item(
-                    "dns-mode-redir",
-                    "Redir-Host",
-                    s.app.settings.dns_mode == DnsMode::RedirHost,
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::SetDnsMode(DnsMode::RedirHost));
-                    },
-                ),
+            settings.dns_mode,
+            [
+                ("dns-mode-fakeip", DnsMode::FakeIp),
+                ("dns-mode-redir", DnsMode::RedirHost),
             ],
+            DnsMode::label,
+            UiCommand::SetDnsMode,
         );
-
-        let current_up = s.app.settings.dns_upstream.clone();
         let upstream_btn = el()
             .key("set-dns-upstream")
             .h(28.0)
             .px(10.0)
-            .radius(7.0)
-            .continuous_corners()
+            .rounded(7.0)
             .fill(p.field_bg)
             .border(1.0, p.line2)
             .hover(p.nav_hover)
-            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-            .press_scale(0.97)
-            .cursor(Cursor::Pointer)
+            .pressable(0.97)
             .center()
             .on_press(move |st: &mut UiState| {
                 let idx = UPSTREAM_PRESETS
@@ -1666,622 +870,348 @@ fn dns_section(s: &UiState, p: &Palette) -> El {
                 let next = UPSTREAM_PRESETS[(idx + 1) % UPSTREAM_PRESETS.len()];
                 st.dispatch(UiCommand::SetDnsUpstream(next.into()));
             })
-            .child(text(current_up).font(mono(12.0, 400.0)).color(p.ink));
+            .child(p.data_text(&settings.dns_upstream).color(p.ink));
 
-        card_el = card_el.child(
+        card_el.push_child(
             col()
                 .key("set-dns-override-panel")
                 .w_full()
-                .transition(
-                    Transition::offset(0.0, -8.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::OVERLAY_SPRINGS),
-                )
-                .child(setting_row(
-                    "解析方式",
-                    "Fake-IP 更快；Redir-Host 兼容性更好",
-                    mode_seg,
-                    false,
-                    p,
-                ))
-                .child(setting_row(
-                    "上游服务器",
-                    "加密 DNS，点击切换预设",
-                    upstream_btn,
-                    true,
-                    p,
-                )),
+                .transition(crate::layout::slide_in(-8.0))
+                .children([
+                    p.setting(
+                        "解析方式",
+                        "Fake-IP 更快；Redir-Host 兼容性更好",
+                        mode_seg,
+                        false,
+                    ),
+                    p.setting("上游服务器", "加密 DNS，点击切换预设", upstream_btn, true),
+                ]),
         );
     }
 
-    section("DNS", None, card_el.into_el(), p)
+    p.section("DNS", "set-dns-card", card_el, None)
 }
 
 fn update_section(s: &UiState, p: &Palette) -> El {
-    let (app_row, auto_row) = app_update_rows(s, p);
-    let body = card(p)
-        .key("set-app-update-card")
-        .w_full()
-        .child(app_row)
-        .child(auto_row)
-        .children(core_rows(s, p))
-        .into_el();
-
-    section("应用与内核", None, body, p).key(APP_UPDATE_SECTION_KEY)
+    let lv_seg = p.setting_selector(
+        "settings:log-level-seg",
+        s.app.settings.log_level,
+        [
+            ("set-lv-dbg", LogLevel::Debug),
+            ("set-lv-inf", LogLevel::Info),
+            ("set-lv-wrn", LogLevel::Warning),
+            ("set-lv-err", LogLevel::Error),
+        ],
+        LogLevel::label,
+        UiCommand::SetLogLevel,
+    );
+    let config = inline_row(8.0).children([
+        p.ghost("set-reveal-cfg", "在访达中显示", false, |st| {
+            st.send_action(UiCommand::RevealConfigFile)
+        }),
+        p.tonal("set-reload-cfg", "重新载入", |st| {
+            st.send_action(UiCommand::ReloadConfig)
+        }),
+    ]);
+    let auto = s.app.settings.auto_check_app_update;
+    let auto_check = p.preference(
+        "set-auto-app-update",
+        auto,
+        UiCommand::SetAutoCheckAppUpdate,
+    );
+    let body = col().children([
+        app_update_row(s, p),
+        p.setting(
+            "自动检查并后台准备更新",
+            "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
+            auto_check,
+            false,
+        ),
+        core_update_row(s, p),
+        p.setting("配置文件", &s.app.config_path_display, config, false),
+        p.setting("日志级别", "排查问题时再调高", lv_seg, true),
+    ]);
+    p.section("应用与内核", "set-app-update-card", body, None)
+        .key(APP_UPDATE_SECTION_KEY)
 }
 
-fn app_update_rows(s: &UiState, p: &Palette) -> (El, El) {
-    let mut title_row = row()
-        .items_center()
-        .gap(8.0)
-        .child(text("Meowoo").font(sans(13.0, 500.0)).color(p.ink))
+fn update_progress((key, shimmer): (&str, &str), download: Option<(u64, u64)>, p: &Palette) -> El {
+    let bar = match download {
+        Some((received, total)) if total > 0 => {
+            progress_bar_fluid(received as f32 / total as f32, false, p)
+        }
+        _ => shimmer_bar(shimmer, p),
+    };
+    el().key(key).w_full().pt(4.0).child(bar)
+}
+
+fn download_label(prefix: &str, version: &str, (received, total): (u64, u64)) -> String {
+    let size = if total == 0 {
+        "未知大小".into()
+    } else {
+        format_bytes(total)
+    };
+    format!("{prefix}{version}（{} / {size}）", format_bytes(received))
+}
+
+fn app_update_row(s: &UiState, p: &Palette) -> El {
+    use AppUpdateStatus::*;
+    let busy = |label: &str| el().key("app-update-busy").child(tag(label, p));
+    let check = |st: &mut UiState| st.send_action(UiCommand::CheckAppUpdate);
+    let ready = |message, ink| {
+        (
+            status_text(message, ink),
+            p.ghost("app-check-update", "检查更新", false, check),
+        )
+    };
+
+    let mut title_row = inline_row(8.0)
+        .child(p.title("Meowoo"))
         .child(tag(format!("v{}", s.app.app_version), p));
 
-    let mut progress_el: Option<El> = None;
-    let (subtitle_text, subtitle_color) = match &s.app.app_update {
-        AppUpdateStatus::Idle if s.app.app_update_confirmed => ("应用已更新".into(), p.good_ink),
-        AppUpdateStatus::Idle => ("更新应用时，代理内核会继续运行".into(), p.ink3),
-        AppUpdateStatus::Checking { .. } => {
-            progress_el = Some(
-                el().key("app-update-progress")
-                    .w_full()
-                    .pt(4.0)
-                    .child(shimmer_bar("app-update-shimmer", p)),
-            );
-            ("正在检查 Meowoo 新版本…".to_string(), p.ink2)
-        }
-        AppUpdateStatus::UpToDate { .. } => ("当前已是最新正式版".to_string(), p.good_ink),
-        AppUpdateStatus::Downloading {
+    let progress_keys = ("app-update-progress", "app-update-shimmer");
+    let mut progress_el = None;
+    let mut progress = |label: &str, message: String, download| {
+        progress_el = Some(update_progress(progress_keys, download, p));
+        (status_text(message, p.ink2), busy(label))
+    };
+    let (subtitle, action_el) = match &s.app.app_update {
+        UpToDate { .. } => ready("当前已是最新正式版", p.good_ink),
+        Idle if s.app.app_update_confirmed => ready("应用已更新", p.good_ink),
+        Idle => ready("更新应用时，代理内核会继续运行", p.ink3),
+        Checking { .. } => progress("检查中…", "正在检查 Meowoo 新版本…".into(), None),
+        Downloading {
             version,
             received_bytes,
             total_bytes,
         } => {
-            let ratio = if *total_bytes > 0 {
-                *received_bytes as f32 / *total_bytes as f32
-            } else {
-                0.0
-            };
-            progress_el = Some(el().key("app-update-progress").w_full().pt(4.0).child(
-                if *total_bytes > 0 {
-                    progress_bar_fluid(ratio, false, p)
-                } else {
-                    shimmer_bar("app-update-shimmer", p)
-                },
-            ));
-            let total_label = if *total_bytes > 0 {
-                format_bytes(*total_bytes)
-            } else {
-                "未知大小".to_string()
-            };
-            (
-                format!(
-                    "正在后台下载 v{version}（{} / {total_label}）",
-                    format_bytes(*received_bytes)
-                ),
-                p.ink2,
-            )
+            let bytes = (*received_bytes, *total_bytes);
+            let label = download_label("正在后台下载 v", version, bytes);
+            progress("下载中…", label, Some(bytes))
         }
-        AppUpdateStatus::Verifying { version } => {
-            progress_el = Some(
-                el().key("app-update-progress")
-                    .w_full()
-                    .pt(4.0)
-                    .child(shimmer_bar("app-update-shimmer", p)),
-            );
-            (
-                format!("正在离线校验 v{version} 的 SHA-256 与 Ed25519 签名…"),
-                p.ink2,
-            )
-        }
-        AppUpdateStatus::ReadyToRestart { version, notes, .. } => {
-            title_row = title_row.child(pill(
-                format!("v{version} 已就绪"),
-                p.good_ink,
-                p.good_soft,
-                false,
-            ));
+        Verifying { version } => progress(
+            "校验签名…",
+            format!("正在离线校验 v{version} 的 SHA-256 与 Ed25519 签名…"),
+            None,
+        ),
+        ReadyToRestart { version, notes, .. } => {
+            title_row.push_child(p.success_badge(format!("v{version} 已就绪")));
             let summary = notes
                 .as_deref()
                 .and_then(|n| n.lines().map(str::trim).find(|l| !l.is_empty()))
                 .map(|first| format!("仅重启应用，保留代理连接 · {first}"))
                 .unwrap_or_else(|| "仅重启应用，保留代理连接".into());
-            (summary, p.ink2)
+            let action = if s.app.update_restore.is_active() {
+                busy("等待代理恢复")
+            } else if s.app.core_update_in_progress() {
+                busy("等待内核更新完成")
+            } else {
+                p.primary("app-restart-update", "重启应用", |st| {
+                    st.send_action(UiCommand::RestartToApplyAppUpdate)
+                })
+            };
+            (status_text(summary, p.ink2), action)
         }
-        AppUpdateStatus::ManualDownloadRequired {
-            version, reason, ..
+        ManualDownloadRequired {
+            version,
+            reason,
+            release_url,
+            ..
         } => {
-            title_row = title_row.child(pill(
-                format!("发现 v{version}"),
-                p.warn_ink,
-                p.warn_soft,
-                false,
-            ));
-            (
-                format!("{}：{}", reason.label(), reason.detail()),
-                p.warn_ink,
-            )
-        }
-        AppUpdateStatus::Installing { version } => {
-            progress_el = Some(
-                el().key("app-update-progress")
-                    .w_full()
-                    .pt(4.0)
-                    .child(shimmer_bar("app-update-shimmer", p)),
-            );
-            (
-                format!("正在更新 Meowoo 至 v{version}，代理内核继续运行…"),
-                p.ink2,
-            )
-        }
-        AppUpdateStatus::Failed { stage, reason, .. } => {
-            title_row = title_row.child(pill("更新失败", p.bad_ink, p.bad_soft, false));
-            (format!("{}失败：{reason}", stage.label()), p.bad_ink)
-        }
-    };
-
-    let action_el = match &s.app.app_update {
-        AppUpdateStatus::Idle | AppUpdateStatus::UpToDate { .. } => button_ghost(
-            "app-check-update",
-            None,
-            "检查更新",
-            false,
-            false,
-            p,
-            |st| {
-                st.dispatch(UiCommand::CheckAppUpdate);
-            },
-        ),
-        AppUpdateStatus::Checking { .. } => el().key("app-update-busy").child(tag("检查中…", p)),
-        AppUpdateStatus::Downloading { .. } => el().key("app-update-busy").child(tag("下载中…", p)),
-        AppUpdateStatus::Verifying { .. } => el().key("app-update-busy").child(tag("校验签名…", p)),
-        AppUpdateStatus::Installing { .. } => {
-            el().key("app-update-busy").child(tag("正在安装…", p))
-        }
-        AppUpdateStatus::ReadyToRestart { .. } if s.app.update_restore.is_active() => {
-            el().key("app-update-busy").child(tag("等待代理恢复", p))
-        }
-        AppUpdateStatus::ReadyToRestart { .. } if s.app.core_update_in_progress() => el()
-            .key("app-update-busy")
-            .child(tag("等待内核更新完成", p)),
-        AppUpdateStatus::ReadyToRestart { .. } => {
-            button_primary("app-restart-update", None, "重启应用", p, |st| {
-                st.dispatch(UiCommand::RestartToApplyAppUpdate);
-            })
-        }
-        AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
+            title_row.push_child(p.warning_badge(format!("发现 v{version}")));
             let url = release_url.clone();
-            button_tonal("app-manual-download", None, "前往下载", p, move |st| {
-                st.dispatch(UiCommand::OpenAppReleasePage(url.clone()));
-            })
+            (
+                status_text(
+                    format!("{}：{}", reason.label(), reason.detail()),
+                    p.warn_ink,
+                ),
+                p.tonal("app-manual-download", "前往下载", move |st| {
+                    st.send_action(UiCommand::OpenAppReleasePage(url.clone()))
+                }),
+            )
         }
-        AppUpdateStatus::Failed { .. } => {
-            button_tonal("app-retry-update", None, "重试", p, |st| {
-                st.dispatch(UiCommand::CheckAppUpdate);
-            })
+        Installing { version } => progress(
+            "正在安装…",
+            format!("正在更新 Meowoo 至 v{version}，代理内核继续运行…"),
+            None,
+        ),
+        Failed { stage, reason, .. } => {
+            title_row.push_child(pill("更新失败", p.bad_ink, p.bad_soft, false));
+            (
+                status_text(format!("{}失败：{reason}", stage.label()), p.bad_ink),
+                p.tonal("app-retry-update", "重试", check),
+            )
         }
     };
-
-    let mut left_col = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
-        text(subtitle_text)
-            .font(sans(12.0, 400.0).lh(17.0))
-            .color(subtitle_color)
-            .w_full()
-            .min_w(0.0)
-            .wrap(),
-    );
-    if let Some(bar) = progress_el {
-        left_col = left_col.child(bar);
-    }
-
-    let update_row = row()
+    let content = flex_col(4.0)
+        .children([title_row, subtitle])
+        .children(progress_el);
+    setting_line(content, false, p)
         .key(APP_UPDATE_ROW_KEY)
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(left_col)
-        .child(action_el);
-
-    let auto_check = s.app.settings.auto_check_app_update;
-    let auto_row = setting_row(
-        "自动检查并后台准备更新",
-        "启动后及每 12 小时静默检查新版本，完成离线验签后再提示重启",
-        switch_control("set-auto-app-update", auto_check, false, p, move |st| {
-            st.dispatch(UiCommand::SetAutoCheckAppUpdate(!auto_check));
-        }),
-        false,
-        p,
-    );
-
-    (update_row, auto_row)
+        .child(action_el)
 }
 
 fn format_core_version_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed == "—" {
-        return "—".to_string();
-    }
-    let body = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if body.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        format!("v{body}")
-    } else {
-        trimmed.to_string()
+    match raw.trim() {
+        "" => "—".into(),
+        version if version.starts_with(|c: char| c.is_ascii_digit()) => format!("v{version}"),
+        version => version.into(),
     }
 }
 
-fn core_rows(s: &UiState, p: &Palette) -> Vec<El> {
-    let ver_label = format_core_version_label(&s.app.core_version_display());
-    let compat_tag = match s.app.core_compatibility {
-        CompatibilityStatus::Supported => "",
-        CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
-        CompatibilityStatus::BelowMinimum => " · 低于最低支持版本",
-    };
-
-    let upgrading = matches!(s.app.core_status, CoreStatus::Upgrading { .. });
-    let rolling_back = matches!(s.app.core_status, CoreStatus::RollingBack { .. });
-    let checking = s.app.core_update_checking;
-    let busy = upgrading || rolling_back;
-    let has_newer_offer =
-        !busy && !checking && s.app.core_update.as_ref().is_some_and(|info| info.is_newer);
-
-    let mut title_row = row()
-        .w_full()
-        .min_w(0.0)
-        .flex_wrap()
-        .items_center()
-        .gap(8.0)
-        .child(text("meow-rs").font(sans(13.0, 500.0)).color(p.ink))
-        .child(tag(ver_label, p));
-
-    if s.app.core_compatibility == CompatibilityStatus::UnverifiedHigher
-        && !rolling_back
-        && !has_newer_offer
-    {
-        title_row = title_row.child(pill("未验证版本", p.warn_ink, p.warn_soft, false));
-    }
-
-    let mut progress_el: Option<El> = None;
-    let (subtitle_text, subtitle_color) = if let CoreStatus::Upgrading {
-        to_version, stage, ..
-    } = &s.app.core_status
-    {
-        let target_label = format_core_version_label(to_version);
-        if matches!(stage, UpgradeStage::Downloading) {
-            if let Some((received, total)) = s.app.core_upgrade_progress {
-                let ratio = if total > 0 {
-                    received as f32 / total as f32
-                } else {
-                    0.0
-                };
-                progress_el = Some(el().key("core-upgrade-progress").w_full().pt(4.0).child(
-                    if total > 0 {
-                        progress_bar_fluid(ratio, false, p)
-                    } else {
-                        shimmer_bar("core-upgrade-shimmer", p)
-                    },
-                ));
-                let total_label = if total > 0 {
-                    format_bytes(total)
-                } else {
-                    "未知大小".to_string()
-                };
-                (
-                    format!(
-                        "正在下载新内核 {target_label}（{} / {total_label}）",
-                        format_bytes(received)
-                    ),
-                    p.ink2,
-                )
-            } else {
-                progress_el = Some(
-                    el().key("core-upgrade-progress")
-                        .w_full()
-                        .pt(4.0)
-                        .child(shimmer_bar("core-upgrade-shimmer", p)),
-                );
-                (format!("正在下载新内核 {target_label}…"), p.ink2)
-            }
-        } else {
-            progress_el = Some(
-                el().key("core-upgrade-progress")
-                    .w_full()
-                    .pt(4.0)
-                    .child(shimmer_bar("core-upgrade-shimmer", p)),
-            );
-            if *stage == UpgradeStage::Authorizing {
-                ("等待管理员授权 · 取消后继续使用当前内核".into(), p.ink2)
-            } else {
-                (format!("{} {target_label}…", stage.label()), p.ink2)
-            }
+fn core_update_row(s: &UiState, p: &Palette) -> El {
+    let app = &s.app;
+    let version = format_core_version_label(&app.core_version_display());
+    let below_minimum = app.core_compatibility == CompatibilityStatus::BelowMinimum;
+    let mut badge = None;
+    let mut activity = None;
+    let mut download = None;
+    let subtitle = match &app.core_status {
+        CoreStatus::Upgrading {
+            to_version, stage, ..
+        } => {
+            let version = format_core_version_label(to_version);
+            activity = Some(("core-upgrade-busy", "升级中…"));
+            let label = match (stage, app.core_upgrade_progress) {
+                (UpgradeStage::Downloading, Some(bytes)) => {
+                    download = Some(bytes);
+                    download_label("正在下载新内核 ", &version, bytes)
+                }
+                (UpgradeStage::Downloading, None) => format!("正在下载新内核 {version}…"),
+                (UpgradeStage::Authorizing, _) => "等待管理员授权 · 取消后继续使用当前内核".into(),
+                _ => format!("{} {version}…", stage.label()),
+            };
+            status_text(label, p.ink2)
         }
-    } else if let CoreStatus::RollingBack { to_version, reason } = &s.app.core_status {
-        let target_label = format_core_version_label(to_version);
-        title_row = title_row.child(pill("正在回滚", p.warn_ink, p.warn_soft, false));
-        progress_el = Some(
-            el().key("core-upgrade-progress")
-                .w_full()
-                .pt(4.0)
-                .child(shimmer_bar("core-upgrade-shimmer", p)),
-        );
-        (
-            format!("升级失败，正在回滚至 {target_label}：{reason}"),
-            p.warn_ink,
-        )
-    } else if checking {
-        progress_el = Some(
-            el().key("core-upgrade-progress")
-                .w_full()
-                .pt(4.0)
-                .child(shimmer_bar("core-upgrade-shimmer", p)),
-        );
-        ("正在检查 meow-rs 新版本…".to_string(), p.ink2)
-    } else {
-        match &s.app.core_update {
+        CoreStatus::RollingBack { to_version, reason } => {
+            let target_label = format_core_version_label(to_version);
+            badge = Some(p.warning_badge("正在回滚"));
+            activity = Some(("core-upgrade-busy", "回滚中…"));
+            status_text(
+                format!("升级失败，正在回滚至 {target_label}：{reason}"),
+                p.warn_ink,
+            )
+        }
+        _ if app.core_update_checking => {
+            activity = Some(("core-check-busy", "检查中…"));
+            status_text("正在检查 meow-rs 新版本…", p.ink2)
+        }
+        _ => match &app.core_update {
             Some(info) if info.is_newer => {
                 let latest_label = format_core_version_label(&info.latest_version);
-                title_row = title_row.child(pill(
-                    format!("发现 {latest_label}"),
-                    p.good_ink,
-                    p.good_soft,
-                    false,
-                ));
-                let color = if s.app.core_compatibility == CompatibilityStatus::BelowMinimum {
-                    p.bad_ink
-                } else {
-                    p.ink2
+                badge = Some(p.success_badge(format!("发现 {latest_label}")));
+                let compat_tag = match app.core_compatibility {
+                    CompatibilityStatus::Supported => "",
+                    CompatibilityStatus::UnverifiedHigher => " · 未验证版本",
+                    CompatibilityStatus::BelowMinimum => " · 低于最低支持版本",
                 };
-                (
+                status_text(
                     format!(
                         "发现新版本 {latest_label}{compat_tag} · 切换内核时连接会短暂中断，端口保持不变"
                     ),
-                    color,
+                    if below_minimum { p.bad_ink } else { p.ink2 },
                 )
             }
-            Some(info) => match s.app.core_compatibility {
-                CompatibilityStatus::BelowMinimum => {
-                    ("当前已是最新版本 · 低于最低支持版本".to_string(), p.bad_ink)
-                }
-                CompatibilityStatus::Supported | CompatibilityStatus::UnverifiedHigher => {
-                    let label = match info.channel {
-                        UpdateChannel::Stable => "当前已是最新正式版",
-                        UpdateChannel::Alpha => "当前已是最新 Alpha 版",
-                    };
-                    (label.to_string(), p.good_ink)
-                }
-            },
-            None => match s.app.core_compatibility {
-                CompatibilityStatus::BelowMinimum => {
-                    ("独立版本化内核 · 低于最低支持版本".to_string(), p.bad_ink)
-                }
-                CompatibilityStatus::Supported | CompatibilityStatus::UnverifiedHigher => {
-                    ("升级内核时连接会短暂中断，应用保持打开".into(), p.ink3)
-                }
-            },
-        }
+            Some(_) if below_minimum => {
+                status_text("当前已是最新版本 · 低于最低支持版本", p.bad_ink)
+            }
+            Some(info) => {
+                let label = match info.channel {
+                    UpdateChannel::Stable => "当前已是最新正式版",
+                    UpdateChannel::Alpha => "当前已是最新 Alpha 版",
+                };
+                status_text(label, p.good_ink)
+            }
+            None if below_minimum => status_text("独立版本化内核 · 低于最低支持版本", p.bad_ink),
+            None => status_text("升级内核时连接会短暂中断，应用保持打开", p.ink3),
+        },
     };
 
-    let channel_seg = seg_container(
+    if badge.is_none() && app.core_compatibility == CompatibilityStatus::UnverifiedHigher {
+        badge = Some(p.warning_badge("未验证版本"));
+    }
+    let title_row = full_row(8.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .child(p.title("meow-rs"))
+        .child(tag(version, p))
+        .children(badge);
+    let progress_keys = ("core-upgrade-progress", "core-upgrade-shimmer");
+    let progress_el = activity.map(|_| update_progress(progress_keys, download, p));
+    let channel_seg = p.setting_selector(
         "settings:update-channel-seg",
-        p,
-        vec![
-            seg_item(
-                "ch-stable",
-                "稳定版",
-                s.app.settings.update_channel == UpdateChannel::Stable,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Stable));
-                },
-            ),
-            seg_item(
-                "ch-alpha",
-                "Alpha",
-                s.app.settings.update_channel == UpdateChannel::Alpha,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetUpdateChannel(UpdateChannel::Alpha));
-                },
-            ),
+        app.settings.update_channel,
+        [
+            ("ch-stable", UpdateChannel::Stable),
+            ("ch-alpha", UpdateChannel::Alpha),
         ],
+        UpdateChannel::label,
+        UiCommand::SetUpdateChannel,
     );
-
-    // 检查更新常驻，与升级按钮同排；通道分段在标题下方，动作区只留按钮。升级/回滚进行中
-    // 以 busy 标签替代动作按钮。
-    let mut core_actions = row().items_center().gap(8.0);
-    if s.app.update_restore.is_active()
-        || matches!(s.app.app_update, AppUpdateStatus::Installing { .. })
+    let blocked = if app.update_restore.is_active()
+        || matches!(app.app_update, AppUpdateStatus::Installing { .. })
     {
-        core_actions =
-            core_actions.child(el().key("core-upgrade-busy").child(tag("等待应用就绪", p)));
-    } else if busy {
-        core_actions = core_actions.child(el().key("core-upgrade-busy").child(tag(
-            if rolling_back {
-                "回滚中…"
-            } else {
-                "升级中…"
-            },
-            p,
-        )));
-    } else if checking {
-        core_actions = core_actions.child(el().key("core-check-busy").child(tag("检查中…", p)));
+        Some(("core-upgrade-busy", "等待应用就绪"))
     } else {
-        core_actions = core_actions.child(button_ghost(
-            "core-check-update",
-            None,
-            "检查更新",
-            false,
-            false,
-            p,
-            |st| {
-                st.dispatch(UiCommand::CheckCoreUpdate);
-            },
-        ));
-        if let Some(info) = &s.app.core_update
-            && info.is_newer
-        {
+        activity
+    };
+    let mut core_actions = inline_row(8.0);
+    if let Some((key, label)) = blocked {
+        core_actions.push_child(el().key(key).child(tag(label, p)));
+    } else {
+        core_actions.push_child(p.ghost("core-check-update", "检查更新", false, |st| {
+            st.send_action(UiCommand::CheckCoreUpdate)
+        }));
+        if let Some(info) = app.core_update.as_ref().filter(|info| info.is_newer) {
             let target = info.latest_version.clone();
             let ch = info.channel;
-            core_actions = core_actions.child(button_primary(
-                "core-upgrade",
-                None,
-                "升级内核",
-                p,
-                move |st| {
-                    st.dispatch(UiCommand::StartCoreUpgrade {
-                        version: target.clone(),
-                        channel: ch,
-                    });
-                },
-            ));
+            core_actions.push_child(p.primary("core-upgrade", "升级内核", move |st| {
+                st.send_action(UiCommand::StartCoreUpgrade {
+                    version: target.clone(),
+                    channel: ch,
+                })
+            }));
         }
     }
 
-    let mut left_col = col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
-        text(subtitle_text)
-            .font(sans(12.0, 400.0).lh(17.0))
-            .color(subtitle_color)
-            .w_full()
-            .min_w(0.0)
-            .wrap(),
-    );
-    if let Some(bar) = progress_el {
-        left_col = left_col.child(bar);
-    }
-    left_col = left_col.child(el().pt(4.0).child(channel_seg));
-
-    let core_update_row = row()
+    let content = flex_col(4.0)
+        .children([title_row, subtitle])
+        .children(progress_el)
+        .child(el().pt(4.0).child(channel_seg));
+    setting_line(content, false, p)
         .key("core-update-row")
-        .w_full()
-        .px(18.0)
-        .py(14.0)
-        .gap(16.0)
-        .items_center()
-        .justify_between()
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
-        .child(left_col)
-        .child(core_actions);
-
-    let lv_seg = seg_container(
-        "settings:log-level-seg",
-        p,
-        vec![
-            seg_item(
-                "set-lv-dbg",
-                "调试",
-                s.app.settings.log_level == LogLevel::Debug,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Debug));
-                },
-            ),
-            seg_item(
-                "set-lv-inf",
-                "信息",
-                s.app.settings.log_level == LogLevel::Info,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Info));
-                },
-            ),
-            seg_item(
-                "set-lv-wrn",
-                "警告",
-                s.app.settings.log_level == LogLevel::Warning,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Warning));
-                },
-            ),
-            seg_item(
-                "set-lv-err",
-                "错误",
-                s.app.settings.log_level == LogLevel::Error,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetLogLevel(LogLevel::Error));
-                },
-            ),
-        ],
-    );
-
-    vec![
-        core_update_row,
-        setting_row(
-            "配置文件",
-            &s.app.config_path_display,
-            row()
-                .items_center()
-                .gap(8.0)
-                .child(button_ghost(
-                    "set-reveal-cfg",
-                    None,
-                    "在访达中显示",
-                    false,
-                    false,
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::RevealConfigFile);
-                    },
-                ))
-                .child(button_tonal(
-                    "set-reload-cfg",
-                    None,
-                    "重新载入",
-                    p,
-                    |st| {
-                        st.dispatch(UiCommand::ReloadConfig);
-                    },
-                )),
-            false,
-            p,
-        ),
-        setting_row("日志级别", "排查问题时再调高", lv_seg, true, p),
-    ]
+        .child(core_actions)
 }
 
 fn general_section(s: &UiState, p: &Palette) -> El {
-    let login = s.app.settings.launch_at_login;
-    let body = card(p)
-        .key("set-general-card")
-        .child(setting_row(
+    let settings = &s.app.settings;
+    let login = p.preference(
+        "set-login-item",
+        settings.launch_at_login,
+        UiCommand::SetLaunchAtLogin,
+    );
+    let privacy = p.preference("set-privacy", settings.privacy_mode, |_| {
+        UiCommand::SetPrivacyMode(true)
+    });
+    let toggle_exit = |st: &mut UiState| {
+        let manual = !st.app.settings.manual_exit_check;
+        st.send_action(UiCommand::SetManualExitCheck(manual))
+    };
+    let automatic = !settings.manual_exit_check;
+    let body = col().children([
+        p.setting(
             "自动检测出口",
             "线路变更后，经本机代理访问 Cloudflare 检测出口 IP。关闭后可手动检测。",
-            switch_control(
-                "set-auto-exit",
-                !s.app.settings.manual_exit_check,
-                false,
-                p,
-                |st| {
-                    st.dispatch(UiCommand::SetManualExitCheck(
-                        !st.app.settings.manual_exit_check,
-                    ));
-                },
-            ),
+            switch_control("set-auto-exit", automatic, false, p, toggle_exit),
             false,
-            p,
-        ))
-        .child(setting_row(
+        ),
+        p.setting(
             "截图隐私模式",
             "仅显示流量和运行摘要，隐藏地址、节点、订阅及通知详情。",
-            switch_control("set-privacy", s.app.settings.privacy_mode, false, p, |st| {
-                st.dispatch(meowoo_model::UiCommand::SetPrivacyMode(true));
-            }),
+            privacy,
             false,
-            p,
-        ))
-        .w_full()
-        .child(setting_row(
-            "登录时打开",
-            "开机后在菜单栏静默运行",
-            switch_control("set-login-item", login, false, p, move |st| {
-                st.dispatch(UiCommand::SetLaunchAtLogin(!login));
-            }),
-            true,
-            p,
-        ))
-        .into_el();
-    section("通用", None, body, p)
+        ),
+        p.setting("登录时打开", "开机后在菜单栏静默运行", login, true),
+    ]);
+    p.section("通用", "set-general-card", body, None)
 }

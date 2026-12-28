@@ -3,9 +3,9 @@
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
-use meowoo::private_file::{append_log, create_log, enforce_private_mode};
+use meowoo::private_file::{append_log, create_log, enforce_private_mode, metadata_if_present};
 use tracing_subscriber::fmt::MakeWriter;
 
 /// Maximum size of `meowoo.log` before rotating to `meowoo.log.1` (2 MiB).
@@ -17,9 +17,9 @@ pub const APP_LOG_BACKUP_NAME: &str = "meowoo.log.1";
 ///
 /// The internal `std::sync::Mutex` is held only during short synchronous file writes and never
 /// crosses an `.await` point.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RotatingLogWriter {
-    state: Arc<Mutex<RotatingFileState>>,
+    state: Mutex<RotatingFileState>,
 }
 
 #[derive(Debug)]
@@ -27,8 +27,7 @@ struct RotatingFileState {
     path: PathBuf,
     backup_path: PathBuf,
     max_bytes: u64,
-    file: Option<File>,
-    current_size: u64,
+    active: Option<(File, u64)>,
 }
 
 impl RotatingLogWriter {
@@ -39,16 +38,15 @@ impl RotatingLogWriter {
     pub fn with_max_bytes(logs_dir: &Path, max_bytes: u64) -> io::Result<Self> {
         meowoo_core_manager::paths::ensure_owned_dir(logs_dir)?;
         let path = logs_dir.join(APP_LOG_FILE_NAME);
-        let backup_path = logs_dir.join(APP_LOG_BACKUP_NAME);
-        let (file, current_size) = open_private_append(&path)?;
+        let file = append_log(&path)?;
+        let current_size = file.metadata()?.len();
         Ok(Self {
-            state: Arc::new(Mutex::new(RotatingFileState {
+            state: Mutex::new(RotatingFileState {
                 path,
-                backup_path,
+                backup_path: logs_dir.join(APP_LOG_BACKUP_NAME),
                 max_bytes: max_bytes.max(1),
-                file: Some(file),
-                current_size,
-            })),
+                active: Some((file, current_size)),
+            }),
         })
     }
 }
@@ -57,84 +55,63 @@ impl RotatingFileState {
     fn rotate(&mut self) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt as _;
 
-        refuse_symlink(&self.backup_path)?;
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta) => {
-                let Some(file) = self.file.as_mut() else {
-                    return Err(io::Error::other("unexpected log file during rotation"));
-                };
-                let opened = file.metadata()?;
-                if !meta.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "active log path changed",
-                    ));
-                }
-                file.flush()?;
-                enforce_private_mode(file)?;
-                fs::rename(&self.path, &self.backup_path)?;
+        if metadata_if_present(&self.backup_path)?.is_some_and(|m| m.is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to write symlink log path {}",
+                    self.backup_path.display()
+                ),
+            ));
+        }
+        if let Some(meta) = metadata_if_present(&self.path)? {
+            let Some((file, _)) = &mut self.active else {
+                return Err(io::Error::other("unexpected log file during rotation"));
+            };
+            let opened = file.metadata()?;
+            if !meta.is_file() || (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "active log path changed",
+                ));
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        self.file = None;
-        let file = create_log(&self.path)?;
-        self.file = Some(file);
-        self.current_size = 0;
-        Ok(())
-    }
-
-    fn write_bytes(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let incoming = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        if self.current_size >= self.max_bytes
-            || (self.current_size > 0
-                && self.current_size.saturating_add(incoming) > self.max_bytes)
-        {
-            self.rotate()?;
-        }
-        if self.file.is_none() {
-            let (file, size) = open_private_append(&self.path)?;
-            self.file = Some(file);
-            self.current_size = size;
-        }
-        let Some(file) = self.file.as_mut() else {
-            return Err(io::Error::other("log file handle unavailable"));
-        };
-        let written = file.write(buf)?;
-        self.current_size = self
-            .current_size
-            .saturating_add(u64::try_from(written).unwrap_or(u64::MAX));
-        Ok(written)
-    }
-
-    fn flush_file(&mut self) -> io::Result<()> {
-        if let Some(file) = self.file.as_mut() {
             file.flush()?;
+            enforce_private_mode(file)?;
+            fs::rename(&self.path, &self.backup_path)?;
         }
+        self.active = None;
         Ok(())
     }
 }
 
-pub struct RotatingLogGuard<'a>(RotatingLogGuardInner<'a>);
-
-enum RotatingLogGuardInner<'a> {
-    Locked(MutexGuard<'a, RotatingFileState>),
-    Unavailable,
-}
+pub struct RotatingLogGuard<'a>(Option<MutexGuard<'a, RotatingFileState>>);
 
 impl Write for RotatingLogGuard<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match &mut self.0 {
-            RotatingLogGuardInner::Locked(state) => state.write_bytes(buf),
-            RotatingLogGuardInner::Unavailable => Ok(buf.len()),
+        let Some(state) = self.0.as_deref_mut() else {
+            return Ok(buf.len());
+        };
+        if let Some((_, size)) = &state.active
+            && *size > 0
+            && (*size >= state.max_bytes || size.saturating_add(buf.len() as u64) > state.max_bytes)
+        {
+            state.rotate()?;
         }
+        // After a failed exclusive create, retry creation without reopening a replacement.
+        let (file, size) = match &mut state.active {
+            Some(active) => active,
+            None => state.active.insert((create_log(&state.path)?, 0)),
+        };
+        let written = file.write(buf)?;
+        *size = size.saturating_add(written as u64);
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match &mut self.0 {
-            RotatingLogGuardInner::Locked(state) => state.flush_file(),
-            RotatingLogGuardInner::Unavailable => Ok(()),
-        }
+        self.0
+            .as_mut()
+            .and_then(|state| state.active.as_mut())
+            .map_or(Ok(()), |(file, _)| file.flush())
     }
 }
 
@@ -142,29 +119,8 @@ impl<'a> MakeWriter<'a> for RotatingLogWriter {
     type Writer = RotatingLogGuard<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
-        match self.state.lock() {
-            Ok(guard) => RotatingLogGuard(RotatingLogGuardInner::Locked(guard)),
-            Err(_) => RotatingLogGuard(RotatingLogGuardInner::Unavailable),
-        }
+        RotatingLogGuard(self.state.lock().ok())
     }
-}
-
-fn refuse_symlink(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to write symlink log path {}", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn open_private_append(path: &Path) -> io::Result<(File, u64)> {
-    let file = append_log(path)?;
-    let size = file.metadata()?.len();
-    Ok((file, size))
 }
 
 #[cfg(test)]
@@ -172,6 +128,72 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn symlink_backup_blocks_rotation_until_removed_without_data_loss() -> io::Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir()?;
+        let logs = tmp.path().join("logs");
+        let writer = RotatingLogWriter::with_max_bytes(&logs, 4)?;
+        let path = logs.join(APP_LOG_FILE_NAME);
+        let backup = logs.join(APP_LOG_BACKUP_NAME);
+        let target = tmp.path().join("outside");
+        fs::write(&target, b"keep")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644))?;
+        symlink(&target, &backup)?;
+        let mut guard = writer.make_writer();
+        guard.write_all(b"full")?;
+        let error = guard.write_all(b"x").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_link(&backup)?, target);
+        assert_eq!(fs::read(&target)?, b"keep");
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o644);
+        assert_eq!(fs::read(&path)?, b"full");
+
+        fs::remove_file(&backup)?;
+        guard.write_all(b"y")?;
+        assert_eq!(fs::read(&backup)?, b"full");
+        assert_eq!(fs::read(&path)?, b"y");
+        Ok(())
+    }
+
+    #[test]
+    fn external_rotation_retires_the_handle_and_protects_a_replacement() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let writer = RotatingLogWriter::new(tmp.path())?;
+        let path = tmp.path().join(APP_LOG_FILE_NAME);
+        let backup = tmp.path().join(APP_LOG_BACKUP_NAME);
+        writer.make_writer().write_all(b"original")?;
+        fs::rename(&path, &backup)?;
+        let mut state = writer.state.lock().unwrap();
+        state.rotate()?;
+        assert!(state.active.is_none());
+        fs::write(&path, b"replacement")?;
+        assert_eq!(state.rotate().unwrap_err().kind(), io::ErrorKind::Other);
+        assert!(state.active.is_none());
+        assert_eq!(fs::read(&path)?, b"replacement");
+        assert_eq!(fs::read(&backup)?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn poisoned_writer_consumes_records_without_writing_or_rotating() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let writer = RotatingLogWriter::with_max_bytes(tmp.path(), 4)?;
+        writer.make_writer().write_all(b"full")?;
+        let result = std::panic::catch_unwind(|| {
+            let _guard = writer.make_writer();
+            panic!("interrupted log write");
+        });
+        assert!(result.is_err() && writer.state.is_poisoned());
+        let mut guard = writer.make_writer();
+        assert_eq!(guard.write(b"lost")?, 4);
+        guard.flush()?;
+        assert_eq!(fs::read(tmp.path().join(APP_LOG_FILE_NAME))?, b"full");
+        assert!(!tmp.path().join(APP_LOG_BACKUP_NAME).try_exists()?);
+        Ok(())
+    }
 
     #[test]
     fn creates_private_0600_log_file_and_rotates_at_threshold() {
@@ -259,6 +281,43 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_rotation_retries_exclusive_creation_even_for_a_smaller_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let writer = RotatingLogWriter::with_max_bytes(tmp.path(), 8).unwrap();
+        let path = tmp.path().join(APP_LOG_FILE_NAME);
+        writer.make_writer().write_all(b"first").unwrap();
+        writer.state.lock().unwrap().rotate().unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert_eq!(
+            writer.make_writer().write(b"x").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_file(&path).unwrap();
+        writer.make_writer().write_all(b"new").unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        assert_eq!(
+            fs::read(tmp.path().join(APP_LOG_BACKUP_NAME)).unwrap(),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn rotation_uses_the_reopened_size_and_resets_it_only_for_a_new_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(APP_LOG_FILE_NAME);
+        let backup = temp.path().join(APP_LOG_BACKUP_NAME);
+        fs::write(&path, b"ab").unwrap();
+        let writer = RotatingLogWriter::with_max_bytes(temp.path(), 4).unwrap();
+        writer.make_writer().write_all(b"cd").unwrap();
+        assert!(!backup.exists());
+        writer.make_writer().write_all(b"e").unwrap();
+        writer.make_writer().write_all(b"fgh").unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), b"abcd");
+        assert_eq!(fs::read(&path).unwrap(), b"efgh");
+    }
+
+    #[test]
     fn rotation_preserves_a_replacement_regular_file() {
         let tmp = tempfile::tempdir().unwrap();
         let writer = RotatingLogWriter::with_max_bytes(tmp.path(), 4).unwrap();
@@ -334,6 +393,7 @@ mod tests {
     #[test]
     fn o_nofollow_and_fd_permissions_resist_symlink_open_and_concurrent_swap_race() {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -345,7 +405,7 @@ mod tests {
         fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
 
         // 1. Direct proof that `O_NOFOLLOW` makes the kernel itself reject symlinks (`ELOOP`)
-        //    even without the pre-check `refuse_symlink`.
+        //    even without a prior symlink check.
         let direct_link = tmp.path().join("direct-link.log");
         std::os::unix::fs::symlink(&target, &direct_link).unwrap();
         let err = fs::OpenOptions::new()
@@ -366,7 +426,7 @@ mod tests {
             0o644
         );
 
-        // 2. Concurrent rename-swap TOCTOU race against open_private_append, create_log,
+        // 2. Concurrent rename-swap TOCTOU race against append_log, create_log,
         //    and RotatingLogWriter::rotate: external target must never be written, truncated, or chmod'd.
         let stop = Arc::new(AtomicBool::new(false));
         let stop_attacker = Arc::clone(&stop);

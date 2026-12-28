@@ -1,80 +1,28 @@
 use super::*;
-use meowoo_model::{DnsConfigStrategy, DnsMode};
 
-pub(super) enum NetworkEdit {
-    AllowLan(bool),
-    DnsStrategy(DnsConfigStrategy),
-    Ipv6(bool),
-    DnsMode(DnsMode),
-    DnsUpstream(String),
+pub(super) enum Reload {
+    Manual,
+    HostsChanged,
 }
 
-impl NetworkEdit {
-    fn apply(self, settings: &mut AppSettings) {
-        match self {
-            Self::AllowLan(value) => settings.allow_lan = value,
-            Self::DnsStrategy(strategy) => settings.dns_strategy = strategy,
-            Self::Ipv6(enabled) => settings.ipv6 = enabled,
-            Self::DnsMode(mode) => settings.dns_mode = mode,
-            Self::DnsUpstream(upstream) => settings.dns_upstream = upstream,
-        }
-    }
-}
-
-pub(super) async fn publish_live_config(client: Option<&CoreClient>, emit: &Emitter) -> bool {
-    if let Some(core) = client
-        && let Ok(config) = core.configs().await
-    {
-        emit.send(BackendEvent::Config(config));
-        true
-    } else {
-        false
-    }
-}
-
-impl<
-    B: SystemProxyBackend + 'static,
-    H: HelperServiceInstaller + 'static,
-    K: CredentialStore + 'static,
-> BackendRuntime<B, H, K>
-{
-    pub(super) fn toggle_system_proxy(&mut self) {
-        // Persist the intended state immediately: quitting before the OS write settles would
-        // otherwise leave a stale expectation on disk and flip the proxy back on at launch.
-        let intended = self.sysproxy_coord.toggle_for_core(
-            self.machine.status.is_running(),
-            self.active_port.get(),
-            &self.emit,
-        );
-        persist_session_proxy_expectation_value(
-            &mut self.settings,
-            intended,
-            &self.dirs,
-            &self.emit,
-        );
-    }
-
-    pub(super) fn force_takeover_system_proxy(&mut self) {
-        if !self.machine.status.is_running() {
-            self.emit
-                .toast(ToastLevel::Warning, "请等待内核运行后再接管系统代理", None);
-            return;
-        }
-        self.sysproxy_coord
-            .request_force_takeover(self.active_port.get());
-        persist_session_proxy_expectation_value(&mut self.settings, true, &self.dirs, &self.emit);
+impl<S: BackendServices> Runtime<S> {
+    pub(super) async fn publish_live_config(&self) -> bool {
+        let Some(core) = &self.client else {
+            return false;
+        };
+        self.emit
+            .snapshot(core.configs().await.ok(), BackendEvent::Config)
     }
 
     pub(super) async fn set_mixed_port(&mut self, new_port: Port) {
         let old_port = self.active_port;
         if !self.machine.status.is_running() {
             self.publish_settings();
-            self.emit
-                .toast(ToastLevel::Warning, "请等待内核运行后再切换端口", None);
+            self.emit.warn("请等待内核运行后再切换端口");
             return;
         }
         if new_port == old_port {
-            self.save_mixed_port(new_port);
+            self.set_field(|s| &mut s.mixed_port, new_port);
             return;
         }
         if !is_loopback_port_free(new_port.get()) {
@@ -84,44 +32,33 @@ impl<
                 format!("端口 {} 已被占用", new_port.get()),
                 None,
             );
-            publish_live_config(self.client.as_ref(), &self.emit).await;
+            self.publish_live_config().await;
             return;
         }
 
         // meow 0.30.0 does not rebind mixed-port on PUT /configs.
         let outcome = match self.restart_core_on_port(new_port, old_port).await {
             Ok(outcome) => outcome,
-            Err(err) => {
-                self.port_change_failed(old_port, err).await;
-                return;
-            }
+            Err(err) => return self.port_change_failed(old_port, err).await,
         };
         self.active_port = new_port;
         self.invalidate_route(false);
-        let saved = self.save_mixed_port(new_port);
+        let saved = self.set_field(|s| &mut s.mixed_port, new_port);
         self.emit.send(BackendEvent::ActivePort(new_port));
         let proxy_updated = self
             .sysproxy_coord
             .settle_for_port_change(old_port.get(), new_port.get(), &self.emit)
             .await;
-        publish_live_config(self.client.as_ref(), &self.emit).await;
+        self.publish_live_config().await;
         if let Some(core) = self.client.as_ref() {
             let _ =
-                refresh_snapshots_for_visibility(core, self.streams.visibility(), &self.emit).await;
+                refresh_snapshots_for_visibility(core, self.streams.visibility, &self.emit, false)
+                    .await;
         }
-        if saved && proxy_updated && !outcome.tun_degraded {
-            self.emit.toast(
-                ToastLevel::Success,
-                format!("代理端口已切换为 {}", new_port.get()),
-                None,
-            );
+        if saved && proxy_updated && outcome == PortChangeOutcome::Applied {
+            self.emit
+                .success(format!("代理端口已切换为 {}", new_port.get()));
         }
-    }
-
-    fn save_mixed_port(&mut self, port: Port) -> bool {
-        edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-            next.mixed_port = port
-        })
     }
 
     async fn port_change_failed(&mut self, old_port: Port, err: String) {
@@ -130,26 +67,37 @@ impl<
             self.sysproxy_coord
                 .suspend(old_port.get(), &self.emit)
                 .await;
-            let effects = self.machine.step(CoreEvent::ProcessExited {
+            self.step_core(CoreEvent::ProcessExited {
                 code: None,
                 reason: err.clone(),
-            });
-            self.emit
-                .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-            self.execute_effects(effects).await;
+            })
+            .await;
             "原端口恢复失败，正在重试启动内核。"
         } else {
             "未能切换端口，请检查配置和端口占用。"
         };
-        self.emit
-            .toast_formatted_error("修改代理端口失败", format_text_error(summary, &err));
-        publish_live_config(self.client.as_ref(), &self.emit).await;
+        self.emit.explain("修改代理端口失败", summary, &err);
+        self.publish_live_config().await;
     }
 
-    pub(super) async fn edit_network(&mut self, edit: NetworkEdit) {
-        let restore_config = matches!(edit, NetworkEdit::AllowLan(_));
+    pub(super) async fn apply_edit(&mut self, next: AppSettings, success: &str) -> bool {
+        let applied = self
+            .commit_settings(next, SettingsChange::Edit)
+            .await
+            .is_some();
+        if applied {
+            self.emit.success(success);
+        }
+        applied
+    }
+
+    pub(super) async fn edit_network(
+        &mut self,
+        restore_config: bool,
+        edit: impl FnOnce(&mut AppSettings),
+    ) {
         let mut next = self.settings.clone();
-        edit.apply(&mut next);
+        edit(&mut next);
         if self
             .commit_settings(next, SettingsChange::Edit)
             .await
@@ -157,7 +105,7 @@ impl<
         {
             self.publish_settings();
             if restore_config {
-                publish_live_config(self.client.as_ref(), &self.emit).await;
+                self.publish_live_config().await;
             }
         }
     }
@@ -167,83 +115,82 @@ impl<
             Ok(valid) => valid,
             Err(err) => {
                 self.publish_settings();
-                self.emit.toast_formatted_error(
+                self.emit.explain(
                     "系统代理绕过列表格式无效",
-                    format_text_error(&err.user_summary_zh(), &err.to_string()),
+                    &err.user_summary_zh(),
+                    &err.to_string(),
                 );
                 return;
             }
         };
-        if !edit_settings(&self.dirs, &mut self.settings, &self.emit, |next| {
-            next.system_proxy_bypass = normalized;
-        }) {
+        if !self.set_field(|s| &mut s.system_proxy_bypass, normalized) {
             return;
         }
-        let effective = self.effective_sysproxy_bypass();
-        let applied_async = self.sysproxy_coord.update_effective_bypass(
-            effective,
-            self.active_port.get(),
-            UpdateBypassOrigin::User,
-        );
-        if !applied_async {
+        if !self.sync_bypass(UpdateBypassOrigin::User) {
             if self.sysproxy_coord.latest_expected_enabled() {
-                self.emit
-                    .toast(ToastLevel::Success, "系统代理绕过列表已是最新", None);
+                self.emit.success("系统代理绕过列表已是最新");
             } else {
-                self.emit.toast(
-                    ToastLevel::Success,
-                    "已保存系统代理绕过列表",
-                    Some("开启系统代理后生效。".into()),
-                );
+                self.emit.bypass_saved();
             }
         }
     }
 
-    pub(super) async fn reload_config(&mut self) {
-        let prev_hosts = self.system_hosts.clone();
-        let prev_fp = self.system_hosts_fingerprint;
-        self.reload_system_hosts_from_disk();
-        let active_local_sync_id = self
-            .settings
-            .active_subscription_id
-            .as_deref()
-            .and_then(|active_id| {
-                self.settings
-                    .subscriptions
-                    .iter()
-                    .find(|s| s.id == active_id && s.kind == SubscriptionKind::LocalFile)
-            })
-            .filter(|sub| {
-                sub.has_local_source || read_local_profile_source(&self.dirs, &sub.id).is_some()
-            })
-            .map(|sub| sub.id.clone());
+    fn sync_bypass(&mut self, origin: UpdateBypassOrigin) -> bool {
+        let bypass = merge_effective_system_proxy_bypass(
+            &self.settings.system_proxy_bypass,
+            &self.system_hosts.routing_domains,
+        );
+        self.sysproxy_coord
+            .update_effective_bypass(bypass, self.active_port.get(), origin)
+    }
 
-        let reloaded = if let Some(sub_id) = active_local_sync_id {
+    pub(super) async fn reload_config(&mut self, trigger: Reload) {
+        let fingerprint = system_hosts_fingerprint(&self.system_hosts_path);
+        let automatic = matches!(trigger, Reload::HostsChanged);
+        if automatic && fingerprint == self.system_hosts_fingerprint {
+            return;
+        }
+        let hosts = fingerprint
+            .as_ref()
+            .map(|_| read_system_hosts_from_path(&self.system_hosts_path))
+            .unwrap_or_default();
+        if automatic && hosts == self.system_hosts {
+            self.system_hosts_fingerprint = fingerprint;
+            return;
+        }
+        let previous = std::mem::replace(&mut self.system_hosts, hosts);
+        let applied = match trigger {
+            Reload::Manual => self.reload_profile().await,
+            Reload::HostsChanged => self
+                .hot_apply_system_hosts_update()
+                .await
+                .inspect_err(
+                    |err| warn!(error = %err, "failed to hot-apply updated /etc/hosts config"),
+                )
+                .is_ok(),
+        };
+        if !applied {
+            self.system_hosts = previous;
+            return;
+        }
+        self.system_hosts_fingerprint = fingerprint;
+        self.emit.send(BackendEvent::SystemHostsRuleCount(
+            self.system_hosts.routing_domains.len(),
+        ));
+        self.sync_bypass(UpdateBypassOrigin::SystemHostsSync);
+    }
+
+    async fn reload_profile(&mut self) -> bool {
+        if let Some(sub) = self.settings.active_subscription()
+            && sub.kind == SubscriptionKind::LocalFile
+            && (sub.has_local_source || read_local_profile_source(&self.dirs, &sub.id).is_some())
+        {
+            let sub_id = sub.id.clone();
             self.sync_local_profile_from_source(&sub_id, LocalSyncTrigger::ReloadConfig)
                 .await
-        } else if self
-            .commit_settings(self.settings.clone(), SettingsChange::Edit)
-            .await
-            .is_some()
-        {
-            self.emit.toast(ToastLevel::Success, "配置已重新载入", None);
-            true
         } else {
-            false
-        };
-        if reloaded {
-            self.emit.send(BackendEvent::SystemHostsRuleCount(
-                self.system_hosts.routing_domains.len(),
-            ));
-            let effective = self.effective_sysproxy_bypass();
-            let _ = self.sysproxy_coord.update_effective_bypass(
-                effective,
-                self.active_port.get(),
-                UpdateBypassOrigin::SystemHostsSync,
-            );
-        } else {
-            self.system_hosts = prev_hosts;
-            self.system_hosts_fingerprint = prev_fp;
+            self.apply_edit(self.settings.clone(), "配置已重新载入")
+                .await
         }
     }
 }
@@ -252,9 +199,12 @@ impl<
 mod tests {
     use super::*;
 
-    #[test]
-    fn network_edits_preserve_the_configured_port_and_other_preferences() {
-        let mut next = AppSettings {
+    use meowoo_model::{DnsConfigStrategy, DnsMode};
+
+    #[tokio::test]
+    async fn network_edits_preserve_the_configured_port_and_other_preferences() {
+        let (_temp, mut rt, _events) = super::super::tests::validated_runtime();
+        let next = AppSettings {
             mixed_port: Port::DEV_MIXED,
             privacy_mode: true,
             ..Default::default()
@@ -267,15 +217,20 @@ mod tests {
             dns_upstream: "1.1.1.1".into(),
             ..next.clone()
         };
+        rt.settings = next.clone();
         for edit in [
-            NetworkEdit::AllowLan(true),
-            NetworkEdit::DnsStrategy(DnsConfigStrategy::Override),
-            NetworkEdit::Ipv6(!next.ipv6),
-            NetworkEdit::DnsMode(DnsMode::RedirHost),
-            NetworkEdit::DnsUpstream("1.1.1.1".into()),
+            UiCommand::SetAllowLan(true),
+            UiCommand::SetDnsStrategy(DnsConfigStrategy::Override),
+            UiCommand::SetIpv6(!next.ipv6),
+            UiCommand::SetDnsMode(DnsMode::RedirHost),
+            UiCommand::SetDnsUpstream("1.1.1.1".into()),
         ] {
-            edit.apply(&mut next);
+            rt.handle_command(edit).await;
         }
-        assert_eq!(next, expected);
+        assert_eq!(rt.settings, expected);
+        assert_eq!(
+            crate::load_settings_with_env(&rt.dirs, false, None),
+            expected
+        );
     }
 }

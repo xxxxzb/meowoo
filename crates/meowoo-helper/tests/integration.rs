@@ -157,6 +157,10 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
                 args.push(v);
             }
         }
+        assert!(
+            args.iter().any(|arg| arg == "--no-external-plugins"),
+            "both configuration validation and core startup must disable external plugins"
+        );
         let mut is_test = false;
         let mut config_path: Option<PathBuf> = None;
         let mut ctl_sock: Option<PathBuf> = None;
@@ -713,6 +717,19 @@ exec '{}' --exact unix_integration::stub_core_entrypoint --nocapture\n",
             "disabling TUN under helper must hot-reload without restarting core PID"
         );
 
+        let old_secret = fs::read(&internal_secret).unwrap();
+        fs::set_permissions(&internal_secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let restarted = client
+            .apply_core(yaml_tun_off.clone(), false)
+            .await
+            .unwrap();
+        assert_ne!(fs::read(&internal_secret).unwrap(), old_secret);
+        assert!(restarted.core_running && restarted.core_pid.is_some());
+        assert_ne!(restarted.core_pid, st_back_off.core_pid);
+        assert_eq!(restarted.restart_count, st_back_off.restart_count + 1);
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "sigterm_graceful");
+        fs::remove_file(&marker).unwrap();
+
         let rb_err = client
             .rollback_core()
             .await
@@ -1183,7 +1200,15 @@ rules:
             .expect("write stale meow.pid");
 
         let hanging_core = tmp.path().join("hanging-meow");
-        fs::write(&hanging_core, "#!/bin/sh\nexec /bin/sleep 30\n").expect("write hanging core");
+        let validating = tmp.path().join("validating");
+        fs::write(
+            &hanging_core,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = -t ] && printf ready > '{}'\nexec /bin/sleep 30\n",
+                validating.display()
+            ),
+        )
+        .expect("write hanging core");
         fs::set_permissions(&hanging_core, fs::Permissions::from_mode(0o755))
             .expect("chmod hanging core");
 
@@ -1209,7 +1234,15 @@ rules:
                 .await;
         });
 
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        let candidate = helper_root.join("priv/config.candidate.yaml");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !validating.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("helper must be validating the candidate before shutdown");
+        assert!(candidate.is_file());
         let sigterm_at = Instant::now();
         guard.send_sigterm();
         let exit = guard.wait_exit_within(Duration::from_secs(4));
@@ -1223,6 +1256,14 @@ rules:
             sigterm_at.elapsed()
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), apply_task).await;
+        for path in [sock, helper_root.join("run/api.sock"), candidate] {
+            assert_eq!(
+                fs::symlink_metadata(&path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound,
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[tokio::test]

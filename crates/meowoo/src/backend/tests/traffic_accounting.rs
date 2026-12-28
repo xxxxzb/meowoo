@@ -46,7 +46,7 @@ async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_
         });
         let now = unix_now();
         rt.accounting
-            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .sample_interval(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
             .await;
         rt.handle_command(UiCommand::SetDomainHistory(true)).await;
         let BackendEvent::TrafficAccounting(at_consent) = events.try_recv().unwrap() else {
@@ -74,7 +74,7 @@ async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_
                 .await;
         } else {
             rt.accounting
-                .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+                .sample_interval(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
                 .await;
         }
         let summary = rt
@@ -94,7 +94,7 @@ async fn domain_history_excludes_the_disabled_interval_even_if_the_consent_poll_
         );
 
         rt.accounting
-            .sample_from_client(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
+            .sample_interval(&client, rt.mode, &rt.settings, now, ACCOUNTING_RPC_TIMEOUT)
             .await;
         let summary = rt
             .accounting
@@ -346,6 +346,45 @@ async fn usage_save_acknowledges_both_files_and_keeps_old_config_on_failure() {
             assert_eq!(rt.settings, saved);
         }
     }
+}
+
+#[tokio::test]
+async fn offline_usage_drain_and_scope_checks_preserve_manual_calibration_and_sync_receipts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().into());
+    dirs.ensure_layout().unwrap();
+    let (emit, events) = test_emitter();
+    let settings = AppSettings {
+        subscriptions: vec![SubscriptionMeta {
+            id: "local".into(),
+            kind: SubscriptionKind::LocalFile,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut rt = isolated_runtime(&dirs, &settings, &Default::default(), &emit);
+    assert!(rt.drain_live_usage(Duration::ZERO).await);
+    for (raw, message) in [
+        ("  ", "无效的订阅标识"),
+        ("unknown", "未找到对应订阅"),
+        (" local ", "本地配置不支持远端流量同步"),
+    ] {
+        rt.sync_usage(23, raw.to_owned()).await;
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            matches!(events.as_slice(),
+                [BackendEvent::Toast(t),BackendEvent::SubscriptionUsageSyncFinished{request_id:23,subscription_id}]
+                if t.level==ToastLevel::Error && t.title==message && subscription_id==raw
+            ),
+            "{events:?}"
+        );
+    }
+    rt.calibrate_usage(" local ".into(), 42).await;
+    assert!(
+        !events
+            .try_iter()
+            .any(|e| matches!(e,BackendEvent::Toast(t) if t.level==ToastLevel::Error))
+    );
 }
 
 #[tokio::test]

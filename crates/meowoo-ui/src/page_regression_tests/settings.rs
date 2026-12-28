@@ -613,3 +613,68 @@ fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
         }
     }
 }
+
+#[test]
+fn general_settings_keep_inverse_exit_check_and_explicit_privacy_actions() {
+    let (mut rt, rx) = make_runtime(Page::Settings);
+    rt.wheel(640.0, 400.0, -2400.0);
+    rt.frame(0.1);
+    let manual = rt.state.app.settings.manual_exit_check;
+    let login = rt.state.app.settings.launch_at_login;
+    for (time, expected) in [(0.2, !manual), (0.3, manual)] {
+        click_key(&mut rt, "set-auto-exit", time);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::SetManualExitCheck(expected)
+        );
+        assert_eq!(rt.state.app.settings.manual_exit_check, expected);
+    }
+    click_key(&mut rt, "set-login-item", 0.4);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetLaunchAtLogin(!login));
+    assert_eq!(rt.state.app.settings.launch_at_login, !login);
+    click_key(&mut rt, "set-privacy", 0.5);
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(true));
+    rt.frame(1.0);
+    assert!(rt.find("window-stage").is_none());
+    assert!(rt.find("privacy-end").is_some());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn restoring_proxy_blocks_core_actions_without_masking_the_current_upgrade_stage() {
+    let (mut rt, rx) = make_runtime(Page::Settings);
+    rt.wheel(640.0, 400.0, -910.0);
+    rt.update(|s, _| {
+        s.app.update_restore = meowoo_model::UpdateRestore::Restoring;
+        s.app.core_update_checking = true;
+        s.app.core_compatibility = meowoo_model::CompatibilityStatus::UnverifiedHigher;
+        s.app.core_upgrade_progress = Some((1234, 5678));
+        s.app.core_status = CoreStatus::RollingBack {
+            to_version: "v0.30.1".into(),
+            reason: "校验失败".into(),
+        };
+    });
+    rt.frame(0.1);
+    let texts = texts_under_key(&rt, "core-update-row");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("正在回滚至 v0.30.1：校验失败"))
+    );
+    assert!(!texts.iter().any(|text| text.contains("未验证版本")));
+    assert_eq!(texts_under_key(&rt, "core-upgrade-busy"), ["等待应用就绪"]);
+    assert!(rt.find("core-upgrade-shimmer").is_some());
+    assert!(rt.find("core-check-update").is_none());
+    assert!(rt.find("core-check-busy").is_none());
+    rt.update(|s, _| s.app.core_status = CoreStatus::Stopped);
+    rt.frame(0.2);
+    let texts = texts_under_key(&rt, "core-update-row");
+    assert!(texts.iter().any(|text| text == "未验证版本"));
+    assert!(texts.iter().any(|text| text.contains("正在检查 meow-rs")));
+    assert_eq!(texts_under_key(&rt, "core-upgrade-busy"), ["等待应用就绪"]);
+    rt.update(|s, _| s.app.core_update_checking = false);
+    rt.frame(0.3);
+    assert!(rt.find("core-upgrade-progress").is_none());
+    assert!(rt.find("core-check-update").is_none());
+    assert!(rx.try_recv().is_err());
+}

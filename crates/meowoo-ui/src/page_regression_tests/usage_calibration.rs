@@ -760,3 +760,91 @@ fn stats_modal_uses_pinned_target_exclusively_and_usage_sync_blocks_reentrancy_a
     });
     assert!(rt.state.usage_sync.is_none());
 }
+
+#[test]
+fn stats_usage_amount_limits_distinguish_zero_quota_from_zero_calibration() {
+    let (mut rt, commands) = make_runtime(Page::Stats);
+    let ui = &mut rt.state;
+    ui.app.stats.selected_subscription_id = Some("backup-local".into());
+    ui.open_stats_usage_modal();
+    let before = ui.app.settings.clone();
+    for raw in ["0", "-0", "NaN", "inf", "-0.1", "100000.01"] {
+        ui.stats_modal_quota_edit.replace_text(raw);
+        ui.save_stats_usage_modal();
+        assert_eq!(
+            ui.stats_modal_error.as_deref(),
+            Some("套餐总额需大于 0 且不超过 100,000 GB")
+        );
+        assert!(ui.stats_config_modal_open && !ui.saving_usage());
+    }
+    ui.close_stats_usage_modal();
+    for raw in ["", "GB", "NaN", "inf", "-0.1", "100000.01"] {
+        ui.stats_calibrate_edit.replace_text(raw);
+        ui.submit_stats_calibration();
+        let error = if matches!(raw, "" | "GB") {
+            "请输入有效的当前已用流量（数字，单位 GB）"
+        } else {
+            "已用流量需在 0 到 100,000 GB 之间"
+        };
+        assert_eq!(ui.stats_calibrate_error.as_deref(), Some(error));
+        assert_eq!(ui.stats_calibrate_edit.text, raw);
+    }
+    assert!(commands.try_recv().is_err());
+    for (raw, used_bytes) in [
+        (" 0 ", 0),
+        ("-0", 0),
+        ("0.0000000005", 1),
+        ("100000", 100_000u64 << 30),
+    ] {
+        ui.stats_calibrate_edit.replace_text(raw);
+        ui.submit_stats_calibration();
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            UiCommand::CalibrateSubscriptionUsage {
+                subscription_id: "backup-local".into(),
+                used_bytes,
+            }
+        );
+        assert!(ui.stats_calibrate_error.is_none() && ui.stats_calibrate_edit.text.is_empty());
+        assert_eq!(ui.app.settings, before);
+    }
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn stats_clear_ignores_wrong_scope_and_late_save_after_modal_reopen() {
+    let (mut rt, commands, events) = make_event_runtime(Page::Stats);
+    let ui = &mut rt.state;
+    ui.app.stats.selected_subscription_id = Some("backup-local".into());
+    ui.open_stats_usage_modal();
+    ui.stats_modal_quota_edit.replace_text("invalid");
+    ui.clear_stats_usage_config();
+    let UiCommand::SaveUsagePreferences {
+        request_id,
+        subscription_id,
+        preferences: None,
+    } = commands.try_recv().unwrap()
+    else {
+        panic!("expected a clear request")
+    };
+    assert_eq!(subscription_id, "backup-local");
+    let reply = |target: &str| BackendEvent::UsagePreferencesSaved {
+        request_id,
+        subscription_id: target.into(),
+        result: Ok(()),
+    };
+    let revision = ui.overview_data_rev();
+    events.send(reply("nebula")).unwrap();
+    assert!(!ui.drain_backend_events());
+    assert!(ui.saving_usage() && ui.stats_config_modal_open);
+    ui.clear_stats_usage_config();
+    assert!(commands.try_recv().is_err());
+    ui.close_stats_usage_modal();
+    ui.open_stats_usage_modal();
+    ui.stats_modal_quota_edit.replace_text("42");
+    events.send(reply(&subscription_id)).unwrap();
+    assert!(!ui.drain_backend_events());
+    assert!(ui.stats_config_modal_open && !ui.saving_usage());
+    assert_eq!(ui.stats_modal_quota_edit.text, "42");
+    assert_eq!(ui.overview_data_rev(), revision);
+}
