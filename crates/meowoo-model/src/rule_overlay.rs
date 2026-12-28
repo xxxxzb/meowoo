@@ -126,14 +126,14 @@ impl Serialize for RuleMove {
 
 impl From<StoredMove> for RuleMove {
     fn from(mv: StoredMove) -> Self {
-        let mut placement = mv.placement;
-        if mv.follow_fallback
-            && let RulePlacement::Before { anchor } = placement
-        {
-            placement = RulePlacement::BeforeFirstFallback {
-                anchor: Some(anchor),
-            };
-        }
+        let placement = match mv.placement {
+            RulePlacement::Before { anchor } if mv.follow_fallback => {
+                RulePlacement::BeforeFirstFallback {
+                    anchor: Some(anchor),
+                }
+            }
+            other => other,
+        };
         Self {
             rule: mv.rule,
             placement,
@@ -232,11 +232,8 @@ impl RuleOverlay {
     }
 
     fn needs_translation(&self) -> bool {
-        !self.legacy_occurrences.is_empty()
-            && self
-                .insertion_ids()
-                .map(|id| id.occurrence)
-                .ne(self.legacy_occurrences.iter().copied())
+        let stable = self.insertion_ids().map(|id| id.occurrence);
+        !self.legacy_occurrences.is_empty() && stable.ne(self.legacy_occurrences.iter().copied())
     }
 
     // On disk the moves use consecutive IDs and the side list holds stable IDs, in insertion order.
@@ -322,22 +319,23 @@ impl RuleOverlay {
 
     /// Keep the placement used by earlier versions in sync with the current profile.
     pub fn refresh_fallback_anchors(&mut self, base: &[String]) {
-        if self.has_insertions() {
-            self.replay(base, PlacementMode::Meow);
-        }
+        self.replay(base, false);
     }
 
-    fn replay(&mut self, base: &[String], mode: PlacementMode) {
+    fn replay(&mut self, base: &[String], reorder: bool) {
+        let insertions = self.has_insertions();
+        if !reorder && !insertions {
+            return;
+        }
+        let mode = PlacementMode::Meow;
         // Unreferenced runs never change order. One gap preserves their position for no-op detection.
-        let mut tracked: BTreeMap<_, _> = self
-            .move_refs()
-            .map(|id| (id.rule.as_str(), 0usize))
-            .collect();
+        let refs = self.move_refs().map(|id| (id.rule.as_str(), 0usize));
+        let mut tracked: BTreeMap<_, _> = refs.collect();
         let mut items = Vec::with_capacity(base.len() + self.added_rules.len());
         let mut gap = false;
         for raw in lines(base, &[]) {
             let relevant = tracked.contains_key(raw) || fallback_kind(raw, mode);
-            if relevant || (mode == PlacementMode::Standard && !gap) {
+            if relevant || (reorder && !gap) {
                 items.push((0, raw));
             }
             gap = !relevant;
@@ -351,8 +349,8 @@ impl RuleOverlay {
             }
         }
         drop(next);
-        let original = (mode == PlacementMode::Standard).then(|| items.clone());
-        if mode == PlacementMode::Meow {
+        let mut original = reorder.then(|| items.clone());
+        if insertions {
             // Legacy insertions are the last copies, regardless of their stable IDs.
             let legacy = |id: &RuleRef| {
                 let count = tracked.get_mut(id.rule.as_str())?;
@@ -364,24 +362,30 @@ impl RuleOverlay {
             self.legacy_occurrences.reverse();
         }
         let disabled = disabled_index(&self.disabled_rules);
+        let mut keep = Vec::new();
         for mv in &mut self.moves {
             let target = mv.apply(&mut items, mode, &disabled, |k| *k);
+            if let Some(order) = &mut original {
+                if mv.placement.is_insertion() {
+                    mv.apply(order, mode, &disabled, |k| *k);
+                }
+                keep.push(mv.placement.is_insertion() || target.is_none());
+            }
             if let RulePlacement::BeforeFirstFallback { anchor } = &mut mv.placement {
                 let (occurrence, raw) = target.map(|i| items[i]).unwrap_or_else(|| mv.rule.key());
                 *anchor = Some(RuleRef::new(raw, occurrence));
             }
         }
         if original.as_ref() == Some(&items) {
-            // A missing rule or anchor may return on the next subscription refresh.
-            let missing = |id: &RuleRef| !id.rule.is_empty() && !items.contains(&id.key());
-            self.moves
-                .retain(|mv| missing(&mv.rule) || mv.placement.anchor().is_some_and(missing));
+            // Keep insertions and dormant edits. A replaced fallback can still be an active anchor.
+            let mut keep = keep.into_iter();
+            self.moves.retain(|_| keep.next().unwrap_or_default());
         }
     }
 
     /// Records a rule reorder and prunes superseded earlier moves of the same rule.
     pub fn record_move(&mut self, rule: RuleRef, placement: RulePlacement, base_rules: &[String]) {
-        if placement.anchor() == Some(&rule) {
+        if rule.rule.is_empty() || placement.anchor() == Some(&rule) {
             return;
         }
         let barrier = self.moves.iter().rposition(|mv| {
@@ -389,16 +393,18 @@ impl RuleOverlay {
                 || (mv.rule != rule && mv.placement.anchor() == Some(&rule))
         });
         let start = barrier.map_or(0, |i| i + 1);
-        self.moves
-            .extract_if(start.., |mv| mv.rule == rule)
-            .for_each(drop);
+        let copies = |raw: &str| {
+            lines(base_rules, &self.added_rules)
+                .filter(|&r| r == raw)
+                .count()
+        };
+        let present = |id: &RuleRef| id.occurrence < copies(&id.rule);
+        let superseded =
+            |mv: &mut RuleMove| mv.rule == rule && mv.placement.anchor().is_none_or(present);
+        self.moves.extract_if(start.., superseded).for_each(drop);
+        let reorder = !self.insertion_ids().any(|id| *id == rule);
         self.moves.push(RuleMove { rule, placement });
-
-        if self.has_insertions() {
-            self.replay(base_rules, PlacementMode::Meow);
-        } else {
-            self.replay(base_rules, PlacementMode::Standard);
-        }
+        self.replay(base_rules, reorder);
     }
 
     pub fn set_disabled(&mut self, rule: RuleRef, disabled: bool) {
@@ -795,11 +801,8 @@ pub fn rule_references_provider(rule: &str, names: &HashSet<String>) -> bool {
         if kind.eq_ignore_ascii_case("RULE-SET") {
             return names.contains(rest.split(',').next().unwrap_or_default().trim());
         }
-        if depth == 0
-            || !["AND", "OR", "NOT", "SUB-RULE"]
-                .iter()
-                .any(|k| kind.eq_ignore_ascii_case(k))
-        {
+        let nested = ["AND", "OR", "NOT", "SUB-RULE"];
+        if depth == 0 || !nested.iter().any(|k| kind.eq_ignore_ascii_case(k)) {
             return false;
         }
         let condition = strip_outer_parens(split_top_level(rest, ",").next().unwrap_or_default());
@@ -1587,6 +1590,75 @@ mod tests {
             assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
             assert_eq!(overlay.moves.len(), 1);
         }
+    }
+
+    #[test]
+    fn restoring_a_visible_rule_preserves_its_missing_anchor_and_custom_insertions() {
+        let hidden = "RULE-SET,news,REJECT";
+        let full = strs(&["A", hidden, "B", "MATCH,DIRECT"]);
+        let visible = strs(&["A", "B", "MATCH,DIRECT"]);
+        for (anchor, insert) in [(true, false), (false, true), (true, true)] {
+            let mut overlay = RuleOverlay::default();
+            let b = RuleRef::new("B", 0);
+            if anchor {
+                overlay.record_move(
+                    b.clone(),
+                    RulePlacement::Before {
+                        anchor: RuleRef::new(hidden, 0),
+                    },
+                    &full,
+                );
+            }
+            if insert {
+                overlay.insert_user_rule("C", &full);
+            }
+            overlay.set_disabled(RuleRef::new("A", 0), true);
+            let expected = apply_meow_rule_overlay(&full, Some(&overlay));
+            let prior = apply_meow_rule_overlay(&visible, Some(&overlay));
+            overlay.record_move(b.clone(), RulePlacement::Top, &visible);
+            assert_eq!(
+                apply_meow_rule_overlay(&visible, Some(&overlay)).entries[0].id,
+                b
+            );
+            overlay.record_move(
+                b,
+                RulePlacement::After {
+                    anchor: RuleRef::new("A", 0),
+                },
+                &visible,
+            );
+            assert_eq!(apply_meow_rule_overlay(&visible, Some(&overlay)), prior);
+            assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
+        }
+    }
+
+    #[test]
+    fn replacing_a_fallback_keeps_the_replacement_editable() {
+        let base = strs(&["A", "MATCH,DIRECT", "B"]);
+        let changed = strs(&["A", "MATCH,REJECT", "B"]);
+        let mut overlay = RuleOverlay::default();
+        let b = RuleRef::new("B", 0);
+        overlay.record_move(
+            b.clone(),
+            RulePlacement::Before {
+                anchor: RuleRef::new(&base[1], 0),
+            },
+            &base,
+        );
+        assert_eq!(
+            apply_meow_rule_overlay(&changed, Some(&overlay)).raw_rules(),
+            ["A", "B", "MATCH,REJECT"]
+        );
+        overlay.record_move(
+            RuleRef::new(&changed[1], 0),
+            RulePlacement::Before { anchor: b },
+            &changed,
+        );
+        assert_eq!(
+            apply_meow_rule_overlay(&changed, Some(&overlay)).raw_rules(),
+            changed
+        );
+        assert!(overlay.moves.is_empty());
     }
 
     #[test]
