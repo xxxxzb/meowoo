@@ -323,8 +323,9 @@ impl RuleOverlay {
     }
 
     fn replay(&mut self, base: &[String], reorder: bool) {
-        let insertions = self.has_insertions();
-        if !reorder && !insertions {
+        let last = self.moves.iter().rposition(|m| m.placement.is_insertion());
+        let start = last.map_or(0, |i| i + 1);
+        if !reorder && last.is_none() {
             return;
         }
         let mode = PlacementMode::Meow;
@@ -349,8 +350,7 @@ impl RuleOverlay {
             }
         }
         drop(next);
-        let mut original = reorder.then(|| items.clone());
-        if insertions {
+        if last.is_some() {
             // Legacy insertions are the last copies, regardless of their stable IDs.
             let legacy = |id: &RuleRef| {
                 let count = tracked.get_mut(id.rule.as_str())?;
@@ -362,24 +362,30 @@ impl RuleOverlay {
             self.legacy_occurrences.reverse();
         }
         let disabled = disabled_index(&self.disabled_rules);
-        let mut keep = Vec::new();
-        for mv in &mut self.moves {
-            let target = mv.apply(&mut items, mode, &disabled, |k| *k);
-            if let Some(order) = &mut original {
-                if mv.placement.is_insertion() {
-                    mv.apply(order, mode, &disabled, |k| *k);
-                }
-                keep.push(mv.placement.is_insertion() || target.is_none());
+        let mut prior = None;
+        for (i, mv) in self.moves.iter_mut().enumerate() {
+            if reorder && i == start {
+                prior = Some(items.clone());
             }
+            let target = mv.apply(&mut items, mode, &disabled, |k| *k);
             if let RulePlacement::BeforeFirstFallback { anchor } = &mut mv.placement {
                 let (occurrence, raw) = target.map(|i| items[i]).unwrap_or_else(|| mv.rule.key());
                 *anchor = Some(RuleRef::new(raw, occurrence));
             }
         }
-        if original.as_ref() == Some(&items) {
-            // Keep insertions and dormant edits. A replaced fallback can still be an active anchor.
-            let mut keep = keep.into_iter();
-            self.moves.retain(|_| keep.next().unwrap_or_default());
+        // An undo can return to any earlier order. Preserve dormant edits and all insertions.
+        if let Some(mut order) = prior {
+            let mut remaining = self.moves.len() - start;
+            let mut restored = false;
+            self.moves
+                .extract_if(start.., |mv| {
+                    remaining -= 1;
+                    let same = order == items;
+                    let active = mv.apply(&mut order, mode, &disabled, |k| *k).is_some();
+                    restored |= same && (remaining == 0 || order != items);
+                    active && restored
+                })
+                .for_each(drop);
         }
     }
 
@@ -393,12 +399,8 @@ impl RuleOverlay {
                 || (mv.rule != rule && mv.placement.anchor() == Some(&rule))
         });
         let start = barrier.map_or(0, |i| i + 1);
-        let copies = |raw: &str| {
-            lines(base_rules, &self.added_rules)
-                .filter(|&r| r == raw)
-                .count()
-        };
-        let present = |id: &RuleRef| id.occurrence < copies(&id.rule);
+        let rules = || lines(base_rules, &self.added_rules);
+        let present = |id: &RuleRef| id.occurrence < rules().filter(|&r| r == id.rule).count();
         let superseded =
             |mv: &mut RuleMove| mv.rule == rule && mv.placement.anchor().is_none_or(present);
         self.moves.extract_if(start.., superseded).for_each(drop);
@@ -1628,6 +1630,61 @@ mod tests {
                 &visible,
             );
             assert_eq!(apply_meow_rule_overlay(&visible, Some(&overlay)), prior);
+            assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
+        }
+    }
+
+    #[test]
+    fn undo_preserves_earlier_edits_and_priority_across_missing_providers() {
+        let full = strs(&["A", "RULE-SET,news,REJECT", "B", "C", "D", "MATCH,DIRECT"]);
+        let visible = strs(&["A", "B", "C", "D", "MATCH,DIRECT"]);
+        let id = |name: &str| RuleRef::new(name, 0);
+        for insert in [false, true] {
+            for move_back in ["A", "B"] {
+                let mut overlay = RuleOverlay::default();
+                overlay.record_move(id("D"), RulePlacement::Before { anchor: id("C") }, &full);
+                if insert {
+                    overlay.insert_user_rule("E", &full);
+                }
+                let expected = apply_meow_rule_overlay(&full, Some(&overlay));
+                let prior = apply_meow_rule_overlay(&visible, Some(&overlay));
+                overlay.record_move(id("B"), RulePlacement::Top, &visible);
+                assert_eq!(
+                    apply_meow_rule_overlay(&visible, Some(&overlay)).entries[0].id,
+                    id("B")
+                );
+                let placement = if move_back == "B" {
+                    RulePlacement::After { anchor: id("A") }
+                } else {
+                    RulePlacement::Top
+                };
+                overlay.record_move(id(move_back), placement, &visible);
+                assert_eq!(apply_meow_rule_overlay(&visible, Some(&overlay)), prior);
+                assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn undo_keeps_an_earlier_move_that_only_matters_when_the_provider_returns() {
+        let full = strs(&["RULE-SET,news,REJECT", "A", "B", "C", "MATCH,DIRECT"]);
+        let visible = &full[1..];
+        let id = |s: &str| RuleRef::new(s, 0);
+        for move_back in ["C", "B"] {
+            let mut overlay = RuleOverlay::default();
+            overlay.record_move(id("A"), RulePlacement::Top, &full);
+            let expected = apply_meow_rule_overlay(&full, Some(&overlay));
+            overlay.record_move(id("C"), RulePlacement::Before { anchor: id("B") }, visible);
+            let placement = if move_back == "C" {
+                RulePlacement::After { anchor: id("B") }
+            } else {
+                RulePlacement::Before { anchor: id("C") }
+            };
+            overlay.record_move(id(move_back), placement, visible);
+            assert_eq!(
+                apply_meow_rule_overlay(visible, Some(&overlay)).raw_rules(),
+                visible
+            );
             assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
         }
     }
