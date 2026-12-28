@@ -25,6 +25,10 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 
 </div>
 
+## Why the name "Meowoo"?
+
+**Meowoo** comes from the [meow-rs](https://github.com/meow-rs/meow-rs) core underneath, with a gentle extra `"oo"` stretched onto the end—a soft, playful *"meowoo~"*.
+
 ## Download and install
 
 Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. Version 0.10.5 includes [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0.
@@ -259,8 +263,6 @@ Use [release-macos.sh](scripts/release-macos.sh) with `--prepare` to build and v
 ---
 
 ## Architecture
-
-Meowoo takes its name from the [meow-rs](https://github.com/meow-rs/meow-rs) core it manages.
 
 Meowoo uses a **same-bundle dual-binary architecture** (`Meowoo.app/Contents/MacOS/meowoo` + `Meowoo.app/Contents/MacOS/meowoo-window`):
 
