@@ -1,10 +1,8 @@
 use super::*;
-use meowoo_core_manager::config_gen::runtime_dialers;
+use meowoo_core_manager::config_gen::{RuleSource, runtime_dialers};
 use meowoo_model::{
     ResolvedRule, ResolvedRules, RuleEntry, RuleOverlay, RuleRef, RulesSnapshot,
-    rule_overlay::{
-        apply_legacy_meow_rule_overlay, apply_meow_rule_overlay, first_fallback, is_fallback,
-    },
+    rule_overlay::{apply_legacy_meow_rule_overlay, first_fallback, is_fallback},
 };
 use std::{borrow::Cow, collections::BTreeMap, io};
 
@@ -353,8 +351,9 @@ impl<S: BackendServices> Runtime<S> {
             return Ok(());
         }
         let profile = load_active_profile_yaml(&self.dirs, settings)?;
-        let base = extract_base_rules(profile.as_deref())?;
-        let current = apply_meow_rule_overlay(&base, Some(overlay))
+        let source = RuleSource::parse(profile.as_deref())?;
+        let current = source
+            .resolve(Some(overlay))
             .with_prefix_rules(self.system_hosts.direct_rules());
         let live = core.rules().await?;
         let target = RuleTarget::Editable(&current);
@@ -375,7 +374,8 @@ impl<S: BackendServices> Runtime<S> {
         if !may_have_lost_anchor {
             return Ok(());
         }
-        let mut legacy = apply_legacy_meow_rule_overlay(&base, Some(overlay))
+        let mut legacy = source
+            .project(apply_legacy_meow_rule_overlay(&source.base, Some(overlay)))
             .with_prefix_rules(current.prefix_rules);
         if legacy.entries == current.entries || !RuleTarget::Editable(&legacy).matches(&live.rules)
         {
@@ -383,7 +383,7 @@ impl<S: BackendServices> Runtime<S> {
         }
         let moves = handoff_moves(overlay, &legacy.entries, &current.entries)
             .ok_or("无法确定规则移动位置")?;
-        drop((current.entries, base, live));
+        drop((current.entries, source, live));
         let previous = read_adopted_config(&self.dirs, &legacy)?;
         let yaml = self.render_runtime(settings, profile.as_deref())?;
         confirm_rule_state(core, &legacy).await?;
@@ -486,9 +486,11 @@ impl<S: BackendServices> Runtime<S> {
         edit: RuleEdit<'_>,
     ) -> Result<(RulesSnapshot, Option<usize>), ()> {
         let profile = profile_or_notify(&self.dirs, &self.settings, &self.emit)?;
-        let base = extract_base_rules(profile.as_deref())
+        let source = RuleSource::parse(profile.as_deref())
             .map_err(|err| self.emit.error("读取规则失败", &err))?;
-        let mut current = apply_meow_rule_overlay(&base, self.settings.active_rule_overlay())
+        let base = &source.base;
+        let mut current = source
+            .resolve(self.settings.active_rule_overlay())
             .with_prefix_rules(self.system_hosts.direct_rules());
         let stale = || self.emit.warn("规则列表已变化，请重新加载配置");
         let mut slots = Vec::with_capacity(before.rules.len());
@@ -526,7 +528,7 @@ impl<S: BackendServices> Runtime<S> {
                 overlay.set_disabled(managed(index)?, disabled);
                 let entry = slots[index] - current.prefix_rules.len();
                 current.entries[entry].disabled = disabled;
-                overlay.refresh_fallback_anchors(&base);
+                overlay.refresh_fallback_anchors(base);
             }
             RuleEdit::Move { from, to } => {
                 let moved = managed(from)?;
@@ -539,9 +541,13 @@ impl<S: BackendServices> Runtime<S> {
                 } else {
                     RulePlacement::Before { anchor }
                 };
-                overlay.record_move(moved, placement, &base);
+                overlay.record_move(moved, placement, base);
             }
             RuleEdit::Add(raw) => {
+                if source.rejects(raw) {
+                    self.emit.warn("规则集不可用，请检查订阅配置");
+                    return Err(());
+                }
                 let Some((kind, _)) = raw.split_once(',').filter(|_| !raw.contains(['\n', '\r']))
                 else {
                     self.emit
@@ -554,7 +560,7 @@ impl<S: BackendServices> Runtime<S> {
                     return Err(());
                 }
                 added = Some(fallback.unwrap_or(tail));
-                overlay.insert_user_rule(raw, &base);
+                overlay.insert_user_rule(raw, base);
             }
         }
         let rebuild = !matches!(edit, RuleEdit::Toggle { .. }) || !overlay.moves.is_empty();
@@ -568,7 +574,7 @@ impl<S: BackendServices> Runtime<S> {
         let previous = self.previous_config()?;
         let original = match previous.as_deref() {
             Some(yaml) if verify_runtime_rules(yaml, &current).is_ok() => Cow::Borrowed(yaml),
-            None if profile.is_none() && current.iter_raw_rules().eq(&base) => {
+            None if profile.is_none() && current.iter_raw_rules().eq(base) => {
                 Cow::Owned(render(&self.settings)?)
             }
             _ => {
@@ -579,11 +585,11 @@ impl<S: BackendServices> Runtime<S> {
         let skipped = current.entries.len() + current.prefix_rules.len() != tail;
         let mut reordered = false;
         if rebuild {
-            let updated = apply_meow_rule_overlay(&base, next.active_rule_overlay());
+            let updated = source.resolve(next.active_rule_overlay());
             reordered = rule_ids(&current.entries).ne(rule_ids(&updated.entries));
             current.entries = updated.entries;
         }
-        drop((base, profile));
+        drop((source, profile));
         let mut disk = ConfigWrite::default();
         let result = async {
             match edit {
@@ -1109,6 +1115,7 @@ pub(super) fn save_or_notify(dirs: &AppDirs, settings: &AppSettings, emit: &Emit
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meowoo_model::rule_overlay::apply_meow_rule_overlay;
 
     #[test]
     fn handoff_moves_match_remove_insert_and_reverse_each_applied_prefix() {

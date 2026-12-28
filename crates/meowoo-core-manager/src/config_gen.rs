@@ -291,7 +291,7 @@ fn prune_dns_sets(dns: &mut Map<String, Value>, removed: &HashSet<String>) {
     );
 }
 
-fn take_base_rules(sub: &mut Map<String, Value>) -> impl Iterator<Item = String> + use<> {
+fn take_base_rules(sub: &mut Map<String, Value>) -> RuleSource {
     let removed = sanitize_providers(sub, "rule-providers");
     if !removed.is_empty() {
         if let Some(Value::Object(dns)) = sub.get_mut("dns") {
@@ -308,16 +308,44 @@ fn take_base_rules(sub: &mut Map<String, Value>) -> impl Iterator<Item = String>
     }
     let rules = take_array(sub, "rules");
     let fallback = rules.is_none() || !removed.is_empty();
-    let mut lines = rules
+    let mut base: Vec<_> = rules
         .unwrap_or_default()
         .into_iter()
-        .filter_map(move |rule| match rule {
+        .filter_map(|rule| match rule {
             Value::String(line) if !rule_references_provider(&line, &removed) => Some(line),
             _ => None,
         })
-        .peekable();
-    let bootstrap = fallback && lines.peek().is_none();
-    lines.chain(bootstrap.then(|| DEFAULT_BOOTSTRAP_RULE.to_owned()))
+        .collect();
+    if fallback && base.is_empty() {
+        base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
+    }
+    RuleSource { base, removed }
+}
+
+pub struct RuleSource {
+    pub base: Vec<String>,
+    removed: HashSet<String>,
+}
+
+impl RuleSource {
+    pub fn parse(yaml: Option<&str>) -> ConfigResult<Self> {
+        Ok(take_base_rules(&mut parse_subscription_map(yaml)?))
+    }
+
+    pub fn rejects(&self, rule: &str) -> bool {
+        rule_references_provider(rule, &self.removed)
+    }
+
+    pub fn project(&self, mut rules: ResolvedRules) -> ResolvedRules {
+        if !self.removed.is_empty() {
+            rules.entries.retain(|e| !self.rejects(e.raw()));
+        }
+        rules
+    }
+
+    pub fn resolve(&self, overlay: Option<&RuleOverlay>) -> ResolvedRules {
+        self.project(apply_meow_rule_overlay(&self.base, overlay))
+    }
 }
 
 fn take_array(sub: &mut Map<String, Value>, key: &str) -> Option<Vec<Value>> {
@@ -329,8 +357,7 @@ fn take_array(sub: &mut Map<String, Value>, key: &str) -> Option<Vec<Value>> {
 
 /// Returns the base rules used for online edits, after dropping references to rejected providers.
 pub fn extract_base_rules(subscription_yaml: Option<&str>) -> ConfigResult<Vec<String>> {
-    let mut map = parse_subscription_map(subscription_yaml)?;
-    Ok(take_base_rules(&mut map).collect())
+    Ok(RuleSource::parse(subscription_yaml)?.base)
 }
 
 /// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
@@ -338,8 +365,7 @@ pub fn resolve_runtime_rules(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
 ) -> ConfigResult<ResolvedRules> {
-    let base = extract_base_rules(subscription_yaml)?;
-    Ok(apply_meow_rule_overlay(&base, overlay))
+    Ok(RuleSource::parse(subscription_yaml)?.resolve(overlay))
 }
 
 /// Resolves the merged runtime rule list preceded by highest-priority `/etc/hosts` `DIRECT` rules.
@@ -783,7 +809,7 @@ fn render_config(
         });
         out.insert("tun", tun);
     }
-    let base = take_base_rules(&mut sub);
+    let source = take_base_rules(&mut sub);
     if settings.dns_strategy == DnsConfigStrategy::Subscription {
         if let Some(mut hosts) = sub.remove("hosts").and_then(subscription_hosts) {
             apply_system_hosts_overrides(&mut hosts, system_hosts);
@@ -844,18 +870,12 @@ fn render_config(
     drop(sub);
     let prefix = system_hosts.direct_rules().into_iter().map(Value::String);
     let rules = if let Some(overlay) = overlay.filter(|o| !o.is_empty()) {
-        let base: Vec<_> = base.collect();
-        let resolved = apply_meow_rule_overlay(&base, Some(overlay));
+        let entries = source.resolve(Some(overlay)).entries;
         prefix
-            .chain(
-                resolved
-                    .entries
-                    .into_iter()
-                    .map(|e| Value::String(e.id.rule)),
-            )
+            .chain(entries.into_iter().map(|e| Value::String(e.id.rule)))
             .collect()
     } else {
-        let lines = base.filter_map(|mut line| {
+        let lines = source.base.into_iter().filter_map(|mut line| {
             line.truncate(line.trim_end().len());
             let start = line.len() - line.trim_start().len();
             if start > 0 {
@@ -3158,6 +3178,78 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
     }
 
     #[test]
+    fn rejected_providers_hide_saved_rules_until_the_subscription_recovers() {
+        let yaml = r#"
+proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
+rule-providers:
+  news: {type: http, behavior: domain, url: https://example.org/news, path: providers/news}
+rules: ['RULE-SET,news,REJECT', 'MATCH,DIRECT']
+"#;
+        let conflict = yaml.replace("type: http, behavior", "type: http, Type: file, behavior");
+        let base = extract_base_rules(Some(yaml)).unwrap();
+        let mut prefs = AppSettings {
+            active_subscription_id: Some("daily".into()),
+            subscriptions: vec![meowoo_model::SubscriptionMeta {
+                id: "daily".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let overlay = prefs.active_rule_overlay_mut();
+        let nested = "AND,((NETWORK,tcp),(RULE-SET,news)),REJECT";
+        let direct = "RULE-SET,news,DIRECT";
+        let local = "DOMAIN,local.example,DIRECT";
+        for rule in [nested, direct, local] {
+            overlay.insert_user_rule(rule, &base);
+        }
+        overlay.set_disabled(meowoo_model::RuleRef::new(direct, 0), true);
+        overlay.set_disabled(meowoo_model::RuleRef::new(local, 0), true);
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        let prefs: AppSettings = serde_json::from_slice(&saved).unwrap();
+        let hosts = SystemHostsSnapshot::default();
+        for (body, expected, flags) in [
+            (
+                conflict.as_str(),
+                vec![local, "MATCH,DIRECT"],
+                vec![true, false],
+            ),
+            (
+                yaml,
+                vec![
+                    "RULE-SET,news,REJECT",
+                    nested,
+                    direct,
+                    local,
+                    "MATCH,DIRECT",
+                ],
+                vec![false, false, true, true, false],
+            ),
+        ] {
+            let (mut profile, _) = Profile::parse(body).unwrap();
+            let candidate = profile
+                .render_candidate(&prefs, OutboundMode::Rule, Some("daily"), &hosts, false)
+                .unwrap();
+            let reload = build_runtime_config_with_system_hosts(
+                &prefs,
+                OutboundMode::Rule,
+                false,
+                Some(body),
+                &hosts,
+            )
+            .unwrap();
+            for runtime in [candidate, reload] {
+                let doc = parse_yaml_no_duplicate_keys(&runtime).unwrap();
+                assert_eq!(doc["rules"], json!(expected));
+                assert_eq!(doc["rule-providers"]["news"].is_object(), body == yaml);
+            }
+            let resolved = resolve_runtime_rules(Some(body), prefs.active_rule_overlay()).unwrap();
+            assert_eq!(resolved.raw_rules(), expected);
+            assert!(resolved.entries.iter().map(|e| e.disabled).eq(flags));
+        }
+        assert_eq!(serde_json::to_vec(&prefs).unwrap(), saved);
+    }
+
+    #[test]
     fn removed_rule_providers_do_not_survive_inside_sub_rules_or_logical_conditions() {
         let sub = r#"
 proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
@@ -3327,7 +3419,7 @@ rules: ['MATCH,edge']
                 "fallback-filter":{"domain":["+.old", "rule-set:old", "rule-set:one,old"]}
             }
         });
-        let _ = take_base_rules(map.as_object_mut().unwrap()).count();
+        take_base_rules(map.as_object_mut().unwrap());
         assert_eq!(
             map["dns"]["fake-ip-filter"],
             json!([

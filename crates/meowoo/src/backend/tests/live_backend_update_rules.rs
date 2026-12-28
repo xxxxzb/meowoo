@@ -394,6 +394,83 @@ async fn handoff_without_overlay_blocks_edits_when_raw_rules_differ() {
 }
 
 #[tokio::test]
+async fn rejected_providers_do_not_block_edits_or_erase_saved_rules_on_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let Ok(binary) = CoreStore::new(dirs.clone(), None).resolve_binary() else {
+        eprintln!("skipping rejected provider edits: no meow binary installed");
+        return;
+    };
+    let profile = format!(
+        "rule-providers: {{news: {{type: http, Type: file, url: 'https://example.org/news'}}}}\nrules: ['{BASE}', 'MATCH,DIRECT']\n"
+    );
+    let hidden = "AND,((NETWORK,tcp),(RULE-SET,news)),REJECT";
+    let mut settings = subscription_settings();
+    let overlay = settings.active_rule_overlay_mut();
+    overlay.insert_user_rule(hidden, &[BASE.into(), "MATCH,DIRECT".into()]);
+    overlay.set_disabled(RuleRef::new(BASE, 0), true);
+    save_settings(&dirs, &settings).unwrap();
+    atomic_write_private(&dirs.profile_path(SUB), profile.as_bytes()).unwrap();
+    let yaml = meowoo_core_manager::build_runtime_config(
+        &settings,
+        OutboundMode::Rule,
+        false,
+        Some(&profile),
+    )
+    .unwrap();
+    atomic_write_private(&dirs.config_yaml, yaml.as_bytes()).unwrap();
+    let (emit, _events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &settings, &Arc::default(), &emit);
+    let client = make_core_client(&dirs, ensure_secret_file(&dirs).unwrap());
+    rt.client = Some(client.clone());
+    let mut core = ManagedCore::spawn(&binary, &dirs).unwrap();
+    health_check(&client, settings.mixed_port.get(), Duration::from_secs(5))
+        .await
+        .unwrap();
+    rt.sync_adopted_rules(&client, &settings).await.unwrap();
+    let initial = client.rules().await.unwrap();
+    assert_eq!(payloads(&initial), ["example.test", ""]);
+    assert!(initial.rules[0].extra.disabled);
+    let append = |rule: &str, request_id| UiCommand::AppendRule {
+        request_id,
+        subscription_id: Some(SUB.into()),
+        rule: rule.into(),
+    };
+    rt.handle_command(append("RULE-SET,news,DIRECT", 1)).await;
+    assert_eq!(
+        settings.active_rule_overlay(),
+        rt.settings.active_rule_overlay()
+    );
+    assert_eq!(
+        rule_summary(&client.rules().await.unwrap()),
+        rule_summary(&initial)
+    );
+    rt.handle_command(append(NEW, 2)).await;
+    let after = client.rules().await.unwrap();
+    assert_eq!(payloads(&after), ["example.test", "unrelated.test", ""]);
+    assert!(after.rules[0].extra.disabled);
+    rt.handle_command(UiCommand::ToggleRule {
+        revision: after.edit_revision(Some(SUB)),
+        index: 1,
+        disabled: true,
+    })
+    .await;
+    assert!(client.rules().await.unwrap().rules[1].extra.disabled);
+    core.stop_gracefully().await;
+    let saved = crate::load_settings_with_env(&dirs, false, None);
+    assert_eq!(
+        saved.active_rule_overlay().unwrap().added_rules,
+        [hidden, NEW]
+    );
+    let disk = std::fs::read_to_string(&dirs.config_yaml).unwrap();
+    assert_eq!(
+        extract_base_rules(Some(&disk)).unwrap(),
+        [BASE, NEW, "MATCH,DIRECT"]
+    );
+}
+
+#[tokio::test]
 async fn edits_resume_after_reloading_cidr_rules_and_restarting_the_core() {
     let tmp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(tmp.path().join("app"));
