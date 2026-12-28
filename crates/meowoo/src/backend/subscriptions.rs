@@ -1114,9 +1114,9 @@ impl<S: BackendServices> Runtime<S> {
             .get_mut(id)
             .and_then(|state| state.rule_overlay.as_mut())
             && overlay.has_insertions()
-            && let Ok(base) = extract_base_rules(Some(body))
+            && let Ok(source) = RuleSource::parse(Some(body))
         {
-            overlay.refresh_fallback_anchors(&base);
+            overlay.refresh_fallback_anchors(&source.base);
         }
         let path = self.dirs.profile_path(id);
         let previous = match if_present(std::fs::read(&path)) {

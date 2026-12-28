@@ -1,5 +1,5 @@
 use super::*;
-use meowoo_core_manager::config_gen::{RuleSource, runtime_dialers};
+use meowoo_core_manager::config_gen::runtime_dialers;
 use meowoo_model::{
     ResolvedRule, ResolvedRules, RuleEntry, RuleOverlay, RuleRef, RulesSnapshot,
     rule_overlay::{apply_legacy_meow_rule_overlay, first_fallback, is_fallback},
@@ -1038,15 +1038,15 @@ pub(crate) fn migrate_rule_placements(dirs: &AppDirs, settings: &mut AppSettings
         if !overlay.needs_fallback_migration() {
             continue;
         }
-        let base = if id == meowoo_model::BOOTSTRAP_RULE_SCOPE {
-            extract_base_rules(None).ok()
+        let source = if id == meowoo_model::BOOTSTRAP_RULE_SCOPE {
+            RuleSource::parse(None).ok()
         } else {
             read_profile(dirs, id)
                 .ok()
-                .and_then(|yaml| extract_base_rules(Some(&yaml)).ok())
+                .and_then(|yaml| RuleSource::parse(Some(&yaml)).ok())
         };
-        if let Some(base) = base {
-            overlay.refresh_fallback_anchors(&base);
+        if let Some(source) = source {
+            overlay.refresh_fallback_anchors(&source.base);
             changed = true;
         } else {
             // Store a readable placeholder once. Missing occurrence metadata keeps migration pending.

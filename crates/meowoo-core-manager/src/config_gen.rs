@@ -300,29 +300,31 @@ fn take_base_rules(sub: &mut Map<String, Value>) -> RuleSource {
         if let Some(Value::Object(groups)) = sub.get_mut("sub-rules") {
             for lines in groups.values_mut().filter_map(Value::as_array_mut) {
                 lines.retain(|v| {
-                    !v.as_str()
-                        .is_some_and(|s| rule_references_provider(s, &removed))
+                    v.as_str()
+                        .is_none_or(|s| !rule_references_provider(s, &removed))
                 });
             }
         }
     }
     let rules = take_array(sub, "rules");
     let fallback = rules.is_none() || !removed.is_empty();
-    let mut base: Vec<_> = rules
+    let base = rules
         .unwrap_or_default()
         .into_iter()
         .filter_map(|rule| match rule {
-            Value::String(line) if !rule_references_provider(&line, &removed) => Some(line),
+            Value::String(line) => Some(line),
             _ => None,
         })
         .collect();
-    if fallback && base.is_empty() {
-        base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
+    let mut source = RuleSource { base, removed };
+    if fallback && source.base.iter().all(|r| source.rejects(r)) {
+        source.base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
     }
-    RuleSource { base, removed }
+    source
 }
 
 pub struct RuleSource {
+    /// Replay edits against all anchors before hiding rules for rejected providers.
     pub base: Vec<String>,
     removed: HashSet<String>,
 }
@@ -334,6 +336,12 @@ impl RuleSource {
 
     pub fn rejects(&self, rule: &str) -> bool {
         rule_references_provider(rule, &self.removed)
+    }
+
+    fn visible(self) -> impl Iterator<Item = String> {
+        self.base
+            .into_iter()
+            .filter(move |r| !rule_references_provider(r, &self.removed))
     }
 
     pub fn project(&self, mut rules: ResolvedRules) -> ResolvedRules {
@@ -349,15 +357,12 @@ impl RuleSource {
 }
 
 fn take_array(sub: &mut Map<String, Value>, key: &str) -> Option<Vec<Value>> {
-    match sub.remove(key)? {
-        Value::Array(items) => Some(items),
-        _ => None,
-    }
+    sub.remove(key)?.as_array_mut().map(std::mem::take)
 }
 
-/// Returns the base rules used for online edits, after dropping references to rejected providers.
+/// Returns base rules visible to the runtime after filtering rejected providers.
 pub fn extract_base_rules(subscription_yaml: Option<&str>) -> ConfigResult<Vec<String>> {
-    Ok(RuleSource::parse(subscription_yaml)?.base)
+    Ok(RuleSource::parse(subscription_yaml)?.visible().collect())
 }
 
 /// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
@@ -875,12 +880,9 @@ fn render_config(
             .chain(entries.into_iter().map(|e| Value::String(e.id.rule)))
             .collect()
     } else {
-        let lines = source.base.into_iter().filter_map(|mut line| {
+        let lines = source.visible().filter_map(|mut line| {
             line.truncate(line.trim_end().len());
-            let start = line.len() - line.trim_start().len();
-            if start > 0 {
-                line.drain(..start);
-            }
+            line.drain(..line.len() - line.trim_start().len());
             (!line.is_empty()).then_some(Value::String(line))
         });
         prefix.chain(lines).collect()
@@ -3175,6 +3177,97 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
             extract_base_rules(Some(sub)).unwrap(),
             ["RULE-SET,feed,REJECT", "MATCH,Route"]
         );
+    }
+
+    #[test]
+    fn rejected_providers_preserve_legacy_priority_when_visible_moves_cancel() {
+        use meowoo_model::{RulePlacement, RuleRef};
+        let a = "DOMAIN,a.test,DIRECT";
+        let b = "DOMAIN,b.test,DIRECT";
+        let direct = "RULE-SET,news,DIRECT";
+        let reject = "RULE-SET,news,REJECT";
+        let valid = format!(
+            "rule-providers: {{news: {{type: http, behavior: domain, url: 'https://example.org/news'}}}}\nrules: ['{a}', '{b}', '{direct}', 'MATCH,DIRECT']"
+        );
+        let original = RuleSource::parse(Some(&valid)).unwrap();
+        let mut overlay = RuleOverlay::default();
+        overlay.record_append(reject);
+        overlay.record_move(
+            RuleRef::new(reject, 0),
+            RulePlacement::Before {
+                anchor: RuleRef::new(direct, 0),
+            },
+            &original.base,
+        );
+        let conflict = valid.replace("type: http", "type: http, Type: file");
+        let source = RuleSource::parse(Some(&conflict)).unwrap();
+        let id = RuleRef::new(b, 0);
+        overlay.record_move(id.clone(), RulePlacement::Top, &source.base);
+        assert_eq!(
+            source.resolve(Some(&overlay)).raw_rules(),
+            [b, a, "MATCH,DIRECT"]
+        );
+        overlay.record_move(
+            id,
+            RulePlacement::After {
+                anchor: RuleRef::new(a, 0),
+            },
+            &source.base,
+        );
+        let saved = serde_json::to_vec(&overlay).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            source.resolve(Some(&restored)).raw_rules(),
+            [a, b, "MATCH,DIRECT"]
+        );
+        assert_eq!(
+            original.resolve(Some(&restored)).raw_rules(),
+            [a, b, reject, direct, "MATCH,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn rejected_providers_match_trimmed_rule_set_members_unless_a_valid_sibling_exists() {
+        let direct = "RULE-SET, news ,REJECT";
+        let nested = "AND,((NETWORK,tcp),(RULE-SET, news )),DIRECT";
+        let mut overlay = RuleOverlay::default();
+        overlay.record_append(nested);
+        for valid in [false, true] {
+            let sibling = if valid {
+                "  news: {type: http, behavior: domain, url: 'https://example.org/news'}\n"
+            } else {
+                ""
+            };
+            let yaml = format!(
+                "rule-providers:\n  ' news ': {{type: file, path: providers/old}}\n{sibling}dns: {{nameserver-policy: {{'rule-set: news ': '1.1.1.1'}}}}\nrules: ['{direct}', 'MATCH,DIRECT']"
+            );
+            let source = RuleSource::parse(Some(&yaml)).unwrap();
+            assert_eq!(source.rejects(direct), !valid);
+            assert_eq!(source.rejects(nested), !valid);
+            let resolved = source.resolve(Some(&overlay));
+            assert_eq!(
+                resolved.raw_rules(),
+                if valid {
+                    vec![direct, "MATCH,DIRECT", nested]
+                } else {
+                    vec!["MATCH,DIRECT"]
+                }
+            );
+            let mut doc = parse_subscription_map(Some(&yaml)).unwrap();
+            take_base_rules(&mut doc);
+            assert_eq!(
+                doc["dns"]["nameserver-policy"]["rule-set: news "].is_string(),
+                valid
+            );
+            assert_eq!(
+                extract_base_rules(Some(&yaml)).unwrap(),
+                if valid {
+                    vec![direct, "MATCH,DIRECT"]
+                } else {
+                    vec!["MATCH,DIRECT"]
+                }
+            );
+        }
     }
 
     #[test]

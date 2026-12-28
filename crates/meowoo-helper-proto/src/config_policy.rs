@@ -1143,14 +1143,17 @@ pub fn sanitize_subscription_providers(
             subscription: true,
             ..ProviderPolicy::strict(section)
         };
+        let rule_sets = section == "rule-providers";
         entries.retain(|name, entry| {
             let valid = policy.normalize_in_place(name, entry).is_ok();
             if !valid {
-                removed.insert(name.clone());
+                let key = if rule_sets { name.trim() } else { name };
+                removed.insert(key.to_owned());
             }
             valid
         });
         if !entries.is_empty() {
+            removed.retain(|key| !entries.contains_key(key));
             return removed;
         }
     }

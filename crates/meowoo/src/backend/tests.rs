@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
+use meowoo_core_manager::extract_base_rules;
 use meowoo_model::{CoreStatus, PAC_AUTO_CONFIG_ENDPOINT, SystemProxyConflictKind};
 use meowoo_platform::{OsProxySnapshot, ProxyEndpoint};
 

@@ -21,8 +21,9 @@ use meowoo_core_manager::process::{
 };
 use meowoo_core_manager::{
     CoreStore, ReleaseClient, SubscriptionFetcher, SystemHostsFingerprint,
-    build_runtime_config_with_system_hosts, extract_base_rules, load_system_hosts_with_fingerprint,
-    read_system_hosts_from_path, resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
+    build_runtime_config_with_system_hosts, config_gen::RuleSource,
+    load_system_hosts_with_fingerprint, read_system_hosts_from_path,
+    resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
 };
 use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
