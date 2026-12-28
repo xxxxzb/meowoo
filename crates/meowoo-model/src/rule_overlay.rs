@@ -372,7 +372,10 @@ impl RuleOverlay {
             }
         }
         if original.as_ref() == Some(&items) {
-            self.moves.clear();
+            // A missing rule or anchor may return on the next subscription refresh.
+            let missing = |id: &RuleRef| !id.rule.is_empty() && !items.contains(&id.key());
+            self.moves
+                .retain(|mv| missing(&mv.rule) || mv.placement.anchor().is_some_and(missing));
         }
     }
 
@@ -1556,6 +1559,34 @@ mod tests {
         let resolved2 = apply_rule_overlay(&base, Some(&ov));
         assert!(!resolved2.entries[0].disabled);
         assert!(resolved2.entries[2].disabled);
+    }
+
+    #[test]
+    fn undoing_visible_moves_preserves_unavailable_rules_and_anchors() {
+        let full = strs(&["A", "RULE-SET,feed,DIRECT", "B", "MATCH,DIRECT"]);
+        let visible = strs(&["A", "B", "MATCH,DIRECT"]);
+        for (rule, anchor) in [("RULE-SET,feed,DIRECT", "A"), ("B", "RULE-SET,feed,DIRECT")] {
+            let mut overlay = RuleOverlay::default();
+            overlay.record_move(
+                RuleRef::new(rule, 0),
+                RulePlacement::Before {
+                    anchor: RuleRef::new(anchor, 0),
+                },
+                &full,
+            );
+            let expected = apply_meow_rule_overlay(&full, Some(&overlay));
+            let a = RuleRef::new("A", 0);
+            overlay.record_move(
+                a.clone(),
+                RulePlacement::After {
+                    anchor: RuleRef::new("B", 0),
+                },
+                &visible,
+            );
+            overlay.record_move(a, RulePlacement::Top, &visible);
+            assert_eq!(apply_meow_rule_overlay(&full, Some(&overlay)), expected);
+            assert_eq!(overlay.moves.len(), 1);
+        }
     }
 
     #[test]

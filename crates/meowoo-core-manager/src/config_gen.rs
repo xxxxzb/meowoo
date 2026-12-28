@@ -308,23 +308,21 @@ fn take_base_rules(sub: &mut Map<String, Value>) -> RuleSource {
     }
     let rules = take_array(sub, "rules");
     let fallback = rules.is_none() || !removed.is_empty();
-    let base = rules
+    let mut base: Vec<_> = rules
         .unwrap_or_default()
         .into_iter()
         .filter_map(|rule| match rule {
-            Value::String(line) => Some(line),
+            Value::String(line) if !rule_references_provider(&line, &removed) => Some(line),
             _ => None,
         })
         .collect();
-    let mut source = RuleSource { base, removed };
-    if fallback && source.base.iter().all(|r| source.rejects(r)) {
-        source.base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
+    if fallback && base.is_empty() {
+        base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
     }
-    source
+    RuleSource { base, removed }
 }
 
 pub struct RuleSource {
-    /// Replay edits against all anchors before hiding rules for rejected providers.
     pub base: Vec<String>,
     removed: HashSet<String>,
 }
@@ -336,12 +334,6 @@ impl RuleSource {
 
     pub fn rejects(&self, rule: &str) -> bool {
         rule_references_provider(rule, &self.removed)
-    }
-
-    fn visible(self) -> impl Iterator<Item = String> {
-        self.base
-            .into_iter()
-            .filter(move |r| !rule_references_provider(r, &self.removed))
     }
 
     pub fn project(&self, mut rules: ResolvedRules) -> ResolvedRules {
@@ -362,7 +354,7 @@ fn take_array(sub: &mut Map<String, Value>, key: &str) -> Option<Vec<Value>> {
 
 /// Returns base rules visible to the runtime after filtering rejected providers.
 pub fn extract_base_rules(subscription_yaml: Option<&str>) -> ConfigResult<Vec<String>> {
-    Ok(RuleSource::parse(subscription_yaml)?.visible().collect())
+    Ok(RuleSource::parse(subscription_yaml)?.base)
 }
 
 /// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
@@ -880,7 +872,7 @@ fn render_config(
             .chain(entries.into_iter().map(|e| Value::String(e.id.rule)))
             .collect()
     } else {
-        let lines = source.visible().filter_map(|mut line| {
+        let lines = source.base.into_iter().filter_map(|mut line| {
             line.truncate(line.trim_end().len());
             line.drain(..line.len() - line.trim_start().len());
             (!line.is_empty()).then_some(Value::String(line))
@@ -3176,6 +3168,45 @@ rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
         assert_eq!(
             extract_base_rules(Some(sub)).unwrap(),
             ["RULE-SET,feed,REJECT", "MATCH,Route"]
+        );
+    }
+
+    #[test]
+    fn rejected_providers_keep_interleaved_priorities_when_visible_moves_cancel() {
+        use meowoo_model::{RulePlacement, RuleRef};
+        let a = "DOMAIN,local.test,DIRECT";
+        let b = "DOMAIN,b.test,DIRECT";
+        let hidden = "RULE-SET,news,REJECT";
+        let valid = format!(
+            "rule-providers: {{news: {{type: http, url: 'https://example.org/news'}}}}\nrules: ['{a}', '{hidden}', '{b}', 'MATCH,DIRECT']"
+        );
+        let conflict = valid.replace("type: http", "type: http, Type: file");
+        let source = RuleSource::parse(Some(&conflict)).unwrap();
+        let mut overlay = RuleOverlay::default();
+        overlay.set_disabled(RuleRef::new("MATCH,DIRECT", 0), true);
+        let expected = resolve_runtime_rules(Some(&valid), Some(&overlay)).unwrap();
+        let id = RuleRef::new(b, 0);
+        overlay.record_move(id.clone(), RulePlacement::Top, &source.base);
+        assert_eq!(
+            source.resolve(Some(&overlay)).raw_rules(),
+            [b, a, "MATCH,DIRECT"]
+        );
+        overlay.record_move(
+            id,
+            RulePlacement::After {
+                anchor: RuleRef::new(a, 0),
+            },
+            &source.base,
+        );
+        let saved = serde_json::to_vec(&overlay).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            source.resolve(Some(&restored)).raw_rules(),
+            [a, b, "MATCH,DIRECT"]
+        );
+        assert_eq!(
+            resolve_runtime_rules(Some(&valid), Some(&restored)).unwrap(),
+            expected
         );
     }
 
