@@ -55,6 +55,41 @@ fn primary_rule_drives_overview_switch_group_badge_and_menu_command() {
 }
 
 #[test]
+fn delay_action_rechecks_the_subscription_and_group_before_dispatch() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    let group = "节点选择";
+    let action = rt.state.test_proxy_action(group);
+    let original = rt.state.app.settings.active_subscription_id.clone();
+    rt.update(|state, _| {
+        state.app.settings.active_subscription_id = Some("backup-local".into());
+        action(state);
+        assert!(state.app.testing_group.is_none());
+        assert_eq!(state.app.toast.as_ref().unwrap().level, ToastLevel::Warning);
+        state.app.settings.active_subscription_id = original.clone();
+        let mut node = state.app.proxies.proxies.remove(group).unwrap();
+        action(state);
+        assert!(state.app.testing_group.is_none());
+        let members = node.all.take();
+        state.app.proxies.proxies.insert(group.into(), node);
+        action(state);
+        assert!(state.app.testing_group.is_none());
+        state.app.proxies.proxies.get_mut(group).unwrap().all = members;
+        assert!(commands.try_recv().is_err());
+        action(state);
+        action(state);
+        assert_eq!(state.app.testing_group.as_deref(), Some(group));
+    });
+    assert_eq!(
+        commands.try_recv().unwrap(),
+        UiCommand::TestGroupDelay {
+            subscription_id: original,
+            group: group.into()
+        }
+    );
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn stale_proxy_card_cannot_select_a_same_named_node_after_a_subscription_change() {
     let (mut rt, commands) = make_runtime(Page::Proxies);
     rt.update(|s, _| s.go_to_proxy_group(Some("节点选择".into())));
@@ -841,4 +876,82 @@ fn proxies_test_button_guards_core_stopped_and_busy_and_node_grid_memo_skips_unr
         rt.state.app.testing_group.is_none(),
         "leaving running state must clear testing_group"
     );
+}
+
+#[test]
+fn proxy_toolbar_tracks_visible_groups_and_leaf_nodes_across_snapshots() {
+    let (mut rt, _) = make_runtime(Page::Proxies);
+    rt.update(|s, _| {
+        let nodes = &mut s.app.proxies.proxies;
+        nodes.retain(|name, _| name == "香港 01");
+        for (name, hidden) in [("GLOBAL", false), ("隐藏", true), ("可见", false)] {
+            nodes.insert(
+                name.into(),
+                ProxyNode {
+                    name: name.into(),
+                    proxy_type: "Selector".into(),
+                    all: Some(vec!["香港 01".into()]),
+                    now: Some("香港 01".into()),
+                    hidden: Some(hidden),
+                    ..Default::default()
+                },
+            );
+        }
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        texts_under_key(&rt, "tb-subtitle"),
+        ["1 个策略组 · 1 个节点"]
+    );
+    assert!(rt.find("grp-可见").is_some());
+    assert!(rt.find("grp-隐藏").is_none());
+    assert!(rt.find("grp-GLOBAL").is_none());
+    rt.update(|s, _| {
+        s.app.proxies.proxies.remove("香港 01");
+    });
+    rt.frame(0.2);
+    assert_eq!(
+        texts_under_key(&rt, "tb-subtitle"),
+        ["尚未添加节点 · 流量全部直连"]
+    );
+    assert!(rt.find("grp-可见").is_none());
+}
+
+#[test]
+fn proxy_delay_sort_preserves_ties_and_restores_recent_order() {
+    let (mut rt, commands) = make_runtime(Page::Proxies);
+    let names = ["香港 01", "东京 01", "香港 02"];
+    rt.update(|s, _| {
+        let nodes = &mut s.app.proxies.proxies;
+        nodes.get_mut("自动选择").unwrap().all = Some(names.map(str::to_owned).to_vec());
+        for (name, delay) in names.into_iter().zip([24, 24, 70]) {
+            let node = nodes.get_mut(name).unwrap();
+            node.history.clear();
+            node.delay = Some(delay);
+            s.app.settings.record_recent_node(name);
+        }
+    });
+    let order = |rt: &Runtime<UiState>| {
+        rt.elements()
+            .into_iter()
+            .filter(|el| !el.exiting)
+            .filter_map(|el| {
+                el.path
+                    .rsplit('/')
+                    .next()?
+                    .strip_prefix("node-自动选择-")
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>()
+    };
+    rt.frame(0.3);
+    click_key(&mut rt, "px-recent", 0.6);
+    assert_eq!(order(&rt), ["香港 02", "东京 01", "香港 01"]);
+    click_key(&mut rt, "px-sort", 0.9);
+    assert_eq!(order(&rt), names);
+    click_key(&mut rt, "px-sort", 1.2);
+    assert_eq!(order(&rt), ["香港 02", "东京 01", "香港 01"]);
+    click_key(&mut rt, "px-recent", 1.5);
+    assert_eq!(order(&rt), names);
+    assert!(commands.try_recv().is_err());
 }

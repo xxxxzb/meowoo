@@ -101,10 +101,7 @@ fn retry_pending(
         let exists = if alert.scope == AppSettings::rule_scope_key(None) {
             settings.active_subscription_id.is_none()
         } else {
-            settings
-                .subscriptions
-                .iter()
-                .any(|sub| sub.id == alert.scope)
+            settings.subscription(&alert.scope).is_some()
         };
         exists
             && cfg.alerts_enabled
@@ -122,6 +119,7 @@ fn record(
 ) -> std::io::Result<Vec<UsageAlert>> {
     let mut pending = Vec::new();
     let mut next = None;
+    let mut default_config = None;
     let plans = settings
         .subscriptions
         .iter()
@@ -129,19 +127,23 @@ fn record(
         .chain(settings.active_subscription_id.is_none().then_some(None));
     for sub in plans {
         let id = sub.map(|s| s.id.as_str());
-        let mut cfg = settings.usage_estimate_for(id);
-        if !cfg.alerts_enabled
-            || (cfg.quota_bytes.is_none()
-                && sub.and_then(|meta| meta.total_bytes).is_none()
-                && summary
-                    .subscription_usages
-                    .get(AppSettings::rule_scope_key(id))
-                    .and_then(|usage| usage.config.quota_bytes)
-                    .is_none())
+        let scope = AppSettings::rule_scope_key(id);
+        let config = settings.usage_estimate(scope);
+        if config.is_some_and(|cfg| !cfg.alerts_enabled)
+            || config
+                .and_then(|cfg| cfg.quota_bytes)
+                .or_else(|| sub.and_then(|meta| meta.total_bytes))
+                .or_else(|| summary.subscription_usages.get(scope)?.config.quota_bytes)
+                .is_none()
         {
             continue;
         }
-        let usage = resolve_usage_view(sub, &cfg, None, Some(summary), None);
+        let cfg = config.unwrap_or_else(|| default_config.get_or_insert_with(Default::default));
+        let usage = resolve_usage_view(sub, cfg, None, Some(summary), None);
+        if usage.alert_level == meowoo_model::UsageAlertLevel::None {
+            continue;
+        }
+        let mut cfg = cfg.clone();
         cfg.reset_day = usage.reset_day;
         cfg.reset_offset = usage.reset_offset;
         let Some((threshold, toast)) = usage.take_usage_alert_at(&mut cfg, summary.as_of_unix)
@@ -149,7 +151,7 @@ fn record(
             continue;
         };
         pending.push(UsageAlert {
-            scope: AppSettings::rule_scope_key(id).to_owned(),
+            scope: scope.to_owned(),
             cycle: usage.cycle_key,
             recorded_at: summary.as_of_unix,
             toast,
@@ -234,18 +236,53 @@ mod tests {
         (
             Emitter {
                 tx: tx.into(),
-                waker: Arc::new(Mutex::new(None)),
+                waker: Some(Default::default()),
             },
             rx,
         )
     }
 
     #[test]
+    fn below_threshold_preserves_preferences_and_exact_crossing_claims_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(tmp.path().into());
+        let mut settings = plans();
+        let cfg = settings.usage_estimate_mut(Some("active"));
+        cfg.alert_thresholds_pct = vec![83];
+        cfg.node_multiplier_overrides
+            .insert("node".into(), Default::default());
+        settings.subscriptions[0].total_bytes = Some(1000);
+        let now = unix_now();
+        let ledger = TrafficLedger::default();
+        for (used, expected) in [(829, None), (830, Some(83)), (830, None)] {
+            settings.subscriptions[0].used_bytes = Some(used);
+            let before = settings.clone();
+            let summary = ledger.summarize_with_settings(now, &settings);
+            let alerts = record(&dirs, &mut settings, &summary).unwrap();
+            assert_eq!(alerts.len(), usize::from(expected.is_some()));
+            assert_eq!(alerts.first().map(|a| a.threshold), expected);
+            if expected.is_none() {
+                assert_eq!(settings, before);
+            }
+            assert_eq!(
+                settings
+                    .usage_estimate("active")
+                    .unwrap()
+                    .node_multiplier_overrides,
+                before
+                    .usage_estimate("active")
+                    .unwrap()
+                    .node_multiplier_overrides
+            );
+        }
+    }
+    #[test]
     fn hidden_crossing_persists_before_one_private_notification_and_does_not_replay() {
         let tmp = tempfile::tempdir().unwrap();
         let dirs = AppDirs::from_root(tmp.path().into());
         let (emit, rx) = events(64);
-        *emit.waker.lock().unwrap() = Some(Box::new(|| panic!("woke a hidden window")));
+        *emit.waker.as_ref().unwrap().lock().unwrap() =
+            Some(Box::new(|| panic!("woke a hidden window")));
         let mut settings = plans();
         settings
             .usage_estimate_mut(Some("active"))
@@ -323,7 +360,7 @@ mod tests {
             |_| panic!("replayed after restart"),
         );
         assert!(rx.try_recv().is_err());
-        *emit.waker.lock().unwrap() = None;
+        *emit.waker.as_ref().unwrap().lock().unwrap() = None;
         refresh(
             &dirs,
             &mut restarted,
@@ -522,10 +559,11 @@ mod tests {
         ));
         poll(true);
         assert!(matches!(rx.try_recv(), Ok(BackendEvent::Toast(t)) if t.title.contains("80%")));
-        *emit.waker.lock().unwrap() = Some(Box::new(|| panic!("woke a hidden window")));
+        *emit.waker.as_ref().unwrap().lock().unwrap() =
+            Some(Box::new(|| panic!("woke a hidden window")));
         poll(false);
         assert!(rx.try_recv().is_err());
-        *emit.waker.lock().unwrap() = None;
+        *emit.waker.as_ref().unwrap().lock().unwrap() = None;
         poll(true);
         assert!(matches!(rx.try_recv(), Ok(BackendEvent::Toast(t)) if t.title.contains("90%")));
         poll(true);

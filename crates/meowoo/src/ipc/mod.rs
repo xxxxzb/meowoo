@@ -14,26 +14,28 @@ pub mod events;
 pub mod server;
 pub mod single_instance;
 
-fn remove_same_socket(path: &std::path::Path, identity: (u64, u64)) -> std::io::Result<()> {
-    use std::fs;
-    use std::io;
-    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::{fs, io, path::Path};
 
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
+fn owned_socket(meta: &fs::Metadata) -> Option<(u64, u64)> {
+    (meta.file_type().is_socket() && meta.uid() == rustix::process::geteuid().as_raw())
+        .then(|| (meta.dev(), meta.ino()))
+}
+
+fn remove_same_socket(path: &Path, identity: (u64, u64)) -> io::Result<()> {
+    let Some(meta) = crate::private_file::metadata_if_present(path)? else {
+        return Ok(());
     };
-    if !meta.file_type().is_socket()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || (meta.dev(), meta.ino()) != identity
-    {
+    if owned_socket(&meta) != Some(identity) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refused to remove a changed socket",
         ));
     }
-    fs::remove_file(path)
+    match fs::remove_file(path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 pub use meowoo_ipc::client::{

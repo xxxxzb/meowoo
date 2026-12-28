@@ -34,21 +34,8 @@ pub fn encode_frame_with_limit(
     let mut frame = Vec::with_capacity(256);
     frame.resize(FRAME_HEADER_LEN, 0);
     serde_json::to_writer(&mut frame, msg)?;
-    let len = frame.len().saturating_sub(FRAME_HEADER_LEN);
-    if len == 0 {
-        return Err(IpcError::EmptyFrame);
-    }
-    if len > max_frame_bytes {
-        return Err(IpcError::FrameTooLarge {
-            len,
-            max: max_frame_bytes,
-        });
-    }
-    let len_u32 = u32::try_from(len).map_err(|_| IpcError::FrameTooLarge {
-        len,
-        max: max_frame_bytes,
-    })?;
-    frame[..FRAME_HEADER_LEN].copy_from_slice(&len_u32.to_be_bytes());
+    let len = checked_len(frame.len() - FRAME_HEADER_LEN, max_frame_bytes)?;
+    frame[..FRAME_HEADER_LEN].copy_from_slice(&len.to_be_bytes());
     Ok(frame)
 }
 
@@ -70,31 +57,12 @@ pub fn decode_frame_with_limit(
     bytes: &[u8],
     max_frame_bytes: usize,
 ) -> Result<IpcMessage, IpcError> {
-    if bytes.len() < FRAME_HEADER_LEN {
-        return Err(IpcError::TruncatedFrame {
-            expected: FRAME_HEADER_LEN,
-            actual: bytes.len(),
-        });
+    let payload = frame_payload(bytes, max_frame_bytes)?;
+    let extra = bytes.len() - FRAME_HEADER_LEN - payload.len();
+    if extra > 0 {
+        return Err(IpcError::TrailingBytes { extra });
     }
-    let len = parse_header_len(&bytes[..FRAME_HEADER_LEN], max_frame_bytes)?;
-    let expected = FRAME_HEADER_LEN
-        .checked_add(len)
-        .ok_or(IpcError::FrameTooLarge {
-            len,
-            max: max_frame_bytes,
-        })?;
-    if bytes.len() < expected {
-        return Err(IpcError::TruncatedFrame {
-            expected,
-            actual: bytes.len(),
-        });
-    }
-    if bytes.len() > expected {
-        return Err(IpcError::TrailingBytes {
-            extra: bytes.len() - expected,
-        });
-    }
-    Ok(serde_json::from_slice(&bytes[FRAME_HEADER_LEN..expected])?)
+    Ok(serde_json::from_slice(payload)?)
 }
 
 /// Writes a single length-prefixed JSON frame to `writer` using [`DEFAULT_MAX_FRAME_BYTES`].
@@ -142,32 +110,24 @@ pub fn read_frame_with_limit<R: Read>(
     max_frame_bytes: usize,
 ) -> Result<Option<IpcMessage>, IpcError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
-    let mut read_so_far = 0usize;
-    while read_so_far < FRAME_HEADER_LEN {
-        match reader.read(&mut header[read_so_far..]) {
-            Ok(0) => {
-                return if read_so_far == 0 {
-                    Ok(None)
-                } else {
-                    Err(IpcError::UnexpectedEof)
-                };
-            }
-            Ok(n) => read_so_far += n,
+    let mut rest = &mut header[..];
+    while !rest.is_empty() {
+        match reader.read(rest) {
+            Ok(0) if rest.len() == FRAME_HEADER_LEN => return Ok(None),
+            Ok(0) => return Err(IpcError::UnexpectedEof),
+            Ok(n) => rest = &mut rest[n..],
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(IpcError::Io(err)),
+            Err(err) => return Err(err.into()),
         }
     }
 
-    let len = parse_header_len(&header, max_frame_bytes)?;
-    let mut payload = vec![0u8; len];
-    if let Err(err) = reader.read_exact(&mut payload) {
-        return if err.kind() == io::ErrorKind::UnexpectedEof {
-            Err(IpcError::UnexpectedEof)
-        } else {
-            Err(IpcError::Io(err))
-        };
-    }
-
+    let mut payload = vec![0u8; payload_len(header, max_frame_bytes)?];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|err| match err.kind() {
+            io::ErrorKind::UnexpectedEof => IpcError::UnexpectedEof,
+            _ => IpcError::Io(err),
+        })?;
     Ok(Some(serde_json::from_slice(&payload)?))
 }
 
@@ -204,10 +164,6 @@ impl FrameDecoder {
 
     /// Appends raw bytes received from a transport stream into the internal decode buffer.
     pub fn push(&mut self, chunk: &[u8]) {
-        if self.is_empty() && self.read_offset > 0 {
-            self.buf.clear();
-            self.read_offset = 0;
-        }
         self.buf.extend_from_slice(chunk);
     }
 
@@ -241,39 +197,22 @@ impl FrameDecoder {
     /// # Errors
     /// Returns [`IpcError::EmptyFrame`], [`IpcError::FrameTooLarge`], or [`IpcError::Codec`].
     pub fn next_frame(&mut self) -> Result<Option<IpcMessage>, IpcError> {
-        let unread = &self.buf[self.read_offset..];
-        if unread.len() < FRAME_HEADER_LEN {
-            return Ok(None);
-        }
-
-        let len = parse_header_len(&unread[..FRAME_HEADER_LEN], self.max_frame_bytes)?;
-        let total = FRAME_HEADER_LEN
-            .checked_add(len)
-            .ok_or(IpcError::FrameTooLarge {
-                len,
-                max: self.max_frame_bytes,
-            })?;
-
-        if unread.len() < total {
-            return Ok(None);
-        }
-
-        let parsed = serde_json::from_slice::<IpcMessage>(&unread[FRAME_HEADER_LEN..total]);
-        self.read_offset += total;
+        let payload = match frame_payload(&self.buf[self.read_offset..], self.max_frame_bytes) {
+            Ok(payload) => payload,
+            Err(IpcError::TruncatedFrame { .. }) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let parsed = serde_json::from_slice(payload);
+        self.read_offset += FRAME_HEADER_LEN + payload.len();
         self.maybe_compact();
-
         Ok(Some(parsed?))
     }
 
     fn maybe_compact(&mut self) {
-        if self.read_offset >= self.buf.len() {
-            self.buf.clear();
-            self.read_offset = 0;
-            if self.buf.capacity() > BUFFER_SHRINK_THRESHOLD {
-                self.buf.shrink_to_fit();
-            }
+        if self.is_empty() {
+            self.clear();
         } else if self.read_offset >= BUFFER_SHRINK_THRESHOLD
-            && self.read_offset * 2 >= self.buf.len()
+            && self.read_offset >= self.buffered_len()
         {
             self.buf.drain(..self.read_offset);
             self.read_offset = 0;
@@ -285,32 +224,92 @@ impl FrameDecoder {
     /// # Errors
     /// Returns the first framing or JSON decoding error encountered.
     pub fn decode_all(&mut self) -> Result<Vec<IpcMessage>, IpcError> {
-        let mut out = Vec::new();
-        while let Some(msg) = self.next_frame()? {
-            out.push(msg);
-        }
-        Ok(out)
+        std::iter::from_fn(|| self.next_frame().transpose()).collect()
     }
 }
 
-fn parse_header_len(header: &[u8], max_frame_bytes: usize) -> Result<usize, IpcError> {
-    let raw = [header[0], header[1], header[2], header[3]];
-    let len = u32::from_be_bytes(raw) as usize;
+/// Validates a wire header before either synchronous or asynchronous readers allocate.
+pub fn payload_len(header: [u8; FRAME_HEADER_LEN], max: usize) -> Result<usize, IpcError> {
+    Ok(checked_len(u32::from_be_bytes(header) as usize, max)? as usize)
+}
+
+fn checked_len(len: usize, max: usize) -> Result<u32, IpcError> {
     if len == 0 {
         return Err(IpcError::EmptyFrame);
     }
-    if len > max_frame_bytes {
-        return Err(IpcError::FrameTooLarge {
-            len,
-            max: max_frame_bytes,
-        });
+    if len > max {
+        return Err(IpcError::FrameTooLarge { len, max });
     }
-    Ok(len)
+    u32::try_from(len).map_err(|_| IpcError::FrameTooLarge { len, max })
+}
+
+fn frame_payload(bytes: &[u8], max: usize) -> Result<&[u8], IpcError> {
+    let truncated = |expected| IpcError::TruncatedFrame {
+        expected,
+        actual: bytes.len(),
+    };
+    let (header, body) = bytes
+        .split_first_chunk::<FRAME_HEADER_LEN>()
+        .ok_or_else(|| truncated(FRAME_HEADER_LEN))?;
+    let len = payload_len(*header, max)?;
+    let expected = FRAME_HEADER_LEN
+        .checked_add(len)
+        .ok_or(IpcError::FrameTooLarge { len, max })?;
+    body.get(..len).ok_or_else(|| truncated(expected))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bad_json_consumes_one_frame_but_bad_length_requires_reset() {
+        let message = IpcMessage::hello(crate::ClientRole::Launcher);
+        let valid = encode_frame(&message).unwrap();
+        let mut decoder = FrameDecoder::with_max_frame_bytes(valid.len() - FRAME_HEADER_LEN);
+        decoder.push(&1u32.to_be_bytes());
+        decoder.push(b"{");
+        decoder.push(&valid);
+        assert!(matches!(decoder.next_frame(), Err(IpcError::Codec(_))));
+        assert_eq!(decoder.buffered_len(), valid.len());
+        assert_eq!(decoder.next_frame().unwrap(), Some(message));
+        assert!(decoder.is_empty());
+        decoder.push(&u32::MAX.to_be_bytes());
+        for _ in 0..2 {
+            assert!(matches!(
+                decoder.next_frame(),
+                Err(IpcError::FrameTooLarge { .. })
+            ));
+            assert_eq!(decoder.buffered_len(), FRAME_HEADER_LEN);
+        }
+        decoder.clear();
+        assert_eq!(decoder.next_frame().unwrap(), None);
+    }
+
+    #[test]
+    fn stream_retries_interrupted_reads_without_confusing_clean_and_partial_eof() {
+        struct Fragmented<'a>(&'a [u8], bool);
+        impl Read for Fragmented<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.1 = !self.1;
+                if self.1 {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.0.read(&mut dst[..1])
+            }
+        }
+        let msg = IpcMessage::OpenMainWindow { page: None };
+        let bytes = encode_frame(&msg).unwrap();
+        for n in 1..bytes.len() {
+            assert!(matches!(
+                read_frame(&mut Fragmented(&bytes[..n], false)),
+                Err(IpcError::UnexpectedEof)
+            ));
+        }
+        let mut input = Fragmented(&bytes, false);
+        assert_eq!(read_frame(&mut input).unwrap(), Some(msg));
+        assert_eq!(read_frame(&mut input).unwrap(), None);
+    }
 
     #[test]
     fn frame_decoder_advances_cursor_and_compacts_large_consumed_prefixes() {

@@ -13,13 +13,12 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
     let (emit, ev_rx) = test_emitter();
     let mut streams = StreamSupervisor::new();
 
-    let t_bg = streams.set_visibility(
-        UiVisibility {
+    let t_bg = streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
@@ -28,13 +27,12 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     server.wait_for_routes(&[]).await;
 
-    let t_pop = streams.set_visibility(
-        UiVisibility {
+    let t_pop = streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: true,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
@@ -60,20 +58,29 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
         "popover-only profile must deliver /traffic frames"
     );
 
-    streams.reconcile(Some(&client), true, LogLevel::Warning, &emit);
+    streams.update(
+        StreamChange::Reconcile,
+        Some(&client),
+        LogLevel::Warning,
+        &emit,
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
     server.wait_for_routes(&[("/traffic", 1)]).await;
 
-    streams.reconnect(Some(&client), true, LogLevel::Warning, &emit);
+    streams.update(
+        StreamChange::Reconnect,
+        Some(&client),
+        LogLevel::Warning,
+        &emit,
+    );
     server.wait_for_routes(&[("/traffic", 1)]).await;
 
-    let t_main = streams.set_visibility(
-        UiVisibility {
+    let t_main = streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: true,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
@@ -89,7 +96,12 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
         ])
         .await;
 
-    streams.reconcile(Some(&client), true, LogLevel::Debug, &emit);
+    streams.update(
+        StreamChange::Reconcile,
+        Some(&client),
+        LogLevel::Debug,
+        &emit,
+    );
     server
         .wait_for_path("/logs?level=debug&format=structured")
         .await;
@@ -102,20 +114,24 @@ async fn stream_supervisor_converges_three_visibility_states_and_reconciles_rest
         ])
         .await;
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Debug,
         &emit,
     );
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     server.wait_for_routes(&[]).await;
 
-    streams.reconnect(Some(&client), true, LogLevel::Debug, &emit);
+    streams.update(
+        StreamChange::Reconnect,
+        Some(&client),
+        LogLevel::Debug,
+        &emit,
+    );
     tokio::time::sleep(Duration::from_millis(60)).await;
     server.wait_for_routes(&[]).await;
 
@@ -344,20 +360,24 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     let (emit, ev_rx) = test_emitter();
     let mut streams = StreamSupervisor::new();
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     wait_routes(&active_by_route, &[]).await;
 
-    streams.set_taking_over(true, Some(&client), true, LogLevel::Info, &emit);
+    streams.update(
+        StreamChange::Takeover(true),
+        Some(&client),
+        LogLevel::Info,
+        &emit,
+    );
     assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
     wait_routes(&active_by_route, &[("/traffic", 1)]).await;
 
@@ -375,13 +395,12 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
     }
     assert!(saw_frame, "hidden takeover must deliver /traffic samples");
 
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: true,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
@@ -395,23 +414,127 @@ async fn stream_supervisor_keeps_traffic_stream_when_hidden_and_taking_over_and_
         ],
     )
     .await;
-    streams.set_visibility(
-        UiVisibility {
+    streams.update(
+        StreamChange::Visibility(UiVisibility {
             main_visible: false,
             popover_visible: false,
-        },
+        }),
         Some(&client),
-        true,
         LogLevel::Info,
         &emit,
     );
     assert_eq!(streams.active_profile(), StreamProfile::TrafficOnly);
     wait_routes(&active_by_route, &[("/traffic", 1)]).await;
 
-    streams.set_taking_over(false, Some(&client), true, LogLevel::Info, &emit);
+    streams.update(
+        StreamChange::Takeover(false),
+        Some(&client),
+        LogLevel::Info,
+        &emit,
+    );
     assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
     wait_routes(&active_by_route, &[]).await;
 
     server_cancel.cancel();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn closing_log_stream_drains_one_partial_batch_but_cancellation_wins_over_queued_frames() {
+    for cancelled in [false, true] {
+        let (emit, events) = test_emitter();
+        let (logs, rx) = async_mpsc::channel(33);
+        for id in 0..33 {
+            logs.try_send(LogEntry {
+                id,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        drop(logs);
+        let token = CancellationToken::new();
+        if cancelled {
+            token.cancel();
+        }
+        let pump = run_stream_pump(
+            token,
+            StreamReceivers {
+                logs: Some(rx),
+                ..Default::default()
+            },
+            Arc::default(),
+            Arc::default(),
+            emit,
+        );
+        tokio::time::timeout(Duration::from_secs(1), pump)
+            .await
+            .unwrap();
+        if !cancelled {
+            for ids in [0..32, 32..33] {
+                let BackendEvent::LogsBatch(batch) = events.try_recv().unwrap() else {
+                    panic!("expected a log batch");
+                };
+                assert!(batch.iter().map(|entry| entry.id).eq(ids));
+            }
+        }
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn losing_a_client_stops_polling_without_cancelling_probes_until_reconnect() {
+    let mut streams = StreamSupervisor::new();
+    let (emit, _events) = test_emitter();
+    let exit = streams.begin_exit_probe();
+    let site = streams.begin_site_probe();
+    streams.snapshots.spawn(std::future::pending());
+    streams.update(StreamChange::Reconcile, None, Default::default(), &emit);
+    assert!(streams.snapshots.is_empty());
+    assert_eq!(streams.active_profile(), StreamProfile::Hibernate);
+    assert!(!exit.is_cancelled() && !site.is_cancelled());
+    streams.update(StreamChange::Reconnect, None, Default::default(), &emit);
+    assert!(exit.is_cancelled() && site.is_cancelled());
+}
+
+#[test]
+fn visibility_coalescing_keeps_the_first_position_and_never_crosses_quit() {
+    let commands = [
+        UiCommand::SetUiVisibility {
+            main_visible: true,
+            popover_visible: false,
+        },
+        UiCommand::SetUiVisibility {
+            main_visible: false,
+            popover_visible: true,
+        },
+        UiCommand::SetIpv6(true),
+        UiCommand::Quit,
+    ];
+    for mut sequence in 0..4_usize.pow(6) {
+        let batch: Vec<_> = (0..6)
+            .map(|_| {
+                let command = commands[sequence % commands.len()].clone();
+                sequence /= commands.len();
+                command
+            })
+            .collect();
+        let mut expected = Vec::new();
+        let mut first = None;
+        let mut stopped = false;
+        for cmd in &batch {
+            stopped |= matches!(cmd, UiCommand::Quit);
+            if !stopped && matches!(cmd, UiCommand::SetUiVisibility { .. }) {
+                if let Some(index) = first {
+                    expected[index] = cmd.clone();
+                    continue;
+                }
+                first = Some(expected.len());
+            }
+            expected.push(cmd.clone());
+        }
+        let buffer = batch.as_ptr();
+        let actual = coalesce_visibility_commands(batch);
+        assert_eq!(actual.as_ptr(), buffer);
+        assert_eq!(actual, expected);
+    }
 }

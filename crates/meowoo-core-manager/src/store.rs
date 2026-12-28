@@ -2,8 +2,8 @@
 //! atomic `current.json` pointer updates, rollback, and old-version pruning.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::fs;
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -13,7 +13,8 @@ use sha2::{Digest as _, Sha256};
 use tar::{Archive, EntryType};
 use thiserror::Error;
 
-use crate::paths::{AppDirs, atomic_write_public, atomic_write_with_mode};
+use crate::paths::{AppDirs, CoreFile, atomic_write_public, atomic_write_with_mode, if_present};
+use StoreError::UnsafeArchiveEntry;
 
 const MAX_POINTER_BYTES: u64 = 64 * 1024;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 128 * 1024 * 1024;
@@ -49,42 +50,50 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
 }
 
+type StoreResult<T = ()> = Result<T, StoreError>;
+
 #[derive(Clone, Debug)]
 pub struct CoreStore {
-    dirs: AppDirs,
+    cores_dir: PathBuf,
+    current_json: PathBuf,
     bundled_binary: Option<PathBuf>,
+}
+
+enum Lookup {
+    Installed,
+    Staged,
 }
 
 impl CoreStore {
     #[must_use]
     pub fn new(dirs: AppDirs, bundled_binary: Option<PathBuf>) -> Self {
         Self {
-            dirs,
+            cores_dir: dirs.cores_dir,
+            current_json: dirs.current_json,
             bundled_binary,
         }
     }
 
-    pub fn read_pointer(&self) -> Result<Option<CurrentCorePointer>, StoreError> {
-        let file = match open_store_file(&self.dirs.current_json) {
-            Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+    fn publish(&self, pointer: &CurrentCorePointer) -> StoreResult {
+        let bytes = serde_json::to_vec_pretty(pointer)?;
+        Ok(atomic_write_public(&self.current_json, &bytes)?)
+    }
+
+    pub fn read_pointer(&self) -> StoreResult<Option<CurrentCorePointer>> {
+        let Some((file, _)) = if_present(CoreFile::Store.open(&self.current_json))? else {
+            return Ok(None);
         };
-        let mut raw = Vec::new();
-        file.take(MAX_POINTER_BYTES + 1).read_to_end(&mut raw)?;
+        let raw = crate::paths::read_prefix(file, MAX_POINTER_BYTES + 1)?;
         if raw.len() as u64 > MAX_POINTER_BYTES {
-            return Err(
-                io::Error::new(io::ErrorKind::InvalidData, "oversized core pointer").into(),
-            );
+            return Err(io::Error::new(ErrorKind::InvalidData, "oversized core pointer").into());
         }
         Ok(Some(serde_json::from_slice(&raw)?))
     }
 
     #[must_use]
     pub fn binary_path_for_version(&self, version: &str) -> PathBuf {
-        self.dirs
-            .cores_dir
-            .join(encode_version_dir(version))
+        self.cores_dir
+            .join(encode_version_dir_segment(version_segment(version)))
             .join(platform_binary_name())
     }
 
@@ -92,125 +101,99 @@ impl CoreStore {
         &self,
         version: &str,
         archive_name: &str,
-    ) -> Result<PathBuf, StoreError> {
-        let ver_seg = validate_version_dir_segment(version)?;
-        let file_seg = validate_safe_archive_filename(archive_name)?;
-        Ok(self.dirs.cores_dir.join(ver_seg).join(file_seg))
+    ) -> StoreResult<PathBuf> {
+        let dir = archive_dir(version, archive_name)?;
+        Ok(self.cores_dir.join(dir).join(archive_name))
     }
 
     /// Resolves the existing regular core binary on disk for `version`, checking the
     /// `@`-encoded directory first and falling back to an exact-case legacy directory.
-    pub fn resolve_binary_for_version(&self, version: &str) -> Result<Option<PathBuf>, StoreError> {
-        Ok(self
-            .resolve_existing_dir_and_binary(version)?
-            .map(|(_, bin)| bin))
+    pub fn resolve_binary_for_version(&self, version: &str) -> StoreResult<Option<PathBuf>> {
+        self.find_binary(version, Lookup::Installed)
     }
 
-    fn resolve_existing_dir_and_binary(
-        &self,
-        version: &str,
-    ) -> io::Result<Option<(String, PathBuf)>> {
-        let encoded = encode_version_dir(version);
-        let legacy = legacy_sanitize_ver(version);
-        let check_legacy = legacy != encoded;
-        let entries = match fs::read_dir(&self.dirs.cores_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err),
-        };
+    fn find_binary(&self, version: &str, lookup: Lookup) -> StoreResult<Option<PathBuf>> {
+        let normalized = version_segment(version);
+        let encoded = encode_version_dir_segment(normalized);
+        let strict = matches!(lookup, Lookup::Staged);
+        let legacy: Option<String> = (!strict && encoded.contains('@'))
+            .then(|| normalized.chars().map(safe_version_char).collect());
         let mut legacy_match = None;
-        for entry in entries {
+        for entry in self.core_entries()? {
             let entry = entry?;
             let name = entry.file_name();
-            let is_encoded = name == OsStr::new(&encoded);
-            let is_legacy = check_legacy && name == OsStr::new(&legacy);
-            if !is_encoded && !is_legacy {
+            let is_encoded = name == encoded.as_str();
+            if !is_encoded && legacy.as_deref().is_none_or(|old| name != old) {
                 continue;
             }
-            let ft = entry.file_type()?;
-            if ft.is_symlink() || !ft.is_dir() {
+            if !is_version_dir(&entry, strict)? {
                 continue;
             }
             let bin = entry.path().join(platform_binary_name());
-            if let Ok(meta) = fs::symlink_metadata(&bin)
-                && !meta.file_type().is_symlink()
-                && meta.file_type().is_file()
-            {
-                if is_encoded {
-                    return Ok(Some((encoded, bin)));
+            match fs::symlink_metadata(&bin) {
+                Ok(meta) if meta.is_file() && is_encoded => return Ok(Some(bin)),
+                Ok(meta) if meta.is_file() => legacy_match = Some(bin),
+                _ if !strict => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    return Err(invalid_entry(
+                        "target core binary is not a regular file",
+                        &bin,
+                    ));
                 }
-                legacy_match = Some(bin);
             }
         }
-        Ok(legacy_match.map(|bin| (legacy, bin)))
+        Ok(legacy_match)
     }
 
-    fn migrate_case_colliding_legacy_dirs(&self, target_dir_name: &str) -> Result<(), StoreError> {
-        let entries = match fs::read_dir(&self.dirs.cores_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(StoreError::Io(err)),
-        };
+    fn core_entries(&self) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+        Ok(if_present(fs::read_dir(&self.cores_dir))?
+            .into_iter()
+            .flatten())
+    }
 
-        let mut all_names = Vec::new();
+    fn migrate_case_colliding_legacy_dirs(&self, target_dir_name: &str) -> StoreResult {
+        let mut encoded = Vec::new();
         let mut colliding = Vec::new();
-        for entry in entries {
+        for entry in self.core_entries()? {
             let entry = entry?;
-            let raw_name = entry.file_name();
-            let Some(name) = raw_name.to_str() else {
+            let Ok(name) = entry.file_name().into_string() else {
                 continue;
             };
-            let ft = entry.file_type()?;
-            if name == target_dir_name {
-                if ft.is_symlink() || !ft.is_dir() {
-                    return Err(StoreError::UnsafeArchiveEntry(format!(
-                        "target core version directory is not a regular directory: {}",
-                        entry.path().display()
-                    )));
+            let is_dir = is_version_dir(&entry, name == target_dir_name)?;
+            if name != target_dir_name && name.eq_ignore_ascii_case(target_dir_name) {
+                if !is_dir || !is_safe_release_tag(&name) {
+                    return Err(invalid_entry(
+                        "refused case-colliding core entry",
+                        &entry.path(),
+                    ));
                 }
-            } else if name.eq_ignore_ascii_case(target_dir_name) {
-                if ft.is_symlink() || !ft.is_dir() || !is_safe_release_tag(name) {
-                    return Err(StoreError::UnsafeArchiveEntry(format!(
-                        "refused case-colliding core entry: {}",
-                        entry.path().display()
-                    )));
-                }
-                colliding.push(name.to_owned());
+                colliding.push(name);
+            } else if name.contains('@') {
+                encoded.push(name);
             }
-            all_names.push(name.to_owned());
         }
 
         for existing_name in colliding {
             let migrated = encode_version_dir_segment(&existing_name);
-            if migrated == existing_name
-                || migrated.eq_ignore_ascii_case(target_dir_name)
-                || all_names
+            let dst = self.cores_dir.join(&migrated);
+            // An unchanged legacy spelling still collides. Every other destination contains '@'.
+            if migrated.eq_ignore_ascii_case(target_dir_name)
+                || encoded
                     .iter()
                     .any(|other| other.eq_ignore_ascii_case(&migrated))
+                || if_present(fs::symlink_metadata(&dst))?.is_some()
             {
                 return Err(StoreError::Io(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
+                    ErrorKind::AlreadyExists,
                     format!(
                         "cannot migrate legacy core directory '{existing_name}' to '{migrated}': destination already exists"
                     ),
                 )));
             }
-            let src = self.dirs.cores_dir.join(&existing_name);
-            let dst = self.dirs.cores_dir.join(&migrated);
-            match fs::symlink_metadata(&dst) {
-                Ok(_) => {
-                    return Err(StoreError::Io(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
-                        format!(
-                            "cannot migrate legacy core directory '{existing_name}' to '{migrated}': destination already exists"
-                        ),
-                    )));
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(StoreError::Io(err)),
-            }
-            fs::rename(&src, &dst)?;
-            all_names.push(migrated);
+            fs::rename(self.cores_dir.join(existing_name), dst)?;
+            encoded.push(migrated);
         }
 
         Ok(())
@@ -228,36 +211,33 @@ impl CoreStore {
     /// Resolves the active core binary in priority order:
     /// `MEOWOO_CORE_BINARY` -> `MEOW_CORE_BINARY` (when unset/empty) -> `current.json` ->
     /// bundled binary -> `PATH` -> standard install paths.
-    pub fn resolve_binary(&self) -> Result<PathBuf, StoreError> {
+    pub fn resolve_binary(&self) -> StoreResult<PathBuf> {
         if let Some(env_bin) = Self::env_override_binary() {
             return Ok(env_bin);
         }
-        if let Some(ptr) = self.read_pointer()?
-            && let Some(p) = self.resolve_binary_for_version(&ptr.version)?
-        {
-            return Ok(p);
+        if let Some((_, path)) = self.active_binary()? {
+            return Ok(path);
         }
-        if let Some(bundled) = &self.bundled_binary
-            && bundled.is_file()
-        {
-            return Ok(bundled.clone());
-        }
-        if let Some(path_env) = std::env::var_os("PATH")
-            && let Some(found) = find_in_path_list(&path_env, "meow")
-        {
-            return Ok(found);
-        }
-        for candidate in [
+        let bundled = self.bundled_binary.as_deref().filter(|p| p.is_file());
+        let system = [
             "/opt/homebrew/bin/meow",
             "/usr/local/bin/meow",
             "/usr/bin/meow",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-        Err(StoreError::NoCoreBinaryFound)
+        ];
+        let installed = || system.into_iter().map(Path::new).find(|p| p.is_file());
+        bundled
+            .map(Path::to_owned)
+            .or_else(|| find_in_path_list(&std::env::var_os("PATH")?, "meow"))
+            .or_else(|| installed().map(Path::to_owned))
+            .ok_or(StoreError::NoCoreBinaryFound)
+    }
+
+    fn active_binary(&self) -> StoreResult<Option<(String, PathBuf)>> {
+        let Some(ptr) = self.read_pointer()? else {
+            return Ok(None);
+        };
+        let path = self.resolve_binary_for_version(&ptr.version)?;
+        Ok(path.map(|bin| (ptr.version, bin)))
     }
 
     /// Verifies SHA-256 of an archive BEFORE unpacking, rejects symlinks and path traversal,
@@ -268,229 +248,112 @@ impl CoreStore {
         archive_name: &str,
         archive_bytes: &[u8],
         expected_sha256: &str,
-    ) -> Result<PathBuf, StoreError> {
-        let canonical_ver = canonical_version(version)?;
-        if let Ok(parsed) = canonical_ver.parse::<CoreVersion>()
-            && parsed.compatibility() == CompatibilityStatus::BelowMinimum
-        {
-            return Err(StoreError::BelowMinimum(canonical_ver));
-        }
-
-        let actual = compute_sha256_hex(archive_bytes);
-        let expected_norm = expected_sha256.trim().to_ascii_lowercase();
-        if actual != expected_norm {
-            return Err(StoreError::ChecksumMismatch {
-                expected: expected_norm,
-                actual,
-            });
-        }
-
-        let storage_version = storage_version(&canonical_ver, &actual);
-        let archive_dst = self.archive_path_for_version(&storage_version, archive_name)?;
-        let bin_dst = self.binary_path_for_version(&storage_version);
-        if let Some(current) = self.read_pointer()?
-            && let Some(current_bin) = self.resolve_binary_for_version(&current.version)?
-            && (current.version == storage_version || current_bin == bin_dst)
+    ) -> StoreResult<PathBuf> {
+        let storage_version =
+            storage_pointer(version, expected_sha256, Some(archive_bytes))?.version;
+        let target_dir_name = archive_dir(&storage_version, archive_name)?;
+        let dir = self.cores_dir.join(&target_dir_name);
+        let archive_dst = dir.join(archive_name);
+        let bin_dst = dir.join(platform_binary_name());
+        if let Some((version, current_bin)) = self.active_binary()?
+            && (version == storage_version || current_bin == bin_dst)
         {
             return Err(StoreError::AlreadyActive);
         }
-        let target_dir_name = encode_version_dir(&storage_version);
         self.migrate_case_colliding_legacy_dirs(&target_dir_name)?;
-        if let Some(ver_dir) = bin_dst.parent() {
-            fs::create_dir_all(ver_dir)?;
-        }
-
-        // Keep the original archive beside the unpacked binary for privileged helper verification.
-        atomic_write_public(&archive_dst, archive_bytes)?;
-
-        extract_meow_binary_safely(archive_bytes, &bin_dst)?;
+        extract_meow_binary_safely(
+            archive_bytes,
+            &bin_dst,
+            &archive_dst,
+            MAX_EXTRACTED_BINARY_BYTES,
+        )?;
         Ok(bin_dst)
     }
 
     /// Atomically switches `current.json` to `version`, recording the prior version as `previous`,
     /// and prunes older versions from `cores/` so only `current` and `previous` remain.
-    pub fn commit_version(
-        &self,
-        version: &str,
-        sha256: &str,
-    ) -> Result<CurrentCorePointer, StoreError> {
-        let canonical_ver = canonical_version(version)?;
-        let sha256 = sha256.trim().to_ascii_lowercase();
-        let version = storage_version(&canonical_ver, &sha256);
-
-        let dir_name = encode_version_dir(&version);
-        let dir_entry = exact_cores_entry(&self.dirs.cores_dir, &dir_name)?
-            .ok_or(StoreError::NoCoreBinaryFound)?;
-        let dir_ft = dir_entry.file_type()?;
-        if dir_ft.is_symlink() || !dir_ft.is_dir() {
-            return Err(StoreError::UnsafeArchiveEntry(format!(
-                "target core version directory is not a regular directory: {}",
-                dir_entry.path().display()
-            )));
-        }
-        let bin_path = dir_entry.path().join(platform_binary_name());
-        match fs::symlink_metadata(&bin_path) {
-            Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(StoreError::UnsafeArchiveEntry(format!(
-                    "target core binary is not a regular file: {}",
-                    bin_path.display()
-                )));
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NoCoreBinaryFound);
-            }
-            Err(err) => return Err(StoreError::Io(err)),
-        }
-
-        let previous = match self.read_pointer()? {
-            Some(current) if current.version == version => current.previous,
-            current => current.map(|ptr| ptr.version),
+    pub fn commit_version(&self, version: &str, sha256: &str) -> StoreResult<CurrentCorePointer> {
+        let mut next = storage_pointer(version, sha256, None)?;
+        let staged = self.find_binary(&next.version, Lookup::Staged)?;
+        let current = staged.ok_or(StoreError::NoCoreBinaryFound)?;
+        next.previous = match self.read_pointer()? {
+            Some(old) if old.version == next.version => old.previous,
+            old => old.map(|ptr| ptr.version),
         };
-        let next = CurrentCorePointer {
-            version,
-            sha256,
-            previous,
-        };
-        let bytes = serde_json::to_vec_pretty(&next)?;
-        atomic_write_public(&self.dirs.current_json, &bytes)?;
-        if let Err(err) = self.prune_old_versions(&next.version, next.previous.as_deref()) {
+        self.publish(&next)?;
+        if let Err(err) = self.prune_old_versions(&current, next.previous.as_deref()) {
             tracing::warn!(error = %err, "failed to prune old core versions");
         }
         Ok(next)
     }
 
     /// Reverts `current.json` to its recorded `previous` version.
-    pub fn rollback(&self) -> Result<PathBuf, StoreError> {
-        let current = self.read_pointer()?.ok_or(StoreError::NoPreviousVersion)?;
-        let prev = current.previous.ok_or(StoreError::NoPreviousVersion)?;
-        let prev_bin = self
-            .resolve_binary_for_version(&prev)?
-            .ok_or(StoreError::NoPreviousVersion)?;
-        let prev_sha = match compute_plain_file_sha256(&prev_bin) {
-            Ok(digest) => digest,
-            Err(StoreError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(StoreError::NoPreviousVersion);
-            }
-            Err(err) => return Err(err),
-        };
-        let next = CurrentCorePointer {
-            version: prev,
-            sha256: prev_sha,
-            previous: None,
-        };
-        let bytes = serde_json::to_vec_pretty(&next)?;
-        atomic_write_public(&self.dirs.current_json, &bytes)?;
-        Ok(prev_bin)
+    pub fn rollback(&self) -> StoreResult<PathBuf> {
+        use StoreError::NoPreviousVersion;
+        let mut pointer = self.read_pointer()?.ok_or(NoPreviousVersion)?;
+        pointer.version = pointer.previous.take().ok_or(NoPreviousVersion)?;
+        drop(pointer.sha256);
+        let bin = self
+            .resolve_binary_for_version(&pointer.version)?
+            .ok_or(NoPreviousVersion)?;
+        pointer.sha256 = if_present(hash_store_file(&bin))?.ok_or(NoPreviousVersion)?;
+        self.publish(&pointer)?;
+        Ok(bin)
     }
 
-    fn prune_old_versions(
-        &self,
-        keep_current: &str,
-        keep_previous: Option<&str>,
-    ) -> io::Result<()> {
-        if !self.dirs.cores_dir.exists() {
-            return Ok(());
-        }
-        let cur = self
-            .resolve_existing_dir_and_binary(keep_current)?
-            .map(|(dir, _)| dir)
-            .unwrap_or_else(|| encode_version_dir(keep_current));
-        let prev = match keep_previous {
-            Some(v) => Some(
-                self.resolve_existing_dir_and_binary(v)?
-                    .map(|(dir, _)| dir)
-                    .unwrap_or_else(|| encode_version_dir(v)),
-            ),
-            None => None,
+    fn prune_old_versions(&self, current: &Path, previous: Option<&str>) -> StoreResult {
+        let previous_bin = if let Some(v) = previous {
+            let installed = self.resolve_binary_for_version(v)?;
+            Some(installed.unwrap_or_else(|| self.binary_path_for_version(v)))
+        } else {
+            None
         };
-        for entry in fs::read_dir(&self.dirs.cores_dir)? {
+        let keep = [
+            current.parent(),
+            previous_bin.as_deref().and_then(Path::parent),
+        ];
+        for entry in self.core_entries()? {
             let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() && !keep.contains(&Some(path.as_path())) {
+                let _ = fs::remove_dir_all(path);
             }
-            let name = entry.file_name();
-            if name == OsStr::new(&cur) || prev.as_deref().is_some_and(|p| name == OsStr::new(p)) {
-                continue;
-            }
-            let _ = fs::remove_dir_all(entry.path());
         }
         Ok(())
     }
 }
 
-fn exact_cores_entry(cores_dir: &Path, dir_name: &str) -> io::Result<Option<fs::DirEntry>> {
-    let entries = match fs::read_dir(cores_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let target = OsStr::new(dir_name);
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name() == target {
-            return Ok(Some(entry));
-        }
+fn is_version_dir(entry: &fs::DirEntry, strict: bool) -> StoreResult<bool> {
+    let dir = entry.file_type()?.is_dir();
+    if strict && !dir {
+        return Err(invalid_entry(
+            "target core version directory is not a regular directory",
+            &entry.path(),
+        ));
     }
-    Ok(None)
+    Ok(dir)
+}
+
+fn invalid_entry(reason: &str, path: &Path) -> StoreError {
+    UnsafeArchiveEntry(format!("{reason}: {}", path.display()))
 }
 
 /// Computes lowercase hex SHA-256 over a byte slice.
 #[must_use]
 pub fn compute_sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hex::encode(hasher.finalize())
-}
-
-fn open_store_file(path: &Path) -> io::Result<File> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags, open};
-        let flags =
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
-        File::from(open(path, flags, Mode::empty())?)
-    };
-    #[cfg(not(unix))]
-    let file = {
-        if fs::symlink_metadata(path)?.is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "linked core store file",
-            ));
-        }
-        File::open(path)?
-    };
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular core store file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "untrusted core store file",
-            ));
-        }
-    }
-    Ok(file)
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Computes the lowercase SHA-256 digest of a regular file in the core store.
-pub fn compute_plain_file_sha256(path: &Path) -> Result<String, StoreError> {
-    let mut file = open_store_file(path)?;
+pub fn compute_plain_file_sha256(path: &Path) -> StoreResult<String> {
+    Ok(hash_store_file(path)?)
+}
+
+fn hash_store_file(path: &Path) -> io::Result<String> {
+    let (mut file, _) = CoreFile::Store.open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+    while let n @ 1.. = file.read(&mut buf)? {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
@@ -500,237 +363,191 @@ fn platform_binary_name() -> &'static str {
     if cfg!(windows) { "meow.exe" } else { "meow" }
 }
 
-fn canonical_version(version: &str) -> Result<String, StoreError> {
-    let trimmed = version.trim();
-    if let Ok(parsed) = trimmed.parse::<CoreVersion>() {
-        return Ok(parsed.to_string());
+fn storage_pointer(
+    version: &str,
+    sha256: &str,
+    archive: Option<&[u8]>,
+) -> StoreResult<CurrentCorePointer> {
+    let tag = validated_version(version)?;
+    let rolling = match tag.parse::<CoreVersion>() {
+        Ok(v) if archive.is_some() && v.compatibility() == CompatibilityStatus::BelowMinimum => {
+            return Err(StoreError::BelowMinimum(tag.into()));
+        }
+        parsed => parsed.is_err(),
+    };
+    let expected = sha256.trim().to_ascii_lowercase();
+    if let Some(bytes) = archive {
+        let actual = compute_sha256_hex(bytes);
+        if actual != expected {
+            return Err(StoreError::ChecksumMismatch { expected, actual });
+        }
     }
-    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if is_safe_release_tag(normalized) {
-        Ok(normalized.to_owned())
+    let version = if rolling {
+        format!("{tag}-{expected}")
     } else {
-        Err(StoreError::InvalidVersion(version.to_string()))
-    }
+        tag.into()
+    };
+    Ok(CurrentCorePointer {
+        version,
+        sha256: expected,
+        previous: None,
+    })
 }
 
-fn validate_version_dir_segment(version: &str) -> Result<String, StoreError> {
+fn version_segment(version: &str) -> &str {
     let trimmed = version.trim();
-    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    if !is_safe_release_tag(normalized) {
-        return Err(StoreError::InvalidVersion(version.to_string()));
-    }
-    Ok(encode_version_dir_segment(normalized))
+    trimmed.strip_prefix('v').unwrap_or(trimmed)
 }
 
-fn validate_safe_archive_filename(archive_name: &str) -> Result<&str, StoreError> {
-    if archive_name.is_empty()
-        || archive_name != archive_name.trim()
+fn validated_version(version: &str) -> StoreResult<&str> {
+    let normalized = version_segment(version);
+    is_safe_release_tag(normalized)
+        .then_some(normalized)
+        .ok_or_else(|| StoreError::InvalidVersion(version.to_owned()))
+}
+
+fn archive_dir(version: &str, archive_name: &str) -> StoreResult<String> {
+    let dir = encode_version_dir_segment(validated_version(version)?);
+    let path = Path::new(archive_name);
+    if archive_name != archive_name.trim()
         || archive_name.starts_with('.')
-        || archive_name.contains('/')
-        || archive_name.contains('\\')
+        || archive_name.contains(['/', '\\'])
         || archive_name.contains("..")
-        || archive_name.contains('\0')
         || archive_name.chars().any(char::is_control)
+        || path.file_name() != Some(path.as_os_str())
     {
-        return Err(StoreError::UnsafeArchiveEntry(archive_name.to_string()));
+        return Err(UnsafeArchiveEntry(archive_name.to_string()));
     }
-    let mut comps = Path::new(archive_name).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(_)), None) => Ok(archive_name),
-        _ => Err(StoreError::UnsafeArchiveEntry(archive_name.to_string())),
-    }
-}
-
-fn storage_version(canonical: &str, digest: &str) -> String {
-    if canonical.parse::<CoreVersion>().is_ok() {
-        canonical.to_owned()
-    } else {
-        format!("{canonical}-{digest}")
-    }
-}
-
-fn is_safe_tag_base(tag: &str) -> bool {
-    !tag.is_empty()
-        && !tag.starts_with('.')
-        && !tag.contains("..")
-        && tag
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    Ok(dir)
 }
 
 pub(crate) fn is_safe_release_tag(tag: &str) -> bool {
-    match tag.split_once('+') {
-        Some((base, build)) => {
-            is_safe_tag_base(base) && CoreVersion::is_valid_build_metadata(build)
-        }
-        None => is_safe_tag_base(tag),
-    }
+    is_release_name(tag)
+        && tag.split_once('+').is_none_or(|(base, build)| {
+            !base.is_empty() && CoreVersion::is_valid_build_metadata(build)
+        })
+}
+
+pub(crate) fn is_release_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && name.chars().all(is_release_char)
 }
 
 // Encodes uppercase ASCII as `@<lower>` so case-distinct SemVer identifiers never collide on
 // case-insensitive APFS while leaving plain lowercase directory names unchanged.
 fn encode_version_dir_segment(normalized: &str) -> String {
     let mut out = String::with_capacity(normalized.len());
-    for c in normalized.chars() {
+    for c in normalized.chars().map(safe_version_char) {
         if c.is_ascii_uppercase() {
             out.push('@');
-            out.push(c.to_ascii_lowercase());
-        } else if c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-' | '_' | '+')
-        {
-            out.push(c);
-        } else {
-            out.push('_');
         }
+        out.push(c.to_ascii_lowercase());
     }
     out
 }
 
-fn encode_version_dir(version: &str) -> String {
-    let trimmed = version.trim();
-    let normalized = trimmed.strip_prefix('v').unwrap_or(trimmed);
-    encode_version_dir_segment(normalized)
+fn is_release_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')
 }
 
-fn legacy_sanitize_ver(version: &str) -> String {
-    let trimmed = version.trim();
-    trimmed
-        .strip_prefix('v')
-        .unwrap_or(trimmed)
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn safe_version_char(c: char) -> char {
+    if is_release_char(c) { c } else { '_' }
 }
 
-fn extract_meow_binary_safely(archive_bytes: &[u8], dest: &Path) -> Result<(), StoreError> {
-    extract_meow_binary_safely_with_limit(archive_bytes, dest, MAX_EXTRACTED_BINARY_BYTES)
-}
-
-fn extract_meow_binary_safely_with_limit(
+fn extract_meow_binary_safely(
     archive_bytes: &[u8],
     dest: &Path,
+    archive_dst: &Path,
     max_binary_bytes: u64,
-) -> Result<(), StoreError> {
-    let gz = GzDecoder::new(archive_bytes);
-    let mut archive = Archive::new(gz);
-    let mut found_binary: Option<Vec<u8>> = None;
-    let expected_name = platform_binary_name();
-
-    for entry in archive.entries()? {
-        let entry = entry?;
-        let entry_type = entry.header().entry_type();
-        let rel_path = entry.path()?.into_owned();
-
-        // Reject absolute paths and `..` traversal in EVERY entry.
-        for comp in rel_path.components() {
-            match comp {
-                Component::Normal(_) | Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(StoreError::UnsafeArchiveEntry(format!(
-                        "path traversal in archive entry {}",
-                        rel_path.display()
-                    )));
-                }
-            }
-        }
-
-        // Reject symlinks, hardlinks, FIFOs, and device nodes unconditionally.
-        match entry_type {
-            EntryType::Regular | EntryType::Directory => {}
-            other => {
-                return Err(StoreError::UnsafeArchiveEntry(format!(
-                    "disallowed entry type {:?} at {}",
-                    other,
-                    rel_path.display()
-                )));
-            }
-        }
-
-        if entry_type == EntryType::Regular
-            && rel_path.file_name().and_then(|s| s.to_str()) == Some(expected_name)
-        {
-            if found_binary.is_some() {
-                return Err(StoreError::UnsafeArchiveEntry(format!(
-                    "duplicate {expected_name} binary entry at {}",
-                    rel_path.display()
-                )));
-            }
-            if entry.header().size().unwrap_or(0) > max_binary_bytes {
-                return Err(StoreError::UnsafeArchiveEntry(format!(
-                    "{expected_name} entry exceeds decompressed size limit of {max_binary_bytes} bytes"
-                )));
-            }
-            let mut data = Vec::new();
-            entry
-                .take(max_binary_bytes.saturating_add(1))
-                .read_to_end(&mut data)?;
-            if data.len() as u64 > max_binary_bytes {
-                return Err(StoreError::UnsafeArchiveEntry(format!(
-                    "{expected_name} stream exceeds decompressed size limit of {max_binary_bytes} bytes"
-                )));
-            }
-            found_binary = Some(data);
-        }
-    }
-
-    let bytes = found_binary.ok_or(StoreError::MissingBinaryInArchive)?;
-    if let Ok(meta) = fs::symlink_metadata(dest)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StoreError::UnsafeArchiveEntry(format!(
+) -> StoreResult {
+    if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_symlink()) {
+        return Err(UnsafeArchiveEntry(format!(
             "refused symlink destination {}",
             dest.display()
         )));
     }
-    atomic_write_with_mode(dest, &bytes, 0o755)?;
-    Ok(())
+    atomic_write_with_mode(dest, 0o755, |file| {
+        let mut archive = Archive::new(GzDecoder::new(archive_bytes));
+        let mut found_binary = false;
+        let expected_name = platform_binary_name();
+        for entry in archive.entries()? {
+            let entry = entry?;
+            let entry_type = entry.header().entry_type();
+            let rel_path = entry.path()?;
+            let path = rel_path.display();
+            if !rel_path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+            {
+                return Err(UnsafeArchiveEntry(format!(
+                    "path traversal in archive entry {path}"
+                )));
+            }
+            if !matches!(entry_type, EntryType::Directory | EntryType::Regular) {
+                return Err(UnsafeArchiveEntry(format!(
+                    "disallowed entry type {entry_type:?} at {path}"
+                )));
+            }
+            if entry_type.is_dir() || rel_path.file_name() != Some(OsStr::new(expected_name)) {
+                continue;
+            }
+            if found_binary {
+                return Err(UnsafeArchiveEntry(format!(
+                    "duplicate {expected_name} binary entry at {path}"
+                )));
+            }
+            let oversize = |source: &str| {
+                UnsafeArchiveEntry(format!(
+                    "{expected_name} {source} exceeds decompressed size limit of {max_binary_bytes} bytes"
+                ))
+            };
+            if entry.header().size().unwrap_or(0) > max_binary_bytes {
+                return Err(oversize("entry"));
+            }
+            let mut source = entry.take(max_binary_bytes.saturating_add(1));
+            if io::copy(&mut source, file)? > max_binary_bytes {
+                return Err(oversize("stream"));
+            }
+            found_binary = true;
+        }
+        if !found_binary {
+            return Err(StoreError::MissingBinaryInArchive);
+        }
+        // Keep the original for helper verification only after validating every entry.
+        Ok(atomic_write_public(archive_dst, archive_bytes)?)
+    })
 }
 
 fn select_env_core_binary(
     meowoo_core_binary: Option<&OsStr>,
     meow_core_binary: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let chosen = meowoo_core_binary
-        .filter(|v| !v.to_string_lossy().trim().is_empty())
-        .or_else(|| meow_core_binary.filter(|v| !v.to_string_lossy().trim().is_empty()))?;
-    let path = PathBuf::from(chosen);
-    path.is_file().then_some(path)
+    [meowoo_core_binary, meow_core_binary]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.to_string_lossy().trim().is_empty())
+        .map(Path::new)
+        .filter(|p| p.is_file())
+        .map(Path::to_owned)
 }
 
 fn find_in_path_list(path_list: &OsStr, binary_name: &str) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_list) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(binary_name);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    std::env::split_paths(path_list)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(binary_name))
+        .find(|path| is_executable_file(path))
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        meta.permissions().mode() & 0o111 != 0
+        use std::os::unix::fs::MetadataExt as _;
+        fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
-    {
-        true
-    }
+    path.is_file()
 }
 
 #[cfg(test)]
@@ -767,7 +584,7 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let tmp = tempfile::tempdir().unwrap();
         let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
-        let pointer = &store.dirs.current_json;
+        let pointer = &store.current_json;
         let backup = tmp.path().join("current.previous.json");
         assert!(store.read_pointer().unwrap().is_none());
         atomic_write_public(&backup, br#"{"version":"1.0.0","sha256":"test"}"#).unwrap();
@@ -937,9 +754,10 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dst = tmp.path().join("meow");
 
+        let archive = tmp.path().join("core.tar.gz");
         let oversized = vec![0x41u8; 4096];
         let bomb = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, &oversized)]);
-        let err = extract_meow_binary_safely_with_limit(&bomb, &dst, 1024)
+        let err = extract_meow_binary_safely(&bomb, &dst, &archive, 1024)
             .expect_err("oversized decompressed binary must fail");
         assert!(matches!(err, StoreError::UnsafeArchiveEntry(_)));
         assert!(!dst.exists());
@@ -956,14 +774,15 @@ mod tests {
                 b"second",
             ),
         ]);
-        let dup_err = extract_meow_binary_safely(&dup, &dst)
+        let dup_err = extract_meow_binary_safely(&dup, &dst, &archive, MAX_EXTRACTED_BINARY_BYTES)
             .expect_err("duplicate binary entries must be rejected");
         assert!(matches!(dup_err, StoreError::UnsafeArchiveEntry(_)));
 
         let wrong_name = if cfg!(windows) { "meow" } else { "meow.exe" };
         let wrong_platform = build_tar_gz(&[(wrong_name, EntryType::Regular, b"wrong")]);
-        let miss_err = extract_meow_binary_safely(&wrong_platform, &dst)
-            .expect_err("wrong-platform binary must not be accepted");
+        let miss_err =
+            extract_meow_binary_safely(&wrong_platform, &dst, &archive, MAX_EXTRACTED_BINARY_BYTES)
+                .expect_err("wrong-platform binary must not be accepted");
         assert!(matches!(miss_err, StoreError::MissingBinaryInArchive));
     }
 
@@ -1592,5 +1411,223 @@ mod tests {
         );
         assert_eq!(fs::read(&encoded_bin).unwrap(), b"encoded-upper");
         assert_eq!(fs::read(&legacy_bin).unwrap(), b"legacy-upper");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_version_and_linked_binary_cannot_replace_committed_pointer() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().join("app")), None);
+        let archive = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"first")]);
+        let sha = compute_sha256_hex(&archive);
+        let first = store
+            .stage_verified_archive("0.30.1", "meow.tar.gz", &archive, &sha)
+            .unwrap();
+        let pointer = store.commit_version("0.30.1", &sha).unwrap();
+        let target = store.binary_path_for_version("0.30.2");
+        let dir = target.parent().unwrap();
+        symlink(first.parent().unwrap(), dir).unwrap();
+        assert!(matches!(
+            store.commit_version("0.30.2", &sha),
+            Err(StoreError::UnsafeArchiveEntry(_))
+        ));
+        assert!(
+            store
+                .resolve_binary_for_version("0.30.2")
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(dir).unwrap();
+        fs::create_dir(dir).unwrap();
+        symlink(&first, &target).unwrap();
+        assert!(matches!(
+            store.commit_version("0.30.2", &sha),
+            Err(StoreError::UnsafeArchiveEntry(_))
+        ));
+        assert!(
+            store
+                .resolve_binary_for_version("0.30.2")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.read_pointer().unwrap(), Some(pointer));
+        assert_eq!(fs::read(first).unwrap(), b"first");
+    }
+
+    #[test]
+    fn missing_previous_binary_does_not_advance_pointer_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let archive = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, b"binary")]);
+        let sha = compute_sha256_hex(&archive);
+        for version in ["0.30.1", "0.30.2"] {
+            store
+                .stage_verified_archive(version, "meow.tar.gz", &archive, &sha)
+                .unwrap();
+            store.commit_version(version, &sha).unwrap();
+        }
+        let pointer = fs::read(&store.current_json).unwrap();
+        fs::remove_file(store.binary_path_for_version("0.30.1")).unwrap();
+        assert!(matches!(
+            store.rollback(),
+            Err(StoreError::NoPreviousVersion)
+        ));
+        assert_eq!(fs::read(&store.current_json).unwrap(), pointer);
+        assert_eq!(
+            fs::read(store.binary_path_for_version("0.30.2")).unwrap(),
+            b"binary"
+        );
+    }
+
+    #[test]
+    fn recommit_and_late_duplicate_preserve_previous_binary_and_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(temp.path().into()), None);
+        let name = platform_binary_name();
+        let previous = "0.30.1+Build";
+        let current = "0.30.1+build";
+        for version in [previous, current] {
+            let bytes = build_tar_gz(&[(name, EntryType::Regular, version.as_bytes())]);
+            let sha = compute_sha256_hex(&bytes);
+            store
+                .stage_verified_archive(version, "core.tar.gz", &bytes, &sha)
+                .unwrap();
+            store.commit_version(version, &sha).unwrap();
+            store
+                .commit_version(version, &sha.to_ascii_uppercase())
+                .unwrap();
+        }
+        let pointer = fs::read(&store.current_json).unwrap();
+        let backup = store
+            .archive_path_for_version(previous, "core.tar.gz")
+            .unwrap();
+        let original = fs::read(&backup).unwrap();
+        let archive = build_tar_gz(&[
+            (name, EntryType::Regular, &[7; 1024 * 256]),
+            (&format!("nested/{name}"), EntryType::Regular, b"second"),
+        ]);
+        let sha = compute_sha256_hex(&archive);
+        let err = store
+            .stage_verified_archive(previous, "core.tar.gz", &archive, &sha)
+            .unwrap_err();
+        assert!(
+            matches!(err, StoreError::UnsafeArchiveEntry(message) if message.contains("duplicate"))
+        );
+        assert_eq!(fs::read(&store.current_json).unwrap(), pointer);
+        assert_eq!(
+            fs::read(store.binary_path_for_version(current)).unwrap(),
+            current.as_bytes()
+        );
+        assert_eq!(fs::read(backup).unwrap(), original);
+        let restored = store.rollback().unwrap();
+        assert_eq!(fs::read(&restored).unwrap(), previous.as_bytes());
+        let dir = restored.parent().unwrap();
+        assert!(
+            fs::read_dir(dir).unwrap().all(|p| !p
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp."))
+        );
+    }
+    #[test]
+    fn staged_lookup_requires_encoded_regular_file_but_installed_can_fall_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let tag = "0.31.2-Rc+Build";
+        let old = store.cores_dir.join(tag).join(platform_binary_name());
+        let new = store.binary_path_for_version(tag);
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"legacy").unwrap();
+        fs::create_dir_all(&new).unwrap();
+        assert_eq!(
+            store.resolve_binary_for_version(tag).unwrap(),
+            Some(old.clone())
+        );
+        assert!(matches!(
+            store.commit_version(tag, "a"),
+            Err(StoreError::UnsafeArchiveEntry(_))
+        ));
+        fs::remove_dir(&new).unwrap();
+        assert!(matches!(
+            store.commit_version(tag, "a"),
+            Err(StoreError::NoCoreBinaryFound)
+        ));
+        assert!(store.read_pointer().unwrap().is_none());
+        fs::write(&new, b"encoded").unwrap();
+        assert_eq!(store.resolve_binary_for_version(tag).unwrap(), Some(new));
+        assert_eq!(fs::read(old).unwrap(), b"legacy");
+    }
+
+    #[test]
+    fn migration_rejects_case_alias_of_encoded_destination_even_on_case_sensitive_disks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let legacy = store.cores_dir.join("0.31.2+Ab");
+        let alias = store.cores_dir.join("0.31.2+@AB");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(&alias, b"occupied").unwrap();
+        let err = store
+            .migrate_case_colliding_legacy_dirs("0.31.2+ab")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Io(e) if e.kind() == ErrorKind::AlreadyExists));
+        assert!(legacy.is_dir());
+        assert_eq!(fs::read(alias).unwrap(), b"occupied");
+    }
+
+    #[test]
+    fn verified_rolling_version_and_multiblock_hash_agree_with_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let binary = vec![b'x'; 128 * 1024 + 7];
+        let bytes = build_tar_gz(&[(platform_binary_name(), EntryType::Regular, &binary)]);
+        let sha = compute_sha256_hex(&bytes);
+        let expected = format!("  {}\n", sha.to_ascii_uppercase());
+        assert!(matches!(
+            store.stage_verified_archive("0.1.0", "a.tar.gz", &bytes, "bad"),
+            Err(StoreError::BelowMinimum(_))
+        ));
+        let path = store
+            .stage_verified_archive("vRolling", "a.tar.gz", &bytes, &expected)
+            .unwrap();
+        let pointer = store.commit_version("vRolling", &expected).unwrap();
+        assert_eq!(pointer.version, format!("Rolling-{sha}"));
+        assert_eq!(pointer.sha256, sha);
+        assert_eq!(path, store.binary_path_for_version(&pointer.version));
+        assert_eq!(
+            compute_plain_file_sha256(&path).unwrap(),
+            compute_sha256_hex(&binary)
+        );
+    }
+
+    #[test]
+    fn recommit_preserves_previous_and_rollback_rehashes_all_chunks_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CoreStore::new(AppDirs::from_root(tmp.path().into()), None);
+        let old = store.binary_path_for_version("0.30.0");
+        let bytes = vec![0x51; 2 * 64 * 1024 + 1];
+        atomic_write_public(&old, &bytes).unwrap();
+        store.commit_version("0.30.0", "old-archive").unwrap();
+        let new = store.binary_path_for_version("0.30.1");
+        atomic_write_public(&new, b"next").unwrap();
+        let current = store.commit_version("v0.30.1", " ABCD ").unwrap();
+        assert_eq!(current.previous.as_deref(), Some("0.30.0"));
+        assert_eq!(current.sha256, "abcd");
+        assert_eq!(store.commit_version("0.30.1", "abcd").unwrap(), current);
+        assert_eq!(
+            fs::read(&store.current_json).unwrap(),
+            serde_json::to_vec_pretty(&current).unwrap()
+        );
+        assert_eq!(store.rollback().unwrap(), old);
+        let restored = store.read_pointer().unwrap().unwrap();
+        assert_eq!(restored.version, "0.30.0");
+        assert_eq!(restored.sha256, compute_sha256_hex(&bytes));
+        assert!(restored.previous.is_none());
+        assert!(matches!(
+            store.rollback(),
+            Err(StoreError::NoPreviousVersion)
+        ));
+        assert_eq!(store.read_pointer().unwrap(), Some(restored));
     }
 }

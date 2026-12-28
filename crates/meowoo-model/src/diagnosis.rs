@@ -1,3 +1,5 @@
+use crate::settings::lowercase_ascii;
+use crate::system_hosts::{is_subdomain, valid_host};
 use crate::{DnsQueryAnswer, RuleEntry};
 use serde::{Deserialize, Serialize};
 
@@ -23,47 +25,36 @@ pub struct SiteDiagnosis {
 #[must_use]
 pub fn hostname(input: &str) -> Option<String> {
     let input = input.trim();
-    let raw = input
-        .strip_suffix('.')
-        .unwrap_or(input)
-        .to_ascii_lowercase();
-    let valid = raw.len() <= 253
-        && raw.contains('.')
-        && raw.rsplit('.').next().is_some_and(|last| {
-            last.bytes().any(|c| c.is_ascii_alphabetic()) && !last.starts_with("0x")
-        })
-        && raw.parse::<std::net::IpAddr>().is_err()
-        && raw.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        });
-    valid.then_some(raw)
+    let raw = input.strip_suffix('.').unwrap_or(input);
+    let (_, last) = raw.rsplit_once('.')?;
+    (valid_host(raw, false)
+        && last.bytes().any(|c| c.is_ascii_alphabetic())
+        && !last.starts_with("0x")
+        && !last.starts_with("0X"))
+    .then(|| raw.to_ascii_lowercase())
 }
 
 #[must_use]
 pub fn preview_rule<'a>(domain: &str, rules: &'a [RuleEntry]) -> Option<(&'a RuleEntry, bool)> {
-    let host = domain.trim_end_matches('.').to_ascii_lowercase();
+    let host = domain.trim_end_matches('.');
+    let mut lowercase = None;
     let mut uncertain = false;
     for r in rules.iter().filter(|r| !r.extra.disabled) {
-        let pattern = r.payload.trim().trim_end_matches('.').to_ascii_lowercase();
-        let hit = match r.rule_type.replace('-', "").to_ascii_lowercase().as_str() {
-            "domain" => host == pattern,
-            "domainsuffix" => {
-                host == pattern
-                    || host
-                        .strip_suffix(&pattern)
-                        .is_some_and(|pre| pre.ends_with('.'))
-            }
-            "domainkeyword" => host.contains(&pattern),
-            "match" | "final" => true,
-            _ => {
-                uncertain = true;
-                false
-            }
+        let pattern = r.payload.trim().trim_end_matches('.');
+        let kind = |name| crate::rule_overlay::kind_matches(&r.rule_type, name);
+        let hit = if kind("domainsuffix") {
+            is_subdomain(host, pattern) || host.eq_ignore_ascii_case(pattern)
+        } else if kind("domain") {
+            host.eq_ignore_ascii_case(pattern)
+        } else if kind("domainkeyword") {
+            lowercase
+                .get_or_insert_with(|| lowercase_ascii(host))
+                .contains(lowercase_ascii(pattern).as_ref())
+        } else if kind("match") || kind("final") {
+            true
+        } else {
+            uncertain = true;
+            false
         };
         if hit {
             return Some((r, uncertain));
@@ -120,6 +111,27 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_disabled_unknown_and_keyword_rules_distinct() {
+        let rule = |kind: &str, pattern: &str| RuleEntry {
+            rule_type: kind.into(),
+            payload: pattern.into(),
+            ..Default::default()
+        };
+        let mut rules = [
+            rule("Unknown", ""),
+            rule("Do-Main-SUFFIX", " EXAMPLE. "),
+            rule("domain_keyword", "foo"),
+            rule("DOMAIN-KEYWORD", " Foo. "),
+            rule("FINAL", ""),
+        ];
+        rules[0].extra.disabled = true;
+        assert_eq!(preview_rule("x.Example.", &rules), Some((&rules[1], false)));
+        assert_eq!(preview_rule("noEXAMPLE", &rules), Some((&rules[4], true)));
+        assert_eq!(preview_rule("中文FOObar", &rules), Some((&rules[3], true)));
+        assert_eq!(preview_rule("中文FOObar", &rules[..3]), None);
+    }
+
+    #[test]
     fn previous_exit_never_crosses_route_or_retry() {
         let mut s = AppState::default();
         let result = |request| BackendEvent::ExitIp {
@@ -149,5 +161,21 @@ mod tests {
             checked_at: 50,
         });
         assert!(s.exit_failed && !s.exit_pending && s.exit_ip.is_none());
+    }
+
+    #[test]
+    fn keyword_search_reuses_normalized_host_without_changing_uncertainty() {
+        assert_eq!(hostname("example.0XAb"), None);
+        assert_eq!(hostname("EXAMPLE.X0."), Some("example.x0".into()));
+        let rules = ["absent", "mixed", "OTHER"].map(|pattern| RuleEntry {
+            rule_type: "DOMAIN-KEYWORD".into(),
+            payload: pattern.into(),
+            ..Default::default()
+        });
+        assert_eq!(preview_rule("MiXeD.Host", &rules), Some((&rules[1], false)));
+        assert_eq!(
+            preview_rule("another.host", &rules),
+            Some((&rules[2], false))
+        );
     }
 }

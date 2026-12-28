@@ -1,76 +1,50 @@
-use meowoo_model::{AppState, ConnectionFilter, LogEntry, LogLevel, Page};
+use meowoo_model::{AppState, ConnectionEntry, ConnectionFilter, LogEntry, LogLevel, Page};
 use rune::TextEdit;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub(crate) struct ConnectionsState {
-    pub filter: ConnectionFilter,
-    pub search: TextEdit,
-    pub paused: bool,
-    pub selected_id: Option<String>,
-    pub limit: usize,
-    pub confirm: Option<(Vec<String>, usize)>,
-}
-
-impl Default for ConnectionsState {
-    fn default() -> Self {
-        Self {
-            filter: ConnectionFilter::All,
-            search: TextEdit::new(""),
-            paused: false,
-            selected_id: None,
-            limit: 120,
-            confirm: None,
-        }
+state_fields! {
+    ConnectionsState {
+        pub filter: ConnectionFilter = ConnectionFilter::All,
+        pub search: TextEdit = TextEdit::new(""),
+        pub paused: bool,
+        pub selected_id: Option<String>,
+        pub limit: usize = 120,
+        pub confirm: Option<(Vec<String>, usize)>,
     }
 }
 
 impl ConnectionsState {
+    pub(crate) fn selected<'a>(&self, app: &'a AppState) -> Option<&'a ConnectionEntry> {
+        let id = self.selected_id.as_ref()?;
+        app.connections.connections.iter().find(|c| &c.id == id)
+    }
+
     pub(super) fn reconcile(&mut self, app: &AppState) {
-        if let Some(id) = &self.selected_id
-            && !app.connections.connections.iter().any(|c| &c.id == id)
-        {
+        if self.selected(app).is_none() {
             self.selected_id = None;
         }
     }
 }
 
-pub(crate) struct LogsState {
-    pub level: Option<LogLevel>,
-    pub search: TextEdit,
-    pub limit: usize,
-    pub expanded: Option<u64>,
-    pub frozen: Option<VecDeque<LogEntry>>,
-}
-
-impl Default for LogsState {
-    fn default() -> Self {
-        Self {
-            level: Some(LogLevel::Info),
-            search: TextEdit::new(""),
-            limit: 150,
-            expanded: None,
-            frozen: None,
-        }
+state_fields! {
+    LogsState {
+        pub level: Option<LogLevel> = Some(LogLevel::Info),
+        pub search: TextEdit = TextEdit::new(""),
+        pub limit: usize = 150,
+        pub expanded: Option<u64>,
+        pub frozen: Option<VecDeque<LogEntry>>,
     }
 }
 
-pub(crate) struct DnsState {
-    pub query: TextEdit,
-    pub submitted: String,
-    pub search: TextEdit,
-    pub limit: usize,
-}
+const DEFAULT_QUERY: &str = "chatgpt.com";
 
-impl Default for DnsState {
-    fn default() -> Self {
-        let submitted = String::from("chatgpt.com");
-        Self {
-            query: TextEdit::new(&submitted),
-            submitted,
-            search: TextEdit::new(""),
-            limit: crate::pages::dns::RECORD_PAGE_SIZE,
-        }
+state_fields! {
+    DnsState {
+        pub query: TextEdit = TextEdit::new(DEFAULT_QUERY),
+        pub submitted: String = DEFAULT_QUERY.into(),
+        pub search: TextEdit = TextEdit::new(""),
+        pub limit: usize = crate::pages::dns::RECORD_PAGE_SIZE,
     }
 }
 
@@ -81,25 +55,14 @@ pub(crate) struct PendingRule {
     pub submitted_at: Instant,
 }
 
-pub(crate) struct RulesState {
-    pub policy: Option<String>,
-    pub search: TextEdit,
-    pub add_open: bool,
-    pub draft: TextEdit,
-    pub pending: Option<PendingRule>,
-    pub limit: usize,
-}
-
-impl Default for RulesState {
-    fn default() -> Self {
-        Self {
-            policy: None,
-            search: TextEdit::new(""),
-            add_open: false,
-            draft: TextEdit::new(""),
-            pending: None,
-            limit: 150,
-        }
+state_fields! {
+    RulesState {
+        pub policy: Option<String>,
+        pub search: TextEdit = TextEdit::new(""),
+        pub add_open: bool,
+        pub draft: TextEdit = TextEdit::new(""),
+        pub pending: Option<PendingRule>,
+        pub limit: usize = 150,
     }
 }
 

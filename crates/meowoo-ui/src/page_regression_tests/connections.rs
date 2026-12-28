@@ -528,3 +528,192 @@ fn drawer_uses_sniffed_host_and_avoids_fake_ip_and_missing_targets() {
         }
     }
 }
+
+#[test]
+fn filtered_close_includes_unloaded_rule_and_process_matches_in_snapshot_order() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.connections.limit = 1;
+        s.connections.search.replace_text("  EXample  ");
+        s.app.connections.connections = (0..4)
+            .map(|n| {
+                let mut conn = ConnectionEntry {
+                    id: format!("page{n}"),
+                    ..Default::default()
+                };
+                match n {
+                    0 => conn.metadata.host = "Example.org".into(),
+                    2 => conn.metadata.process = "example-client".into(),
+                    3 => conn.rule_payload = "myEXAMPLE.net".into(),
+                    _ => {}
+                }
+                conn
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    assert_eq!(texts_under_key(&rt, "cx-filtered-count"), ["3"]);
+    assert_eq!(
+        texts_under_key(&rt, "cx-load-more"),
+        ["加载更多 · 已显示 1 / 3 条"]
+    );
+    assert!(rt.find("conn-page0").is_some());
+    assert!(rt.find("conn-page2").is_none());
+    click_key(&mut rt, "cx-close-matched", 0.6);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnections(vec!["page0".into(), "page2".into(), "page3".into()])
+    );
+    assert_eq!(rt.state.app.connections.connections[0].id, "page1");
+}
+
+#[test]
+fn connection_search_can_cross_the_rule_payload_separator() {
+    let (mut rt, _rx) = make_runtime(Page::Connections);
+    rt.update(|s, _| {
+        s.connections.search.replace_text("FiX,Ex");
+        s.app.connections.connections = ["example.org", "other.example.org", ""]
+            .into_iter()
+            .enumerate()
+            .map(|(index, payload)| ConnectionEntry {
+                id: format!("rule{index}"),
+                rule: "DomainSuffix".into(),
+                rule_payload: payload.into(),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    assert_eq!(texts_under_key(&rt, "cx-filtered-count"), ["1"]);
+    assert!(rt.find("conn-rule0").is_some());
+    assert!(rt.find("conn-rule1").is_none());
+    assert!(rt.find("conn-rule2").is_none());
+}
+
+#[test]
+fn pause_discards_snapshots_until_resumed_then_reconciles_the_drawer() {
+    let (mut rt, rx, events) = make_event_runtime(Page::Connections);
+    click_key(&mut rt, "cx-pause", 0.1);
+    assert_eq!(texts_under_key(&rt, "cx-pause"), ["继续"]);
+    let empty = || BackendEvent::Connections(ConnectionsSnapshot::default());
+    events.send(empty()).unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.2);
+    assert!(rt.find("conn-c2").is_some());
+    click_key(&mut rt, "cx-pause", 0.3);
+    assert_eq!(texts_under_key(&rt, "cx-pause"), ["暂停"]);
+    click_key(&mut rt, "conn-c2", 0.4);
+    assert!(rt.find("conn-drawer").is_some());
+    events.send(empty()).unwrap();
+    rt.update(|s, _| {
+        s.drain_backend_events();
+    });
+    rt.frame(0.5);
+    assert!(rt.state.connections.selected_id.is_none());
+    assert!(rt.find("conn-drawer").is_none() && rt.find("conn-c2").is_none());
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn close_row_only_clears_selection_for_the_closed_connection() {
+    let (shell, rx) = make_runtime(Page::Connections);
+    let mut rt = Runtime::new(
+        shell.state,
+        |s, _| crate::pages::connections::view(s, &Palette::dark()),
+        (1100.0, 700.0),
+        Env::new(true, 2.0),
+    );
+    rt.frame(0.0);
+    click_key(&mut rt, "conn-c2", 0.1);
+    click_key(&mut rt, "conn-x-c1", 0.2);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnection("c1".into())
+    );
+    assert_eq!(rt.state.connections.selected_id.as_deref(), Some("c2"));
+    assert!(rt.find("conn-c1").is_none());
+    rt.frame(0.7);
+    click_key(&mut rt, "conn-x-c2", 0.8);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnection("c2".into())
+    );
+    assert!(rt.state.connections.selected_id.is_none());
+    assert!(rt.find("conn-c2").is_none());
+}
+
+#[test]
+fn drawer_close_can_be_retried_after_a_full_queue_without_losing_selection() {
+    let (mut rt, _) = make_runtime(Page::Connections);
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.try_send(UiCommand::RefreshExit).unwrap();
+    rt.update(|s, _| s.bridge.as_mut().unwrap().command_tx = tx);
+    click_key(&mut rt, "conn-c2", 0.1);
+    rt.frame(0.7);
+    click_key(&mut rt, "drawer-kill", 0.8);
+    assert_eq!(rt.state.connections.selected_id.as_deref(), Some("c2"));
+    assert!(rt.find("conn-c2").is_some() && rt.find("conn-drawer").is_some());
+    assert_eq!(rx.try_recv().unwrap(), UiCommand::RefreshExit);
+    click_key(&mut rt, "drawer-kill", 0.9);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::CloseConnection("c2".into())
+    );
+    assert!(rt.state.connections.selected_id.is_none());
+    assert!(rt.find("conn-drawer").is_none() && rt.find("conn-c2").is_none());
+    assert!(rt.find("conn-c1").is_some());
+}
+
+#[test]
+fn ip_only_drawer_rejects_mapped_fake_ip_and_copies_a_real_ipv6_host_rule() {
+    let (mut rt, rx) = make_runtime(Page::Connections);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    clip.set_text("keep");
+    rt.update(|s, _| {
+        s.app.connections.connections = vec![ConnectionEntry {
+            id: "ip".into(),
+            metadata: ConnectionMetadata {
+                destination_ip: "::ffff:198.18.0.42".into(),
+                ..Default::default()
+            },
+            chains: vec!["node".into(), "policy".into()],
+            rule: "IP-CIDR".into(),
+            ..Default::default()
+        }];
+        s.connections.selected_id = Some("ip".into());
+    });
+    rt.frame(0.1);
+    rt.frame(0.7);
+    let body = texts_under_key(&rt, "drawer-body-scroll");
+    assert!(body.windows(2).any(|pair| pair == ["来源", "—"]));
+    click_key(&mut rt, "drawer-dns", 0.8);
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "这条连接没有可查询的域名"
+    );
+    assert_eq!(rt.state.app.page, Page::Connections);
+    click_key(&mut rt, "drawer-copy-rule", 0.9);
+    assert_eq!(clip.text().unwrap().as_str(), "keep");
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "未找到可用域名或真实目标 IP，无法复制规则"
+    );
+    rt.update(|s, _| {
+        s.app.connections.connections[0].metadata.destination_ip = "2001:db8::7".into();
+    });
+    rt.frame(1.0);
+    click_key(&mut rt, "drawer-copy-rule", 1.1);
+    let rule = "IP-CIDR,2001:db8::7/128,policy";
+    assert_eq!(clip.text().unwrap().as_str(), rule);
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().summary.as_deref(),
+        Some(rule)
+    );
+    click_key(&mut rt, "drawer-locate-rule", 1.2);
+    assert_eq!(rt.state.app.page, Page::Rules);
+    assert_eq!(rt.state.rules.search.text, "IP-CIDR");
+    assert!(rx.try_recv().is_err());
+}

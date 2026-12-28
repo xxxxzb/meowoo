@@ -489,3 +489,51 @@ fn shimmer_reveal_matched_and_subtab_transitions_render_and_settle_cleanly() {
     assert!(rt.presented("stats-usage-modal").is_some());
     assert!(!rt.animating, "modal + stage blur must settle at rest");
 }
+
+#[test]
+fn live_scene_polls_apply_each_tick_once_and_stop_at_the_last_sample() {
+    let mut ui = UiState::new(AppState::default(), None);
+    crate::apply_scene(&mut ui, "overview-5m-live");
+    let mut tx = rune::Tx::default();
+    for (clock, down, up) in [
+        (0.15, 42, 18),
+        (0.35, 966_656, 65_536),
+        (0.55, 13_002_342, 840_704),
+        (0.75, 8, 512),
+        (0.95, 134_637_158, 10_328_474),
+        (1.15, 655_360, 49_152),
+        (1.35, 3_586_130, 319_488),
+    ] {
+        assert!(!crate::on_poll(&mut ui, clock - 0.001, &mut tx));
+        assert!(crate::on_poll(&mut ui, clock, &mut tx));
+        assert_eq!((ui.app.current_down_bps, ui.app.current_up_bps), (down, up));
+        assert!(!crate::on_poll(&mut ui, clock, &mut tx));
+    }
+    assert!(ui.scene_rate_ticks.is_empty());
+    assert!(!crate::on_poll(&mut ui, 10.0, &mut tx));
+    crate::apply_scene(&mut ui, "overview-5m-live");
+    crate::apply_scene(&mut ui, "overview-5m");
+    assert!(!crate::on_poll(&mut ui, 10.0, &mut tx));
+}
+
+#[test]
+fn shutdown_preempts_backend_events_and_disconnection_preempts_update_quit() {
+    let (mut rt, commands, events) = make_event_runtime(Page::Settings);
+    let (control, rx) = mpsc::channel();
+    let ui = &mut rt.state;
+    ui.window_control_rx = Some(rx);
+    ui.app.focus_app_update = true;
+    events.send(BackendEvent::RequestAppQuitForUpdate).unwrap();
+    drop(events);
+    control.send(crate::WindowControl::ShutdownWindow).unwrap();
+    let mut tx = rune::Tx::default();
+    assert!(crate::on_poll(ui, 0.0, &mut tx));
+    assert!(ui.exiting_window_only);
+    assert!(!ui.pending_quit_for_update && !ui.backend_disconnected);
+    assert!(ui.app.focus_app_update);
+    assert!(crate::on_poll(ui, 0.1, &mut tx));
+    assert!(ui.pending_quit_for_update && ui.backend_disconnected);
+    assert!(ui.app.focus_app_update);
+    crate::on_window_quit(ui, &mut tx);
+    assert!(commands.try_recv().is_err());
+}

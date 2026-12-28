@@ -91,8 +91,7 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
         mode,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: None,
         streams: StreamSupervisor::new(),
@@ -103,7 +102,7 @@ async fn core_upgrade_download_drives_core_machine_guards_and_recovers_if_old_co
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
@@ -219,7 +218,12 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     ));
     let mut streams = StreamSupervisor::new();
     streams.taking_over = true;
-    streams.reconcile(client.as_ref(), true, settings.log_level, &emit);
+    streams.update(
+        StreamChange::Reconcile,
+        client.as_ref(),
+        settings.log_level,
+        &emit,
+    );
     control_server.wait_for_routes(&full_routes).await;
     let mut rt = BackendRuntime {
         dirs: dirs.clone(),
@@ -234,8 +238,7 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         mode,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client,
         streams,
@@ -246,7 +249,7 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
@@ -393,4 +396,158 @@ async fn pre_swap_core_download_preserves_live_streams_across_visibility_log_lev
     control_server.wait_for_routes(&[]).await;
 
     control_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn isolated_helper_upgrade_aborts_before_configuration_or_process_changes() {
+    let (_temp, mut rt, events) = validated_runtime();
+    rt.helper.policy = HelperEndpointPolicy::IsolatedOverride(rt.dirs.root.join("mock.sock"));
+    rt.helper.service_state = HelperServiceState::Installed;
+    rt.helper.core_pid = Some(4242);
+    step_supervision_running_since(&mut rt.machine, "0.30.0".into(), Some(4242), true, 123);
+    let original = rt.machine.status.clone();
+    rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.31.0".into(),
+    });
+    let (tx, mut rx) = async_mpsc::channel(4);
+    rt.internal_tx = tx;
+    std::fs::write(&rt.dirs.config_yaml, "unchanged").unwrap();
+    rt.run_upgrade_flow(PreparedCore {
+        binary: rt.dirs.root.join("not-executable"),
+        release: CoreRelease {
+            channel: UpdateChannel::Stable,
+            version: "0.31.0".into(),
+            actual_version: CoreVersion::new(0, 31, 0),
+            sha: "uncommitted".into(),
+        },
+    })
+    .await;
+    let receipt = rx.try_recv().unwrap();
+    assert!(
+        matches!(&receipt, CoreEvent::UpgradeAborted { reason } if reason.contains("隔离模式"))
+    );
+    assert!(rx.try_recv().is_err());
+    rt.handle_core_event(receipt).await;
+    assert_eq!(rt.machine.status, original);
+    assert_eq!(
+        std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(),
+        "unchanged"
+    );
+    assert_eq!(rt.helper.core_pid, Some(4242));
+    assert!(rt.store.read_pointer().unwrap().is_none());
+    let stages = events
+        .try_iter()
+        .filter_map(|ev| match ev {
+            BackendEvent::CoreUpgradeStage(stage) => Some(stage),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(stages, [UpgradeStage::Validating]);
+}
+
+#[tokio::test]
+async fn late_download_keeps_the_current_session_and_publishes_status_before_the_error() {
+    let (_temp, mut rt, events) = validated_runtime();
+    let original = rt.machine.status.clone();
+    rt.core_updates.pending_upgrade_channel = Some(UpdateChannel::Stable);
+    let (tx, mut rx) = async_mpsc::channel(4);
+    rt.internal_tx = tx;
+    let candidate = PreparedCore {
+        binary: rt.dirs.root.join("stale"),
+        release: CoreRelease {
+            channel: rt.settings.update_channel,
+            version: "0.34.0".into(),
+            actual_version: CoreVersion::new(0, 34, 0),
+            sha: "not-committed".into(),
+        },
+    };
+    rt.handle_core_upgrade_download_result(Ok(Ok(candidate)))
+        .await;
+    assert_eq!(rt.machine.status, original);
+    assert_eq!(rt.core_updates.pending_upgrade_channel, None);
+    assert!(rx.try_recv().is_err());
+    assert!(!rt.dirs.config_yaml.exists());
+    assert!(matches!(drain_events(&events).as_slice(),
+        [BackendEvent::CoreStatus(status), BackendEvent::Toast(notice)]
+        if *status == original && notice.level == ToastLevel::Error && notice.title == "内核升级未执行"
+    ));
+}
+
+#[tokio::test]
+async fn invalid_candidate_keeps_the_old_config_and_never_crosses_the_swap_boundary() {
+    let (_temp, mut rt, events) = validated_runtime();
+    let (tx, mut rx) = async_mpsc::channel(4);
+    rt.internal_tx = tx;
+    step_supervision_running_since(&mut rt.machine, "0.30.0".into(), Some(77), false, 123);
+    let original = rt.machine.status.clone();
+    std::fs::write(&rt.dirs.config_yaml, "previous").unwrap();
+    rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.34.0".into(),
+    });
+    rt.run_upgrade_flow(PreparedCore {
+        binary: rt.dirs.root.join("absent-candidate"),
+        release: CoreRelease {
+            channel: rt.settings.update_channel,
+            version: "0.34.0".into(),
+            actual_version: CoreVersion::new(0, 34, 0),
+            sha: "not-committed".into(),
+        },
+    })
+    .await;
+    let receipt = rx.try_recv().unwrap();
+    assert!(
+        matches!(&receipt, CoreEvent::UpgradeAborted {reason} if reason.contains("配置无法通过"))
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        drain_events(&events),
+        [BackendEvent::CoreUpgradeStage(UpgradeStage::Validating)]
+    );
+    rt.handle_core_event(receipt).await;
+    assert_eq!(rt.machine.status, original);
+    assert_eq!(
+        std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(),
+        "previous"
+    );
+    assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
+    assert!(rt.store.read_pointer().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn spawn_failure_after_validation_requests_rollback_once_without_committing() {
+    let (temp, mut rt, events) = validated_runtime();
+    let binary = temp.path().join("validate");
+    std::fs::write(
+        &binary,
+        "#!/bin/sh\ntest \"$1\" = -t && test -s \"$6\" && /bin/chmod 600 \"$0\"\n",
+    )
+    .unwrap();
+    let (tx, mut rx) = async_mpsc::channel(4);
+    rt.internal_tx = tx;
+    rt.machine.step(CoreEvent::UpgradeRequested {
+        target_version: "0.34.0".into(),
+    });
+    rt.run_upgrade_flow(PreparedCore {
+        binary,
+        release: CoreRelease {
+            channel: rt.settings.update_channel,
+            version: "0.34.0".into(),
+            actual_version: CoreVersion::new(0, 34, 0),
+            sha: "not-committed".into(),
+        },
+    })
+    .await;
+    assert!(matches!(rx.try_recv(), Ok(CoreEvent::UpgradeFailed { reason }) if !reason.is_empty()));
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        drain_events(&events),
+        [
+            BackendEvent::CoreUpgradeStage(UpgradeStage::Validating),
+            BackendEvent::CoreUpgradeStage(UpgradeStage::Restarting),
+        ]
+    );
+    assert!(rt.managed_core.is_none());
+    assert!(rt.core_updates.pending_upgrade_channel.is_none());
+    assert!(rt.store.read_pointer().unwrap().is_none());
+    assert!(!rt.dirs.root.join("config.candidate.yaml").exists());
 }

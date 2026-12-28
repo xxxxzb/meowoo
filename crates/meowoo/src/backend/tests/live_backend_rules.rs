@@ -41,7 +41,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         ..AppSettings::default()
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
@@ -70,7 +70,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     // Invalid rule must be rejected by core and never persisted to settings.json.
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 78,
             subscription_id: None,
             rule: "NOT_A_VALID_RULE".into(),
@@ -100,14 +100,14 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
 
     // Newly added rules are immediately reachable before MATCH.
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 78,
             subscription_id: None,
             rule: "DOMAIN-SUFFIX,alpha.test,DIRECT".into(),
         })
         .expect("append alpha");
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 78,
             subscription_id: None,
             rule: "DOMAIN,beta.test,节点选择".into(),
@@ -135,7 +135,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         snapshot.edit_revision(Some("other")),
     ] {
         cmd_tx
-            .send(UiCommand::ToggleRule {
+            .try_send(UiCommand::ToggleRule {
                 revision: stale,
                 index: 0,
                 disabled: true,
@@ -145,7 +145,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     }
 
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 1,
             to: 0,
@@ -156,7 +156,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     })
     .await;
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 0,
             disabled: true,
@@ -189,7 +189,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     );
 
     cmd_tx
-        .send(UiCommand::SetAllowLan(true))
+        .try_send(UiCommand::SetAllowLan(true))
         .expect("set allow lan");
     let _ = wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(8)).await;
     assert_eq!(
@@ -198,7 +198,9 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rules must survive SetAllowLan hot_apply_config"
     );
 
-    cmd_tx.send(UiCommand::ReloadConfig).expect("reload config");
+    cmd_tx
+        .try_send(UiCommand::ReloadConfig)
+        .expect("reload config");
     let dl_reload = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut saw_reloaded = false;
     while tokio::time::Instant::now() < dl_reload {
@@ -222,7 +224,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     );
 
     cmd_tx
-        .send(UiCommand::SetMixedPort(port_b))
+        .try_send(UiCommand::SetMixedPort(port_b))
         .expect("rebind mixed port");
     let dl_port = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut saw_port_b = false;
@@ -246,7 +248,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "rules must survive SetMixedPort core restart"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit session 1");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit session 1");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("session 1 shutdown timeout")
@@ -260,7 +262,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
     .expect("parse persisted settings.json");
     assert!(reloaded_settings.active_rule_overlay().is_some());
 
-    let (cmd_tx2, cmd_rx2) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx2, cmd_rx2) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx2, ev_rx2) = mpsc::sync_channel::<BackendEvent>(256);
     let actor2 = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
@@ -296,7 +298,7 @@ async fn live_backend_persists_rule_add_reorder_disable_across_hot_apply_port_re
         "live /rules API after full app restart must match pre-restart state exactly"
     );
 
-    cmd_tx2.send(UiCommand::Quit).expect("quit session 2");
+    cmd_tx2.try_send(UiCommand::Quit).expect("quit session 2");
     tokio::time::timeout(Duration::from_secs(6), actor2)
         .await
         .expect("session 2 shutdown timeout")
@@ -327,7 +329,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         mixed_port: pick_free_port(),
         ..AppSettings::default()
     };
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_launch(
         BackendLaunch {
@@ -359,7 +361,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     .await;
 
     cmd_tx
-        .send(UiCommand::AddLocalProfile {
+        .try_send(UiCommand::AddLocalProfile {
             name: "Sub A".into(),
             path: sub_a_path.to_string_lossy().into_owned(),
         })
@@ -393,7 +395,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     // Ensure unique timestamp suffix before importing profile B.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     cmd_tx
-        .send(UiCommand::AddLocalProfile {
+        .try_send(UiCommand::AddLocalProfile {
             name: "Sub B".into(),
             path: sub_b_path.to_string_lossy().into_owned(),
         })
@@ -419,12 +421,12 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     assert_ne!(id_a, id_b);
 
     cmd_tx
-        .send(UiCommand::SwitchSubscription(id_a.clone()))
+        .try_send(UiCommand::SwitchSubscription(id_a.clone()))
         .expect("switch to A");
     let _ = wait_for_rules_match(&ev_rx, &sub_a_initial, Duration::from_secs(10)).await;
 
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 78,
             subscription_id: Some(id_a.clone()),
             rule: "DOMAIN-SUFFIX,only-a.test,DIRECT".into(),
@@ -435,7 +437,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     })
     .await;
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 2,
             to: 0,
@@ -446,7 +448,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     })
     .await;
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 2,
             disabled: true,
@@ -477,31 +479,31 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
 
     // The native menu needs the new policy even with no window running.
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::SwitchSubscription(id_b.clone()))
+        .try_send(UiCommand::SwitchSubscription(id_b.clone()))
         .expect("switch to B");
     let _ = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::SwitchSubscription(id_a.clone()))
+        .try_send(UiCommand::SwitchSubscription(id_a.clone()))
         .expect("switch back to A");
     let _ = wait_for_rules_match(&ev_rx, &sub_a_modified, Duration::from_secs(10)).await;
 
     let sub_a_v2 = "# updated profile A v2\nproxies: []\nrule-providers:\n  incomplete: {type: http}\nproxy-groups:\n  - name: 节点选择\n    type: select\n    proxies: [DIRECT]\nrules:\n  - RULE-SET,incomplete,DIRECT\n  - DOMAIN,upstream-v2.test,DIRECT\n  - DOMAIN,beta.test,节点选择\n  - FINAL,节点选择\n  - MATCH,节点选择\n";
     std::fs::write(&sub_a_path, sub_a_v2).expect("write updated external sub A v2");
     cmd_tx
-        .send(UiCommand::ReloadConfig)
+        .try_send(UiCommand::ReloadConfig)
         .expect("reload updated sub A");
     let sub_a_v2_merged = vec![
         (
@@ -522,11 +524,11 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     let _ = wait_for_rules_match(&ev_rx, &sub_a_v2_merged, Duration::from_secs(10)).await;
 
     cmd_tx
-        .send(UiCommand::DeleteSubscription(id_a.clone()))
+        .try_send(UiCommand::DeleteSubscription(id_a.clone()))
         .expect("delete sub A");
     let b = wait_for_rules_match(&ev_rx, &sub_b_clean, Duration::from_secs(10)).await;
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision: b.edit_revision(Some(&id_b)),
             index: 1,
             disabled: true,
@@ -536,7 +538,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
     expected[1].3 = true;
     wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
     cmd_tx
-        .send(UiCommand::AppendRule {
+        .try_send(UiCommand::AppendRule {
             request_id: 79,
             subscription_id: Some(id_b.clone()),
             rule: "FINAL,DIRECT".into(),
@@ -544,7 +546,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         .unwrap();
     expected.push(("Match".into(), String::new(), "DIRECT".into(), false));
     wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
-    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+    cmd_tx.try_send(UiCommand::ReloadConfig).unwrap();
     wait_for_rules_match(&ev_rx, &expected, Duration::from_secs(6)).await;
     let final_settings: AppSettings = serde_json::from_str(
         &std::fs::read_to_string(&dirs.settings_json).expect("read final settings"),
@@ -555,7 +557,7 @@ async fn live_backend_isolates_rule_overlays_per_subscription_and_preserves_acro
         "deleted subscription overlay must be pruned"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")

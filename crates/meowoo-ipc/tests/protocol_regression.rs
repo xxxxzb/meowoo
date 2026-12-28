@@ -75,6 +75,28 @@ fn roundtrip_message(msg: &IpcMessage) -> IpcMessage {
 }
 
 #[test]
+fn fresh_settings_match_the_empty_legacy_document_and_omit_empty_scope_maps() {
+    let fresh = AppSettings::default();
+    let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(fresh, legacy);
+    assert_eq!(
+        serde_json::to_vec(&fresh).unwrap(),
+        serde_json::to_vec(&legacy).unwrap()
+    );
+    let json = serde_json::to_value(fresh).unwrap();
+    for key in [
+        "rule_overlays",
+        "usage_estimates",
+        "proxy_group_orders",
+        "node_favorites",
+        "node_recents",
+        "dialer_overrides",
+    ] {
+        assert!(json.get(key).is_none(), "{key}");
+    }
+}
+
+#[test]
 fn settings_keep_the_six_legacy_maps_sparse_in_both_directions() {
     let legacy = serde_json::json!({
         "rule_overlays": {"__default__": {"added_rules": ["MATCH,DIRECT"]}, "a": {}},
@@ -793,6 +815,36 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         let msg = IpcMessage::event(ev);
         assert_eq!(roundtrip_message(&msg), msg);
     }
+}
+
+#[test]
+fn shared_usage_names_remain_legacy_string_pairs_in_both_directions() {
+    let nodes = serde_json::json!([["东京 01 · 1.5x", 234], ["香港 01", u64::MAX], ["", 0]]);
+    let cycle = serde_json::json!({
+        "cycle_key":"2026-12-01",
+        "cycle_days":31,
+        "elapsed_days":2,
+        "daily_cumulative_raw_bytes":[1, 2],
+        "node_raw_bytes":nodes,
+    });
+    let mut wire = serde_json::to_value(IpcMessage::welcome(AppState::default())).unwrap();
+    wire["state"]["stats"]["usage_telemetry_by_sub"]["plan"] = cycle.clone();
+    wire["state"]["popover_node_raw_bytes"] = nodes.clone();
+    let decoded: IpcMessage = serde_json::from_value(wire).unwrap();
+    let app = into_welcome_state(roundtrip_message(&decoded)).unwrap();
+    let telemetry = &app.stats.usage_telemetry_by_sub["plan"];
+    assert_eq!(&*telemetry.node_raw_bytes[0].0, "东京 01 · 1.5x");
+    let cloned = telemetry.clone();
+    assert!(std::sync::Arc::ptr_eq(
+        &cloned.node_raw_bytes[0].0,
+        &telemetry.node_raw_bytes[0].0
+    ));
+    let legacy = serde_json::to_value(app).unwrap();
+    assert_eq!(legacy["stats"]["usage_telemetry_by_sub"]["plan"], cycle);
+    assert_eq!(legacy["popover_node_raw_bytes"], nodes);
+    let old: Vec<(String, u64)> =
+        serde_json::from_value(legacy["popover_node_raw_bytes"].clone()).unwrap();
+    assert_eq!(old[1], ("香港 01".into(), u64::MAX));
 }
 
 #[test]

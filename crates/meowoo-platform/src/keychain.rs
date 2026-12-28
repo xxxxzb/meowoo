@@ -41,6 +41,17 @@ impl<T: CredentialStore + ?Sized> CredentialStore for Arc<T> {
     }
 }
 
+async fn blocking<T: Send + 'static>(
+    store: impl CredentialStore + 'static,
+    account: impl Into<String>,
+    task: impl FnOnce(&dyn CredentialStore, &str) -> Result<T, KeychainError> + Send + 'static,
+) -> Result<T, KeychainError> {
+    let account = account.into();
+    tokio::task::spawn_blocking(move || task(&store, &account))
+        .await
+        .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+}
+
 /// Runs [`CredentialStore::store`] on Tokio's blocking pool so async workers never stall on Keychain I/O.
 ///
 /// # Errors
@@ -50,11 +61,11 @@ pub async fn store_async<K: CredentialStore + 'static>(
     account: impl Into<String>,
     secret: impl Into<String>,
 ) -> Result<(), KeychainError> {
-    let account = account.into();
     let secret = secret.into();
-    tokio::task::spawn_blocking(move || store.store(&account, &secret))
-        .await
-        .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+    blocking(store, account, move |store, account| {
+        store.store(account, &secret)
+    })
+    .await
 }
 
 /// Runs [`CredentialStore::load`] on Tokio's blocking pool so async workers never stall on Keychain I/O.
@@ -65,10 +76,7 @@ pub async fn load_async<K: CredentialStore + 'static>(
     store: Arc<K>,
     account: impl Into<String>,
 ) -> Result<Option<String>, KeychainError> {
-    let account = account.into();
-    tokio::task::spawn_blocking(move || store.load(&account))
-        .await
-        .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+    blocking(store, account, move |store, account| store.load(account)).await
 }
 
 /// Runs [`CredentialStore::delete`] on Tokio's blocking pool so async workers never stall on Keychain I/O.
@@ -79,10 +87,7 @@ pub async fn delete_async<K: CredentialStore + 'static>(
     store: Arc<K>,
     account: impl Into<String>,
 ) -> Result<(), KeychainError> {
-    let account = account.into();
-    tokio::task::spawn_blocking(move || store.delete(&account))
-        .await
-        .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+    blocking(store, account, move |store, account| store.delete(account)).await
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -98,12 +103,11 @@ impl PlatformKeychain {
         account: impl Into<String>,
         secret: impl Into<String>,
     ) -> Result<(), KeychainError> {
-        let this = *self;
-        let account = account.into();
         let secret = secret.into();
-        tokio::task::spawn_blocking(move || this.store(&account, &secret))
-            .await
-            .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+        blocking(*self, account, move |store, account| {
+            store.store(account, &secret)
+        })
+        .await
     }
 
     /// Loads a credential on Tokio's blocking thread pool.
@@ -114,11 +118,7 @@ impl PlatformKeychain {
         &self,
         account: impl Into<String>,
     ) -> Result<Option<String>, KeychainError> {
-        let this = *self;
-        let account = account.into();
-        tokio::task::spawn_blocking(move || this.load(&account))
-            .await
-            .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+        blocking(*self, account, move |store, account| store.load(account)).await
     }
 
     /// Deletes a credential on Tokio's blocking thread pool.
@@ -126,62 +126,48 @@ impl PlatformKeychain {
     /// # Errors
     /// Returns [`KeychainError::Backend`] if deleting fails or the blocking task fails.
     pub async fn delete_async(&self, account: impl Into<String>) -> Result<(), KeychainError> {
-        let this = *self;
-        let account = account.into();
-        tokio::task::spawn_blocking(move || this.delete(&account))
-            .await
-            .map_err(|err| KeychainError::Backend(format!("keychain task failed: {err}")))?
+        blocking(*self, account, move |store, account| store.delete(account)).await
     }
+}
 
-    fn store_in_keychain(
-        keychain: Option<&Path>,
-        service: &str,
-        account: &str,
-        secret: &str,
-    ) -> Result<(), KeychainError> {
-        let stdin_cmd = format_security_add_stdin(service, account, secret, keychain)?;
-        let out = run_command_with_timeout(
-            Command::new(SECURITY_BIN).arg("-i"),
-            Some(stdin_cmd.as_bytes()),
-            KEYCHAIN_COMMAND_TIMEOUT,
-        )
-        .map_err(|e| KeychainError::Backend(e.to_string()))?;
-        parse_store_output(out.status.success(), out.status.code())
+enum Operation<'a> {
+    Store(&'a str),
+    Load,
+    Delete,
+}
+
+fn security(
+    keychain: Option<&Path>,
+    service: &str,
+    account: &str,
+    operation: Operation<'_>,
+) -> Result<Option<String>, KeychainError> {
+    if !cfg!(target_os = "macos") {
+        return Ok(None);
     }
-
-    fn load_from_keychain(
-        keychain: Option<&Path>,
-        service: &str,
-        account: &str,
-    ) -> Result<Option<String>, KeychainError> {
-        let mut cmd = Command::new(SECURITY_BIN);
-        cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
-        if let Some(path) = keychain {
-            cmd.arg(path);
+    let run = |cmd: &mut Command, stdin: Option<&[u8]>| {
+        run_command_with_timeout(cmd, stdin, KEYCHAIN_COMMAND_TIMEOUT)
+            .map_err(|e| KeychainError::Backend(e.to_string()))
+    };
+    let mut cmd = Command::new(SECURITY_BIN);
+    let args = ["-s", service, "-a", account];
+    match operation {
+        Operation::Store(secret) => {
+            let line = format_security_add_stdin(service, account, secret, keychain)?;
+            let out = run(cmd.arg("-i"), Some(line.as_bytes()))?;
+            parse_store_output(out.status.success(), out.status.code()).map(|()| None)
         }
-        let out = run_command_with_timeout(&mut cmd, None, KEYCHAIN_COMMAND_TIMEOUT)
-            .map_err(|e| KeychainError::Backend(e.to_string()))?;
-        parse_load_output(
-            out.status.success(),
-            out.status.code(),
-            &out.stdout,
-            &out.stderr,
-        )
-    }
-
-    fn delete_from_keychain(
-        keychain: Option<&Path>,
-        service: &str,
-        account: &str,
-    ) -> Result<(), KeychainError> {
-        let mut cmd = Command::new(SECURITY_BIN);
-        cmd.args(["delete-generic-password", "-s", service, "-a", account]);
-        if let Some(path) = keychain {
-            cmd.arg(path);
+        Operation::Load | Operation::Delete => {
+            let load = matches!(operation, Operation::Load);
+            if load {
+                cmd.arg("find-generic-password").args(args).arg("-w");
+            } else {
+                cmd.arg("delete-generic-password").args(args);
+            }
+            let out = run(cmd.args(keychain), None)?;
+            let stdout = if load { out.stdout.as_slice() } else { &[] };
+            parse_load_output(out.status.success(), out.status.code(), stdout, &out.stderr)
         }
-        let out = run_command_with_timeout(&mut cmd, None, KEYCHAIN_COMMAND_TIMEOUT)
-            .map_err(|err| KeychainError::Backend(err.to_string()))?;
-        parse_delete_output(out.status.success(), out.status.code(), &out.stderr)
     }
 }
 
@@ -191,17 +177,7 @@ fn quote_security_arg(value: &str) -> Result<String, KeychainError> {
             "keychain argument contains disallowed control character".into(),
         ));
     }
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    Ok(out)
+    Ok(crate::util::double_quoted(value))
 }
 
 fn format_security_add_stdin(
@@ -263,38 +239,17 @@ fn parse_load_output(
     Err(KeychainError::Backend(format_command_failure(code, stderr)))
 }
 
-fn parse_delete_output(
-    success: bool,
-    code: Option<i32>,
-    stderr: &[u8],
-) -> Result<(), KeychainError> {
-    if success || code == Some(ITEM_NOT_FOUND_EXIT_CODE) {
-        Ok(())
-    } else {
-        Err(KeychainError::Backend(format_command_failure(code, stderr)))
-    }
-}
-
 impl CredentialStore for PlatformKeychain {
     fn store(&self, account: &str, secret: &str) -> Result<(), KeychainError> {
-        if !cfg!(target_os = "macos") {
-            return Ok(());
-        }
-        Self::store_in_keychain(None, SERVICE_NAME, account, secret)
+        security(None, SERVICE_NAME, account, Operation::Store(secret)).map(drop)
     }
 
     fn load(&self, account: &str) -> Result<Option<String>, KeychainError> {
-        if !cfg!(target_os = "macos") {
-            return Ok(None);
-        }
-        Self::load_from_keychain(None, SERVICE_NAME, account)
+        security(None, SERVICE_NAME, account, Operation::Load)
     }
 
     fn delete(&self, account: &str) -> Result<(), KeychainError> {
-        if !cfg!(target_os = "macos") {
-            return Ok(());
-        }
-        Self::delete_from_keychain(None, SERVICE_NAME, account)
+        security(None, SERVICE_NAME, account, Operation::Delete).map(drop)
     }
 }
 
@@ -310,29 +265,27 @@ impl std::fmt::Debug for InMemoryCredentialStore {
     }
 }
 
-impl CredentialStore for InMemoryCredentialStore {
-    fn store(&self, account: &str, secret: &str) -> Result<(), KeychainError> {
+impl InMemoryCredentialStore {
+    fn entries(&self) -> Result<std::sync::MutexGuard<'_, HashMap<String, String>>, KeychainError> {
         self.inner
             .lock()
-            .map_err(|_| KeychainError::Backend("lock poisoned".into()))?
+            .map_err(|_| KeychainError::Backend("lock poisoned".into()))
+    }
+}
+
+impl CredentialStore for InMemoryCredentialStore {
+    fn store(&self, account: &str, secret: &str) -> Result<(), KeychainError> {
+        self.entries()?
             .insert(account.to_string(), secret.to_string());
         Ok(())
     }
 
     fn load(&self, account: &str) -> Result<Option<String>, KeychainError> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| KeychainError::Backend("lock poisoned".into()))?
-            .get(account)
-            .cloned())
+        Ok(self.entries()?.get(account).cloned())
     }
 
     fn delete(&self, account: &str) -> Result<(), KeychainError> {
-        self.inner
-            .lock()
-            .map_err(|_| KeychainError::Backend("lock poisoned".into()))?
-            .remove(account);
+        self.entries()?.remove(account);
         Ok(())
     }
 }
@@ -476,21 +429,32 @@ mod tests {
         let secret_v1 = r#"https://sub.example.com/feed?token=a&b="c"\d"#;
         let secret_v2 = "https://sub.example.com/feed?token=updated";
 
-        PlatformKeychain::store_in_keychain(Some(&kc_path), service, account, secret_v1).unwrap();
+        security(
+            Some(&kc_path),
+            service,
+            account,
+            Operation::Store(secret_v1),
+        )
+        .unwrap();
         assert_eq!(
-            PlatformKeychain::load_from_keychain(Some(&kc_path), service, account).unwrap(),
+            security(Some(&kc_path), service, account, Operation::Load).unwrap(),
             Some(secret_v1.to_string())
         );
 
-        PlatformKeychain::store_in_keychain(Some(&kc_path), service, account, secret_v2).unwrap();
+        security(
+            Some(&kc_path),
+            service,
+            account,
+            Operation::Store(secret_v2),
+        )
+        .unwrap();
         assert_eq!(
-            PlatformKeychain::load_from_keychain(Some(&kc_path), service, account).unwrap(),
+            security(Some(&kc_path), service, account, Operation::Load).unwrap(),
             Some(secret_v2.to_string())
         );
 
         assert_eq!(
-            PlatformKeychain::load_from_keychain(Some(&kc_path), service, "no-such-account")
-                .unwrap(),
+            security(Some(&kc_path), service, "no-such-account", Operation::Load).unwrap(),
             None
         );
 
@@ -511,10 +475,10 @@ mod tests {
             .is_err()
         );
 
-        PlatformKeychain::delete_from_keychain(Some(&kc_path), service, account).unwrap();
-        PlatformKeychain::delete_from_keychain(Some(&kc_path), service, account).unwrap();
+        security(Some(&kc_path), service, account, Operation::Delete).unwrap();
+        security(Some(&kc_path), service, account, Operation::Delete).unwrap();
         assert_eq!(
-            PlatformKeychain::load_from_keychain(Some(&kc_path), service, account).unwrap(),
+            security(Some(&kc_path), service, account, Operation::Load).unwrap(),
             None
         );
     }

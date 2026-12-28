@@ -6,8 +6,12 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+memchr = "2"
 meowoo-model = { workspace = true }
 rune = { workspace = true }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [lints]
 workspace = true

@@ -1,8 +1,14 @@
 //! Application support directories and atomic `0600` file persistence.
 
+#[cfg(unix)]
+use rustix::fs::{Mode, OFlags, open};
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Error, ErrorKind, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,30 +83,34 @@ impl AppDirs {
 
     #[must_use]
     pub fn profile_path(&self, id: &str) -> PathBuf {
-        let safe = sanitize_profile_id(id);
-        self.profiles_dir.join(format!("{safe}.yaml"))
+        self.profile_file(id, ".yaml")
     }
 
     /// Private (`0600`) sidecar storing the external filesystem path for a linked local-file profile.
     #[must_use]
     pub fn profile_source_path(&self, id: &str) -> PathBuf {
-        let safe = sanitize_profile_id(id);
-        self.profiles_dir.join(format!("{safe}.source"))
+        self.profile_file(id, ".source")
+    }
+
+    fn profile_file(&self, id: &str, suffix: &str) -> PathBuf {
+        let mut name = String::with_capacity(id.len() + suffix.len());
+        name.extend(id.chars().map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' => c,
+            _ => '_',
+        }));
+        name.push_str(suffix);
+        self.profiles_dir.join(name)
     }
 }
 
 /// Opens an application-owned directory without following the final component.
 #[cfg(unix)]
 pub fn ensure_owned_dir(path: &Path) -> io::Result<fs::File> {
-    use rustix::fs::{Mode, OFlags, open};
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
-
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(path)?;
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let dir = fs::File::from(open(path, flags, Mode::empty())?);
+    let dir = open_no_follow(path, OFlags::DIRECTORY)?;
     let meta = dir.metadata()?;
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
         return Err(io::Error::new(
@@ -114,89 +124,131 @@ pub fn ensure_owned_dir(path: &Path) -> io::Result<fs::File> {
     Ok(dir)
 }
 
-fn sanitize_profile_id(id: &str) -> String {
-    id.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// Atomically writes sensitive data (config, secret, profiles, `settings.json`) with `0600` permissions on Unix.
 pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_with_mode(path, bytes, 0o600)
+    atomic_write_with_mode(path, 0o600, |f| f.write_all(bytes))
 }
 
 /// Atomically writes non-secret metadata (e.g. `current.json`).
 pub fn atomic_write_public(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_with_mode(path, bytes, 0o644)
+    atomic_write_with_mode(path, 0o644, |f| f.write_all(bytes))
 }
 
 fn reject_symlink_destination(path: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::new(
+    if if_present(fs::symlink_metadata(path))?.is_some_and(|m| m.is_symlink()) {
+        return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("refused to overwrite symlink {}", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_prefix(reader: impl io::Read, limit: u64) -> io::Result<Vec<u8>> {
+    use io::Read as _;
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Keeps permission, invalid path and all other I/O failures distinct from a missing file.
+pub fn if_present<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
 }
 
-pub(crate) fn atomic_write_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+#[cfg(unix)]
+fn open_no_follow(path: &Path, flags: OFlags) -> rustix::io::Result<fs::File> {
+    let flags = flags | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    open(path, flags, Mode::empty()).map(fs::File::from)
+}
+
+pub(crate) enum CoreFile {
+    Store,
+    #[cfg(unix)]
+    Secret,
+}
+
+impl CoreFile {
+    pub(crate) fn open(self, path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
+        let invalid = |reason| Error::new(ErrorKind::InvalidInput, reason);
+        #[cfg(unix)]
+        let file = match open_no_follow(path, OFlags::NONBLOCK | OFlags::NOCTTY) {
+            Err(rustix::io::Errno::LOOP) if matches!(self, Self::Secret) => {
+                return Err(invalid("refused non-regular secret file"));
+            }
+            result => result?,
+        };
+        #[cfg(not(unix))]
+        let file = {
+            if std::fs::symlink_metadata(path)?.is_symlink() {
+                return Err(invalid("linked core store file"));
+            }
+            std::fs::File::open(path)?
+        };
+        let meta = file.metadata()?;
+        #[cfg(unix)]
+        let owned = meta.uid() == rustix::process::geteuid().as_raw();
+        #[cfg(unix)]
+        let denied = |reason| Error::new(ErrorKind::PermissionDenied, reason);
+        match self {
+            Self::Store if !meta.is_file() => Err(invalid("expected a regular core store file")),
+            #[cfg(unix)]
+            Self::Store if !owned || meta.mode() & 0o022 != 0 => {
+                Err(denied("untrusted core store file"))
+            }
+            #[cfg(unix)]
+            Self::Secret if !meta.is_file() || meta.nlink() != 1 => Err(invalid(
+                "refused non-regular or multiply linked secret file",
+            )),
+            #[cfg(unix)]
+            Self::Secret if !owned => Err(denied("unexpected secret file owner")),
+            _ => Ok((file, meta)),
+        }
+    }
+}
+
+pub(crate) fn atomic_write_with_mode<E: From<io::Error>>(
+    path: &Path,
+    unix_mode: u32,
+    write: impl FnOnce(&mut fs::File) -> Result<(), E>,
+) -> Result<(), E> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     reject_symlink_destination(path)?;
 
     let nonce = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = path.as_os_str().to_os_string();
+    let mut tmp_name = std::ffi::OsString::from(".");
+    tmp_name.push(path.file_name().unwrap_or_default());
     tmp_name.push(format!(".tmp.{}.{nonce}", std::process::id()));
-    let tmp = PathBuf::from(tmp_name);
+    let tmp = path.with_file_name(tmp_name);
 
-    write_new_file(&tmp, bytes, unix_mode)?;
-
-    if let Err(err) = reject_symlink_destination(path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn write_new_file(tmp: &Path, bytes: &[u8], unix_mode: u32) -> io::Result<()> {
-    use std::io::Write as _;
-    #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    opts.mode(unix_mode);
-    #[cfg(not(unix))]
-    let _ = unix_mode;
-    let mut file = opts.open(tmp)?;
-    let result = (|| {
-        file.write_all(bytes)?;
+    let mut file = write_new_file(&tmp)?;
+    (|| {
+        write(&mut file)?;
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(unix_mode))?;
-        file.sync_all()
-    })();
-    if result.is_err() {
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+        file.sync_all()?;
         drop(file);
+        reject_symlink_destination(path)?;
+        Ok(fs::rename(&tmp, path)?)
+    })()
+    .inspect_err(|_| {
         let _ = fs::remove_file(tmp);
-    }
-    result
+    })
+}
+
+fn write_new_file(tmp: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.write(true).create_new(true).open(tmp)
 }
 
 fn resolve_platform_root(
@@ -207,22 +259,15 @@ fn resolve_platform_root(
     xdg_data_home: Option<&OsStr>,
 ) -> PathBuf {
     let name = if dev { "Meowoo-Dev" } else { "Meowoo" };
-    if let Some(dir) = override_dir
-        && !dir.to_string_lossy().trim().is_empty()
-    {
+    if let Some(dir) = override_dir.filter(|d| !d.to_string_lossy().trim().is_empty()) {
         return PathBuf::from(dir);
     }
     if cfg!(target_os = "macos") {
-        home.map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("Library")
-            .join("Application Support")
+        Path::new(home.unwrap_or_else(|| OsStr::new("/tmp")))
+            .join("Library/Application Support")
             .join(name)
     } else if cfg!(target_os = "windows") {
-        appdata
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(name)
+        Path::new(appdata.unwrap_or_else(|| OsStr::new("."))).join(name)
     } else {
         xdg_data_home
             .map(PathBuf::from)
@@ -306,7 +351,7 @@ mod tests {
         let path = tmp.path().join("existing");
         fs::write(&path, b"original").unwrap();
         assert_eq!(
-            write_new_file(&path, b"new", 0o600).unwrap_err().kind(),
+            write_new_file(&path).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
         assert_eq!(fs::read(path).unwrap(), b"original");
@@ -387,5 +432,68 @@ mod tests {
             leftover_tmps.is_empty(),
             "leftover temps: {leftover_tmps:?}"
         );
+    }
+
+    #[test]
+    fn failed_rename_removes_only_the_new_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("occupied");
+        fs::create_dir(&dst).unwrap();
+        fs::write(dst.join("keep"), b"original").unwrap();
+        assert!(atomic_write_private(&dst, b"secret").is_err());
+        assert_eq!(fs::read(dst.join("keep")).unwrap(), b"original");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_writer_never_publishes_partial_or_executable_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("binary");
+        fs::write(&dest, b"old").unwrap();
+        let result: io::Result<()> = atomic_write_with_mode(&dest, 0o755, |file| {
+            file.write_all(b"incomplete")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(file.metadata()?.permissions().mode() & 0o177, 0);
+            }
+            Err(io::Error::other("aborted"))
+        });
+        assert_eq!(result.unwrap_err().to_string(), "aborted");
+        assert_eq!(fs::read(dest).unwrap(), b"old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn profile_and_sidecar_sanitize_the_same_unicode_component() {
+        let dirs = AppDirs::from_root("app".into());
+        for (id, stem) in [("", ""), ("../天🦀/a..B-9", "______a__B-9"), ("A_B", "A_B")] {
+            assert_eq!(
+                dirs.profile_path(id),
+                dirs.profiles_dir.join(format!("{stem}.yaml"))
+            );
+            assert_eq!(
+                dirs.profile_source_path(id),
+                dirs.profiles_dir.join(format!("{stem}.source"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_destination_with_link_during_write_preserves_link_and_cleans_temp() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("config");
+        let victim = dir.path().join("other");
+        fs::write(&victim, "original").unwrap();
+        let result: io::Result<()> = atomic_write_with_mode(&dst, 0o600, |file| {
+            file.write_all(b"new")?;
+            symlink(&victim, &dst)
+        });
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs::read_link(&dst).unwrap(), victim);
+        assert_eq!(fs::read(victim).unwrap(), b"original");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

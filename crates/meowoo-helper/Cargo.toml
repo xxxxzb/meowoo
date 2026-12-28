@@ -6,6 +6,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+memchr = "2"
 meowoo-model = { workspace = true }
 meowoo-helper-proto = { workspace = true }
 meowoo-platform = { workspace = true }

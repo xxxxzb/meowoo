@@ -29,7 +29,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     };
     save_settings(&dirs, &initial_settings).unwrap();
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
 
@@ -86,26 +86,28 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     ui_app.settings.log_level = LogLevel::Debug;
 
     cmd_tx
-        .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+        .try_send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
         .expect("send failing SetDnsStrategy");
-    cmd_tx.send(UiCommand::SetTheme(next_saved.theme)).unwrap();
     cmd_tx
-        .send(UiCommand::SetWindowMaterial(next_saved.window_material))
+        .try_send(UiCommand::SetTheme(next_saved.theme))
         .unwrap();
     cmd_tx
-        .send(usage_save(
+        .try_send(UiCommand::SetWindowMaterial(next_saved.window_material))
+        .unwrap();
+    cmd_tx
+        .try_send(usage_save(
             &sub_id,
             &next_saved.usage_estimate_for(Some(&sub_id)),
         ))
         .unwrap();
     cmd_tx
-        .send(UiCommand::SetAutoCheckAppUpdate(false))
+        .try_send(UiCommand::SetAutoCheckAppUpdate(false))
         .expect("send SetAutoCheckAppUpdate");
     cmd_tx
-        .send(UiCommand::SetUpdateChannel(UpdateChannel::Alpha))
+        .try_send(UiCommand::SetUpdateChannel(UpdateChannel::Alpha))
         .expect("send SetUpdateChannel");
     cmd_tx
-        .send(UiCommand::SetLogLevel(LogLevel::Debug))
+        .try_send(UiCommand::SetLogLevel(LogLevel::Debug))
         .expect("send SetLogLevel");
 
     let dl1 = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -170,7 +172,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
 
     ui_app.settings.dns_strategy = DnsConfigStrategy::Override;
     cmd_tx
-        .send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
+        .try_send(UiCommand::SetDnsStrategy(DnsConfigStrategy::Override))
         .expect("send staggered failing SetDnsStrategy");
     tokio::time::sleep(Duration::from_millis(25)).await;
     for ev in drain_events(&ev_rx) {
@@ -192,16 +194,16 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     ui_app.settings.auto_check_app_update = true;
     ui_app.settings.update_channel = UpdateChannel::Stable;
     cmd_tx
-        .send(UiCommand::SetTheme(next_saved_2.theme))
+        .try_send(UiCommand::SetTheme(next_saved_2.theme))
         .unwrap();
     cmd_tx
-        .send(UiCommand::SetWindowMaterial(next_saved_2.window_material))
+        .try_send(UiCommand::SetWindowMaterial(next_saved_2.window_material))
         .unwrap();
     cmd_tx
-        .send(UiCommand::SetAutoCheckAppUpdate(true))
+        .try_send(UiCommand::SetAutoCheckAppUpdate(true))
         .expect("send staggered SetAutoCheckAppUpdate");
     cmd_tx
-        .send(UiCommand::SetUpdateChannel(UpdateChannel::Stable))
+        .try_send(UiCommand::SetUpdateChannel(UpdateChannel::Stable))
         .expect("send staggered SetUpdateChannel");
 
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -246,7 +248,7 @@ async fn failing_dns_strategy_rollback_converges_with_concurrent_settings_mutati
     assert!(ui_app.settings.auto_check_app_update);
     assert_eq!(ui_app.settings.update_channel, UpdateChannel::Stable);
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")

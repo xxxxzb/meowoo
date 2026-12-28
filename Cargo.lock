@@ -2091,7 +2091,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2119,7 +2119,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo-core-client"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2142,7 +2142,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo-core-manager"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -2169,11 +2169,12 @@ dependencies = [
 
 [[package]]
 name = "meowoo-helper"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.22.1",
  "flate2",
  "libproc",
+ "memchr",
  "meowoo-core-client",
  "meowoo-core-manager",
  "meowoo-helper-proto",
@@ -2194,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo-helper-proto"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "serde",
  "serde-saphyr",
@@ -2205,7 +2206,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo-ipc"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "hex",
  "meowoo-model",
@@ -2220,14 +2221,14 @@ dependencies = [
 
 [[package]]
 name = "meowoo-model"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "meowoo-platform"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -2249,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "meowoo-tray"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "dispatch2",
  "meowoo-model",
@@ -2261,15 +2262,17 @@ dependencies = [
 
 [[package]]
 name = "meowoo-ui"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
+ "image",
+ "memchr",
  "meowoo-model",
  "rune",
 ]
 
 [[package]]
 name = "meowoo-window"
-version = "0.10.4"
+version = "0.10.5"
 dependencies = [
  "meowoo-ipc",
  "meowoo-model",

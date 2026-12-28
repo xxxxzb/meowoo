@@ -1,7 +1,6 @@
 //! Filesystem loader and lightweight `(mtime, len)` change fingerprint for `/etc/hosts`.
 
 use std::fs::File;
-use std::io::Read as _;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -33,16 +32,10 @@ pub fn system_hosts_fingerprint(path: &Path) -> Option<SystemHostsFingerprint> {
 /// Reads and parses a hosts file from `path`, returning an empty snapshot if missing or unreadable.
 #[must_use]
 pub fn read_system_hosts_from_path(path: &Path) -> SystemHostsSnapshot {
-    let Ok(file) = File::open(path) else {
-        return SystemHostsSnapshot::default();
-    };
-    let mut buf = Vec::new();
-    let mut limited = file.take(MAX_SYSTEM_HOSTS_FILE_BYTES);
-    if limited.read_to_end(&mut buf).is_err() {
-        return SystemHostsSnapshot::default();
-    }
-    let content = String::from_utf8_lossy(&buf);
-    parse_system_hosts(&content)
+    File::open(path)
+        .and_then(|file| crate::paths::read_prefix(file, MAX_SYSTEM_HOSTS_FILE_BYTES))
+        .map(|bytes| parse_system_hosts(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or_default()
 }
 
 /// Loads both the metadata fingerprint and parsed [`SystemHostsSnapshot`] from `path`.

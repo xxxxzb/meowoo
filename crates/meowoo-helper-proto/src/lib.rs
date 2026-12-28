@@ -146,11 +146,14 @@ pub fn encode_request_with_version(
     protocol_version: u32,
     request: HelperRequest,
 ) -> Result<Vec<u8>, ProtoError> {
-    let env = HelperRequestEnvelope {
+    encode_line(&HelperRequestEnvelope {
         protocol_version,
         request,
-    };
-    let mut bytes = serde_json::to_vec(&env)?;
+    })
+}
+
+fn encode_line(value: &impl Serialize) -> Result<Vec<u8>, ProtoError> {
+    let mut bytes = serde_json::to_vec(value)?;
     bytes.push(b'\n');
     Ok(bytes)
 }
@@ -161,21 +164,22 @@ struct VersionProbe {
 }
 
 pub fn decode_request(line: &[u8]) -> Result<HelperRequest, ProtoError> {
-    let probe: VersionProbe = serde_json::from_slice(line)?;
-    if probe.protocol_version != PROTOCOL_VERSION {
+    let result = serde_json::from_slice::<HelperRequestEnvelope>(line);
+    let version = match &result {
+        Ok(env) => env.protocol_version,
+        Err(_) => serde_json::from_slice::<VersionProbe>(line)?.protocol_version,
+    };
+    if version != PROTOCOL_VERSION {
         return Err(ProtoError::VersionMismatch {
             installed: PROTOCOL_VERSION,
-            expected: probe.protocol_version,
+            expected: version,
         });
     }
-    let env: HelperRequestEnvelope = serde_json::from_slice(line)?;
-    Ok(env.request)
+    Ok(result?.request)
 }
 
 pub fn encode_response(response: &HelperResponse) -> Result<Vec<u8>, ProtoError> {
-    let mut bytes = serde_json::to_vec(response)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    encode_line(response)
 }
 
 pub fn decode_response(line: &[u8]) -> Result<HelperResponse, ProtoError> {
@@ -188,6 +192,15 @@ pub fn is_loopback_bind(addr: &str) -> bool {
     matches!(addr, "127.0.0.1" | "::1" | "localhost")
 }
 
+/// Only these addresses are configured on macOS lo0 by default.
+#[must_use]
+pub fn is_dns_loopback(ip: IpAddr) -> bool {
+    matches!(
+        ip,
+        IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST)
+    )
+}
+
 /// Validates that `dns.listen` is a strict local loopback [`SocketAddr`] (`127.0.0.1` or `::1`)
 /// on an unprivileged port (`>= 1024`).
 ///
@@ -198,12 +211,15 @@ pub fn is_loopback_bind(addr: &str) -> bool {
 /// Returns a human-readable diagnostic when `raw` does not parse as a [`SocketAddr`], binds to an
 /// address other than `127.0.0.1` / `::1`, or uses a privileged port `< 1024`.
 pub fn validate_dns_listen(raw: &str) -> Result<(), String> {
+    dns_listen_addr(raw).map(|_| ())
+}
+
+fn dns_listen_addr(raw: &str) -> Result<SocketAddr, String> {
     let trimmed = raw.trim();
     let addr: SocketAddr = trimmed
         .parse()
         .map_err(|_| format!("invalid dns.listen socket address '{trimmed}'"))?;
-    if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) && addr.ip() != IpAddr::V6(Ipv6Addr::LOCALHOST)
-    {
+    if !is_dns_loopback(addr.ip()) {
         return Err(format!(
             "dns.listen '{trimmed}' must bind to 127.0.0.1 or ::1 under privileged helper"
         ));
@@ -214,17 +230,20 @@ pub fn validate_dns_listen(raw: &str) -> Result<(), String> {
             addr.port()
         ));
     }
-    Ok(())
+    Ok(addr)
+}
+
+fn has_control_or_space(s: &str) -> bool {
+    if s.is_ascii() {
+        s.bytes().any(|b| b <= b' ' || b == 127)
+    } else {
+        s.chars().any(|c| c.is_control() || c.is_whitespace())
+    }
 }
 
 #[must_use]
 fn is_valid_host_key(key: &str) -> bool {
-    !key.is_empty()
-        && key != "."
-        && key.len() <= MAX_HOSTS_VALUE_LEN
-        && !key
-            .chars()
-            .any(|c| c == '\0' || c.is_control() || c.is_whitespace())
+    !key.is_empty() && key != "." && key.len() <= MAX_HOSTS_VALUE_LEN && !has_control_or_space(key)
 }
 
 #[must_use]
@@ -238,23 +257,16 @@ fn is_valid_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
-#[must_use]
-fn is_valid_hosts_ip(token: &str) -> bool {
-    token.parse::<IpAddr>().is_ok()
+fn is_hosts_ip(item: &Value) -> bool {
+    item.as_str().is_some_and(|s| s.parse::<IpAddr>().is_ok())
 }
 
-#[must_use]
-fn is_valid_hosts_domain(token: &str) -> bool {
-    if token.is_empty() || token.len() > MAX_HOSTS_VALUE_LEN {
-        return false;
-    }
-    let domain = token.strip_suffix('.').unwrap_or(token);
-    domain.contains('.') && domain.split('.').all(is_valid_dns_label)
-}
-
-#[must_use]
 fn is_valid_hosts_single_value(token: &str) -> bool {
-    is_valid_hosts_ip(token) || is_valid_hosts_domain(token)
+    let domain = token.strip_suffix('.').unwrap_or(token);
+    token.parse::<IpAddr>().is_ok()
+        || (token.len() <= MAX_HOSTS_VALUE_LEN
+            && domain.contains('.')
+            && domain.split('.').all(is_valid_dns_label))
 }
 
 /// Validates a top-level `hosts` YAML/JSON value fail-closed against `meow`'s syntax rules.
@@ -280,31 +292,21 @@ pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
             return Err("hosts contains an invalid host key".into());
         }
         match val {
-            Value::String(s) => {
-                if !is_valid_hosts_single_value(s) {
-                    return Err(format!("hosts['{key}'] has an invalid value"));
-                }
+            Value::String(s) if is_valid_hosts_single_value(s) => {}
+            Value::Array(arr) if !(1..=MAX_HOSTS_VALUES_PER_ENTRY).contains(&arr.len()) => {
+                return Err(format!(
+                    "hosts['{key}'] array must have 1..={MAX_HOSTS_VALUES_PER_ENTRY} entries"
+                ));
             }
-            Value::Array(arr) => {
-                if arr.is_empty() || arr.len() > MAX_HOSTS_VALUES_PER_ENTRY {
-                    return Err(format!(
-                        "hosts['{key}'] array must have 1..={MAX_HOSTS_VALUES_PER_ENTRY} entries"
-                    ));
-                }
-                for item in arr {
-                    let Some(s) = item.as_str() else {
-                        return Err(format!("hosts['{key}'] array entries must be strings"));
-                    };
-                    if !is_valid_hosts_ip(s) {
-                        return Err(format!(
-                            "hosts['{key}'] array entries must be valid IP addresses"
-                        ));
-                    }
-                }
+            Value::Array(arr) if arr.iter().all(is_hosts_ip) => {}
+            Value::Array(_) => {
+                return Err(format!(
+                    "hosts['{key}'] array entries must be valid IP address strings"
+                ));
             }
             _ => {
                 return Err(format!(
-                    "hosts['{key}'] must be a string or non-empty IP address array"
+                    "hosts['{key}'] must be a valid alias, IP address or IP array"
                 ));
             }
         }
@@ -320,40 +322,51 @@ pub fn validate_hosts_section(hosts: &Value) -> Result<(), String> {
 /// [`validate_hosts_section`].
 #[must_use]
 pub fn sanitize_hosts_map(hosts: &Value) -> Option<Map<String, Value>> {
-    let map = hosts.as_object()?;
-    let mut clean = Map::new();
-    for (key, val) in map {
-        if clean.len() >= MAX_HOSTS_ENTRIES {
-            break;
-        }
-        if !is_valid_host_key(key) {
-            continue;
-        }
-        match val {
-            Value::String(s) if is_valid_hosts_single_value(s) => {
-                clean.insert(key.clone(), Value::String(s.clone()));
+    let clean: Map<_, _> = hosts
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| is_valid_host_key(key))
+        .filter_map(|(key, val)| {
+            if val.as_str().is_some_and(is_valid_hosts_single_value) {
+                return Some((key.clone(), val.clone()));
             }
-            Value::Array(arr) => {
-                let valid_ips: Vec<Value> = arr
-                    .iter()
-                    .filter_map(|item| item.as_str().filter(|s| is_valid_hosts_ip(s)))
-                    .take(MAX_HOSTS_VALUES_PER_ENTRY)
-                    .map(|s| Value::String(s.to_string()))
-                    .collect();
-                if !valid_ips.is_empty() {
-                    clean.insert(key.clone(), Value::Array(valid_ips));
-                }
-            }
-            _ => {}
-        }
-    }
-    if clean.is_empty() { None } else { Some(clean) }
+            let ips: Vec<_> = val
+                .as_array()?
+                .iter()
+                .filter(|v| is_hosts_ip(v))
+                .take(MAX_HOSTS_VALUES_PER_ENTRY)
+                .cloned()
+                .collect();
+            (!ips.is_empty()).then(|| (key.clone(), Value::Array(ips)))
+        })
+        .take(MAX_HOSTS_ENTRIES)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn unknown_future_request_still_reports_version_before_payload_error() {
+        let line = br#"{"protocol_version":777,"request":{"future_command":true}}"#;
+        assert!(matches!(
+            decode_request(line),
+            Err(ProtoError::VersionMismatch {
+                installed: PROTOCOL_VERSION,
+                expected: 777
+            })
+        ));
+        let bad = br#"{"protocol_version":2,"request":{"future_command":true}}"#;
+        assert!(matches!(decode_request(bad), Err(ProtoError::Codec(_))));
+        let duplicate = br#"{"protocol_version":2,"protocol_version":777,"request":"Ping"}"#;
+        assert!(matches!(
+            decode_request(duplicate),
+            Err(ProtoError::Codec(_))
+        ));
+    }
 
     #[test]
     fn roundtrips_and_rejects_version_mismatch() {

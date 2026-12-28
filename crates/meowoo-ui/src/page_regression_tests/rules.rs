@@ -462,3 +462,239 @@ fn rules_show_unreachable_rows_and_preserve_pending_draft_on_failure() {
     });
     assert_eq!(rt.state.rules.search.text, "#2");
 }
+
+#[test]
+fn rule_paging_keeps_policy_choices_and_absolute_indices_beyond_visible_rows() {
+    let (mut rt, _rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.rules.limit = 1;
+        s.rules.search.replace_text("DOMAIN-SUFFIX");
+        s.rules.policy = Some("DIRECT".into());
+        s.app.rules.rules = ["DIRECT", "REJECT", "DIRECT"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, proxy)| meowoo_model::RuleEntry {
+                index,
+                proxy: proxy.into(),
+                payload: format!("{index}.test"),
+                rule_type: "DomainSuffix".into(),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    assert_eq!(texts_under_key(&rt, "rule-filtered-count"), ["2 / 3"]);
+    assert!(rt.find("rule-chip-REJECT").is_some());
+    assert!(rt.find("rule-2").is_none());
+    click_key(&mut rt, "rule-load-more", 0.6);
+    assert!(rt.find("rule-2").is_some());
+    assert!(rt.find("rule-1").is_none());
+    assert!(rt.find("rule-load-more").is_none());
+    click_key(&mut rt, "rule-chip-REJECT", 1.0);
+    assert_eq!(texts_under_key(&rt, "rule-filtered-count"), ["1 / 3"]);
+    assert!(rt.find("rule-1").is_some());
+}
+
+#[test]
+fn unfiltered_first_rule_page_keeps_the_seven_smallest_unique_policies() {
+    let (mut rt, _) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.rules.limit = 1;
+        s.app.rules.rules = ["z", "g", "h", "f", "d", "c", "b", "g", "", "e", "a"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, proxy)| meowoo_model::RuleEntry {
+                index,
+                proxy: proxy.into(),
+                payload: format!("{index}.example"),
+                rule_type: "Domain".into(),
+                ..Default::default()
+            })
+            .collect();
+    });
+    rt.frame(0.3);
+    assert!(rt.find("rule-0").is_some());
+    assert!(rt.find("rule-1").is_none());
+    assert!(rt.find("rule-filtered-count").is_none());
+    let keys = rt
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting)
+        .filter_map(|el| {
+            el.path
+                .rsplit('/')
+                .next()?
+                .strip_prefix("rule-chip-")
+                .map(str::to_owned)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["all", "a", "b", "c", "d", "e", "f", "g"]);
+    click_key(&mut rt, "rule-chip-a", 0.6);
+    assert!(rt.find("rule-10").is_some());
+    assert_eq!(texts_under_key(&rt, "rule-filtered-count"), ["1 / 11"]);
+}
+
+#[test]
+fn overflow_provider_grid_scrolls_to_a_single_refresh_without_moving_rules() {
+    let (mut rt, rx, _) = make_sized_event_runtime(Page::Rules, (960.0, 640.0));
+    rt.update(|s, _| {
+        s.app.rule_providers.providers = (1..=9)
+            .map(|i| {
+                let name = format!("set-{i}");
+                let entry = meowoo_model::RuleProviderEntry {
+                    name: name.clone(),
+                    behavior: "Domain".into(),
+                    ..Default::default()
+                };
+                (name, entry)
+            })
+            .collect();
+    });
+    rt.frame(0.1);
+    rt.frame(0.6);
+    let table = rt.presented("rule-table-header").unwrap().0;
+    let grid = rt.presented("rp-cards-grid").unwrap().0;
+    let last = rt.presented("rp-ref-set-9").unwrap().0;
+    assert!(last[1] + last[3] > grid[1] + grid[3]);
+    rt.update(|_, tx| tx.scroll_center_in_instant("rp-cards-grid", "rp-ref-set-9"));
+    rt.frame(0.7);
+    assert_eq!(rt.presented("rule-table-header").unwrap().0, table);
+    click_key(&mut rt, "rp-ref-set-9", 0.8);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::RefreshRuleProvider("set-9".into())
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn rule_position_tracks_enabled_fallback_even_when_filtered_out() {
+    let (mut rt, rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.mode = OutboundMode::Global;
+        s.app.settings.active_subscription_id = None;
+        s.app.rules.rules.truncate(2);
+        let fallback = &mut s.app.rules.rules[1];
+        fallback.rule_type = "FINAL".into();
+        fallback.extra.disabled = true;
+        s.rules.search.replace_text("#1");
+        s.rules.draft.replace_text("MATCH,DIRECT");
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "rule-add-open", 0.2);
+    assert_eq!(
+        texts_under_key(&rt, "rule-position"),
+        ["默认配置 · 末尾第 3 条 · 切回规则模式后生效"]
+    );
+    rt.update(|s, _| s.app.rules.rules[1].extra.disabled = false);
+    rt.frame(0.3);
+    assert_eq!(
+        texts_under_key(&rt, "rule-position"),
+        ["已有启用的兜底规则，请先停用原规则"]
+    );
+    assert_eq!(rt.state.rules.draft.text, "MATCH,DIRECT");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn sparse_rule_indices_cannot_dispatch_an_out_of_bounds_move() {
+    let (mut rt, rx) = make_runtime(Page::Rules);
+    rt.update(|s, _| {
+        s.app.rules.rules.truncate(2);
+        s.app.rules.rules[1].index = 3;
+    });
+    rt.frame(0.1);
+    let before = rt.state.app.rules.rules.clone();
+    click_key(&mut rt, "rule-up-3", 0.2);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(rt.state.app.rules.rules, before);
+}
+
+#[test]
+fn pending_rule_blocks_resubmission_and_failure_preserves_a_new_draft() {
+    let (mut rt, rx, events) = make_event_runtime(Page::Rules);
+    click_key(&mut rt, "rule-add-open", 0.1);
+    rt.update(|s, _| s.rules.draft.replace_text("DOMAIN,first.test,DIRECT"));
+    rt.frame(0.3);
+    click_key(&mut rt, "add-rule-submit", 0.4);
+    let UiCommand::AppendRule { request_id, .. } = rx.try_recv().unwrap() else {
+        panic!("missing first rule")
+    };
+    click_key(&mut rt, "rule-add-open", 0.7);
+    let next = "DOMAIN,second.test,REJECT";
+    rt.update(|s, _| s.rules.draft.replace_text(next));
+    rt.frame(1.0);
+    click_key(&mut rt, "add-rule-submit", 1.1);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(
+        rt.state.app.toast.as_ref().unwrap().title,
+        "上一条规则正在保存"
+    );
+    events
+        .send(BackendEvent::RuleSaved {
+            request_id,
+            index: None,
+        })
+        .unwrap();
+    rt.update(|s, _| {
+        assert!(s.drain_backend_events());
+    });
+    assert!(rt.state.rules.pending.is_none() && rt.state.rules.add_open);
+    assert_eq!(rt.state.rules.draft.text, next);
+    rt.frame(1.2);
+    click_key(&mut rt, "add-rule-submit", 1.3);
+    assert!(
+        matches!(rx.try_recv(), Ok(UiCommand::AppendRule { request_id: id, rule, .. }) if id != request_id && rule == next)
+    );
+}
+
+#[test]
+fn late_rule_replies_do_not_restore_another_subscription_or_steal_search_focus() {
+    for switch_scope in [true, false] {
+        let (mut rt, rx, events) = make_event_runtime(Page::Rules);
+        rt.update(|s, _| {
+            s.rules.search.replace_text("example");
+            s.rules.policy = Some("DIRECT".into());
+            s.rules.add_open = true;
+            s.rules.draft.replace_text("DOMAIN,private.test,DIRECT");
+        });
+        rt.frame(0.1);
+        rt.frame(0.5);
+        click_key(&mut rt, "add-rule-submit", 0.6);
+        let UiCommand::AppendRule { request_id, .. } = rx.try_recv().unwrap() else {
+            panic!("missing append")
+        };
+        if switch_scope {
+            let subs = rt.state.app.settings.subscriptions.clone();
+            events
+                .send(BackendEvent::Subscriptions(
+                    subs,
+                    Some("backup-local".into()),
+                ))
+                .unwrap();
+        } else {
+            click_key(&mut rt, "nav-Connections", 0.7);
+        }
+        events
+            .send(BackendEvent::RuleSaved {
+                request_id,
+                index: (!switch_scope).then_some(0),
+            })
+            .unwrap();
+        rt.update(|s, _| {
+            assert!(s.drain_backend_events());
+        });
+        assert!(rt.state.rules.pending.is_none());
+        assert!(!rt.state.rules.add_open && rt.state.rules.draft.text.is_empty());
+        assert_eq!(rt.state.rules.search.text, "example");
+        assert_eq!(rt.state.rules.policy.as_deref(), Some("DIRECT"));
+        if switch_scope {
+            assert_eq!(
+                rt.state.app.settings.active_subscription_id.as_deref(),
+                Some("backup-local")
+            );
+        } else {
+            assert_eq!(rt.state.app.page, Page::Connections);
+        }
+    }
+}

@@ -33,7 +33,14 @@ pub fn sample_process_memory(pid: u32) -> ProcessMemorySample {
     if pid == 0 {
         return ProcessMemorySample::Unavailable;
     }
-    sample_process_memory_impl(pid)
+    normalize_sample(sample_process_memory_impl(pid))
+}
+
+fn normalize_sample(sample: ProcessMemorySample) -> ProcessMemorySample {
+    match sample {
+        ProcessMemorySample::Bytes(0) => ProcessMemorySample::Unavailable,
+        sample => sample,
+    }
 }
 
 /// Samples the physical memory usage of `pid` in bytes.
@@ -56,10 +63,7 @@ fn sample_process_memory_impl(pid: u32) -> ProcessMemorySample {
         return ProcessMemorySample::Unavailable;
     };
     match libproc::pid_rusage::pidrusage::<libproc::pid_rusage::RUsageInfoV4>(pid_i32) {
-        Ok(usage) if usage.ri_phys_footprint > 0 => {
-            ProcessMemorySample::Bytes(usage.ri_phys_footprint)
-        }
-        Ok(_) => ProcessMemorySample::Unavailable,
+        Ok(usage) => ProcessMemorySample::Bytes(usage.ri_phys_footprint),
         Err(err) => classify_libproc_error(&err),
     }
 }
@@ -67,10 +71,8 @@ fn sample_process_memory_impl(pid: u32) -> ProcessMemorySample {
 #[cfg(target_os = "linux")]
 fn sample_process_memory_impl(pid: u32) -> ProcessMemorySample {
     match std::fs::read_to_string(format!("/proc/{pid}/status")) {
-        Ok(status) => match parse_linux_vmrss_bytes(&status) {
-            Some(bytes) if bytes > 0 => ProcessMemorySample::Bytes(bytes),
-            _ => ProcessMemorySample::Unavailable,
-        },
+        Ok(status) => parse_linux_vmrss_bytes(&status)
+            .map_or(ProcessMemorySample::Unavailable, ProcessMemorySample::Bytes),
         Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
             ProcessMemorySample::PermissionDenied
         }
@@ -90,33 +92,23 @@ fn classify_libproc_error(err: &str) -> ProcessMemorySample {
     const DARWIN_EPERM: i32 = 1;
     const DARWIN_EACCES: i32 = 13;
 
-    if let Some(code) = parse_libproc_errno(err)
-        && matches!(code, DARWIN_EPERM | DARWIN_EACCES)
-    {
-        return ProcessMemorySample::PermissionDenied;
+    let errno = err
+        .split_once("errno = ")
+        .and_then(|(_, rest)| rest.split(',').next())
+        .and_then(|code| code.trim().parse::<i32>().ok());
+    match errno {
+        Some(DARWIN_EPERM | DARWIN_EACCES) => ProcessMemorySample::PermissionDenied,
+        _ => ProcessMemorySample::Unavailable,
     }
-    ProcessMemorySample::Unavailable
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn parse_libproc_errno(err: &str) -> Option<i32> {
-    let (_, rest) = err.split_once("errno = ")?;
-    let digits = rest.split(',').next()?.trim();
-    digits.parse().ok()
 }
 
 #[cfg(any(target_os = "linux", test))]
 fn parse_linux_vmrss_bytes(status: &str) -> Option<u64> {
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmRSS:") {
-            return rest
-                .split_whitespace()
-                .next()
-                .and_then(|kb| kb.parse::<u64>().ok())
-                .map(|kb| kb.saturating_mul(1024));
-        }
-    }
-    None
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    let kb = rss.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kb.saturating_mul(1024))
 }
 
 #[cfg(test)]
@@ -124,6 +116,18 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn only_zero_footprints_become_unavailable() {
+        use ProcessMemorySample::{Bytes, PermissionDenied, Unavailable};
+
+        let zero = normalize_sample(Bytes(0));
+        assert_eq!(zero, Unavailable);
+        assert_eq!(zero.bytes(), None);
+        for sample in [Bytes(1), Bytes(u64::MAX), PermissionDenied, Unavailable] {
+            assert_eq!(normalize_sample(sample), sample);
+        }
+    }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
@@ -222,5 +226,10 @@ mod tests {
         let sample = "Name:\tmeow\nVmSize:\t123456 kB\nVmRSS:\t   9024 kB\n";
         assert_eq!(parse_linux_vmrss_bytes(sample), Some(9_024 * 1024));
         assert_eq!(parse_linux_vmrss_bytes("Name:\tmeow\n"), None);
+        assert_eq!(parse_linux_vmrss_bytes("VmRSS: invalid\nVmRSS: 3 kB"), None);
+        assert_eq!(
+            parse_linux_vmrss_bytes("VmRSS: 18446744073709551615 kB"),
+            Some(u64::MAX)
+        );
     }
 }

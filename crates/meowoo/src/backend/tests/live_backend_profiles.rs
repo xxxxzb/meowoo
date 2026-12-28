@@ -158,7 +158,7 @@ rules:
         ..AppSettings::default()
     };
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let actor = tokio::spawn(run_backend_with_launch(
@@ -208,7 +208,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::AddLocalProfile {
+        .try_send(UiCommand::AddLocalProfile {
             name: "本地测试".into(),
             path: ext_yaml.to_string_lossy().into_owned(),
         })
@@ -293,7 +293,7 @@ rules:
     std::fs::write(&ext_yaml, yaml_v2).expect("write v2 yaml");
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::ReloadConfig)
+        .try_send(UiCommand::ReloadConfig)
         .expect("send ReloadConfig");
 
     let dl_v2 = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -374,7 +374,7 @@ rules:
     std::fs::write(&ext_yaml, yaml_v3).expect("write v3 yaml");
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::RefreshSubscription(sub_id.clone()))
+        .try_send(UiCommand::RefreshSubscription(sub_id.clone()))
         .expect("send RefreshSubscription");
 
     let dl_v3 = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -415,7 +415,7 @@ rules:
     std::fs::write(&ext_yaml, "proxies: [broken :::\n").expect("write broken syntax");
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::ReloadConfig)
+        .try_send(UiCommand::ReloadConfig)
         .expect("send ReloadConfig on broken syntax");
 
     let dl_bad_syntax = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -474,7 +474,7 @@ rules:
     std::fs::write(&ext_yaml, yaml_bad_core).expect("write semantically bad yaml");
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::RefreshSubscription(sub_id.clone()))
+        .try_send(UiCommand::RefreshSubscription(sub_id.clone()))
         .expect("send RefreshSubscription on invalid core config");
 
     let dl_bad_core = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -529,7 +529,7 @@ rules:
         if unreadable {
             let _ = drain_events(&ev_rx);
             cmd_tx
-                .send(UiCommand::ReloadConfig)
+                .try_send(UiCommand::ReloadConfig)
                 .expect("send ReloadConfig on chmod 000");
             let dl_perm = tokio::time::Instant::now() + Duration::from_secs(6);
             let mut perm_toast: Option<ToastNotice> = None;
@@ -563,7 +563,7 @@ rules:
         UiCommand::RefreshSubscription(sub_id.clone()),
     ] {
         let _ = drain_events(&ev_rx);
-        cmd_tx.send(cmd).expect("send command on missing file");
+        cmd_tx.try_send(cmd).expect("send command on missing file");
         let dl_missing = tokio::time::Instant::now() + Duration::from_secs(6);
         let mut missing_toast: Option<ToastNotice> = None;
         while tokio::time::Instant::now() < dl_missing {
@@ -608,7 +608,7 @@ rules:
     );
 
     cmd_tx
-        .send(UiCommand::DeleteSubscription(sub_id.clone()))
+        .try_send(UiCommand::DeleteSubscription(sub_id.clone()))
         .expect("send DeleteSubscription");
     let dl_del = tokio::time::Instant::now() + Duration::from_secs(6);
     let mut deleted = false;
@@ -629,7 +629,7 @@ rules:
     assert!(!dirs.profile_path(&sub_id).exists());
     assert!(!dirs.profile_source_path(&sub_id).exists());
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(5), actor)
         .await
         .expect("shutdown timeout")
@@ -678,7 +678,7 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
         }
     });
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let sysproxy = Arc::new(SystemProxyService::new(PolicySystemProxy::from_policy(
         &SystemProxyPolicy::DisabledForIsolation {
@@ -729,7 +729,7 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
     assert!(saw_running, "core did not start");
 
     cmd_tx
-        .send(UiCommand::AddRemoteSubscription {
+        .try_send(UiCommand::AddRemoteSubscription {
             name: "Remote Expire Sub".into(),
             url: format!("http://127.0.0.1:{sub_port}/subscribe?token=test-local"),
         })
@@ -775,7 +775,7 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::RefreshSubscription(meta1.id.clone()))
+        .try_send(UiCommand::RefreshSubscription(meta1.id.clone()))
         .expect("send first RefreshSubscription");
     let mut refreshed_meta: Option<SubscriptionMeta> = None;
     let dl2 = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -799,7 +799,7 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::RefreshSubscription(meta1.id.clone()))
+        .try_send(UiCommand::RefreshSubscription(meta1.id.clone()))
         .expect("send second RefreshSubscription");
     let mut cleared_expire = false;
     let dl3 = tokio::time::Instant::now() + Duration::from_secs(8);
@@ -823,14 +823,14 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
     );
 
     cmd_tx
-        .send(UiCommand::CalibrateSubscriptionUsage {
+        .try_send(UiCommand::CalibrateSubscriptionUsage {
             subscription_id: meta1.id.clone(),
             used_bytes: 123_456,
         })
         .expect("calibrate before delete");
     tokio::time::sleep(Duration::from_millis(120)).await;
     cmd_tx
-        .send(UiCommand::DeleteSubscription(meta1.id.clone()))
+        .try_send(UiCommand::DeleteSubscription(meta1.id.clone()))
         .expect("delete subscription");
     let dl4 = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut deleted = false;
@@ -857,7 +857,7 @@ async fn live_backend_maps_subscription_expire_unix_on_add_refresh_and_restart()
         "DeleteSubscription must clean up persisted subscription_usage entry"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")

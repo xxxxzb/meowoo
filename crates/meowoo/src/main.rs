@@ -14,13 +14,12 @@ mod log_file;
 mod rollback_preferences;
 mod traffic_accounting;
 
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
+use tokio::sync::mpsc;
 
 use meowoo::ipc::{
     GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerHandle, SingleInstanceOutcome,
@@ -29,13 +28,17 @@ use meowoo::ipc::{
 use meowoo_core_manager::SYSTEM_HOSTS_PATH;
 use meowoo_core_manager::paths::AppDirs;
 use meowoo_model::{AppSettings, AppState, AppUpdateStatus, BackendEvent, Page, Port, UiCommand};
+use meowoo_platform::app_update::{self, ENV_UPDATE_READY_FILE, ENV_UPDATE_ROLLED_BACK};
 use meowoo_platform::helper::resolve_helper_endpoint_from_env;
 use meowoo_platform::resolve_system_proxy_policy_from_env;
 use meowoo_tray::{
-    NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, TraySelection, dispatch_to_main,
-    run_accessory_app_loop, stop_accessory_app_loop,
+    NativeTrayEvent, StatusBarPresentation, StatusBarRateSmoother, TrayMenuSnapshot,
+    TrayQuickActions, TraySelection, dispatch_to_main, run_accessory_app_loop,
+    stop_accessory_app_loop,
 };
+use rustix::process::{Pid, Signal, kill_process};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -61,41 +64,18 @@ fn launch_window(
     )
 }
 
-fn parse_page(raw: &str) -> Option<Page> {
-    Page::from_scene_name(raw)
-}
-
-fn parse_cli_args<I, S>(args: I) -> DaemonCli
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let raw: Vec<String> = args
-        .into_iter()
-        .map(|s| s.as_ref().to_string_lossy().into_owned())
-        .collect();
+fn parse_cli_args(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> DaemonCli {
     let mut cli = DaemonCli::default();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i].as_str() {
-            "--background" | "--no-window" => {
-                cli.background = true;
-                i += 1;
-            }
-            "--page" => {
-                if let Some(val) = raw.get(i + 1) {
-                    cli.page = parse_page(val);
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--page=") {
-                    cli.page = parse_page(val);
-                }
-                i += 1;
-            }
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref().to_string_lossy();
+        if arg == "--background" || arg == "--no-window" {
+            cli.background = true;
+        } else if arg == "--page" {
+            let Some(value) = args.next() else { break };
+            cli.page = Page::from_scene_name(&value.as_ref().to_string_lossy());
+        } else if let Some(page) = arg.strip_prefix("--page=") {
+            cli.page = Page::from_scene_name(page);
         }
     }
     cli
@@ -108,54 +88,50 @@ fn env_truthy(val: Option<&OsStr>) -> bool {
 fn init_tracing(logs_dir: Option<&Path>) {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "meowoo=info,meowoo_core_manager=info,meowoo_core_client=info".into());
-    if let Some(dir) = logs_dir {
-        match log_file::RotatingLogWriter::new(dir) {
-            Ok(file_writer) => {
-                let _ = tracing_subscriber::registry()
-                    .with(env_filter)
-                    .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
-                    .with(
-                        tracing_subscriber::fmt::layer()
-                            .with_ansi(false)
-                            .with_writer(file_writer),
-                    )
-                    .try_init();
-                return;
-            }
-            Err(err) => {
+    let file = logs_dir.and_then(|dir| {
+        log_file::RotatingLogWriter::new(dir)
+            .inspect_err(|err| {
                 eprintln!(
                     "meowoo: failed to initialize app log file in {}: {err}",
                     dir.display()
-                );
-            }
-        }
+                )
+            })
+            .ok()
+    });
+    if let Some(file) = file {
+        let _ = tracing_subscriber::registry()
+            .with(env_filter)
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(file),
+            )
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(env_filter)
+            .try_init();
     }
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .try_init();
 }
 
-fn resolve_app_dirs(env_data_dir: Option<&OsStr>) -> AppDirs {
-    if let Some(dir) = env_data_dir
-        && !dir.is_empty()
-    {
-        return AppDirs::from_root(PathBuf::from(dir));
+fn resolve_app_dirs(env_data_dir: Option<&OsStr>) -> (AppDirs, bool) {
+    match env_data_dir.filter(|dir| !dir.is_empty()) {
+        Some(dir) => (AppDirs::from_root(dir.into()), true),
+        None => (AppDirs::default_platform(), false),
     }
-    AppDirs::default_platform()
 }
 
 fn resolve_window_binary() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("MEOWOO_WINDOW_BIN")
-        && !explicit.is_empty()
-    {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let current_exe = std::env::current_exe().ok()?;
-    let sibling = current_exe.parent()?.join(WINDOW_BIN_NAME);
-    sibling.is_file().then_some(sibling)
+    std::env::var_os("MEOWOO_WINDOW_BIN")
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let sibling = std::env::current_exe()
+                .ok()?
+                .with_file_name(WINDOW_BIN_NAME);
+            sibling.is_file().then_some(sibling)
+        })
 }
 
 fn load_settings_with_env(
@@ -229,38 +205,69 @@ fn tray_selection_command(selection: TraySelection) -> UiCommand {
     }
 }
 
-/// Manages on-demand `meowoo-window` child processes spawned by the resident daemon, ensuring
-/// every exited window is reaped immediately (zero zombies) and cleanly waited on during shutdown.
-struct WindowProcessManager {
-    active_pids: Mutex<HashSet<u32>>,
-    notify: tokio::sync::Notify,
-    spawning_disabled: AtomicBool,
+#[derive(Clone, Default)]
+struct WindowGroup {
+    tasks: TaskTracker,
+    terminate: CancellationToken,
+    server: Weak<IpcServerHandle>,
 }
 
+#[derive(Clone, Default)]
+struct WindowProcessManager(Arc<Mutex<WindowGroup>>);
+
 impl WindowProcessManager {
-    fn new() -> Self {
-        Self {
-            active_pids: Mutex::new(HashSet::new()),
-            notify: tokio::sync::Notify::new(),
-            spawning_disabled: AtomicBool::new(false),
-        }
+    fn group(&self) -> std::sync::MutexGuard<'_, WindowGroup> {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn disable_spawning(&self) {
-        self.spawning_disabled.store(true, Ordering::Release);
+    fn bind(
+        &self,
+        dirs: &AppDirs,
+        state: AppState,
+        tx: mpsc::Sender<UiCommand>,
+    ) -> Result<Arc<IpcServerHandle>, String> {
+        // Publish the weak handle under the same lock used to take launch tickets.
+        let mut group = self.group();
+        let manager = self.clone();
+        let rt = tokio::runtime::Handle::current();
+        let open: GenerationalOpenMainWindowHandler = Arc::new(move |page, generation| {
+            let ticket = manager.group().clone();
+            rt.spawn(manager.clone().open(ticket, page, generation));
+        });
+        let server = spawn_ipc_server_with_open_generation(
+            IpcServerConfig::for_data_dir(&dirs.root),
+            state,
+            tx,
+            Some(open),
+        )
+        .map(Arc::new)
+        .map_err(|e| format!("failed to bind ui.sock: {e}"))?;
+        group.server = Arc::downgrade(&server);
+        Ok(server)
     }
 
-    fn suspend_for_handoff(
-        self: &Arc<Self>,
-        server: Arc<IpcServerHandle>,
-    ) -> backend::ResumeWindows {
-        self.disable_spawning();
+    fn handoff(self, server: Arc<IpcServerHandle>) -> backend::BeforeAppUpdateHandoff {
+        Arc::new(move || Box::pin(self.clone().suspend_for_handoff(Arc::clone(&server))))
+    }
+
+    async fn suspend_for_handoff(self, server: Arc<IpcServerHandle>) -> backend::ResumeWindows {
+        self.group().tasks.close();
         let page = server.update_window_page();
-        let manager = Arc::clone(self);
+        let notified = server
+            .shutdown_ui_clients("applying app update", WINDOW_EXIT_WAIT_TIMEOUT)
+            .await;
+        info!(
+            notified,
+            "shut down active meowoo-window clients via ui.sock before app update"
+        );
+        self.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
         backend::ResumeWindows {
             page,
             on_failure: Box::new(move || {
-                manager.spawning_disabled.store(false, Ordering::Release);
+                *self.group() = WindowGroup {
+                    server: Arc::downgrade(&server),
+                    ..Default::default()
+                };
                 server.cancel_pending_open();
                 if let Some(page) = page {
                     let _ = server.request_open_main_window(Some(page));
@@ -269,109 +276,75 @@ impl WindowProcessManager {
         }
     }
 
-    fn spawn_window(
-        self: &Arc<Self>,
-        rt_handle: &tokio::runtime::Handle,
-        socket_path: &Path,
-        page: Option<Page>,
-        generation: u64,
-        ipc_server: &Arc<IpcServerHandle>,
-    ) {
-        if self.spawning_disabled.load(Ordering::Acquire) {
-            let _ = ipc_server.cancel_pending_open_generation(generation);
-            return;
+    fn launch(
+        &self,
+        group: WindowGroup,
+        cmd: &mut tokio::process::Command,
+    ) -> Option<impl Future<Output = ()> + use<>> {
+        // Close and launch share the lock. Old groups stay closed after a rollback.
+        let _guard = self.group();
+        if group.tasks.is_closed() {
+            return None;
         }
-        let Some(window_bin) = resolve_window_binary() else {
-            warn!("meowoo-window sibling binary not found; cannot open main window");
-            let _ = ipc_server.cancel_pending_open_generation(generation);
-            return;
-        };
-
-        let mut cmd = tokio::process::Command::new(&window_bin);
-        cmd.arg("--socket").arg(socket_path);
-        if let Some(p) = page {
-            cmd.arg("--page").arg(p.scene_name());
-        }
-        cmd.stdin(Stdio::null());
-
-        let mgr = Arc::clone(self);
-        let server = Arc::clone(ipc_server);
-        rt_handle.spawn(async move {
-            let mut child = match cmd.spawn() {
-                Ok(child) => child,
-                Err(err) => {
-                    warn!(
-                        bin = %window_bin.display(),
-                        error = %err,
-                        "failed to spawn meowoo-window"
-                    );
-                    let _ = server.cancel_pending_open_generation(generation);
-                    return;
-                }
-            };
-            let pid = child.id();
-            if let Some(pid) = pid
-                && let Ok(mut guard) = mgr.active_pids.lock()
-            {
-                guard.insert(pid);
-            }
-            info!(pid = ?pid, bin = %window_bin.display(), "spawned meowoo-window");
-
-            let status = child.wait().await;
-            if let Some(pid) = pid
-                && let Ok(mut guard) = mgr.active_pids.lock()
-            {
-                guard.remove(&pid);
-            }
-            mgr.notify.notify_waiters();
-            let _ = server.cancel_pending_open_generation(generation);
-            info!(pid = ?pid, status = ?status, "meowoo-window exited");
-        });
-    }
-
-    fn active_pids_snapshot(&self) -> Vec<u32> {
-        self.active_pids
-            .lock()
-            .map(|guard| guard.iter().copied().collect())
-            .unwrap_or_default()
+        let child = cmd
+            .spawn()
+            .inspect_err(|err| warn!(error = %err, "failed to spawn meowoo-window"))
+            .ok()?;
+        let reap = reap_window(child, group.terminate);
+        Some(group.tasks.track_future(reap))
     }
 
     async fn wait_all_exited(&self, timeout: Duration) {
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            // Register waiter BEFORE checking `active_pids` so a concurrent exit cannot lose the wakeup.
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.active_pids_snapshot().is_empty() {
-                return;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let _ = tokio::time::timeout(deadline - now, notified).await;
-        }
-        // Best-effort SIGTERM fallback if a window process failed to exit after IPC Shutdown.
-        for pid in self.active_pids_snapshot() {
-            let _ = tokio::process::Command::new("/bin/kill")
-                .args(["-TERM", &pid.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
-        }
-        let grace_deadline = tokio::time::Instant::now() + Duration::from_millis(400);
-        while !self.active_pids_snapshot().is_empty()
-            && tokio::time::Instant::now() < grace_deadline
+        let group = self.group().clone();
+        if tokio::time::timeout(timeout, group.tasks.wait())
+            .await
+            .is_err()
         {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            group.terminate.cancel();
+            let _ = tokio::time::timeout(Duration::from_millis(400), group.tasks.wait()).await;
         }
+    }
+
+    async fn open(self, ticket: WindowGroup, page: Option<Page>, generation: u64) {
+        let Some(server) = ticket.server.upgrade() else {
+            return;
+        };
+        if let Some(bin) = resolve_window_binary() {
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.arg("--socket")
+                .arg(server.socket_path())
+                .stdin(Stdio::null());
+            if let Some(page) = page {
+                cmd.arg("--page").arg(page.scene_name());
+            }
+            if let Some(reap) = self.launch(ticket, &mut cmd) {
+                reap.await;
+            }
+        } else {
+            warn!("meowoo-window sibling binary not found; cannot open main window");
+        }
+        server.cancel_pending_open_generation(generation);
     }
 }
 
+async fn reap_window(mut child: tokio::process::Child, terminate: CancellationToken) {
+    let pid = child.id();
+    info!(?pid, "spawned meowoo-window");
+    let status = tokio::select! {
+        result = child.wait() => result,
+        () = terminate.cancelled() => {
+            if let Some(pid) = child.id().and_then(|id| i32::try_from(id).ok()).and_then(Pid::from_raw) {
+                let _ = kill_process(pid, Signal::TERM);
+            }
+            child.wait().await
+        }
+    };
+    info!(?pid, ?status, "meowoo-window exited");
+}
+
 struct TraySyncCoalescer {
+    server: Arc<IpcServerHandle>,
+    tx: mpsc::Sender<UiCommand>,
     enabled: bool,
     pending: Mutex<Option<TrayRefresh>>,
 }
@@ -384,56 +357,184 @@ struct TrayRefresh {
 }
 
 impl TraySyncCoalescer {
-    fn new(enabled: bool) -> Self {
-        Self {
-            enabled,
-            pending: Mutex::new(None),
+    fn run(self: Arc<Self>, drive: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        if !self.enabled {
+            drive();
+            return Ok(());
+        }
+        struct StopTray;
+        impl Drop for StopTray {
+            fn drop(&mut self) {
+                stop_accessory_app_loop();
+            }
+        }
+        let thread = std::thread::Builder::new()
+            .name("meowoo-backend-rt".into())
+            .spawn(move || {
+                let _stop = StopTray;
+                drive();
+            })
+            .map_err(|e| format!("failed to spawn backend runtime thread: {e}"))?;
+        let tx = self.tx.clone();
+        run_accessory_app_loop(move || {
+            let initial = self.server.read_state(|app| {
+                (
+                    TrayMenuSnapshot::from_app(app),
+                    StatusBarPresentation::from_app(app),
+                )
+            });
+            if let Some((menu, status)) = initial {
+                meowoo_tray::install_snapshot(menu, status, move |event| self.handle(event));
+            }
+        });
+        meowoo_tray::teardown();
+        let _ = tx.blocking_send(UiCommand::Quit);
+        thread
+            .join()
+            .map_err(|_| "meowoo backend thread panicked".to_string())
+    }
+
+    fn handle(self: &Arc<Self>, event: NativeTrayEvent) {
+        let server = &self.server;
+        use NativeTrayEvent::*;
+        let (command, refresh) = match event {
+            LeftClickDown(_) | RightClickDown => return,
+            ToggleSystemProxy => (Some(UiCommand::ToggleSystemProxy), true),
+            ToggleTun => {
+                let ready =
+                    server.read_state(|s| !s.tun_status.is_busy() && !s.helper_service.is_busy());
+                ((ready == Some(true)).then_some(UiCommand::ToggleTun), true)
+            }
+            SetMode(mode) => (Some(UiCommand::SetMode(mode)), true),
+            Select(target) => (Some(tray_selection_command(target)), true),
+            Copy(kind) => {
+                if let Some(port) = server.read_state(TrayQuickActions::copy_port).flatten()
+                    && !meowoo_tray::copy_proxy(kind, port)
+                {
+                    warn!("failed to copy local proxy settings to the pasteboard");
+                }
+                return;
+            }
+            RefreshExit => {
+                let ready = server.read_state(TrayQuickActions::can_check) == Some(true);
+                (ready.then_some(UiCommand::RefreshExit), false)
+            }
+            AppUpdateAction => {
+                let action = server.read_state(|app| match &app.app_update {
+                    AppUpdateStatus::ReadyToRestart { .. } => UiCommand::RestartToApplyAppUpdate,
+                    AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
+                        UiCommand::OpenAppReleasePage(release_url.clone())
+                    }
+                    _ => UiCommand::CheckAppUpdate,
+                });
+                if matches!(action, Some(UiCommand::CheckAppUpdate)) {
+                    server.request_open_main_window(Some(Page::Settings));
+                }
+                (action, false)
+            }
+            OpenMain => {
+                let _ = server.request_open_main_window(None);
+                return;
+            }
+            Quit => (Some(UiCommand::Quit), false),
+        };
+        if let Some(cmd) = command
+            && let Err(err) = self.tx.try_send(cmd)
+        {
+            warn!(error = %err, "tray command delivery failed");
+        }
+        if refresh {
+            self.schedule(true);
         }
     }
 
-    fn schedule(
-        self: &Arc<Self>,
-        server: &Arc<IpcServerHandle>,
-        presentation: Option<StatusBarPresentation>,
-        force_checks: bool,
-    ) {
-        self.enqueue(
-            server,
-            TrayRefresh {
-                menu: true,
-                force_checks,
-                presentation,
-            },
-        );
+    fn run_pump(self: Arc<Self>, mut events: meowoo::ipc::events::EventReceiver) {
+        let server = &self.server;
+        let mut smoother = StatusBarRateSmoother::default();
+        let mut last = None;
+        while let Some(event) = events.blocking_recv() {
+            let prompt = matches!(event, BackendEvent::SystemProxyTakeoverRequired(_));
+            let tick = matches!(event, BackendEvent::Traffic(_));
+            let affects_menu = event_affects_tray(&event, false);
+            let Some(change) = server.publish_with_traffic(event) else {
+                continue;
+            };
+            if prompt && server.connected_ui_count() == 0 {
+                let _ = server.request_open_main_window(Some(Page::Settings));
+            }
+            if !self.enabled {
+                continue;
+            }
+            let (active, up, down) = (change.taking_over, change.up, change.down);
+            let next = if tick {
+                let next = smoother.on_traffic_tick(active, up, down);
+                if !active || last.as_ref() == Some(&next) {
+                    continue;
+                }
+                next
+            } else if affects_menu || active != change.was_taking_over {
+                smoother.sync_non_traffic(active, up, down)
+            } else {
+                continue;
+            };
+            last = Some(next.clone());
+            self.enqueue(TrayRefresh {
+                menu: !tick,
+                presentation: Some(next),
+                force_checks: false,
+            });
+        }
+    }
+
+    fn observe(self: &Arc<Self>) -> Option<traffic_accounting::TrayUsage> {
+        if !self.enabled {
+            return None;
+        }
+        let disconnected = Arc::downgrade(self);
+        self.server.set_on_last_ui_disconnected(Arc::new(move || {
+            if let Some(tray) = disconnected.upgrade() {
+                tray.schedule(false);
+            }
+        }));
+        let tray = Arc::clone(self);
+        Some(Box::new(move |summary| {
+            tray.server.update_background_usage(summary);
+            tray.schedule(false);
+        }))
+    }
+
+    fn schedule(self: &Arc<Self>, force_checks: bool) {
+        self.enqueue(TrayRefresh {
+            menu: true,
+            force_checks,
+            presentation: None,
+        });
     }
 
     fn queue(&self, refresh: TrayRefresh) -> bool {
         let Ok(mut guard) = self.pending.lock() else {
             return false;
         };
-        let scheduled = guard.is_some();
-        let pending = guard.get_or_insert_with(TrayRefresh::default);
+        let Some(pending) = guard.as_mut() else {
+            *guard = Some(refresh);
+            return true;
+        };
         pending.menu |= refresh.menu;
         pending.force_checks |= refresh.force_checks;
         if refresh.presentation.is_some() {
             pending.presentation = refresh.presentation;
         }
-        !scheduled
+        false
     }
 
-    fn enqueue(self: &Arc<Self>, server: &Arc<IpcServerHandle>, refresh: TrayRefresh) {
+    fn enqueue(self: &Arc<Self>, refresh: TrayRefresh) {
         if !self.enabled || !self.queue(refresh) {
             return;
         }
         let coalescer = Arc::clone(self);
-        let server = Arc::clone(server);
         dispatch_to_main(move || {
-            let Some(refresh) = coalescer
-                .pending
-                .lock()
-                .ok()
-                .and_then(|mut pending| pending.take())
-            else {
+            let server = &coalescer.server;
+            let Ok(Some(refresh)) = coalescer.pending.lock().map(|mut slot| slot.take()) else {
                 return;
             };
             let menu = refresh.menu.then(|| server.tray_menu_snapshot()).flatten();
@@ -446,59 +547,84 @@ impl TraySyncCoalescer {
     }
 }
 
+async fn forward_quit_signal(tx: mpsc::Sender<UiCommand>) {
+    use tokio::signal::unix::{SignalKind, signal};
+    async fn wait(kind: SignalKind) {
+        let Ok(mut stream) = signal(kind) else {
+            return std::future::pending().await;
+        };
+        stream.recv().await;
+    }
+    let name = tokio::select! {
+        () = wait(SignalKind::terminate()) => "SIGTERM",
+        () = wait(SignalKind::interrupt()) => "SIGINT",
+    };
+    info!("received {name}; initiating graceful Meowoo shutdown");
+    let _ = tx.send(UiCommand::Quit).await;
+}
+
 fn main() {
     // Detached `--apply-app-update` helper mode must run before single-instance locking or AppKit init.
-    if let Some(exit_code) = meowoo_platform::app_update::run_apply_helper_if_requested() {
+    if let Some(exit_code) = app_update::run_apply_helper_if_requested() {
         std::process::exit(exit_code);
     }
 
-    let cli = parse_cli_args(std::env::args_os().skip(1));
-    let env_data_dir = std::env::var_os("MEOWOO_DATA_DIR");
-    let no_window = cli.background || env_truthy(std::env::var_os("MEOWOO_NO_WINDOW").as_deref());
+    if let Err(reason) = run() {
+        error!(reason, "meowoo failed");
+        eprintln!("meowoo: {reason}");
+        std::process::exit(1);
+    }
+}
+
+fn backend_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // The core handles proxy traffic separately. These workers drive IPC and control requests.
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        builder.worker_threads(4);
+    }
+    builder.enable_all().thread_name("meowoo-backend").build()
+}
+
+fn run() -> Result<(), String> {
+    let mut cli = parse_cli_args(std::env::args_os().skip(1));
+    cli.background |= env_truthy(std::env::var_os("MEOWOO_NO_WINDOW").as_deref());
     let no_tray = env_truthy(std::env::var_os("MEOWOO_NO_TRAY").as_deref());
 
-    let dirs = resolve_app_dirs(env_data_dir.as_deref());
-    let single_instance_guard = match acquire_single_instance(&dirs.root, cli.page) {
+    let (dirs, isolated) = resolve_app_dirs(std::env::var_os("MEOWOO_DATA_DIR").as_deref());
+    let _single_instance_guard = match acquire_single_instance(&dirs.root, cli.page) {
         Ok(SingleInstanceOutcome::Acquired(guard)) => guard,
         Ok(SingleInstanceOutcome::NotifiedExisting) => {
             init_tracing(None);
             info!("another Meowoo instance is already running; forwarded OpenMainWindow");
-            return;
+            return Ok(());
         }
         Err(err) => {
             init_tracing(None);
-            error!(error = %err, "failed to acquire Meowoo single-instance lock");
-            eprintln!("meowoo: single-instance lock error: {err}");
-            std::process::exit(1);
+            return Err(format!("single-instance lock error: {err}"));
         }
     };
-
-    if let Err(err) = dirs.ensure_layout() {
-        eprintln!(
-            "meowoo: failed to initialize app data directory {}: {err}",
+    dirs.ensure_layout().map_err(|e| {
+        format!(
+            "failed to initialize app data directory {}: {e}",
             dirs.root.display()
-        );
-        std::process::exit(1);
-    }
+        )
+    })?;
     init_tracing(Some(&dirs.logs_dir));
 
-    let dev_mode = std::env::var_os("MEOWOO_DEV").is_some();
     let settings = load_settings_with_env(
         &dirs,
-        dev_mode,
+        std::env::var_os("MEOWOO_DEV").is_some(),
         std::env::var_os("MEOWOO_MIXED_PORT").as_deref(),
     );
     let after_app_update = backend::has_pending_app_handoff(&dirs)
-        || [
-            meowoo_platform::app_update::ENV_UPDATE_READY_FILE,
-            meowoo_platform::app_update::ENV_UPDATE_ROLLED_BACK,
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+        || [ENV_UPDATE_READY_FILE, ENV_UPDATE_ROLLED_BACK]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
     let resume_window = after_app_update
-        .then(|| std::env::var(meowoo_platform::app_update::ENV_UPDATE_WINDOW).ok())
+        .then(|| std::env::var(app_update::ENV_UPDATE_WINDOW).ok())
         .flatten();
-    let (no_window, initial_page) = launch_window(no_window, cli.page, resume_window.as_deref());
+    let (no_window, initial_page) =
+        launch_window(cli.background, cli.page, resume_window.as_deref());
     let mut initial_state = AppState::default();
     initial_state.focus_app_update =
         !no_window && cli.page.is_none() && initial_page == Some(Page::Settings);
@@ -509,363 +635,111 @@ fn main() {
     }
     initial_state.config_path_display = dirs.config_yaml.to_string_lossy().into_owned();
 
-    let isolated_data_dir = env_data_dir.as_deref().is_some_and(|d| !d.is_empty());
-    let helper_policy = resolve_helper_endpoint_from_env(false, isolated_data_dir);
-    let sysproxy_policy = resolve_system_proxy_policy_from_env(false);
-
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(128);
-    let (ev_tx, mut ev_rx) = meowoo::ipc::events::channel(256);
-    // Start backend in Hibernate stream profile until a `meowoo-window` connects and opens.
-    let _ = cmd_tx.try_send(UiCommand::SetUiVisibility {
+    let rt = backend_runtime().map_err(|e| format!("failed to create tokio runtime: {e}"))?;
+    let entered = rt.enter();
+    let (tx, rx) = mpsc::channel(128);
+    let _ = tx.try_send(UiCommand::SetUiVisibility {
         main_visible: false,
         popover_visible: false,
     });
-
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Arc<IpcServerHandle>, String>>(1);
-    let (backend_done_tx, backend_done_rx) = mpsc::sync_channel::<()>(1);
-
-    let tray_coalescer = Arc::new(TraySyncCoalescer::new(!no_tray));
-    let tray_for_backend = Arc::clone(&tray_coalescer);
-    let cmd_tx_backend = cmd_tx.clone();
-    let initial_for_server = initial_state;
-    let allow_auto_app_update = !isolated_data_dir;
-
-    let backend_thread = std::thread::Builder::new()
-        .name("meowoo-backend-rt".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .thread_name("meowoo-backend")
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(format!("failed to create tokio runtime: {err}")));
-                    let _ = backend_done_tx.try_send(());
-                    return;
-                }
-            };
-
-            let shutdown_token = CancellationToken::new();
-            let pump_handle = rt.block_on(async move {
-                let window_mgr = Arc::new(WindowProcessManager::new());
-                let rt_handle = tokio::runtime::Handle::current();
-                let ipc_slot: Arc<Mutex<Weak<IpcServerHandle>>> = Arc::new(Mutex::new(Weak::new()));
-
-                let open_handler: GenerationalOpenMainWindowHandler = {
-                    let window_mgr = Arc::clone(&window_mgr);
-                    let rt_handle = rt_handle.clone();
-                    let ipc_slot = Arc::clone(&ipc_slot);
-                    Arc::new(move |page, generation| {
-                        let server = ipc_slot.lock().ok().and_then(|g| g.upgrade());
-                        if let Some(server) = server {
-                            let sock = server.socket_path().to_path_buf();
-                            window_mgr.spawn_window(&rt_handle, &sock, page, generation, &server);
-                        }
-                    })
-                };
-
-                let ipc_server = match spawn_ipc_server_with_open_generation(
-                    IpcServerConfig::for_data_dir(&dirs.root),
-                    initial_for_server,
-                    cmd_tx_backend.clone(),
-                    Some(open_handler),
-                ) {
-                    Ok(handle) => Arc::new(handle),
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("failed to bind ui.sock: {err}")));
-                        return None;
-                    }
-                };
-                if let Ok(mut guard) = ipc_slot.lock() {
-                    *guard = Arc::downgrade(&ipc_server);
-                }
-                {
-                    let tray_on_disconnect = Arc::clone(&tray_for_backend);
-                    let server_weak = Arc::downgrade(&ipc_server);
-                    ipc_server.set_on_last_ui_disconnected(Arc::new(move || {
-                        if let Some(server) = server_weak.upgrade() {
-                            tray_on_disconnect.schedule(&server, None, false);
-                        }
-                    }));
-                }
-
-                let pump_server = Arc::clone(&ipc_server);
-                let pump_tray = Arc::clone(&tray_for_backend);
-                let pump_handle = match std::thread::Builder::new()
-                    .name("meowoo-ipc-event-pump".into())
-                    .spawn(move || {
-                        let mut rate_smoother = StatusBarRateSmoother::default();
-                        let mut last_traffic_presentation: Option<StatusBarPresentation> = None;
-                        while let Some(event) = ev_rx.blocking_recv() {
-                            let is_takeover_prompt =
-                                matches!(event, BackendEvent::SystemProxyTakeoverRequired(_));
-                            let is_traffic = matches!(event, BackendEvent::Traffic(_));
-                            let (was_taking_over, _, _) = pump_server.tray_traffic_snapshot();
-                            let affects_tray = event_affects_tray(&event, was_taking_over);
-                            pump_server.publish_event(event);
-                            let (now_taking_over, up_bps, down_bps) =
-                                pump_server.tray_traffic_snapshot();
-                            if is_traffic {
-                                let next_presentation = rate_smoother.on_traffic_tick(
-                                    now_taking_over,
-                                    up_bps,
-                                    down_bps,
-                                );
-                                // Skip main-queue dispatch & AppState clone whenever the smoothed
-                                // status-bar presentation did not change.
-                                if now_taking_over
-                                    && last_traffic_presentation.as_ref()
-                                        != Some(&next_presentation)
-                                {
-                                    last_traffic_presentation = Some(next_presentation.clone());
-                                    pump_tray.enqueue(&pump_server, TrayRefresh {presentation:Some(next_presentation), ..Default::default()});
-                                }
-                            } else if affects_tray || was_taking_over != now_taking_over {
-                                let next_presentation = rate_smoother.sync_non_traffic(
-                                    now_taking_over,
-                                    up_bps,
-                                    down_bps,
-                                );
-                                last_traffic_presentation = Some(next_presentation.clone());
-                                pump_tray.schedule(&pump_server, Some(next_presentation), false);
-                            }
-                            if is_takeover_prompt && pump_server.connected_ui_count() == 0 {
-                                let _ = pump_server.request_open_main_window(Some(Page::Settings));
-                            }
-                        }
-                    }) {
-                    Ok(handle) => handle,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(format!("failed to spawn backend event pump: {err}")));
-                        return None;
-                    }
-                };
-                match meowoo_platform::app_update::acknowledge_update_ready_from_env() {
-                    Ok(true) => ipc_server.confirm_app_update(),
-                    Ok(false) => {}
-                    Err(err) => warn!(error = %err, "failed to acknowledge app update readiness"),
-                }
-                let _ = ready_tx.send(Ok(Arc::clone(&ipc_server)));
-
-                let sig_cmd_tx = cmd_tx_backend.clone();
-                let signal_task = tokio::spawn(async move {
-                    #[cfg(unix)]
-                    {
-                        use tokio::signal::unix::{SignalKind, signal};
-                        let mut sigterm = signal(SignalKind::terminate()).ok();
-                        let mut sigint = signal(SignalKind::interrupt()).ok();
-                        tokio::select! {
-                            _ = async {
-                                if let Some(s) = sigterm.as_mut() {
-                                    s.recv().await;
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => {
-                                info!("received SIGTERM; initiating graceful Meowoo shutdown");
-                            }
-                            _ = async {
-                                if let Some(s) = sigint.as_mut() {
-                                    s.recv().await;
-                                } else {
-                                    std::future::pending::<()>().await;
-                                }
-                            } => {
-                                info!("received SIGINT; initiating graceful Meowoo shutdown");
-                            }
-                        }
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = sig_cmd_tx.send(UiCommand::Quit);
-                        })
-                        .await;
-                    }
-                });
-
-                if !no_window {
-                    let _ = ipc_server.request_open_main_window(initial_page);
-                }
-
-                // Pre-handoff hook for self-update: prevent new window spawns, send `Shutdown`
-                // over `ui.sock`, and wait for active `meowoo-window` processes to exit BEFORE replacing `Meowoo.app`.
-                let before_update_hook: backend::BeforeAppUpdateHandoff = {
-                    let server = Arc::clone(&ipc_server);
-                    let window_mgr = Arc::clone(&window_mgr);
-                    Arc::new(move || {
-                        let server = Arc::clone(&server);
-                        let window_mgr = Arc::clone(&window_mgr);
-                        Box::pin(async move {
-                            let resume = window_mgr.suspend_for_handoff(Arc::clone(&server));
-                            let notified = server
-                                .shutdown_ui_clients(
-                                    "applying app update",
-                                    WINDOW_EXIT_WAIT_TIMEOUT,
-                                )
-                                .await;
-                            info!(
-                                notified,
-                                "shut down active meowoo-window clients via ui.sock before app update"
-                            );
-                            window_mgr.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
-                            resume
-                        })
-                    })
-                };
-
-                let waker_slot: backend::SharedWaker = Arc::new(Mutex::new(None));
-                backend::run_backend_with_launch(
-                    backend::BackendLaunch {
-                        tray_usage: if no_tray {None} else {
-                            let server=Arc::downgrade(&ipc_server);
-                            Some(Box::new(move |summary|{
-                                if let Some(server)=server.upgrade() {
-                                    server.update_background_usage(summary);
-                                    tray_for_backend.schedule(&server,None,false);
-                                }
-                            }))
-                        },
-                        after_app_update,
-                        dirs,
-                        settings,
-                        allow_auto_app_update,
-                        helper_policy,
-                        sysproxy_policy,
-                        system_hosts_path: PathBuf::from(SYSTEM_HOSTS_PATH),
-                        on_before_app_update_handoff: Some(before_update_hook),
-                        shutdown: shutdown_token.clone(),
-                    },
-                    cmd_rx,
-                    backend::EventSink::Pump(ev_tx),
-                    waker_slot,
-                )
+    let windows = WindowProcessManager::default();
+    let server = windows.bind(&dirs, initial_state, tx.clone())?;
+    let (events, receiver) = meowoo::ipc::events::channel(256);
+    let tray = Arc::new(TraySyncCoalescer {
+        enabled: !no_tray,
+        pending: Mutex::default(),
+        server: Arc::clone(&server),
+        tx: tx.clone(),
+    });
+    let pump = Arc::clone(&tray);
+    let pump_thread = std::thread::Builder::new()
+        .name("meowoo-ipc-event-pump".into())
+        .spawn(move || pump.run_pump(receiver))
+        .map_err(|e| format!("failed to spawn backend event pump: {e}"))?;
+    let shutdown = CancellationToken::new();
+    let launch = backend::BackendLaunch {
+        tray_usage: tray.observe(),
+        after_app_update,
+        dirs,
+        settings,
+        allow_auto_app_update: !isolated,
+        helper_policy: resolve_helper_endpoint_from_env(false, isolated),
+        sysproxy_policy: resolve_system_proxy_policy_from_env(false),
+        system_hosts_path: PathBuf::from(SYSTEM_HOSTS_PATH),
+        on_before_app_update_handoff: Some(windows.clone().handoff(Arc::clone(&server))),
+        shutdown: shutdown.clone(),
+    };
+    drop(entered);
+    tray.run(move || {
+        match app_update::acknowledge_update_ready_from_env() {
+            Ok(true) => server.confirm_app_update(),
+            Ok(false) => {}
+            Err(err) => warn!(error = %err, "failed to acknowledge app update readiness"),
+        }
+        let signal_task = rt.spawn(forward_quit_signal(tx));
+        if !no_window {
+            let _ = server.request_open_main_window(initial_page);
+        }
+        rt.block_on(async {
+            backend::run_backend_with_launch(
+                launch,
+                rx,
+                backend::EventSink::Pump(events),
+                Default::default(),
+            )
+            .await;
+            shutdown.cancel();
+            windows.group().tasks.close();
+            signal_task.abort();
+            let _ = server
+                .shutdown_ui_clients("meowoo shutting down", Duration::from_secs(1))
                 .await;
-
-                shutdown_token.cancel();
-                window_mgr.disable_spawning();
-                signal_task.abort();
-                let _ = ipc_server
-                    .shutdown_ui_clients("meowoo shutting down", Duration::from_secs(1))
-                    .await;
-                ipc_server.shutdown().await;
-                window_mgr.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
-                Some(pump_handle)
-            });
-
-            rt.shutdown_timeout(Duration::from_secs(2));
-            if let Some(handle) = pump_handle {
-                let _ = handle.join();
-            }
-            if !no_tray {
-                stop_accessory_app_loop();
-            }
-            let _ = backend_done_tx.try_send(());
+            server.shutdown().await;
+            windows.wait_all_exited(WINDOW_EXIT_WAIT_TIMEOUT).await;
         });
-
-    let backend_thread = match backend_thread {
-        Ok(handle) => handle,
-        Err(err) => {
-            error!(error = %err, "failed to spawn meowoo backend runtime thread");
-            eprintln!("meowoo: failed to spawn backend runtime thread: {err}");
-            drop(single_instance_guard);
-            std::process::exit(1);
-        }
-    };
-
-    let ipc_server = match ready_rx.recv() {
-        Ok(Ok(server)) => server,
-        Ok(Err(reason)) => {
-            error!(reason, "meowoo startup failed");
-            eprintln!("meowoo: {reason}");
-            let _ = backend_thread.join();
-            drop(single_instance_guard);
-            std::process::exit(1);
-        }
-        Err(_) => {
-            error!("meowoo backend thread exited before startup completed");
-            let _ = backend_thread.join();
-            drop(single_instance_guard);
-            std::process::exit(1);
-        }
-    };
-
-    if no_tray {
-        let _ = backend_done_rx.recv();
-    } else {
-        let tray_server = Arc::clone(&ipc_server);
-        let tray_cmd_tx = cmd_tx.clone();
-        let tray_sync = Arc::clone(&tray_coalescer);
-
-        run_accessory_app_loop(move || {
-            meowoo_tray::install(&tray_server.state_snapshot(), move |ev| match ev {
-                NativeTrayEvent::LeftClickDown(_) | NativeTrayEvent::RightClickDown => {}
-                NativeTrayEvent::ToggleSystemProxy => {
-                    let _ = tray_cmd_tx.try_send(UiCommand::ToggleSystemProxy);
-                    tray_sync.schedule(&tray_server, None, true);
-                }
-                NativeTrayEvent::ToggleTun => {
-                    let snap = tray_server.state_snapshot();
-                    if !snap.tun_status.is_busy() && !snap.helper_service.is_busy() {
-                        let _ = tray_cmd_tx.try_send(UiCommand::ToggleTun);
-                    }
-                    tray_sync.schedule(&tray_server, None, true);
-                }
-                NativeTrayEvent::SetMode(mode) => {
-                    let _ = tray_cmd_tx.try_send(UiCommand::SetMode(mode));
-                    tray_sync.schedule(&tray_server, None, true);
-                }
-                NativeTrayEvent::Select(target) => {
-                    let _ = tray_cmd_tx.try_send(tray_selection_command(target));
-                    tray_sync.schedule(&tray_server, None, true);
-                }
-                NativeTrayEvent::Copy(kind) => {
-                    if let Some(port) = tray_server
-                        .tray_menu_snapshot()
-                        .and_then(|m| m.quick.copy_port)
-                        && !meowoo_tray::copy_proxy(kind, port)
-                    {
-                        warn!("failed to copy local proxy settings to the pasteboard");
-                    }
-                }
-                NativeTrayEvent::RefreshExit => {
-                    if tray_server
-                        .tray_menu_snapshot()
-                        .is_some_and(|m| m.quick.check_enabled)
-                    {
-                        let _ = tray_cmd_tx.try_send(UiCommand::RefreshExit);
-                    }
-                }
-                NativeTrayEvent::AppUpdateAction => match tray_server.state_snapshot().app_update {
-                    AppUpdateStatus::ReadyToRestart { .. } => {
-                        let _ = tray_cmd_tx.try_send(UiCommand::RestartToApplyAppUpdate);
-                    }
-                    AppUpdateStatus::ManualDownloadRequired { release_url, .. } => {
-                        let _ = tray_cmd_tx.try_send(UiCommand::OpenAppReleasePage(release_url));
-                    }
-                    _ => {
-                        let _ = tray_server.request_open_main_window(Some(Page::Settings));
-                        let _ = tray_cmd_tx.try_send(UiCommand::CheckAppUpdate);
-                    }
-                },
-                NativeTrayEvent::OpenMain => {
-                    let _ = tray_server.request_open_main_window(None);
-                }
-                NativeTrayEvent::Quit => {
-                    let _ = tray_cmd_tx.try_send(UiCommand::Quit);
-                }
-            });
-        });
-
-        meowoo_tray::teardown();
-    }
-
-    let _ = cmd_tx.send(UiCommand::Quit);
-    let _ = backend_thread.join();
-    drop(single_instance_guard);
+        rt.shutdown_timeout(Duration::from_secs(2));
+        let _ = pump_thread.join();
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_workers_remain_bounded_and_honor_explicit_overrides() {
+        let rt = backend_runtime().unwrap();
+        let expected = std::env::var("TOKIO_WORKER_THREADS")
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(4);
+        assert_eq!(rt.metrics().num_workers(), expected);
+        rt.block_on(async {
+            let reply = tokio::spawn(async { tokio::time::sleep(Duration::from_millis(1)).await });
+            tokio::time::timeout(Duration::from_secs(2), reply)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    #[test]
+    fn repeated_and_trailing_page_flags_match_the_launch_contract() {
+        assert_eq!(
+            parse_cli_args(["--page=logs", "--page", "rules", "--no-window", "--page"]),
+            DaemonCli {
+                background: true,
+                page: Some(Page::Rules)
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["--page", "logs", "--page=unknown"]),
+            DaemonCli::default()
+        );
+        assert_eq!(
+            parse_cli_args(["--page", "--background"]),
+            DaemonCli::default()
+        );
+    }
 
     #[test]
     fn relaunch_restores_the_window_unless_overridden() {
@@ -939,9 +813,23 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn rate_refresh_skips_menu_work_and_preserves_queued_checks() {
-        let coalescer = TraySyncCoalescer::new(true);
+    #[tokio::test]
+    async fn rate_refresh_skips_menu_work_and_preserves_queued_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let server = meowoo::ipc::spawn_ipc_server(
+            IpcServerConfig::for_data_dir(dir.path()),
+            AppState::default(),
+            tx.clone(),
+            None,
+        )
+        .unwrap();
+        let coalescer = TraySyncCoalescer {
+            server: Arc::new(server),
+            tx,
+            enabled: true,
+            pending: Mutex::default(),
+        };
         let rate = || TrayRefresh {
             presentation: Some(StatusBarPresentation::Inactive),
             ..Default::default()
@@ -959,38 +847,228 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tray_dispatch_uses_current_state_without_appkit_or_real_proxy_operations() {
+        use NativeTrayEvent::*;
+        use meowoo_model::{CoreStatus, HelperServiceState, ManualUpdateReason, TunStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        let (open, pages) = std::sync::mpsc::channel();
+        let server = Arc::new(
+            meowoo::ipc::spawn_ipc_server(
+                IpcServerConfig::for_data_dir(dir.path()),
+                AppState::default(),
+                tx.clone(),
+                Some(Arc::new(move |page| open.send(page).unwrap())),
+            )
+            .unwrap(),
+        );
+        let tray = Arc::new(TraySyncCoalescer {
+            server: Arc::clone(&server),
+            tx,
+            enabled: false,
+            pending: Mutex::default(),
+        });
+        let click = |event| tray.handle(event);
+        click(RightClickDown);
+        click(RefreshExit);
+        server.publish_event(BackendEvent::Tun(TunStatus::InstallingHelper));
+        server.publish_event(BackendEvent::HelperService(
+            HelperServiceState::NotInstalled,
+        ));
+        click(ToggleTun);
+        server.publish_event(BackendEvent::Tun(TunStatus::Off));
+        server.publish_event(BackendEvent::HelperService(
+            HelperServiceState::Uninstalling,
+        ));
+        click(ToggleTun);
+        assert!(rx.try_recv().is_err());
+        server.publish_event(BackendEvent::HelperService(HelperServiceState::Installed));
+        click(ToggleTun);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::ToggleTun);
+        server.publish_event(BackendEvent::CoreStatus(CoreStatus::Running {
+            version: "test".into(),
+            pid: None,
+            started_at_unix: 10,
+            under_helper: false,
+        }));
+        server.publish_event(BackendEvent::ActivePort(Port::DEV_MIXED));
+        click(RefreshExit);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::RefreshExit);
+        server.publish_event(BackendEvent::ExitChecking(1));
+        click(RefreshExit);
+        assert!(rx.try_recv().is_err());
+        click(AppUpdateAction);
+        assert_eq!(pages.try_recv().unwrap(), Some(Page::Settings));
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::CheckAppUpdate);
+        let release_url = "https://example.org/releases".to_owned();
+        server.publish_event(BackendEvent::AppUpdateStatus(
+            AppUpdateStatus::ReadyToRestart {
+                version: "v2".into(),
+                release_url: release_url.clone(),
+                notes: None,
+            },
+        ));
+        click(AppUpdateAction);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::RestartToApplyAppUpdate);
+        server.publish_event(BackendEvent::AppUpdateStatus(
+            AppUpdateStatus::ManualDownloadRequired {
+                version: "v2".into(),
+                release_url: release_url.clone(),
+                notes: None,
+                reason: ManualUpdateReason::DevelopmentBuild,
+            },
+        ));
+        click(AppUpdateAction);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::OpenAppReleasePage(release_url)
+        );
+        assert!(pages.try_recv().is_err());
+        click(Select(TraySelection::SwitchSubscription("line-a".into())));
+        click(ToggleSystemProxy);
+        click(Quit);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::SwitchSubscription("line-a".into())
+        );
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::ToggleSystemProxy);
+        assert_eq!(rx.try_recv().unwrap(), UiCommand::Quit);
+        assert!(tray.pending.lock().unwrap().is_none());
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn launch_tickets_keep_the_binding_across_rollback_without_owning_the_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::from_root(temp.path().to_owned());
+        let (commands, _receiver) = mpsc::channel(4);
+        let manager = WindowProcessManager::default();
+        let server = manager.bind(&dirs, AppState::default(), commands).unwrap();
+        let first = manager.group().clone();
+        assert!(Arc::ptr_eq(&first.server.upgrade().unwrap(), &server));
+        let resume = manager.clone().handoff(Arc::clone(&server))().await;
+        assert!(resume.page.is_none());
+        (resume.on_failure)();
+        let current = manager.group().clone();
+        assert!(first.tasks.is_closed());
+        assert!(!current.tasks.is_closed());
+        assert!(Arc::ptr_eq(&current.server.upgrade().unwrap(), &server));
+        let path = server.socket_path().to_owned();
+        drop(server);
+        assert!(first.server.upgrade().is_none());
+        assert!(current.server.upgrade().is_none());
+        assert!(!path.exists());
+    }
+
+    #[tokio::test]
     async fn failed_handoff_allows_window_requests_again() {
         let temp = tempfile::tempdir().unwrap();
-        let (commands, _receiver) = mpsc::sync_channel(4);
-        let manager = Arc::new(WindowProcessManager::new());
-        let observer = Arc::clone(&manager);
-        let (opened, received) = mpsc::channel();
+        let (commands, _receiver) = mpsc::channel(4);
+        let manager = WindowProcessManager::default();
+        let observer = manager.clone();
+        let (opened, received) = std::sync::mpsc::channel();
         let server = Arc::new(
             meowoo::ipc::spawn_ipc_server(
                 IpcServerConfig::for_data_dir(temp.path()),
                 AppState::default(),
                 commands,
                 Some(Arc::new(move |page| {
-                    if !observer.spawning_disabled.load(Ordering::Acquire) {
+                    if !observer.group().tasks.is_closed() {
                         opened.send(page).unwrap();
                     }
                 })),
             )
             .unwrap(),
         );
-        let resume = manager.suspend_for_handoff(Arc::clone(&server));
+        let ticket = manager.group().clone();
+        let mut cmd = tokio::process::Command::new("/usr/bin/true");
+        let resume = manager
+            .clone()
+            .suspend_for_handoff(Arc::clone(&server))
+            .await;
+        assert!(manager.launch(ticket.clone(), &mut cmd).is_none());
         let _ = server.request_open_main_window(None);
         assert!(received.try_recv().is_err());
         assert_eq!(resume.page, None);
         (resume.on_failure)();
+        assert!(manager.launch(ticket, &mut cmd).is_none());
         let _ = server.request_open_main_window(Some(Page::Settings));
         assert_eq!(received.try_recv().unwrap(), Some(Page::Settings));
         server.shutdown().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn handoff_drains_the_window_before_rollback_reopens_its_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let (commands, received) = std::sync::mpsc::sync_channel(4);
+        let manager = WindowProcessManager::default();
+        let (opened, pages) = std::sync::mpsc::channel();
+        let observer = manager.clone();
+        let mut state = AppState::default();
+        state.page = Page::Logs;
+        let server = Arc::new(
+            meowoo::ipc::spawn_ipc_server(
+                IpcServerConfig::for_data_dir(dir.path()),
+                state,
+                commands,
+                Some(Arc::new(move |page| {
+                    opened
+                        .send((page, observer.group().tasks.is_closed()))
+                        .unwrap();
+                })),
+            )
+            .unwrap(),
+        );
+        let window = meowoo::ipc::connect_ui_session(server.socket_path()).unwrap();
+        let old = manager.group().clone();
+        let resume = manager.clone().handoff(Arc::clone(&server))().await;
+        assert!(old.tasks.is_closed());
+        assert_eq!(resume.page, Some(Page::Logs));
+        assert_eq!(server.connected_ui_count(), 0);
+        assert_eq!(
+            window
+                .control_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            meowoo::ipc::WindowControlMessage::Shutdown {
+                reason: Some("applying app update".into())
+            }
+        );
+        assert_eq!(
+            received.recv_timeout(Duration::from_secs(2)).unwrap(),
+            UiCommand::SetUiVisibility {
+                main_visible: false,
+                popover_visible: false
+            }
+        );
+        assert!(pages.try_recv().is_err());
+        (resume.on_failure)();
+        assert_eq!(pages.try_recv().unwrap(), (Some(Page::Logs), false));
+        assert!(pages.try_recv().is_err());
+        assert!(old.tasks.is_closed());
+        window.disconnect_and_join();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manager_tracks_launched_children_and_wakes_after_the_last_reap() {
+        let manager = WindowProcessManager::default();
+        let group = manager.group().clone();
+        let mut cmd = tokio::process::Command::new("/bin/sleep");
+        let reap = manager.launch(group.clone(), cmd.arg("30")).unwrap();
+        assert_eq!(group.tasks.len(), 1);
+        manager.group().tasks.close();
+        assert!(manager.launch(group.clone(), &mut cmd).is_none());
+        let completed = tokio::spawn(reap);
+        manager.wait_all_exited(Duration::from_millis(20)).await;
+        assert!(group.terminate.is_cancelled());
+        assert!(group.tasks.is_empty());
+        completed.await.unwrap();
+    }
+
     #[test]
     fn cli_parses_background_and_page_flags() {
-        assert_eq!(parse_cli_args::<[&str; 0], _>([]), DaemonCli::default());
+        assert_eq!(parse_cli_args([] as [&str; 0]), DaemonCli::default());
         assert_eq!(
             parse_cli_args(["--background", "--page", "settings"]),
             DaemonCli {
@@ -1153,7 +1231,7 @@ mod tests {
             rules
                 .entries
                 .into_iter()
-                .map(|e| (e.raw, e.disabled))
+                .map(|e| (e.id.rule, e.disabled))
                 .collect::<Vec<_>>()
         };
         for count in [0, 3, 1, 2] {
@@ -1218,9 +1296,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_data_directory_keeps_whitespace_and_isolation_together() {
+        let (dirs, isolated) = resolve_app_dirs(Some(OsStr::new("  ")));
+        assert!(isolated);
+        assert_eq!(dirs.root, Path::new("  "));
+    }
+
+    #[test]
     fn env_overrides_data_dir_and_mixed_port_safely() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let dirs = resolve_app_dirs(Some(tmp.path().as_os_str()));
+        let (dirs, isolated) = resolve_app_dirs(Some(tmp.path().as_os_str()));
+        assert!(isolated);
         assert_eq!(dirs.root, tmp.path());
 
         let settings = load_settings_with_env(&dirs, false, Some(OsStr::new("18999")));

@@ -1,177 +1,107 @@
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, MenuId, Submenu};
 
-use crate::quick_actions::{TrayChoiceMenu, TrayQuickActions, TraySelection};
+use crate::{ProxyMenuSyncAction, TrayChoiceMenu, TrayQuickActions, TraySelection};
 
-pub(super) const MENU_CHECK_EXIT_ID: &str = "meowoo.tray.check-exit";
-pub(super) const MENU_COPY_ADDRESS_ID: &str = "meowoo.tray.copy-address";
-pub(super) const MENU_COPY_TERMINAL_ID: &str = "meowoo.tray.copy-terminal";
+pub(super) struct Choices {
+    pub(super) submenu: Submenu,
+    pub(super) items: Vec<CheckMenuItem>,
+}
 
-struct Choices {
-    submenu: Submenu,
-    items: Vec<CheckMenuItem>,
+pub(super) fn reset_children<T>(menu: &Submenu, handles: &mut Vec<T>, count: usize) {
+    for i in (0..handles.len()).rev() {
+        menu.remove_at(i);
+    }
+    handles.clear();
+    handles.shrink_to(count);
+    handles.reserve(count);
 }
 
 impl Choices {
-    fn new(data: &TrayChoiceMenu) -> Self {
-        let submenu = Submenu::new(&data.title, !data.choices.is_empty());
+    pub(super) fn new(submenu: Submenu, items: impl Iterator<Item = CheckMenuItem>) -> Self {
         let mut choices = Self {
             submenu,
             items: Vec::new(),
         };
-        choices.rebuild(data);
+        choices.replace(items);
         choices
     }
 
-    fn rebuild(&mut self, data: &TrayChoiceMenu) {
-        while self.submenu.remove_at(0).is_some() {}
-        self.items.clear();
-        for choice in &data.choices {
-            let item = CheckMenuItem::new(&choice.label, !choice.selected, choice.selected, None);
-            let _ = self.submenu.append(&item);
-            self.items.push(item);
+    fn replace(&mut self, items: impl Iterator<Item = CheckMenuItem>) {
+        reset_children(&self.submenu, &mut self.items, items.size_hint().0);
+        self.items
+            .extend(items.take_while(|item| self.submenu.append(item).is_ok()));
+    }
+
+    pub(super) fn update_title(&self, prev: &str, next: &str) {
+        if prev != next {
+            self.submenu.set_text(next);
         }
     }
 
-    fn sync(&mut self, prev: &TrayChoiceMenu, next: &TrayChoiceMenu, force: bool) {
-        if prev.title != next.title {
-            self.submenu.set_text(&next.title);
-        }
-        if prev.choices.is_empty() != next.choices.is_empty() {
-            self.submenu.set_enabled(!next.choices.is_empty());
-        }
-        if !prev
-            .choices
-            .iter()
-            .map(|c| &c.target)
-            .eq(next.choices.iter().map(|c| &c.target))
-        {
-            self.rebuild(next);
-            return;
-        }
-        for ((item, old), new) in self.items.iter().zip(&prev.choices).zip(&next.choices) {
-            if old.label != new.label {
-                item.set_text(&new.label);
+    pub(super) fn update_items<T>(
+        &self,
+        prev: &[T],
+        next: &[T],
+        force: bool,
+        disable_selected: bool,
+        row: fn(&T) -> (&str, bool),
+    ) {
+        debug_assert_eq!(self.items.len(), next.len());
+        debug_assert_eq!(prev.len(), next.len());
+        for ((item, old), new) in self.items.iter().zip(prev).zip(next) {
+            let (old_label, old_selected) = row(old);
+            let (label, selected) = row(new);
+            if old_label != label {
+                item.set_text(label);
             }
-            if force || old.selected != new.selected {
-                item.set_checked(new.selected);
-                item.set_enabled(!new.selected);
+            if force || old_selected != selected {
+                item.set_checked(selected);
+                if disable_selected {
+                    item.set_enabled(!selected);
+                }
             }
         }
     }
 
-    fn selection(&self, id: &MenuId, data: &TrayChoiceMenu) -> Option<TraySelection> {
+    pub(super) fn sync(&mut self, prev: &TrayChoiceMenu, next: &TrayChoiceMenu, force: bool) {
+        use ProxyMenuSyncAction::*;
+        let (old, new) = (&prev.choices, &next.choices);
+        self.update_title(&prev.title, &next.title);
+        if old.is_empty() != new.is_empty() {
+            self.submenu.set_enabled(!new.is_empty());
+        }
+        if self.items.len() != old.len() {
+            return self.replace(next.items());
+        }
+        match ProxyMenuSyncAction::rows(old, new, force, |item| &item.target) {
+            Noop => {}
+            Rebuild => self.replace(next.items()),
+            UpdateInPlace => self.update_items(old, new, force, true, |c| (&c.label, c.selected)),
+        }
+    }
+
+    pub(super) fn selection(&self, id: &MenuId, data: &TrayChoiceMenu) -> Option<TraySelection> {
         let idx = self.items.iter().position(|item| item.id() == id)?;
         let choice = data.choices.get(idx)?;
         (!choice.selected).then(|| choice.target.clone())
     }
 }
 
-pub(super) struct QuickMenu {
-    menu: Menu,
-    subscriptions: Choices,
-    exit: MenuItem,
-    usage: MenuItem,
-    budget: MenuItem,
-    budget_index: usize,
-    favorites: Choices,
-    recent: Choices,
-    check: MenuItem,
-    copy_address: MenuItem,
-    copy_terminal: MenuItem,
-    last: TrayQuickActions,
+impl TrayChoiceMenu {
+    pub(super) fn build(&self) -> Choices {
+        let submenu = Submenu::new(&self.title, !self.choices.is_empty());
+        Choices::new(submenu, self.items())
+    }
+
+    fn items(&self) -> impl Iterator<Item = CheckMenuItem> {
+        self.choices
+            .iter()
+            .map(|c| CheckMenuItem::new(&c.label, !c.selected, c.selected, None))
+    }
 }
 
-impl QuickMenu {
-    pub(super) fn install(menu: &Menu, data: TrayQuickActions) -> Self {
-        let subscriptions = Choices::new(&data.subscriptions);
-        let exit = MenuItem::new(&data.exit_line, false, None);
-        let usage = MenuItem::new(&data.usage_line, false, None);
-        let budget = MenuItem::new(data.budget.as_deref().unwrap_or_default(), false, None);
-        let favorites = Choices::new(&data.favorites);
-        let recent = Choices::new(&data.recent);
-        let check = MenuItem::with_id(
-            MENU_CHECK_EXIT_ID,
-            &data.check_title,
-            data.check_enabled,
-            None,
-        );
-        let enabled = data.copy_port.is_some();
-        let copy_address =
-            MenuItem::with_id(MENU_COPY_ADDRESS_ID, "复制当前代理地址", enabled, None);
-        let copy_terminal =
-            MenuItem::with_id(MENU_COPY_TERMINAL_ID, "复制终端代理命令", enabled, None);
-
-        let _ = menu.append_items(&[&subscriptions.submenu, &exit, &usage]);
-        let budget_index = menu.items().len();
-        if data.budget.is_some() {
-            let _ = menu.append(&budget);
-        }
-        let _ = menu.append_items(&[
-            &PredefinedMenuItem::separator(),
-            &favorites.submenu,
-            &recent.submenu,
-            &check,
-            &copy_address,
-            &copy_terminal,
-        ]);
-        Self {
-            menu: menu.clone(),
-            subscriptions,
-            exit,
-            usage,
-            budget,
-            budget_index,
-            favorites,
-            recent,
-            check,
-            copy_address,
-            copy_terminal,
-            last: data,
-        }
-    }
-
-    pub(super) fn selection(&self, id: &MenuId) -> Option<TraySelection> {
-        self.subscriptions
-            .selection(id, &self.last.subscriptions)
-            .or_else(|| self.favorites.selection(id, &self.last.favorites))
-            .or_else(|| self.recent.selection(id, &self.last.recent))
-    }
-
-    pub(super) fn sync(&mut self, next: TrayQuickActions, force: bool) {
-        let prev = &self.last;
-        if !force && prev == &next {
-            return;
-        }
-        self.subscriptions
-            .sync(&prev.subscriptions, &next.subscriptions, force);
-        self.favorites.sync(&prev.favorites, &next.favorites, force);
-        self.recent.sync(&prev.recent, &next.recent, force);
-        if prev.exit_line != next.exit_line {
-            self.exit.set_text(&next.exit_line);
-        }
-        if prev.usage_line != next.usage_line {
-            self.usage.set_text(&next.usage_line);
-        }
-        if prev.budget != next.budget {
-            if let Some(label) = &next.budget {
-                self.budget.set_text(label);
-                if prev.budget.is_none() {
-                    let _ = self.menu.insert(&self.budget, self.budget_index);
-                }
-            } else {
-                let _ = self.menu.remove(&self.budget);
-            }
-        }
-        if prev.check_title != next.check_title {
-            self.check.set_text(&next.check_title);
-        }
-        if prev.check_enabled != next.check_enabled {
-            self.check.set_enabled(next.check_enabled);
-        }
-        if prev.copy_port.is_some() != next.copy_port.is_some() {
-            self.copy_address.set_enabled(next.copy_port.is_some());
-            self.copy_terminal.set_enabled(next.copy_port.is_some());
-        }
-        self.last = next;
+impl TrayQuickActions {
+    pub(super) fn menus(&self) -> [&TrayChoiceMenu; 3] {
+        [&self.subscriptions, &self.favorites, &self.recent]
     }
 }

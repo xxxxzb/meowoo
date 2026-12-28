@@ -61,6 +61,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - **Invalid port validation & light caret (scroll `wheel dy: -340`):**
   - At `--size 960x640 --chrome` on `--scene settings`, enter `80` + `Enter`, `abc` + `Enter`, then `18080` + `Enter` in `set-port-in`; assert `set-port-error` present without overlapping `set-port-in` and `toast-card` absent on errors, then `set-port-error` absent after recovery.
   - On `--scene settings-light`, tap `set-port-in` and `Cmd+A`, capturing `--crop set-port-in` at both marks to verify caret/selection contrast.
+- Run `cargo test -p meowoo --bin meowoo stale_or_premature_verification`. An early or superseded update result must leave the active check intact and remove only its own temporary bundle.
 - **App self-update & core check/upgrade rows (scroll `wheel dy: -720`):**
   - Drive `--scene overview-update-restoring` and `--scene overview-update-waiting` at `960x640` with `--chrome`. The toolbar shows `tb-update-restore` and the port while confirming the current session. Both switches return with the observed states. In Settings, use `wheel dy: -1030` at minimum size to inspect both update rows together.
   - Drive `--scene settings-update-resumed` at `960x640` with `--chrome` and let the scene settle without scrolling. Check that the first window centers `app-update-row` once, shows `应用已更新`, and displays both enabled switches. A later manual check clears the confirmation.

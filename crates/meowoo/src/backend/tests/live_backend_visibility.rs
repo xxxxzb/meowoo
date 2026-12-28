@@ -11,7 +11,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
 
     let port1 = pick_free_port();
     let port2 = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
@@ -48,7 +48,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
     );
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -151,7 +151,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
 
     let _ = drain_events(&ev_rx);
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: true,
         })
@@ -181,7 +181,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
     assert!(saw_pop_traffic, "popover open must stream /traffic");
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -190,7 +190,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::SetMixedPort(port2))
+        .try_send(UiCommand::SetMixedPort(port2))
         .expect("change mixed port while hibernating");
     let port_dl = tokio::time::Instant::now() + Duration::from_secs(8);
     let mut saw_port2 = false;
@@ -225,7 +225,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
     }
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
@@ -262,7 +262,7 @@ async fn live_backend_hibernation_popover_traffic_only_and_reopen_immediate_refr
     assert!(saw_rules, "reopen must refresh rules immediately");
     assert!(saw_reopen_traffic, "reopen must reconnect /traffic stream");
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")
@@ -287,7 +287,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     dirs.ensure_layout().expect("layout");
 
     let port = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let wake_count = Arc::new(AtomicUsize::new(0));
     let wake_counter = Arc::clone(&wake_count);
@@ -307,7 +307,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     );
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -352,13 +352,13 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
 
     let wakes_before_rapid = wake_count.load(Ordering::Relaxed);
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
         .expect("open main");
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -390,7 +390,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     );
 
     cmd_tx
-        .send(UiCommand::SetAllowLan(true))
+        .try_send(UiCommand::SetAllowLan(true))
         .expect("settings change while hibernating");
     tokio::time::sleep(Duration::from_millis(700)).await;
     for ev in drain_events(&ev_rx) {
@@ -408,7 +408,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     }
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: true,
         })
@@ -417,7 +417,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::SetAllowLan(false))
+        .try_send(UiCommand::SetAllowLan(false))
         .expect("settings change while popover visible");
     let pop_dl = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut saw_pop_proxies = false;
@@ -445,7 +445,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     );
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
@@ -454,7 +454,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::SetAllowLan(true))
+        .try_send(UiCommand::SetAllowLan(true))
         .expect("settings change while main visible");
     let full_dl = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut saw_full_rules = false;
@@ -477,7 +477,7 @@ async fn live_backend_rapid_open_close_and_settings_change_respect_visibility_ga
         "main-visible SetAllowLan must refresh full snapshots"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")
@@ -632,7 +632,7 @@ async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memo
     });
 
     let port = pick_free_port();
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let sysproxy = Arc::new(SystemProxyService::new(MockSystemProxy::new(
@@ -686,7 +686,7 @@ async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memo
     );
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -695,7 +695,7 @@ async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memo
     let _ = drain_events(&ev_rx);
 
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: true,
             popover_visible: false,
         })
@@ -709,7 +709,7 @@ async fn live_backend_privileged_helper_reopen_preserves_and_refreshes_core_memo
         })
         .collect();
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     let _ = tokio::time::timeout(Duration::from_secs(6), actor).await;
     server_cancel.cancel();
     let _ = server_task.await;
@@ -768,10 +768,10 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
     settings.mixed_port =
         Port::try_new(port_probe.local_addr().expect("port").port()).expect("valid port");
     drop(port_probe);
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     cmd_tx
-        .send(UiCommand::SetUiVisibility {
+        .try_send(UiCommand::SetUiVisibility {
             main_visible: false,
             popover_visible: false,
         })
@@ -836,7 +836,7 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
     );
 
     cmd_tx
-        .send(UiCommand::ToggleSystemProxy)
+        .try_send(UiCommand::ToggleSystemProxy)
         .expect("enable system proxy");
     let sp_dl = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < sp_dl {
@@ -886,7 +886,7 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
     );
 
     cmd_tx
-        .send(UiCommand::ToggleSystemProxy)
+        .try_send(UiCommand::ToggleSystemProxy)
         .expect("disable system proxy");
     let off_dl = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < off_dl {
@@ -912,7 +912,7 @@ async fn live_backend_hidden_window_takeover_streams_traffic_for_tray_and_hibern
         "disabling takeover while hidden must stop /traffic stream and hibernate"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(6), actor)
         .await
         .expect("shutdown timeout")

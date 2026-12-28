@@ -1,6 +1,65 @@
 use super::*;
 
 #[test]
+fn stats_demo_keeps_live_connection_counts_across_ranges_and_rankings() {
+    for (scene, dark) in [("stats", true), ("stats-light", false)] {
+        let mut state = UiState::new(AppState::default(), None);
+        let (_, init) = crate::SCENES
+            .iter()
+            .find(|(name, _)| *name == scene)
+            .expect("stats scene");
+        init(&mut state);
+        let mut rt = Runtime::new(state, shell::view, (1280.0, 1100.0), Env::new(dark, 2.0));
+        rt.frame(0.0);
+        let assert_counts = |rt: &Runtime<UiState>, expected: &str| {
+            assert_eq!(
+                texts_under_key(rt, "stats-active-connections"),
+                [expected, "不随日期变化 · 历史新建与拦截次数未记录"],
+                "{scene}"
+            );
+        };
+        let initial = "当前活跃连接 7 条 · 其中拦截标记 0 条";
+        assert_counts(&rt, initial);
+        let mut time = 0.0;
+        for (range, dim) in [
+            (StatsRange::Today, StatsRankDimension::Rule),
+            (StatsRange::Days30, StatsRankDimension::Node),
+            (StatsRange::Days90, StatsRankDimension::Domain),
+            (StatsRange::Days7, StatsRankDimension::App),
+        ] {
+            for key in [
+                format!("stats-range-{}", range.slug()),
+                format!("stats-rank-{}", dim.slug()),
+                "stats-rank-live".into(),
+                "stats-rank-history".into(),
+            ] {
+                time += 0.2;
+                click_key(&mut rt, &key, time);
+                let stats = &rt.state.app.stats;
+                assert_eq!(stats.range, range);
+                if key == "stats-rank-history" {
+                    assert!(!stats.rank_live);
+                } else if key.starts_with("stats-rank-") {
+                    assert_eq!(stats.rank_dim, dim);
+                    assert_eq!(stats.rank_live, key == "stats-rank-live");
+                }
+                assert_counts(&rt, initial);
+            }
+        }
+        rt.update(|s, _| {
+            s.app.connections.connections.push(ConnectionEntry {
+                chains: vec!["REJECT-DROP".into()],
+                ..Default::default()
+            })
+        });
+        rt.frame(time + 0.2);
+        assert_counts(&rt, "当前活跃连接 8 条 · 其中拦截标记 1 条");
+        click_key(&mut rt, "stats-rank-live", time + 0.4);
+        assert_counts(&rt, "当前活跃连接 8 条 · 其中拦截标记 1 条");
+    }
+}
+
+#[test]
 fn stats_split_keeps_sampled_totals_after_close_and_marks_live_domain_scope() {
     use meowoo_model::{
         CivilDate, ConnectionEntry, ConnectionsSnapshot, OutboundMode, TrafficLedger,
@@ -548,4 +607,82 @@ fn stats_today_marker_centers_the_label_and_clamps_at_cycle_edges() {
             );
         }
     }
+}
+
+#[test]
+fn split_cards_and_donut_share_each_category_with_distinct_units_and_precision() {
+    use meowoo_model::format::{format_bytes, format_bytes_parts};
+    let (mut rt, _rx) = make_runtime(Page::Stats);
+    rt.update(|s, _| {
+        let split = s
+            .app
+            .stats
+            .split_by_range
+            .get_mut(&s.app.stats.range)
+            .unwrap();
+        split.total_bytes = 8192;
+        split.proxy_bytes = 4096;
+        split.direct_bytes = 3072;
+        split.unclassified_bytes = 1024;
+    });
+    rt.frame(0.1);
+    for (category, name, bytes, percent) in [
+        ("proxy", "代理", 4096, "50.0%"),
+        ("direct", "直连", 3072, "37.5%"),
+        ("unclassified", "未归类", 1024, "12.5%"),
+    ] {
+        let (value, unit) = format_bytes_parts(bytes);
+        assert_eq!(
+            texts_under_key(&rt, &format!("stats-kpi-{category}")),
+            [
+                format!("{name}流量"),
+                value,
+                unit.into(),
+                format!("占比 {percent}")
+            ]
+        );
+        assert_eq!(
+            texts_under_key(&rt, &format!("stats-donut-{category}")),
+            [name.to_string(), percent.into(), format_bytes(bytes)]
+        );
+    }
+}
+
+#[test]
+fn stats_preview_ranks_do_not_override_recorded_domain_history() {
+    use meowoo_model::SplitRankItem;
+    let (mut rt, _) = make_runtime(Page::Stats);
+    let row = |name: &str| SplitRankItem {
+        name: name.into(),
+        bytes: 1024,
+        ..Default::default()
+    };
+    rt.update(|s, _| {
+        let stats = &mut s.app.stats;
+        let preview = stats.split_by_range.entry(stats.range).or_default();
+        preview.top_rules = vec![row("PreviewRule")];
+        preview.top_domains = vec![row("preview.example")];
+        stats.rank_dim = StatsRankDimension::Rule;
+        stats.rank_live = false;
+        let ledger = &mut s.app.traffic_accounting;
+        ledger.domain_history_enabled = true;
+        let history = ledger.sampled_rankings.entry(stats.range).or_default();
+        history.rules.items = vec![row("RecordedRule")];
+        history.domains.items = vec![row("recorded.example")];
+        history.truncated = vec![StatsRankDimension::Rule];
+    });
+    rt.frame(0.1);
+    let top = |rt: &Runtime<UiState>| texts_under_key(rt, "stats-rank-row-0");
+    let scope = |rt: &Runtime<UiState>| texts_under_key(rt, "stats-rank-scope").join("");
+    assert!(top(&rt).iter().any(|name| name == "PreviewRule"));
+    assert!(!scope(&rt).contains("截断"));
+    click_key(&mut rt, "stats-rank-domain", 0.2);
+    assert!(top(&rt).iter().any(|name| name == "recorded.example"));
+    assert!(!scope(&rt).contains("截断"));
+    rt.update(|s, _| s.app.stats.split_by_range.clear());
+    rt.frame(0.3);
+    click_key(&mut rt, "stats-rank-rule", 0.4);
+    assert!(top(&rt).iter().any(|name| name == "RecordedRule"));
+    assert!(scope(&rt).contains("按规则类型汇总"));
+    assert!(scope(&rt).contains("排行已截断"));
 }

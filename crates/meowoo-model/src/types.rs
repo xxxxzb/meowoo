@@ -7,22 +7,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 
 /// Minimum meow-rs core version supported by this desktop release (equals the bundled floor).
-pub const MIN_SUPPORTED_CORE: CoreVersion = CoreVersion {
-    major: 0,
-    minor: 30,
-    patch: 0,
-    pre: None,
-    build: None,
-};
+pub const MIN_SUPPORTED_CORE: CoreVersion = CoreVersion::new(0, 30, 0);
 
 /// Highest meow-rs core version verified against contract tests.
-pub const MAX_VERIFIED_CORE: CoreVersion = CoreVersion {
-    major: 0,
-    minor: 30,
-    patch: 99,
-    pre: None,
-    build: None,
-};
+pub const MAX_VERIFIED_CORE: CoreVersion = CoreVersion::new(0, 30, 99);
 
 /// Parsed SemVer 2.0.0 version of a meow-rs core binary, including optional `+build` metadata.
 ///
@@ -42,7 +30,7 @@ pub struct CoreVersion {
 
 impl CoreVersion {
     #[must_use]
-    pub fn new(major: u64, minor: u64, patch: u64) -> Self {
+    pub const fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self {
             major,
             minor,
@@ -56,46 +44,39 @@ impl CoreVersion {
     /// identifiers matching `[0-9A-Za-z-]+`).
     #[must_use]
     pub fn is_valid_build_metadata(build: &str) -> bool {
-        !build.is_empty()
-            && build.split('.').all(|part| {
-                !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
+        build.split('.').all(is_semver_identifier)
     }
 
     /// Parses the output of `meow -v`, expecting `Meow Meta <semver>` (with optional leading `v`).
     #[must_use]
     pub fn parse_cli_output(output: &str) -> Option<Self> {
-        for line in output.lines() {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("Meow Meta ") {
-                let token = rest.split_whitespace().next()?;
-                return token.parse().ok();
-            }
-        }
-        None
+        output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Meow Meta "))?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
     }
 
     /// Parses `/version` JSON strings such as `"v0.30.0"`, `"0.31.2-alpha+e82adf4"`, or `"0.31.2+e82adf4"`.
     #[must_use]
     pub fn parse_api_version(raw: &str) -> Option<Self> {
-        raw.trim().parse().ok()
+        raw.parse().ok()
     }
 
     /// Reconciles a `/version` API string against the `meow -v` binary version when the API
     /// response omits prerelease or build metadata for the same `(major, minor, patch)`.
     #[must_use]
     pub fn reconcile_live_version(api_version: &str, binary_version: Option<&Self>) -> String {
-        if let (Some(api), Some(bin)) = (Self::parse_api_version(api_version), binary_version)
+        if let Some(bin) = binary_version
+            && let Some(api) = Self::parse_api_version(api_version)
             && (api.major, api.minor, api.patch) == (bin.major, bin.minor, bin.patch)
+            && api.build.is_none()
+            && (api.pre.is_none() || api.pre == bin.pre)
+            && (api.pre != bin.pre || bin.build.is_some())
         {
-            let missing_pre_and_build = api.pre.is_none()
-                && api.build.is_none()
-                && (bin.pre.is_some() || bin.build.is_some());
-            let missing_build_only =
-                api.pre == bin.pre && api.build.is_none() && bin.build.is_some();
-            if missing_pre_and_build || missing_build_only {
-                return bin.to_string();
-            }
+            return bin.to_string();
         }
         api_version.to_string()
     }
@@ -103,20 +84,18 @@ impl CoreVersion {
     /// Compares SemVer 2.0.0 precedence (`major.minor.patch[-pre]`), ignoring `+build` metadata.
     #[must_use]
     pub fn cmp_precedence(&self, other: &Self) -> Ordering {
-        compare_semver(
-            (self.major, self.minor, self.patch, self.pre.as_deref()),
-            (other.major, other.minor, other.patch, other.pre.as_deref()),
-        )
+        compare_semver(self.version_parts(), other.version_parts())
+    }
+
+    fn version_parts(&self) -> (u64, u64, u64, Option<&str>) {
+        (self.major, self.minor, self.patch, self.pre.as_deref())
     }
 
     /// Returns true when this binary version satisfies an expected release tag: identical
     /// `major.minor.patch[-pre]`, and matching `+build` whenever `expected` pins one.
     #[must_use]
     pub fn matches_release_tag(&self, expected: &Self) -> bool {
-        self.major == expected.major
-            && self.minor == expected.minor
-            && self.patch == expected.patch
-            && self.pre == expected.pre
+        self.version_parts() == expected.version_parts()
             && (expected.build.is_none() || self.build == expected.build)
     }
 
@@ -140,59 +119,48 @@ pub(crate) fn compare_semver(
     (a.0, a.1, a.2)
         .cmp(&(b.0, b.1, b.2))
         .then_with(|| match (a.3, b.3) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
             (Some(lhs), Some(rhs)) => compare_prerelease(lhs, rhs),
+            (lhs, rhs) => rhs.is_some().cmp(&lhs.is_some()),
         })
 }
 
 fn compare_prerelease(a: &str, b: &str) -> Ordering {
-    for (lhs, rhs) in a.split('.').zip(b.split('.')) {
-        let ord = match (parse_semver_num(lhs, ""), parse_semver_num(rhs, "")) {
-            (Ok(ln), Ok(rn)) => ln.cmp(&rn),
-            (Ok(_), Err(_)) => Ordering::Less,
-            (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => lhs.cmp(rhs),
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
+    // SemVer puts numeric identifiers (Ok) before text (Err), then compares by value.
+    fn identifier(part: &str) -> Result<u64, &str> {
+        parse_semver_num(part).ok_or(part)
     }
-    a.split('.').count().cmp(&b.split('.').count())
+    a.split('.')
+        .map(identifier)
+        .cmp(b.split('.').map(identifier))
 }
 
-fn parse_semver_num(part: &str, err: &'static str) -> Result<u64, &'static str> {
-    if part.is_empty()
-        || !part.bytes().all(|b| b.is_ascii_digit())
-        || (part.len() > 1 && part.starts_with('0'))
-    {
-        return Err(err);
+fn parse_semver_num(part: &str) -> Option<u64> {
+    match part.as_bytes() {
+        [b'+', ..] | [b'0', _, ..] => None,
+        _ => part.parse().ok(),
     }
-    part.parse::<u64>().map_err(|_| err)
+}
+
+fn is_semver_identifier(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn is_valid_prerelease_part(part: &str) -> bool {
-    if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-        return false;
-    }
-    let is_numeric = part.bytes().all(|b| b.is_ascii_digit());
-    !(is_numeric && part.len() > 1 && part.starts_with('0'))
+    is_semver_identifier(part)
+        && !(part.len() > 1 && part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn parse_semver_trimmed(s: &str) -> Result<(u64, u64, u64, Option<String>), &'static str> {
     let s = s.strip_prefix('v').unwrap_or(s);
     let (core, pre) = match s.split_once('-') {
-        Some((c, p)) if !p.is_empty() && p.split('.').all(is_valid_prerelease_part) => {
-            (c, Some(p.to_string()))
-        }
+        Some((c, p)) if p.split('.').all(is_valid_prerelease_part) => (c, Some(p.to_string())),
         Some(_) => return Err("invalid prerelease tag"),
         None => (s, None),
     };
     let mut parts = core.split('.');
-    let major = parse_semver_num(parts.next().ok_or("missing major")?, "invalid major")?;
-    let minor = parse_semver_num(parts.next().ok_or("missing minor")?, "invalid minor")?;
-    let patch = parse_semver_num(parts.next().ok_or("missing patch")?, "invalid patch")?;
+    let major = parse_semver_num(parts.next().ok_or("missing major")?).ok_or("invalid major")?;
+    let minor = parse_semver_num(parts.next().ok_or("missing minor")?).ok_or("invalid minor")?;
+    let patch = parse_semver_num(parts.next().ok_or("missing patch")?).ok_or("invalid patch")?;
     if parts.next().is_some() {
         return Err("unexpected extra version component");
     }
@@ -233,21 +201,17 @@ impl FromStr for CoreVersion {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let trimmed = s.trim();
         let (without_build, build) = match trimmed.split_once('+') {
-            Some((prefix, build_raw)) => {
-                if !Self::is_valid_build_metadata(build_raw) {
-                    return Err("invalid build metadata");
-                }
-                (prefix, Some(build_raw.to_string()))
+            Some((prefix, build)) if Self::is_valid_build_metadata(build) => {
+                (prefix, Some(build.to_owned()))
             }
+            Some(_) => return Err("invalid build metadata"),
             None => (trimmed, None),
         };
         let (major, minor, patch, pre) = parse_semver_trimmed(without_build)?;
         Ok(Self {
-            major,
-            minor,
-            patch,
             pre,
             build,
+            ..Self::new(major, minor, patch)
         })
     }
 }
@@ -303,60 +267,61 @@ impl fmt::Display for Port {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Page {
-    #[default]
-    Overview,
-    Proxies,
-    Connections,
-    Stats,
-    Rules,
-    Dns,
-    Logs,
-    Settings,
+// Each option declares its display and protocol names together.
+macro_rules! named_options {
+    ($(#[$attr:meta])* pub enum $name:ident ($first:ident -> $result:ty) {
+        $($(#[$tag:meta])* $variant:ident => $value:literal,)+
+    }) => {
+        $(#[$attr])*
+        pub enum $name {
+            $($(#[$tag])* $variant,)+
+        }
+
+        impl $name {
+            pub const ALL: [Self; [$(Self::$variant),+].len()] = [$(Self::$variant),+];
+
+            #[must_use]
+            pub const fn $first(self) -> $result {
+                match self { $(Self::$variant => $value,)+ }
+            }
+        }
+    };
+    ($(#[$attr:meta])* pub enum $name:ident ($first:ident, $second:ident) {
+        $($(#[$tag:meta])* $variant:ident => ($a:literal, $b:literal),)+
+    }) => {
+        $crate::types::named_options! {
+            $(#[$attr])* pub enum $name ($first -> &'static str) {
+                $($(#[$tag])* $variant => $a,)+
+            }
+        }
+
+        impl $name {
+            #[must_use]
+            pub const fn $second(self) -> &'static str {
+                match self { $(Self::$variant => $b,)+ }
+            }
+        }
+    };
+}
+
+pub(crate) use named_options;
+
+named_options! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum Page (scene_name, title) {
+        #[default] Overview => ("overview", "概览"),
+        Proxies => ("proxies", "代理"),
+        Connections => ("connections", "连接"),
+        Stats => ("stats", "统计"),
+        Rules => ("rules", "规则"),
+        Dns => ("dns", "DNS"),
+        Logs => ("logs", "日志"),
+        Settings => ("settings", "设置"),
+    }
 }
 
 impl Page {
-    pub const ALL: [Self; 8] = [
-        Self::Overview,
-        Self::Proxies,
-        Self::Connections,
-        Self::Stats,
-        Self::Rules,
-        Self::Dns,
-        Self::Logs,
-        Self::Settings,
-    ];
-
-    #[must_use]
-    pub const fn title(self) -> &'static str {
-        match self {
-            Self::Overview => "概览",
-            Self::Proxies => "代理",
-            Self::Connections => "连接",
-            Self::Stats => "统计",
-            Self::Rules => "规则",
-            Self::Dns => "DNS",
-            Self::Logs => "日志",
-            Self::Settings => "设置",
-        }
-    }
-
-    /// Canonical lowercase CLI / Rune scene slug for this page (single source of truth).
-    #[must_use]
-    pub const fn scene_name(self) -> &'static str {
-        match self {
-            Self::Overview => "overview",
-            Self::Proxies => "proxies",
-            Self::Connections => "connections",
-            Self::Stats => "stats",
-            Self::Rules => "rules",
-            Self::Dns => "dns",
-            Self::Logs => "logs",
-            Self::Settings => "settings",
-        }
-    }
-
+    /// Resolves a CLI or Rune scene slug without trimming or accepting aliases.
     #[must_use]
     pub fn from_scene_name(raw: &str) -> Option<Self> {
         Self::ALL
@@ -374,91 +339,57 @@ pub enum ThemePreference {
     Light,
 }
 
-/// Native macOS backdrop material applied across the main window surfaces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WindowMaterial {
-    /// Opaque theme-tinted obsidian/porcelain surfaces.
-    #[default]
-    Solid,
-    /// Native macOS translucent glass (`NSGlassEffectView` on macOS 26+, vibrancy on earlier macOS).
-    #[serde(alias = "popover")]
-    Glass,
-}
-
-impl WindowMaterial {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Solid => "纯色",
-            Self::Glass => "通透玻璃",
-        }
+named_options! {
+    /// Native macOS backdrop material applied across the main window surfaces.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum WindowMaterial (label -> &'static str) {
+        /// Opaque theme-tinted obsidian/porcelain surfaces.
+        #[default] Solid => "纯色",
+        /// Native macOS translucent glass on newer versions, vibrancy on earlier macOS.
+        #[serde(alias = "popover")] Glass => "通透玻璃",
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum OutboundMode {
-    #[default]
-    Rule,
-    Global,
-    Direct,
+named_options! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum OutboundMode (as_api_str, label) {
+        #[default] Rule => ("rule", "规则"),
+        Global => ("global", "全局"),
+        Direct => ("direct", "直连"),
+    }
 }
 
 impl OutboundMode {
     #[must_use]
-    pub const fn as_api_str(self) -> &'static str {
-        match self {
-            Self::Rule => "rule",
-            Self::Global => "global",
-            Self::Direct => "direct",
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Rule => "规则",
-            Self::Global => "全局",
-            Self::Direct => "直连",
-        }
-    }
-
-    #[must_use]
     pub fn parse_lenient(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "global" => Self::Global,
-            "direct" => Self::Direct,
-            _ => Self::Rule,
-        }
+        Self::parse_known(s).unwrap_or_default()
+    }
+
+    pub(crate) fn parse_known(s: &str) -> Option<Self> {
+        let s = s.trim();
+        Self::ALL
+            .into_iter()
+            .find(|mode| s.eq_ignore_ascii_case(mode.as_api_str()))
     }
 }
 
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum LogLevel {
-    Debug,
-    #[default]
-    Info,
-    Warning,
-    Error,
-    Silent,
+named_options! {
+    #[derive(
+        Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    )]
+    #[serde(rename_all = "lowercase")]
+    pub enum LogLevel (as_api_str, label) {
+        Debug => ("debug", "调试"),
+        #[default] Info => ("info", "信息"),
+        Warning => ("warning", "警告"),
+        Error => ("error", "错误"),
+        Silent => ("silent", "静默"),
+    }
 }
 
 impl LogLevel {
-    #[must_use]
-    pub const fn as_api_str(self) -> &'static str {
-        match self {
-            Self::Debug => "debug",
-            Self::Info => "info",
-            Self::Warning => "warning",
-            Self::Error => "error",
-            Self::Silent => "silent",
-        }
-    }
-
     #[must_use]
     pub const fn short_tag(self) -> &'static str {
         match self {
@@ -471,69 +402,37 @@ impl LogLevel {
     }
 
     #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Debug => "调试",
-            Self::Info => "信息",
-            Self::Warning => "警告",
-            Self::Error => "错误",
-            Self::Silent => "静默",
-        }
-    }
-
-    #[must_use]
     pub fn parse_lenient(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "debug" | "dbg" | "trace" => Self::Debug,
-            "warn" | "warning" | "wrn" => Self::Warning,
-            "err" | "error" => Self::Error,
-            "silent" | "off" => Self::Silent,
-            _ => Self::Info,
+        let s = s.trim();
+        match s {
+            _ if s.eq_ignore_ascii_case("trace") => Self::Debug,
+            _ if s.eq_ignore_ascii_case("warn") => Self::Warning,
+            _ => Self::ALL
+                .into_iter()
+                .find(|level| {
+                    s.eq_ignore_ascii_case(level.as_api_str())
+                        || s.eq_ignore_ascii_case(level.short_tag())
+                })
+                .unwrap_or_default(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum DnsMode {
-    #[default]
-    FakeIp,
-    RedirHost,
-}
-
-impl DnsMode {
-    #[must_use]
-    pub const fn as_yaml_str(self) -> &'static str {
-        match self {
-            Self::FakeIp => "fake-ip",
-            Self::RedirHost => "redir-host",
-        }
-    }
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::FakeIp => "Fake-IP",
-            Self::RedirHost => "Redir-Host",
-        }
+named_options! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum DnsMode (as_yaml_str, label) {
+        #[default] FakeIp => ("fake-ip", "Fake-IP"),
+        RedirHost => ("redir-host", "Redir-Host"),
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum UpdateChannel {
-    #[default]
-    Stable,
-    Alpha,
-}
-
-impl UpdateChannel {
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Stable => "稳定版",
-            Self::Alpha => "Alpha",
-        }
+named_options! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    pub enum UpdateChannel (label -> &'static str) {
+        #[default] Stable => "稳定版",
+        Alpha => "Alpha",
     }
 }
 
@@ -545,63 +444,30 @@ pub enum ConnectionFilter {
     Direct,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TrafficWindow {
-    #[default]
-    Wave,
-    Seconds60,
-    Minutes5,
-}
-
-impl TrafficWindow {
-    #[must_use]
-    pub const fn sample_count(self) -> usize {
-        match self {
-            Self::Wave | Self::Seconds60 => 60,
-            Self::Minutes5 => 300,
-        }
+named_options! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub enum TrafficWindow (sample_count -> usize) {
+        #[default] Wave => 60,
+        Seconds60 => 60,
+        Minutes5 => 300,
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RegionCode {
-    Hk,
-    Jp,
-    Sg,
-    Us,
-    Tw,
-    Eu,
-    Other,
+named_options! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    pub enum RegionCode (badge, label) {
+        Hk => ("HK", "香港"),
+        Jp => ("JP", "日本"),
+        Sg => ("SG", "新加坡"),
+        Us => ("US", "美国"),
+        Tw => ("TW", "台湾"),
+        Eu => ("EU", "欧洲"),
+        Other => ("--", "其他"),
+    }
 }
 
 impl RegionCode {
     pub const ORDER: [Self; 6] = [Self::Hk, Self::Jp, Self::Sg, Self::Us, Self::Tw, Self::Eu];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Hk => "香港",
-            Self::Jp => "日本",
-            Self::Sg => "新加坡",
-            Self::Us => "美国",
-            Self::Tw => "台湾",
-            Self::Eu => "欧洲",
-            Self::Other => "其他",
-        }
-    }
-
-    #[must_use]
-    pub const fn badge(self) -> &'static str {
-        match self {
-            Self::Hk => "HK",
-            Self::Jp => "JP",
-            Self::Sg => "SG",
-            Self::Us => "US",
-            Self::Tw => "TW",
-            Self::Eu => "EU",
-            Self::Other => "--",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -621,6 +487,95 @@ pub enum ProxySort {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_level_aliases_and_semver_error_order_stay_stable() {
+        for level in [
+            LogLevel::Debug,
+            LogLevel::Info,
+            LogLevel::Warning,
+            LogLevel::Error,
+            LogLevel::Silent,
+        ] {
+            assert_eq!(LogLevel::parse_lenient(level.short_tag()), level);
+            assert_eq!(LogLevel::parse_lenient(level.as_api_str()), level);
+        }
+        assert_eq!(LogLevel::parse_lenient(" TrAcE "), LogLevel::Debug);
+        assert_eq!(LogLevel::parse_lenient(" wArN "), LogLevel::Warning);
+        assert_eq!(LogLevel::parse_lenient("🦀"), LogLevel::Info);
+        for (s, error) in [
+            ("1.2.3-01+", "invalid build metadata"),
+            ("1.2.3-01", "invalid prerelease tag"),
+            ("1.2", "missing patch"),
+            ("1.02.3", "invalid minor"),
+            ("1.2.18446744073709551616", "invalid patch"),
+        ] {
+            assert_eq!(s.parse::<CoreVersion>(), Err(error));
+        }
+    }
+
+    #[test]
+    fn option_names_keep_scene_order_and_distinct_wire_and_display_labels() {
+        let scenes = [
+            ("overview", "概览"),
+            ("proxies", "代理"),
+            ("connections", "连接"),
+            ("stats", "统计"),
+            ("rules", "规则"),
+            ("dns", "DNS"),
+            ("logs", "日志"),
+            ("settings", "设置"),
+        ];
+        assert_eq!(Page::ALL.map(|p| (p.scene_name(), p.title())), scenes);
+        for page in Page::ALL {
+            assert_eq!(
+                Page::from_scene_name(&page.scene_name().to_ascii_uppercase()),
+                Some(page)
+            );
+        }
+        assert_eq!(Page::from_scene_name(" dns "), None);
+        assert_eq!(Page::default(), Page::Overview);
+        assert_eq!(LogLevel::default(), LogLevel::Info);
+        for (level, wire, label, tag) in [
+            (LogLevel::Debug, "debug", "调试", "DBG"),
+            (LogLevel::Info, "info", "信息", "INF"),
+            (LogLevel::Warning, "warning", "警告", "WRN"),
+            (LogLevel::Error, "error", "错误", "ERR"),
+            (LogLevel::Silent, "silent", "静默", "OFF"),
+        ] {
+            assert_eq!(
+                (level.as_api_str(), level.label(), level.short_tag()),
+                (wire, label, tag)
+            );
+            assert_eq!(LogLevel::parse_lenient(tag), level);
+        }
+        assert_eq!(
+            RegionCode::ORDER.map(RegionCode::badge),
+            ["HK", "JP", "SG", "US", "TW", "EU"]
+        );
+        assert_eq!(RegionCode::Other.badge(), "--");
+        assert_eq!(DnsMode::default().as_yaml_str(), "fake-ip");
+        assert_eq!(DnsMode::RedirHost.label(), "Redir-Host");
+        assert_eq!(OutboundMode::default().as_api_str(), "rule");
+        assert_eq!(OutboundMode::parse_lenient(" DIRECT ").label(), "直连");
+    }
+
+    #[test]
+    fn prerelease_sort_keeps_numeric_before_text_and_shorter_prefix_first() {
+        let versions = [
+            "1", "2", "10", "alpha", "alpha.1", "alpha.2", "alpha.b", "beta",
+        ];
+        for pair in versions.windows(2) {
+            assert!(compare_prerelease(pair[0], pair[1]).is_lt());
+            assert!(compare_prerelease(pair[1], pair[0]).is_gt());
+        }
+        assert_eq!("1.2.+dev".parse::<CoreVersion>(), Err("invalid patch"));
+        assert_eq!("1.2".parse::<CoreVersion>(), Err("missing patch"));
+        assert_eq!(
+            "1.2.3-".parse::<CoreVersion>(),
+            Err("invalid prerelease tag")
+        );
+    }
 
     #[test]
     fn parses_cli_and_api_versions() {

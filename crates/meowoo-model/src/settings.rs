@@ -1,5 +1,6 @@
 //! User settings, subscription metadata (credentials stay in Keychain), and system takeover states.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
@@ -11,9 +12,10 @@ use crate::types::{
     DnsMode, LogLevel, OutboundMode, Port, ThemePreference, UpdateChannel, WindowMaterial,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SubscriptionKind {
+    #[default]
     Remote,
     LocalFile,
 }
@@ -44,34 +46,39 @@ pub const PROXY_URI_SCHEMES: &[&str] = &[
     "anytls://",
 ];
 
+fn trim_input(raw: &str) -> &str {
+    raw.trim().trim_start_matches('\u{feff}').trim()
+}
+
+pub(crate) fn source_schemes() -> impl Iterator<Item = &'static str> {
+    ["http://", "https://"]
+        .into_iter()
+        .chain(PROXY_URI_SCHEMES.iter().copied())
+}
+
+pub(crate) fn source_scheme(raw: &str) -> Option<&'static str> {
+    source_schemes().find(|scheme| {
+        raw.get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+    })
+}
+
 #[must_use]
 pub fn classify_subscription_source(raw: &str) -> SubscriptionSourceInputKind {
     use SubscriptionSourceInputKind as Kind;
-    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    let raw = trim_input(raw);
     let first = raw
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))
         .unwrap_or("");
-    let starts = |scheme: &str| {
-        first
-            .get(..scheme.len())
-            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
-    };
-    if starts("http://") || starts("https://") {
-        Kind::RemoteUrl
-    } else if PROXY_URI_SCHEMES.iter().any(|scheme| starts(scheme)) {
-        Kind::ProxyLinks
-    } else if !raw.contains('\n') && raw.trim_matches(['\'', '"']).starts_with(['/', '~', '.']) {
-        Kind::LocalPath
-    } else if raw.contains('\n')
-        || raw.starts_with('{')
-        || first.contains(": ")
-        || first.ends_with(':')
-    {
-        Kind::Yaml
-    } else {
-        Kind::LocalPath
+    match source_scheme(first) {
+        Some("http://" | "https://") => Kind::RemoteUrl,
+        Some(_) => Kind::ProxyLinks,
+        None if raw.contains('\n') => Kind::Yaml,
+        None if raw.trim_matches(['\'', '"']).starts_with(['/', '~', '.']) => Kind::LocalPath,
+        None if raw.starts_with('{') || first.contains(": ") || first.ends_with(':') => Kind::Yaml,
+        None => Kind::LocalPath,
     }
 }
 
@@ -88,27 +95,37 @@ enum CredentialField {
 
 fn credential_field(key: &str) -> Option<CredentialField> {
     let key = key.trim();
-    let classify = |field: &str| match field.to_ascii_lowercase().replace('_', "-").as_str() {
-        "password" | "auth" | "auth-str" => Some(CredentialField::Login),
-        "authorization" | "proxy-authorization" => Some(CredentialField::Authorization),
-        "username"
-        | "obfs-password"
-        | "uuid"
-        | "token"
-        | "access-token"
-        | "secret"
-        | "api-key"
-        | "passphrase"
-        | "private-key-passphrase"
-        | "x-api-key"
-        | "private-key"
-        | "client-key"
-        | "key"
-        | "short-id"
-        | "pre-shared-key"
-        | "preshared-key"
-        | "psk" => Some(CredentialField::Value),
-        _ => None,
+    let classify = |field: &str| {
+        let mut normalized = [0; "private-key-passphrase".len()];
+        let key = normalized.get_mut(..field.len())?;
+        for (dst, byte) in key.iter_mut().zip(field.bytes()) {
+            *dst = match byte {
+                b'_' => b'-',
+                _ => byte.to_ascii_lowercase(),
+            };
+        }
+        match &*key {
+            b"password" | b"auth" | b"auth-str" => Some(CredentialField::Login),
+            b"authorization" | b"proxy-authorization" => Some(CredentialField::Authorization),
+            b"username"
+            | b"obfs-password"
+            | b"uuid"
+            | b"token"
+            | b"access-token"
+            | b"secret"
+            | b"api-key"
+            | b"passphrase"
+            | b"private-key-passphrase"
+            | b"x-api-key"
+            | b"private-key"
+            | b"client-key"
+            | b"key"
+            | b"short-id"
+            | b"pre-shared-key"
+            | b"preshared-key"
+            | b"psk" => Some(CredentialField::Value),
+            _ => None,
+        }
     };
     classify(key).or_else(|| {
         key.rsplit_once('_')
@@ -118,28 +135,24 @@ fn credential_field(key: &str) -> Option<CredentialField> {
 
 #[must_use]
 pub fn alias_repeats_credential_field(name: &str, key: &str, value: &str) -> bool {
-    let repeats = |s: &str| {
-        let s = s.trim();
-        !s.is_empty() && name.contains(s)
+    let Some(field) = credential_field(key) else {
+        return false;
     };
-    match credential_field(key) {
-        Some(CredentialField::Login) => {
-            // Some share links encode the login as a single user:password value.
-            repeats(value)
-                || value
-                    .split_once(':')
-                    .is_some_and(|(user, pass)| repeats(user) || repeats(pass))
+    let repeats = |part: &str| {
+        let part = part.trim();
+        !part.is_empty() && name.contains(part)
+    };
+    repeats(value)
+        || match field {
+            CredentialField::Login => value
+                .split_once(':')
+                .is_some_and(|(user, pass)| repeats(user) || repeats(pass)),
+            CredentialField::Authorization => value
+                .trim()
+                .split_once(char::is_whitespace)
+                .is_some_and(|(_, token)| repeats(token)),
+            CredentialField::Value => false,
         }
-        Some(CredentialField::Authorization) => {
-            repeats(value)
-                || value
-                    .trim()
-                    .split_once(char::is_whitespace)
-                    .is_some_and(|(_, token)| repeats(token))
-        }
-        Some(CredentialField::Value) => repeats(value),
-        None => false,
-    }
 }
 
 #[must_use]
@@ -159,22 +172,19 @@ pub fn credential_start(text: &str) -> Option<usize> {
 fn inline_login_start(text: &str) -> Option<usize> {
     let (prefix, _) = text.rsplit_once('@')?;
     let mut end = 0;
-    for part in prefix.split_inclusive(char::is_whitespace) {
-        let start = end;
-        end += part.len();
-        let word = part.trim_end();
-        let Some((user, value)) = word.split_once(':') else {
-            continue;
-        };
-        if word == part || value.contains('@') {
-            return Some(start);
-        }
-        if value.is_empty() || is_diagnostic_address_or_time(word, user, value, &prefix[end..]) {
-            continue;
-        }
-        return Some(start);
-    }
-    None
+    prefix
+        .split_inclusive(char::is_whitespace)
+        .find_map(|part| {
+            let start = end;
+            end += part.len();
+            let word = part.trim_end();
+            let (user, value) = word.split_once(':')?;
+            (word == part
+                || value.contains('@')
+                || (!value.is_empty()
+                    && !is_diagnostic_address_or_time(word, user, value, &prefix[end..])))
+            .then_some(start)
+        })
 }
 
 fn is_diagnostic_address_or_time(word: &str, user: &str, value: &str, following: &str) -> bool {
@@ -192,25 +202,21 @@ fn is_diagnostic_address_or_time(word: &str, user: &str, value: &str, following:
     if user.contains('@') || value.trim_end_matches([',', ';']).parse::<u16>().is_err() {
         return false;
     }
-    if following.trim().is_empty()
-        || (following.trim().eq_ignore_ascii_case("via")
-            && following.ends_with(char::is_whitespace))
-    {
+    let rest = following.trim();
+    let spaced = following.ends_with(char::is_whitespace);
+    if rest.is_empty() || (rest.eq_ignore_ascii_case("via") && spaced) {
         return true;
     }
-    if !user.eq_ignore_ascii_case("host")
-        && !user.eq_ignore_ascii_case("localhost")
-        && !user.contains('.')
-    {
-        return false;
-    }
-    following.contains(':')
-        || following.ends_with(char::is_whitespace)
+    let host = user.contains('.')
+        || user.eq_ignore_ascii_case("host")
+        || user.eq_ignore_ascii_case("localhost");
+    host && (following.contains(':')
+        || spaced
         || following.split_whitespace().any(|word| {
             matches!(word, "联系人" | "邮箱")
                 || word.eq_ignore_ascii_case("contact")
                 || word.eq_ignore_ascii_case("email")
-        })
+        }))
 }
 
 pub fn validate_subscription_name(name: &str) -> Result<(), &'static str> {
@@ -225,7 +231,7 @@ fn is_plain_label(label: &str) -> bool {
 }
 
 fn validate_name(name: &str, keep_legacy_label: bool) -> Result<(), &'static str> {
-    let name = name.trim().trim_start_matches('\u{feff}').trim();
+    let name = trim_input(name);
     if name.is_empty() {
         return Err("请输入订阅名称");
     }
@@ -253,7 +259,7 @@ fn validate_name(name: &str, keep_legacy_label: bool) -> Result<(), &'static str
 
 pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputKind, &'static str> {
     use SubscriptionSourceInputKind as Kind;
-    let raw = raw.trim().trim_start_matches('\u{feff}').trim();
+    let raw = trim_input(raw);
     if raw.is_empty() {
         return Err("请粘贴订阅链接、节点分享链接、YAML 内容或输入文件路径");
     }
@@ -261,31 +267,28 @@ pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputK
         return Err("内容较大，请保存为文件后使用「选择文件」。");
     }
     let kind = classify_subscription_source(raw);
-    match kind {
-        Kind::RemoteUrl
-            if raw.contains(char::is_whitespace)
-                || !raw.split_once("://").is_some_and(|(_, rest)| {
-                    !rest.is_empty() && !rest.starts_with(['/', '?', '#'])
-                }) =>
+    if kind == Kind::RemoteUrl {
+        let rest = raw.split_once("://").map_or("", |(_, rest)| rest);
+        if rest.is_empty() || rest.starts_with(['/', '?', '#']) || raw.contains(char::is_whitespace)
         {
-            Err("请检查订阅链接，每次只能导入一个 HTTP(S) 地址")
+            return Err("请检查订阅链接，每次只能导入一个 HTTP(S) 地址");
         }
-        Kind::LocalPath => {
-            let path = raw.trim_matches(['\'', '"']);
-            if path.contains("://") {
-                return Err("不支持此链接，请使用 HTTP(S) 订阅或节点分享链接");
-            }
-            if !path.starts_with(['/', '~', '.'])
-                && ![".yaml", ".yml", ".txt", ".conf"]
+    } else if kind == Kind::LocalPath {
+        let path = raw.trim_matches(['\'', '"']);
+        if path.contains("://") {
+            return Err("不支持此链接，请使用 HTTP(S) 订阅或节点分享链接");
+        }
+        if !path.starts_with(['/', '~', '.'])
+            && !path.rsplit_once('.').is_some_and(|(_, ext)| {
+                ["yaml", "yml", "txt", "conf"]
                     .iter()
-                    .any(|ext| path.to_ascii_lowercase().ends_with(ext))
-            {
-                return Err("订阅链接需要以 http:// 或 https:// 开头");
-            }
-            Ok(kind)
+                    .any(|v| ext.eq_ignore_ascii_case(v))
+            })
+        {
+            return Err("订阅链接需要以 http:// 或 https:// 开头");
         }
-        _ => Ok(kind),
     }
+    Ok(kind)
 }
 
 /// Non-secret metadata for a subscription or local profile.
@@ -294,7 +297,7 @@ pub fn validate_subscription_input(raw: &str) -> Result<SubscriptionSourceInputK
 /// under `subscription:<id>`. For local files imported from disk, the full filesystem path
 /// is stored in private (`0600`) app storage rather than `settings.json` (`0644`); only the
 /// redacted host or filename and a boolean flag (`has_local_source`) are persisted here.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubscriptionMeta {
     pub id: String,
@@ -332,10 +335,7 @@ impl SubscriptionMeta {
     /// either a remote URL subscription or a local-file profile linked to a source file on disk.
     #[must_use]
     pub fn can_refresh(&self) -> bool {
-        match self.kind {
-            SubscriptionKind::Remote => true,
-            SubscriptionKind::LocalFile => self.has_local_source,
-        }
+        self.kind == SubscriptionKind::Remote || self.has_local_source
     }
 
     /// Records `label` (e.g. `"刚刚更新"`) as happening at `now_unix`.
@@ -356,31 +356,9 @@ impl SubscriptionMeta {
         let at = self
             .updated_at_unix
             .filter(|&ts| ts > 0)
-            .or_else(|| self.userinfo_synced_at_unix.filter(|&ts| ts > 0))?;
+            .or(self.userinfo_synced_at_unix)?;
         let rel = crate::format::format_relative_unix_opt(at, now_unix)?;
-        let sep = if rel.contains('-') { " " } else { "" };
-        Some(format!("{rel}{sep}{action}"))
-    }
-}
-
-impl Default for SubscriptionMeta {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            kind: SubscriptionKind::Remote,
-            source_label: String::new(),
-            has_local_source: false,
-            node_count: 0,
-            used_bytes: None,
-            total_bytes: None,
-            expire_date: None,
-            updated_label: None,
-            updated_at_unix: None,
-            userinfo_synced_at_unix: None,
-            usage_sync_error: None,
-            display_number: None,
-        }
+        Some(crate::format::with_action(rel, action))
     }
 }
 
@@ -510,36 +488,53 @@ impl std::error::Error for SystemProxyBypassError {}
 /// Validates a single system-proxy bypass entry (rejects empty tokens, whitespace, control/NUL
 /// characters, leading `-` flags to prevent CLI injection, and overlong tokens).
 pub fn validate_system_proxy_bypass_entry(raw: &str) -> Result<String, SystemProxyBypassError> {
+    check_bypass(raw, Some(MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN)).map(str::to_owned)
+}
+
+fn check_bypass(raw: &str, limit: Option<usize>) -> Result<&str, SystemProxyBypassError> {
+    use SystemProxyBypassError as Error;
     if raw.is_empty() {
-        return Err(SystemProxyBypassError::EmptyEntry);
+        Err(Error::EmptyEntry)
+    } else if raw.contains(char::is_control) {
+        Err(Error::ContainsControlChar { entry: raw.into() })
+    } else if raw.contains(char::is_whitespace) {
+        Err(Error::ContainsWhitespace { entry: raw.into() })
+    } else if raw.starts_with('-') {
+        Err(Error::LeadingHyphen { entry: raw.into() })
+    } else if raw.eq_ignore_ascii_case("empty") {
+        Err(Error::ReservedKeyword { entry: raw.into() })
+    } else if let Some(max) = limit
+        && raw.len() > max
+    {
+        Err(Error::EntryTooLong {
+            entry: raw.into(),
+            max,
+        })
+    } else {
+        Ok(raw)
     }
-    if raw.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(SystemProxyBypassError::ContainsControlChar {
-            entry: raw.to_string(),
-        });
+}
+
+pub(crate) fn lowercase_ascii(text: &str) -> Cow<'_, str> {
+    if text.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(text.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(text)
     }
-    if raw.chars().any(char::is_whitespace) {
-        return Err(SystemProxyBypassError::ContainsWhitespace {
-            entry: raw.to_string(),
-        });
-    }
-    if raw.starts_with('-') {
-        return Err(SystemProxyBypassError::LeadingHyphen {
-            entry: raw.to_string(),
-        });
-    }
-    if raw.eq_ignore_ascii_case("empty") {
-        return Err(SystemProxyBypassError::ReservedKeyword {
-            entry: raw.to_string(),
-        });
-    }
-    if raw.len() > MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN {
-        return Err(SystemProxyBypassError::EntryTooLong {
-            entry: raw.to_string(),
-            max: MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN,
-        });
-    }
-    Ok(raw.to_string())
+}
+
+pub(crate) fn bypass_entries<'a>(
+    entries: impl Iterator<Item = &'a str>,
+    limit: Option<usize>,
+) -> impl Iterator<Item = Result<&'a str, SystemProxyBypassError>> {
+    let mut seen =
+        HashSet::with_capacity(entries.size_hint().0.min(MAX_SYSTEM_PROXY_BYPASS_ENTRIES));
+    entries
+        .map(move |s| check_bypass(s, limit))
+        .filter(move |result| {
+            let Ok(entry) = *result else { return true };
+            seen.insert(lowercase_ascii(entry))
+        })
 }
 
 /// Validates and deduplicates (ASCII case-insensitively, preserving first-seen order) a list of
@@ -547,19 +542,23 @@ pub fn validate_system_proxy_bypass_entry(raw: &str) -> Result<String, SystemPro
 pub fn validate_system_proxy_bypass_entries(
     entries: &[String],
 ) -> Result<Vec<String>, SystemProxyBypassError> {
-    let mut out = Vec::with_capacity(entries.len());
-    let mut seen = HashSet::with_capacity(entries.len());
-    for raw in entries {
-        let valid = validate_system_proxy_bypass_entry(raw)?;
-        if seen.insert(valid.to_ascii_lowercase()) {
-            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
-                return Err(SystemProxyBypassError::TooManyEntries {
-                    count: out.len() + 1,
-                    max: MAX_SYSTEM_PROXY_BYPASS_ENTRIES,
-                });
-            }
-            out.push(valid);
+    collect_bypass(entries.iter().map(String::as_str))
+}
+
+fn collect_bypass<'a>(
+    entries: impl Iterator<Item = &'a str>,
+) -> Result<Vec<String>, SystemProxyBypassError> {
+    let max = MAX_SYSTEM_PROXY_BYPASS_ENTRIES;
+    let mut out = Vec::with_capacity(entries.size_hint().0.min(max));
+    for entry in bypass_entries(entries, Some(MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN)) {
+        let valid = entry?;
+        if out.len() == max {
+            return Err(SystemProxyBypassError::TooManyEntries {
+                count: max + 1,
+                max,
+            });
         }
+        out.push(valid.to_owned());
     }
     Ok(out)
 }
@@ -569,25 +568,11 @@ pub fn validate_system_proxy_bypass_entries(
 /// Accepts newlines (`\n`/`\r`), commas (`,`/`，`), and semicolons (`;`/`；`) as separators.
 /// Empty or separator-only input yields `Ok(vec![])` so the user can intentionally clear bypass.
 pub fn parse_system_proxy_bypass_input(raw: &str) -> Result<Vec<String>, SystemProxyBypassError> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for segment in raw.split(['\n', '\r', ',', ';', '，', '；']) {
-        let trimmed = segment.trim_matches(' ');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let valid = validate_system_proxy_bypass_entry(trimmed)?;
-        if seen.insert(valid.to_ascii_lowercase()) {
-            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
-                return Err(SystemProxyBypassError::TooManyEntries {
-                    count: out.len() + 1,
-                    max: MAX_SYSTEM_PROXY_BYPASS_ENTRIES,
-                });
-            }
-            out.push(valid);
-        }
-    }
-    Ok(out)
+    let entries = raw
+        .split(['\n', '\r', ',', ';', '，', '；'])
+        .map(|s| s.trim_matches(' '))
+        .filter(|s| !s.is_empty());
+    collect_bypass(entries)
 }
 
 #[must_use]
@@ -607,402 +592,293 @@ pub fn summarize_system_proxy_bypass(entries: &[String]) -> String {
 }
 
 fn sanitize_loaded_system_proxy_bypass(entries: Vec<String>) -> Vec<String> {
-    let mut out = Vec::with_capacity(entries.len());
-    let mut seen = HashSet::with_capacity(entries.len());
-    for raw in entries {
-        let trimmed = raw.trim_matches(' ');
-        if let Ok(valid) = validate_system_proxy_bypass_entry(trimmed)
-            && seen.insert(valid.to_ascii_lowercase())
-        {
-            if out.len() >= MAX_SYSTEM_PROXY_BYPASS_ENTRIES {
-                break;
+    let trimmed = entries.iter().map(|s| s.trim_matches(' '));
+    bypass_entries(trimmed, Some(MAX_SYSTEM_PROXY_BYPASS_ENTRY_LEN))
+        .filter_map(Result::ok)
+        .take(MAX_SYSTEM_PROXY_BYPASS_ENTRIES)
+        .map(str::to_owned)
+        .collect()
+}
+
+// Some map deserializers surface a bare string rather than an option.
+fn optional_setting<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Setting<T> {
+        Value(T),
+        Optional(Option<T>),
+    }
+    Ok(match Setting::deserialize(d)? {
+        Setting::Value(v) => Some(v),
+        Setting::Optional(v) => v,
+    })
+}
+
+struct ScopedEntries<I>(I);
+
+impl<K: Serialize, V: Serialize, I: Clone + Iterator<Item = (K, V)>> Serialize
+    for ScopedEntries<I>
+{
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.clone())
+    }
+}
+
+// The six legacy maps share one domain representation in memory.
+macro_rules! stored_settings {
+    (global { $($name:ident: $ty:ty = $default:expr,)* }
+     preferences { $($(#[$attr:meta])* $pref:ident: $pref_ty:ty = $initial:expr,)* }
+     scoped { $($map:ident => $field:ident: $value:ty,)* }) => {
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(from = "RawAppSettings")]
+        pub struct AppSettings {
+            $(pub $name: $ty,)*
+            /// User entries only. Hosts are merged at runtime.
+            pub system_proxy_bypass: Vec<String>,
+            pub dns_strategy: DnsConfigStrategy,
+            $($(#[$attr])* pub $pref: $pref_ty,)*
+            /// Missing on legacy installs, treated as Rule.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub last_session_outbound_mode: Option<OutboundMode>,
+            pub active_subscription_id: Option<String>,
+            pub subscriptions: Vec<SubscriptionMeta>,
+            #[serde(flatten, serialize_with = "serialize_subscription_states")]
+            pub subscription_states: BTreeMap<String, SubscriptionState>,
+        }
+
+        #[derive(Clone, Debug, Default, PartialEq, Eq)]
+        pub struct SubscriptionState {
+            $(pub $field: Option<$value>,)*
+        }
+
+        impl SubscriptionState {
+            fn is_empty(&self) -> bool {
+                true $(&& self.$field.is_none())*
             }
-            out.push(valid);
         }
-    }
-    out
-}
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct AppSettings {
-    pub privacy_mode: bool,
-    pub manual_exit_check: bool,
-    pub theme: ThemePreference,
-    #[serde(default)]
-    pub window_material: WindowMaterial,
-    pub mixed_port: Port,
-    pub allow_lan: bool,
-    /// User-editable macOS system-proxy bypass domains/CIDRs (applied with `/etc/hosts` domains
-    /// merged at runtime without mutating this list).
-    pub system_proxy_bypass: Vec<String>,
-    pub dns_strategy: DnsConfigStrategy,
-    pub ipv6: bool,
-    pub dns_mode: DnsMode,
-    pub dns_upstream: String,
-    pub log_level: LogLevel,
-    pub launch_at_login: bool,
-    pub auto_check_app_update: bool,
-    pub update_channel: UpdateChannel,
-    /// Last session's desired TUN state, restored on startup/restart/upgrade-restart.
-    /// `None` on legacy settings.json written before this field existed (treated as off).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_session_tun_enabled: Option<bool>,
-    /// Last session's desired system-proxy state, restored on startup/restart/upgrade-restart.
-    /// `None` on legacy settings.json written before this field existed (treated as off).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_session_sysproxy_enabled: Option<bool>,
-    /// Last session's desired outbound mode, restored on startup/restart/upgrade-restart.
-    /// `None` on legacy settings.json written before this field existed (treated as `Rule`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_session_outbound_mode: Option<OutboundMode>,
-    pub active_subscription_id: Option<String>,
-    pub subscriptions: Vec<SubscriptionMeta>,
-    #[serde(flatten, serialize_with = "serialize_subscription_states")]
-    pub subscription_states: BTreeMap<String, SubscriptionState>,
-}
+        #[derive(Deserialize)]
+        #[serde(default)]
+        struct RawAppSettings {
+            $($name: $ty,)*
+            $($pref: $pref_ty,)*
+            active_subscription_id: Option<String>,
+            subscriptions: Vec<SubscriptionMeta>,
+            system_proxy_bypass: Option<Vec<String>>,
+            #[serde(deserialize_with = "optional_setting")]
+            dns_strategy: Option<DnsConfigStrategy>,
+            #[serde(deserialize_with = "optional_setting")]
+            last_session_outbound_mode: Option<String>,
+            $($map: BTreeMap<String, $value>,)*
+        }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SubscriptionState {
-    pub rule_overlay: Option<RuleOverlay>,
-    pub usage_estimate: Option<StatsUsageConfig>,
-    pub proxy_group_order: Option<Vec<String>>,
-    pub node_favorites: Option<Vec<String>>,
-    pub node_recents: Option<Vec<String>>,
-    pub dialer_overrides: Option<BTreeMap<String, String>>,
-}
-
-fn serialize_subscription_states<S: serde::Serializer>(
-    states: &BTreeMap<String, SubscriptionState>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap;
-
-    let mut maps = serializer.serialize_map(None)?;
-    macro_rules! write_map {
-        ($name:literal, $field:ident) => {{
-            let entries: BTreeMap<_, _> = states
-                .iter()
-                .filter_map(|(scope, state)| Some((scope, state.$field.as_ref()?)))
-                .collect();
-            if !entries.is_empty() {
-                maps.serialize_entry($name, &entries)?;
+        impl Default for AppSettings {
+            fn default() -> Self {
+                Self {
+                    $($name: $default,)*
+                    $($pref: $initial,)*
+                    active_subscription_id: None,
+                    subscriptions: Vec::new(),
+                    system_proxy_bypass: default_system_proxy_bypass(),
+                    dns_strategy: DnsConfigStrategy::default(),
+                    last_session_outbound_mode: None,
+                    subscription_states: BTreeMap::new(),
+                }
             }
-        }};
+        }
+
+        impl Default for RawAppSettings {
+            fn default() -> Self {
+                Self {
+                    $($name: $default,)*
+                    $($pref: $initial,)*
+                    active_subscription_id: None,
+                    subscriptions: Vec::new(),
+                    system_proxy_bypass: None,
+                    dns_strategy: None,
+                    last_session_outbound_mode: None,
+                    $($map: BTreeMap::new(),)*
+                }
+            }
+        }
+
+        impl From<RawAppSettings> for AppSettings {
+            fn from(mut raw: RawAppSettings) -> Self {
+                if raw.dns_strategy.is_none() && raw.dns_upstream == LEGACY_DEFAULT_DNS_UPSTREAM {
+                    raw.dns_upstream = DEFAULT_DNS_UPSTREAM.into();
+                }
+                let mut subscription_states = BTreeMap::<String, SubscriptionState>::new();
+                $(
+                    for (scope, value) in raw.$map {
+                        subscription_states.entry(scope).or_default().$field = Some(value);
+                    }
+                )*
+                Self {
+                    $($name: raw.$name,)*
+                    $($pref: raw.$pref,)*
+                    active_subscription_id: raw.active_subscription_id,
+                    subscriptions: raw.subscriptions,
+                    system_proxy_bypass: raw.system_proxy_bypass.map_or_else(
+                        default_system_proxy_bypass, sanitize_loaded_system_proxy_bypass
+                    ),
+                    dns_strategy: raw.dns_strategy.unwrap_or_default(),
+                    last_session_outbound_mode: raw.last_session_outbound_mode
+                        .as_deref().and_then(OutboundMode::parse_known),
+                    subscription_states,
+                }
+            }
+        }
+
+        fn serialize_subscription_states<S: serde::Serializer>(
+            states: &BTreeMap<String, SubscriptionState>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut maps = serializer.serialize_map(None)?;
+            $({
+                let mut entries = states.iter()
+                    .filter_map(|(scope, state)| Some((scope, state.$field.as_ref()?)))
+                    .peekable();
+                if entries.peek().is_some() {
+                    maps.serialize_entry(stringify!($map), &ScopedEntries(entries))?;
+                }
+            })*
+            maps.end()
+        }
+    };
+}
+
+stored_settings! {
+    global {
+        privacy_mode: bool = false,
+        manual_exit_check: bool = false,
+        theme: ThemePreference = ThemePreference::Dark,
+        window_material: WindowMaterial = WindowMaterial::Solid,
+        mixed_port: Port = Port::DEFAULT_MIXED,
+        allow_lan: bool = false,
     }
-    write_map!("rule_overlays", rule_overlay);
-    write_map!("usage_estimates", usage_estimate);
-    write_map!("proxy_group_orders", proxy_group_order);
-    write_map!("node_favorites", node_favorites);
-    write_map!("node_recents", node_recents);
-    write_map!("dialer_overrides", dialer_overrides);
-    maps.end()
-}
-
-fn deserialize_present_dns_strategy<'de, D>(
-    deserializer: D,
-) -> Result<Option<DnsConfigStrategy>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct OptDnsStrategyVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for OptDnsStrategyVisitor {
-        type Value = Option<DnsConfigStrategy>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("null or a dns_strategy variant")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
-        where
-            D2: serde::Deserializer<'de>,
-        {
-            DnsConfigStrategy::deserialize(deserializer).map(Some)
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
-        where
-            E: serde::de::Error,
-        {
-            DnsConfigStrategy::deserialize(serde::de::value::StrDeserializer::new(value)).map(Some)
-        }
+    preferences {
+        ipv6: bool = false,
+        dns_mode: DnsMode = DnsMode::FakeIp,
+        dns_upstream: String = DEFAULT_DNS_UPSTREAM.into(),
+        log_level: LogLevel = LogLevel::Info,
+        launch_at_login: bool = false,
+        auto_check_app_update: bool = default_auto_check_app_update(),
+        update_channel: UpdateChannel = UpdateChannel::Stable,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_session_tun_enabled: Option<bool> = None,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        last_session_sysproxy_enabled: Option<bool> = None,
     }
-
-    deserializer.deserialize_option(OptDnsStrategyVisitor)
-}
-
-fn deserialize_optional_outbound_mode<'de, D>(
-    deserializer: D,
-) -> Result<Option<OutboundMode>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct OptOutboundModeVisitor;
-
-    impl<'de> serde::de::Visitor<'de> for OptOutboundModeVisitor {
-        type Value = Option<OutboundMode>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("null or an outbound mode string")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
-        where
-            D2: serde::Deserializer<'de>,
-        {
-            deserializer.deserialize_str(Self)
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(match value.trim().to_ascii_lowercase().as_str() {
-                "rule" => Some(OutboundMode::Rule),
-                "global" => Some(OutboundMode::Global),
-                "direct" => Some(OutboundMode::Direct),
-                _ => None,
-            })
-        }
-    }
-
-    deserializer.deserialize_option(OptOutboundModeVisitor)
-}
-
-fn deserialize_optional_string_vec<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<Vec<String>>::deserialize(deserializer)
-}
-
-#[derive(Deserialize)]
-#[serde(default)]
-struct RawAppSettings {
-    privacy_mode: bool,
-    manual_exit_check: bool,
-    theme: ThemePreference,
-    #[serde(default)]
-    window_material: WindowMaterial,
-    mixed_port: Port,
-    allow_lan: bool,
-    #[serde(default, deserialize_with = "deserialize_optional_string_vec")]
-    system_proxy_bypass: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "deserialize_present_dns_strategy")]
-    dns_strategy: Option<DnsConfigStrategy>,
-    ipv6: bool,
-    dns_mode: DnsMode,
-    dns_upstream: String,
-    log_level: LogLevel,
-    launch_at_login: bool,
-    #[serde(default = "default_auto_check_app_update")]
-    auto_check_app_update: bool,
-    update_channel: UpdateChannel,
-    #[serde(default)]
-    last_session_tun_enabled: Option<bool>,
-    #[serde(default)]
-    last_session_sysproxy_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_optional_outbound_mode")]
-    last_session_outbound_mode: Option<OutboundMode>,
-    active_subscription_id: Option<String>,
-    subscriptions: Vec<SubscriptionMeta>,
-    #[serde(default)]
-    rule_overlays: BTreeMap<String, RuleOverlay>,
-    #[serde(default)]
-    usage_estimates: BTreeMap<String, StatsUsageConfig>,
-    #[serde(default)]
-    proxy_group_orders: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    node_favorites: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    node_recents: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
-    dialer_overrides: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl Default for RawAppSettings {
-    fn default() -> Self {
-        let d = AppSettings::default();
-        Self {
-            theme: d.theme,
-            privacy_mode: d.privacy_mode,
-            manual_exit_check: d.manual_exit_check,
-            window_material: d.window_material,
-            mixed_port: d.mixed_port,
-            allow_lan: d.allow_lan,
-            system_proxy_bypass: None,
-            dns_strategy: None,
-            ipv6: d.ipv6,
-            dns_mode: d.dns_mode,
-            dns_upstream: d.dns_upstream,
-            log_level: d.log_level,
-            launch_at_login: d.launch_at_login,
-            auto_check_app_update: d.auto_check_app_update,
-            update_channel: d.update_channel,
-            last_session_tun_enabled: d.last_session_tun_enabled,
-            last_session_sysproxy_enabled: d.last_session_sysproxy_enabled,
-            last_session_outbound_mode: d.last_session_outbound_mode,
-            active_subscription_id: d.active_subscription_id,
-            subscriptions: d.subscriptions,
-            rule_overlays: BTreeMap::new(),
-            usage_estimates: BTreeMap::new(),
-            proxy_group_orders: BTreeMap::new(),
-            node_favorites: BTreeMap::new(),
-            node_recents: BTreeMap::new(),
-            dialer_overrides: BTreeMap::new(),
-        }
+    scoped {
+        rule_overlays => rule_overlay: RuleOverlay,
+        usage_estimates => usage_estimate: StatsUsageConfig,
+        proxy_group_orders => proxy_group_order: Vec<String>,
+        node_favorites => node_favorites: Vec<String>,
+        node_recents => node_recents: Vec<String>,
+        dialer_overrides => dialer_overrides: BTreeMap<String, String>,
     }
 }
 
-impl<'de> Deserialize<'de> for AppSettings {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = RawAppSettings::deserialize(deserializer)?;
-        let dns_upstream =
-            if raw.dns_strategy.is_none() && raw.dns_upstream == LEGACY_DEFAULT_DNS_UPSTREAM {
-                DEFAULT_DNS_UPSTREAM.into()
-            } else {
-                raw.dns_upstream
+#[must_use]
+pub fn available_subscription_id(id: String, existing: &[SubscriptionMeta]) -> String {
+    if !existing.iter().any(|s| s.id == id) {
+        return id;
+    }
+    let suffixes = existing
+        .iter()
+        .filter_map(|sub| sub.id.strip_prefix(&id)?.strip_prefix('-'));
+    let suffix = available_suffix(1, suffixes);
+    format!("{id}-{suffix}")
+}
+
+/// First unused positive decimal suffix, ignoring signs and leading zeroes.
+fn available_suffix<'a>(
+    mut first: usize,
+    suffixes: impl Iterator<Item = &'a str> + Clone,
+) -> usize {
+    // A full window advances in place for sorted input. Rescan only if we passed
+    // a larger suffix before it could fit in the window.
+    loop {
+        let mut occupied = 0u128;
+        let mut skipped = usize::MAX;
+        for raw in suffixes.clone() {
+            if raw.starts_with(['0', '+']) {
+                continue;
+            }
+            let Ok(i) = raw.parse::<usize>() else {
+                continue;
             };
-        let system_proxy_bypass = match raw.system_proxy_bypass {
-            Some(entries) => sanitize_loaded_system_proxy_bypass(entries),
-            None => default_system_proxy_bypass(),
-        };
-        let mut subscription_states = BTreeMap::<String, SubscriptionState>::new();
-        for (scope, value) in raw.rule_overlays {
-            subscription_states.entry(scope).or_default().rule_overlay = Some(value);
+            if i >= first + 128 {
+                skipped = skipped.min(i);
+            } else if i >= first {
+                occupied |= 1 << (i - first);
+                if occupied == u128::MAX {
+                    first += 128;
+                    occupied = 0;
+                }
+            }
         }
-        for (scope, value) in raw.usage_estimates {
-            subscription_states.entry(scope).or_default().usage_estimate = Some(value);
-        }
-        for (scope, value) in raw.proxy_group_orders {
-            subscription_states
-                .entry(scope)
-                .or_default()
-                .proxy_group_order = Some(value);
-        }
-        for (scope, value) in raw.node_favorites {
-            subscription_states.entry(scope).or_default().node_favorites = Some(value);
-        }
-        for (scope, value) in raw.node_recents {
-            subscription_states.entry(scope).or_default().node_recents = Some(value);
-        }
-        for (scope, value) in raw.dialer_overrides {
-            subscription_states
-                .entry(scope)
-                .or_default()
-                .dialer_overrides = Some(value);
-        }
-        Ok(Self {
-            theme: raw.theme,
-            privacy_mode: raw.privacy_mode,
-            manual_exit_check: raw.manual_exit_check,
-            window_material: raw.window_material,
-            mixed_port: raw.mixed_port,
-            allow_lan: raw.allow_lan,
-            system_proxy_bypass,
-            dns_strategy: raw.dns_strategy.unwrap_or_default(),
-            ipv6: raw.ipv6,
-            dns_mode: raw.dns_mode,
-            dns_upstream,
-            log_level: raw.log_level,
-            launch_at_login: raw.launch_at_login,
-            auto_check_app_update: raw.auto_check_app_update,
-            update_channel: raw.update_channel,
-            last_session_tun_enabled: raw.last_session_tun_enabled,
-            last_session_sysproxy_enabled: raw.last_session_sysproxy_enabled,
-            last_session_outbound_mode: raw.last_session_outbound_mode,
-            active_subscription_id: raw.active_subscription_id,
-            subscriptions: raw.subscriptions,
-            subscription_states,
-        })
-    }
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            privacy_mode: false,
-            manual_exit_check: false,
-            theme: ThemePreference::Dark,
-            window_material: WindowMaterial::Solid,
-            mixed_port: Port::DEFAULT_MIXED,
-            allow_lan: false,
-            system_proxy_bypass: default_system_proxy_bypass(),
-            dns_strategy: DnsConfigStrategy::Subscription,
-            ipv6: false,
-            dns_mode: DnsMode::FakeIp,
-            dns_upstream: DEFAULT_DNS_UPSTREAM.into(),
-            log_level: LogLevel::Info,
-            launch_at_login: false,
-            auto_check_app_update: default_auto_check_app_update(),
-            update_channel: UpdateChannel::Stable,
-            last_session_tun_enabled: None,
-            last_session_sysproxy_enabled: None,
-            last_session_outbound_mode: None,
-            active_subscription_id: None,
-            subscriptions: Vec::new(),
-            subscription_states: BTreeMap::new(),
+        first += occupied.trailing_ones() as usize;
+        if first < skipped {
+            return first;
         }
     }
 }
 
 impl AppSettings {
     #[must_use]
-    pub fn subscription_label(&self, sub: &SubscriptionMeta) -> String {
-        self.subscription_number(sub)
-            .map_or_else(|| sub.name.clone(), |n| format!("{} · {n}", sub.name))
+    pub fn subscription(&self, id: &str) -> Option<&SubscriptionMeta> {
+        self.subscriptions.iter().find(|s| s.id == id)
     }
 
-    fn subscription_number(&self, sub: &SubscriptionMeta) -> Option<usize> {
-        if sub.display_number.is_some() {
-            return sub.display_number;
+    pub fn subscription_mut(&mut self, id: &str) -> Option<&mut SubscriptionMeta> {
+        self.subscriptions.iter_mut().find(|s| s.id == id)
+    }
+
+    #[must_use]
+    pub fn active_subscription(&self) -> Option<&SubscriptionMeta> {
+        self.subscription(self.active_subscription_id.as_deref()?)
+    }
+
+    #[must_use]
+    pub fn subscription_label(&self, sub: &SubscriptionMeta) -> String {
+        let number = sub
+            .display_number
+            .or_else(|| self.display_number(&sub.name, Some(&sub.id)));
+        number.map_or_else(|| sub.name.clone(), |n| format!("{} · {n}", sub.name))
+    }
+
+    // Without an id, return the first number to pin before removing or renaming a duplicate.
+    fn display_number(&self, name: &str, id: Option<&str>) -> Option<usize> {
+        let (mut count, mut last, mut unnumbered) = (0usize, 0usize, 0usize);
+        let mut position = id.is_none().then_some(0);
+        for sub in self.subscriptions.iter().filter(|s| s.name == name) {
+            count += 1;
+            if let Some(n) = sub.display_number {
+                last = last.max(n);
+            } else {
+                if id == Some(sub.id.as_str()) {
+                    position.get_or_insert(unnumbered);
+                }
+                unnumbered += 1;
+            }
         }
-        let same = self.subscriptions.iter().filter(|s| s.name == sub.name);
-        same.clone().nth(1)?;
-        let last = same
-            .clone()
-            .filter_map(|s| s.display_number)
-            .max()
-            .unwrap_or_default();
-        let position = same
-            .filter(|s| s.display_number.is_none())
-            .position(|s| s.id == sub.id)?;
-        Some(last.saturating_add(position + 1))
+        (count > 1).then_some(last.saturating_add(1).saturating_add(position?))
     }
 
     fn pin_subscription_numbers(&mut self, index: usize) {
-        let name = self.subscriptions[index].name.clone();
-        let Some(mut next) = self
-            .subscriptions
-            .iter()
-            .find(|s| s.name == name && s.display_number.is_none())
-            .and_then(|sub| self.subscription_number(sub))
-        else {
+        let Some(mut next) = self.display_number(&self.subscriptions[index].name, None) else {
             return;
         };
-        for sub in self
-            .subscriptions
-            .iter_mut()
-            .filter(|s| s.name == name && s.display_number.is_none())
-        {
-            sub.display_number = Some(next);
-            next = next.saturating_add(1);
+        let subs = &mut self.subscriptions;
+        for i in 0..subs.len() {
+            if subs[i].name == subs[index].name && subs[i].display_number.is_none() {
+                subs[i].display_number = Some(next);
+                next = next.saturating_add(1);
+            }
         }
     }
 
@@ -1030,25 +906,27 @@ impl AppSettings {
 
     #[must_use]
     pub fn unique_subscription_name(&self, base: &str) -> String {
-        let mut name = base.to_owned();
-        let mut number = 1;
-        while self.subscriptions.iter().any(|sub| sub.name == name) {
-            number += 1;
-            name = format!("{base} ({number})");
+        if !self.subscriptions.iter().any(|sub| sub.name == base) {
+            return base.to_owned();
         }
-        name
+        let suffixes = self.subscriptions.iter().filter_map(|sub| {
+            sub.name
+                .strip_prefix(base)?
+                .strip_prefix(" (")?
+                .strip_suffix(')')
+        });
+        let number = available_suffix(2, suffixes);
+        format!("{base} ({number})")
     }
 
     #[must_use]
     pub fn subscription_after_deletion(&self, id: &str) -> Option<&SubscriptionMeta> {
         let active = self.active_subscription_id.as_deref()?;
-        self.subscriptions.iter().find(|s| {
-            if active == id {
-                s.id != id
-            } else {
-                s.id == active
-            }
-        })
+        if active == id {
+            self.subscriptions.iter().find(|s| s.id != id)
+        } else {
+            self.subscription(active)
+        }
     }
 
     /// Returns the persisted outbound mode, defaulting to [`OutboundMode::Rule`] for legacy
@@ -1073,25 +951,35 @@ impl AppSettings {
         Self::rule_scope_key(self.active_subscription_id.as_deref())
     }
 
-    fn active_state(&self) -> Option<&SubscriptionState> {
-        self.subscription_states.get(self.active_rule_scope_key())
+    fn active_list(
+        &self,
+        select: impl FnOnce(&SubscriptionState) -> &Option<Vec<String>>,
+    ) -> &[String] {
+        self.subscription_states
+            .get(self.active_rule_scope_key())
+            .and_then(|s| select(s).as_deref())
+            .unwrap_or_default()
     }
 
-    fn active_state_mut(&mut self) -> &mut SubscriptionState {
-        let scope = self.active_rule_scope_key().to_owned();
+    fn state_mut(&mut self, scope: String) -> &mut SubscriptionState {
         self.subscription_states.entry(scope).or_default()
     }
 
-    fn edit_state(&mut self, scope: String, edit: impl FnOnce(&mut SubscriptionState)) {
-        use std::collections::btree_map::Entry;
-
-        let mut entry = match self.subscription_states.entry(scope) {
-            Entry::Occupied(entry) => entry,
-            Entry::Vacant(entry) => entry.insert_entry(SubscriptionState::default()),
-        };
-        edit(entry.get_mut());
-        if *entry.get() == SubscriptionState::default() {
-            entry.remove();
+    // Only edits to active lists may introduce a scope. Explicit keys always refer to existing state.
+    fn edit_state(&mut self, scope: Option<&str>, edit: impl FnOnce(&mut SubscriptionState)) {
+        let key =
+            scope.unwrap_or_else(|| Self::rule_scope_key(self.active_subscription_id.as_deref()));
+        if let Some(state) = self.subscription_states.get_mut(key) {
+            edit(state);
+            if state.is_empty() {
+                self.subscription_states.remove(key);
+            }
+        } else if scope.is_none() {
+            let mut state = SubscriptionState::default();
+            edit(&mut state);
+            if !state.is_empty() {
+                self.subscription_states.insert(key.to_owned(), state);
+            }
         }
     }
 
@@ -1111,32 +999,26 @@ impl AppSettings {
 
     #[must_use]
     pub fn proxy_group_order(&self) -> &[String] {
-        self.active_state()
-            .and_then(|s| s.proxy_group_order.as_deref())
-            .unwrap_or_default()
+        self.active_list(|s| &s.proxy_group_order)
     }
 
     pub fn set_proxy_group_order(&mut self, order: Vec<String>) {
-        self.edit_state(self.active_rule_scope_key().to_owned(), |state| {
+        self.edit_state(None, |state| {
             state.proxy_group_order = (!order.is_empty()).then_some(order);
         });
     }
 
     #[must_use]
     pub fn favorite_nodes(&self) -> &[String] {
-        self.active_state()
-            .and_then(|s| s.node_favorites.as_deref())
-            .unwrap_or_default()
+        self.active_list(|s| &s.node_favorites)
     }
 
     pub fn toggle_favorite_node(&mut self, name: &str) {
-        self.edit_state(self.active_rule_scope_key().to_owned(), |state| {
+        self.edit_state(None, |state| {
             let nodes = state.node_favorites.get_or_insert_default();
             if let Some(index) = nodes.iter().position(|node| node == name) {
                 nodes.remove(index);
-                if nodes.is_empty() {
-                    state.node_favorites = None;
-                }
+                state.node_favorites.take_if(|nodes| nodes.is_empty());
             } else {
                 nodes.push(name.to_owned());
             }
@@ -1145,25 +1027,25 @@ impl AppSettings {
 
     #[must_use]
     pub fn recent_nodes(&self) -> &[String] {
-        self.active_state()
-            .and_then(|s| s.node_recents.as_deref())
-            .unwrap_or_default()
+        self.active_list(|s| &s.node_recents)
     }
 
     pub fn record_recent_node(&mut self, name: &str) {
-        const LIMIT: usize = 10;
-        let nodes = self.active_state_mut().node_recents.get_or_insert_default();
-        nodes.retain(|node| node != name);
-        nodes.insert(0, name.to_owned());
-        nodes.truncate(LIMIT);
+        self.edit_state(None, |state| {
+            let nodes = state.node_recents.get_or_insert_default();
+            nodes.retain(|node| node != name);
+            nodes.insert(0, name.to_owned());
+            nodes.truncate(10);
+        });
     }
 
     pub fn active_rule_overlay_mut(&mut self) -> &mut RuleOverlay {
-        self.active_state_mut().rule_overlay.get_or_insert_default()
+        let scope = self.active_rule_scope_key().to_owned();
+        self.state_mut(scope).rule_overlay.get_or_insert_default()
     }
 
     pub fn prune_empty_rule_overlay(&mut self, subscription_id: Option<&str>) {
-        self.edit_state(Self::rule_scope_key(subscription_id).to_owned(), |state| {
+        self.edit_state(Some(Self::rule_scope_key(subscription_id)), |state| {
             state.rule_overlay.take_if(|overlay| overlay.is_empty());
         });
     }
@@ -1195,19 +1077,15 @@ impl AppSettings {
 
     pub fn usage_estimate_mut(&mut self, subscription_id: Option<&str>) -> &mut StatsUsageConfig {
         let scope = Self::rule_scope_key(subscription_id).to_owned();
-        self.subscription_states
-            .entry(scope)
-            .or_default()
-            .usage_estimate
-            .get_or_insert_default()
+        self.state_mut(scope).usage_estimate.get_or_insert_default()
     }
 
     pub fn remove_usage_estimate(&mut self, scope: &str) {
-        self.edit_state(scope.to_owned(), |state| state.usage_estimate = None);
+        self.edit_state(Some(scope), |state| state.usage_estimate = None);
     }
 
     pub fn prune_default_usage_estimate(&mut self, subscription_id: Option<&str>) {
-        self.edit_state(Self::rule_scope_key(subscription_id).to_owned(), |state| {
+        self.edit_state(Some(Self::rule_scope_key(subscription_id)), |state| {
             state.usage_estimate.take_if(|cfg| cfg.is_default_empty());
         });
     }
@@ -1221,22 +1099,18 @@ impl AppSettings {
     }
 
     pub fn set_dialer_override(&mut self, scope: String, exit: String, front: String) {
-        self.subscription_states
-            .entry(scope)
-            .or_default()
+        self.state_mut(scope)
             .dialer_overrides
             .get_or_insert_default()
             .insert(exit, front);
     }
 
     pub fn remove_dialer_override(&mut self, scope: &str, exit: &str) {
-        self.edit_state(scope.to_owned(), |state| {
-            if let Some(map) = &mut state.dialer_overrides {
+        self.edit_state(Some(scope), |state| {
+            state.dialer_overrides.take_if(|map| {
                 map.remove(exit);
-                if map.is_empty() {
-                    state.dialer_overrides = None;
-                }
-            }
+                map.is_empty()
+            });
         });
     }
 
@@ -1329,21 +1203,17 @@ impl SystemProxyTakeoverPrompt {
     /// from Meowoo's own listening mixed port.
     #[must_use]
     pub fn summary(&self) -> String {
+        use SystemProxyConflictKind::*;
         let target = self.display_endpoint();
-        match self.kind {
-            SystemProxyConflictKind::ActiveLocalProxy => format!(
-                "macOS 系统代理当前指向 {target}（该端口有活跃程序监听），Meowoo 当前监听端口为 {}。确认后将把系统代理切换至 Meowoo。",
-                self.our_port
-            ),
-            SystemProxyConflictKind::RemoteProxy => format!(
-                "macOS 系统代理当前指向远程地址 {target}，Meowoo 当前监听端口为 {}。确认后将把系统代理切换至 Meowoo。",
-                self.our_port
-            ),
-            SystemProxyConflictKind::PacAutoConfig => format!(
-                "macOS 当前启用了{target}，Meowoo 当前监听端口为 {}。确认后将关闭 PAC 并把系统代理切换至 Meowoo。",
-                self.our_port
-            ),
-        }
+        let port = self.our_port;
+        let (prefix, detail, action) = match self.kind {
+            ActiveLocalProxy => ("系统代理当前指向 ", "（该端口有活跃程序监听）", ""),
+            RemoteProxy => ("系统代理当前指向远程地址 ", "", ""),
+            PacAutoConfig => ("当前启用了", "", "关闭 PAC 并"),
+        };
+        format!(
+            "macOS {prefix}{target}{detail}，Meowoo 当前监听端口为 {port}。确认后将{action}把系统代理切换至 Meowoo。"
+        )
     }
 }
 
@@ -1403,6 +1273,93 @@ impl HelperServiceState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_lookups_are_exact_and_never_fall_back_to_another_scope() {
+        let mut settings = AppSettings {
+            active_subscription_id: Some("unavailable".into()),
+            subscriptions: ["a", " a ", "b"]
+                .map(|id| SubscriptionMeta {
+                    id: id.into(),
+                    name: id.into(),
+                    ..Default::default()
+                })
+                .into(),
+            ..Default::default()
+        };
+        assert!(settings.active_subscription().is_none());
+        assert!(settings.subscription(BOOTSTRAP_RULE_SCOPE).is_none());
+        assert!(settings.subscription_mut("A").is_none());
+        settings.active_subscription_id = Some(" a ".into());
+        settings.subscription_mut(" a ").unwrap().name = "only this one".into();
+        assert_eq!(
+            settings.active_subscription().unwrap().name,
+            "only this one"
+        );
+        assert_eq!(settings.subscription("a").unwrap().name, "a");
+        settings.delete_subscription(" a ");
+        assert_eq!(settings.active_subscription().unwrap().id, "a");
+        assert!(settings.subscription(" a ").is_none());
+    }
+
+    #[test]
+    fn normalized_credentials_include_long_suffixes_and_preserve_field_kind() {
+        for key in [
+            "Private_Key_Passphrase",
+            "PRIVATE-KEY-PASSPHRASE",
+            "unusually_long_obfuscated_prefix_TOKEN",
+            "PRe_ShARed_KeY",
+        ] {
+            let text = format!("订阅 {key}: value");
+            assert_eq!(credential_start(&text), Some("订阅 ".len()));
+            assert!(alias_repeats_credential_field("value", key, "value"));
+        }
+        assert!(alias_repeats_credential_field(
+            "abc",
+            "Proxy_Authorization",
+            "Bearer abc"
+        ));
+        assert!(alias_repeats_credential_field("abc", "Auth_Str", "u:abc"));
+        assert!(!alias_repeats_credential_field(
+            "abc",
+            "obfs_password",
+            "u:abc"
+        ));
+        assert!(!alias_repeats_credential_field(
+            "abc",
+            "not-a-password",
+            "abc"
+        ));
+    }
+
+    #[test]
+    fn duplicate_numbers_respect_pins_even_after_the_last_number_saturates() {
+        let mut settings = AppSettings::default();
+        for (id, number) in [("a", None), ("b", Some(usize::MAX - 1)), ("c", None)] {
+            settings.subscriptions.push(SubscriptionMeta {
+                id: id.into(),
+                name: "Test".into(),
+                display_number: number,
+                ..Default::default()
+            });
+        }
+        let label = format!("Test · {}", usize::MAX);
+        assert_eq!(
+            settings.subscription_label(&settings.subscriptions[0]),
+            label
+        );
+        assert_eq!(
+            settings.subscription_label(&settings.subscriptions[2]),
+            label
+        );
+        settings.delete_subscription("b");
+        assert!(
+            settings
+                .subscriptions
+                .iter()
+                .all(|s| s.display_number == Some(usize::MAX))
+        );
+    }
 
     #[test]
     fn subscription_import_recognizes_links_profiles_and_paths_before_dispatch() {
@@ -1544,6 +1501,36 @@ mod tests {
         assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "家");
         cfg.rename_subscription("c", "工作".into());
         assert_eq!(cfg.subscription_label(&cfg.subscriptions[1]), "工作 · 3");
+    }
+
+    #[test]
+    fn name_suffix_fills_the_first_gap_without_normalizing_unrelated_labels() {
+        let mut settings = AppSettings::default();
+        let sub = |label: String| SubscriptionMeta {
+            name: label,
+            ..Default::default()
+        };
+        let base = "测试 (2)";
+        for extra in [
+            "",
+            " (+2)",
+            " (02)",
+            " (-2)",
+            " (2) ",
+            " (184467440737095516160)",
+            " ( 2)",
+            " (2)extra",
+        ] {
+            settings.subscriptions.push(sub(format!("{base}{extra}")));
+        }
+        assert_eq!(settings.unique_subscription_name(base), "测试 (2) (2)");
+        for n in (2..=522).rev().filter(|n| *n != 260) {
+            settings.subscriptions.push(sub(format!("{base} ({n})")));
+        }
+        assert_eq!(settings.unique_subscription_name(base), "测试 (2) (260)");
+        settings.subscriptions.push(sub("测试 (2) (260)".into()));
+        assert_eq!(settings.unique_subscription_name(base), "测试 (2) (523)");
+        assert_eq!(settings.unique_subscription_name("测试"), "测试");
     }
 
     #[test]
@@ -1706,6 +1693,14 @@ mod tests {
     }
 
     #[test]
+    fn fresh_settings_match_legacy_defaults_without_running_a_migration() {
+        let fresh = AppSettings::default();
+        assert_eq!(fresh, AppSettings::from(RawAppSettings::default()));
+        assert_eq!(fresh.system_proxy_bypass, default_system_proxy_bypass());
+        assert!(fresh.subscription_states.is_empty());
+    }
+
+    #[test]
     fn settings_auto_check_app_update_defaults_to_true() {
         assert!(AppSettings::default().auto_check_app_update);
         assert!(default_auto_check_app_update());
@@ -1865,6 +1860,33 @@ mod tests {
                 .expect("null dns_strategy must deserialize cleanly");
         assert_eq!(parsed_null.dns_strategy, DnsConfigStrategy::Subscription);
         assert_eq!(parsed_null.dns_upstream, DEFAULT_DNS_UPSTREAM);
+    }
+
+    #[test]
+    fn clearing_one_scope_field_preserves_explicit_empty_legacy_lists() {
+        use serde::de::value::{Error, MapDeserializer};
+
+        let maps = [(
+            "node_recents",
+            BTreeMap::from([("a", Vec::<String>::new())]),
+        )];
+        let mut settings =
+            AppSettings::deserialize(MapDeserializer::<_, Error>::new(maps.into_iter())).unwrap();
+        settings.active_subscription_id = Some("a".into());
+        settings.toggle_favorite_node("node");
+        settings.toggle_favorite_node("node");
+        assert_eq!(
+            settings.subscription_states["a"].node_recents,
+            Some(Vec::new())
+        );
+        settings.active_subscription_id = None;
+        settings.toggle_favorite_node("other");
+        settings.toggle_favorite_node("other");
+        assert!(
+            !settings
+                .subscription_states
+                .contains_key(BOOTSTRAP_RULE_SCOPE)
+        );
     }
 
     #[test]
@@ -2112,6 +2134,78 @@ mod tests {
     }
 
     #[test]
+    fn loaded_bypass_counts_only_distinct_valid_entries_and_editor_reports_first_error() {
+        let max = MAX_SYSTEM_PROXY_BYPASS_ENTRIES;
+        let mut entries = vec![" -flag".into(), "EMPTY".into(), "a\tb".into(), " ".into()];
+        for i in 0..=max {
+            entries.extend([format!(" Site-{i} "), format!("site-{i}"), "a b".into()]);
+        }
+        let cleaned = sanitize_loaded_system_proxy_bypass(entries);
+        let expected: Vec<_> = (0..max).map(|i| format!("Site-{i}")).collect();
+        assert_eq!(cleaned, expected);
+        let mut strict = cleaned;
+        strict.push("site-0".into());
+        assert_eq!(
+            validate_system_proxy_bypass_entries(&strict).unwrap(),
+            expected
+        );
+        strict.push("-flag".into());
+        assert_eq!(
+            validate_system_proxy_bypass_entries(&strict),
+            Err(SystemProxyBypassError::LeadingHyphen {
+                entry: "-flag".into()
+            })
+        );
+        strict.insert(max, "another".into());
+        assert_eq!(
+            parse_system_proxy_bypass_input(&strict.join(",")),
+            Err(SystemProxyBypassError::TooManyEntries {
+                count: max + 1,
+                max
+            })
+        );
+    }
+
+    #[test]
+    fn six_sparse_maps_keep_explicit_empty_values_until_their_own_cleanup() {
+        let scope = BOOTSTRAP_RULE_SCOPE;
+        let mut settings = AppSettings::from(RawAppSettings {
+            rule_overlays: BTreeMap::from([(scope.into(), RuleOverlay::default())]),
+            usage_estimates: BTreeMap::from([(scope.into(), StatsUsageConfig::default())]),
+            proxy_group_orders: BTreeMap::from([(scope.into(), vec![])]),
+            node_favorites: BTreeMap::from([(scope.into(), vec![])]),
+            node_recents: BTreeMap::from([(scope.into(), vec![])]),
+            dialer_overrides: BTreeMap::from([(scope.into(), BTreeMap::new())]),
+            last_session_outbound_mode: Some("  DiReCT ".into()),
+            ..RawAppSettings::default()
+        });
+        assert_eq!(
+            settings.last_session_outbound_mode,
+            Some(OutboundMode::Direct)
+        );
+        let stored = &settings.subscription_states[scope];
+        assert_eq!(stored.rule_overlay, Some(RuleOverlay::default()));
+        assert_eq!(stored.usage_estimate, Some(StatsUsageConfig::default()));
+        assert_eq!(stored.proxy_group_order, Some(vec![]));
+        assert_eq!(stored.node_favorites, Some(vec![]));
+        assert_eq!(stored.node_recents, Some(vec![]));
+        assert_eq!(stored.dialer_overrides, Some(BTreeMap::new()));
+        settings.active_subscription_id = Some("other".into());
+        settings.prune_empty_rule_overlay(None);
+        settings.prune_default_usage_estimate(None);
+        settings.remove_dialer_override(scope, "unused");
+        settings.remove_usage_estimate("missing");
+        settings.set_proxy_group_order(vec![]);
+        let stored = &settings.subscription_states[scope];
+        assert_eq!(stored.proxy_group_order, Some(vec![]));
+        assert_eq!(stored.node_favorites, Some(vec![]));
+        assert_eq!(stored.node_recents, Some(vec![]));
+        assert!(stored.rule_overlay.is_none() && stored.usage_estimate.is_none());
+        assert!(stored.dialer_overrides.is_none());
+        assert_eq!(settings.subscription_states.len(), 1);
+    }
+
+    #[test]
     fn legacy_and_explicit_empty_system_proxy_bypass_deserialize_compatibly() {
         use serde::de::Deserialize;
         use serde::de::value::{Error as DeError, MapDeserializer};
@@ -2173,5 +2267,32 @@ mod tests {
             summarize_system_proxy_bypass(&default_system_proxy_bypass()),
             "127.0.0.1, localhost, *.local 等 9 项"
         );
+    }
+
+    #[test]
+    fn missing_explicit_scope_edits_do_not_redirect_to_an_active_list() {
+        let mut settings = AppSettings {
+            active_subscription_id: Some("live".into()),
+            ..Default::default()
+        };
+        settings.record_recent_node("a");
+        settings.set_proxy_group_order(vec!["g".into()]);
+        settings.toggle_favorite_node("x");
+        let live = settings.subscription_states["live"].clone();
+        settings.active_subscription_id = Some("  ".into());
+        settings.record_recent_node("bootstrap");
+        settings.remove_dialer_override("missing", "exit");
+        settings.remove_usage_estimate("missing");
+        settings.prune_default_usage_estimate(None);
+        settings.prune_empty_rule_overlay(Some("missing"));
+        assert_eq!(settings.subscription_states.len(), 2);
+        assert_eq!(settings.subscription_states["live"], live);
+        assert_eq!(settings.recent_nodes(), ["bootstrap"]);
+        settings.active_subscription_id = Some("live".into());
+        settings.record_recent_node("b");
+        settings.record_recent_node("a");
+        assert_eq!(settings.recent_nodes(), ["a", "b"]);
+        assert_eq!(settings.proxy_group_order(), ["g"]);
+        assert_eq!(settings.favorite_nodes(), ["x"]);
     }
 }

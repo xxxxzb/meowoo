@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use futures_util::StreamExt as _;
+use crate::util::ProxyRoute;
 
 const TRACE_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
 const MAX_BODY_BYTES: usize = 4096;
@@ -18,8 +18,7 @@ pub struct ExitIpLookup {
 }
 
 pub async fn lookup_exit_ip(mixed_port: u16) -> Option<ExitIpLookup> {
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}")).ok()?;
-    let client = build_exit_ip_client(Some(proxy))?;
+    let client = build_exit_ip_client(ProxyRoute::LoopbackMixedPort(mixed_port))?;
     fetch_exit_ip_from_url(&client, TRACE_URL).await
 }
 
@@ -28,10 +27,7 @@ pub async fn check_site(mixed_port: u16, domain: &str) -> meowoo_model::diagnosi
     let Some(host) = hostname(domain) else {
         return SiteResult::Unreachable;
     };
-    let Some(client) = reqwest::Proxy::all(format!("http://127.0.0.1:{mixed_port}"))
-        .ok()
-        .and_then(|proxy| build_exit_ip_client(Some(proxy)))
-    else {
+    let Some(client) = build_exit_ip_client(ProxyRoute::LoopbackMixedPort(mixed_port)) else {
         return SiteResult::Unreachable;
     };
     match client.head(format!("https://{host}/")).send().await {
@@ -41,15 +37,14 @@ pub async fn check_site(mixed_port: u16, domain: &str) -> meowoo_model::diagnosi
     }
 }
 
-fn build_exit_ip_client(proxy: Option<reqwest::Proxy>) -> Option<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+fn build_exit_ip_client(route: ProxyRoute) -> Option<reqwest::Client> {
+    route
+        .client_builder()
+        .ok()?
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(8));
-    builder = match proxy {
-        Some(p) => builder.proxy(p),
-        None => builder.no_proxy(),
-    };
-    builder.build().ok()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .ok()
 }
 
 async fn fetch_exit_ip_from_url(client: &reqwest::Client, url: &str) -> Option<ExitIpLookup> {
@@ -57,42 +52,25 @@ async fn fetch_exit_ip_from_url(client: &reqwest::Client, url: &str) -> Option<E
     if !resp.status().is_success() {
         return None;
     }
-    if resp
-        .content_length()
-        .is_some_and(|len| len > MAX_BODY_BYTES as u64)
-    {
-        return None;
-    }
-    let mut buf = Vec::with_capacity(512);
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.ok()?;
-        if buf.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-            return None;
-        }
-        buf.extend_from_slice(&chunk);
-    }
+    let buf = crate::util::bounded_body(resp, MAX_BODY_BYTES)
+        .await
+        .ok()??;
     parse_trace(&String::from_utf8_lossy(&buf))
 }
 
 #[must_use]
 pub fn parse_trace(body: &str) -> Option<ExitIpLookup> {
-    let mut ip: Option<String> = None;
-    let mut loc: Option<String> = None;
-    for line in body.lines() {
-        if let Some(val) = line.strip_prefix("ip=") {
-            let trimmed = val.trim();
-            if trimmed.parse::<IpAddr>().is_ok() {
-                ip = Some(trimmed.to_string());
-            }
-        } else if let Some(val) = line.strip_prefix("loc=") {
-            let code = val.trim().to_ascii_uppercase();
-            if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
-                loc = Some(code);
-            }
-        }
-    }
-    let ip = ip?;
+    let field = |prefix: &'static str| {
+        body.lines()
+            .rev()
+            .filter_map(move |line| line.strip_prefix(prefix).map(str::trim))
+    };
+    let ip = field("ip=")
+        .find(|s| s.parse::<IpAddr>().is_ok())?
+        .to_owned();
+    let loc = field("loc=")
+        .find(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(str::to_ascii_uppercase);
     let location_label = loc.as_deref().map(country_name_zh).map(String::from);
     Some(ExitIpLookup {
         ip,
@@ -155,6 +133,51 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn trace_uses_the_last_valid_ip_and_location_independently() {
+        let trace = "ip=192.0.2.1\nloc=JP\nloc= tW \r\nip= 2001:db8::7 \r\n\
+                     loc=USA\nloc=é\nloc=1A\nip=192.0.2.2:80\notherip=192.0.2.3\n";
+        assert_eq!(
+            parse_trace(trace),
+            Some(ExitIpLookup {
+                ip: "2001:db8::7".into(),
+                country_code: Some("TW".into()),
+                location_label: Some("中国台湾".into()),
+            })
+        );
+        assert_eq!(
+            parse_trace("ip=192.0.2.4\nloc=??\n"),
+            Some(ExitIpLookup {
+                ip: "192.0.2.4".into(),
+                country_code: None,
+                location_label: None,
+            })
+        );
+    }
+
+    #[test]
+    fn trace_localizes_known_codes_and_preserves_unknown_codes() {
+        for (code, label) in [
+            ("JP", "日本"),
+            ("HK", "中国香港"),
+            ("SG", "新加坡"),
+            ("US", "美国"),
+            ("TW", "中国台湾"),
+            ("GB", "英国"),
+            ("DE", "德国"),
+            ("NL", "荷兰"),
+            ("FR", "法国"),
+            ("KR", "韩国"),
+            ("CN", "中国"),
+            ("ZZ", "海外节点"),
+        ] {
+            let trace = format!("ip=203.0.113.2\nloc={}\n", code.to_ascii_lowercase());
+            let lookup = parse_trace(&trace).unwrap();
+            assert_eq!(lookup.country_code.as_deref(), Some(code));
+            assert_eq!(lookup.location_label.as_deref(), Some(label), "{code}");
+        }
     }
 
     #[test]
@@ -243,7 +266,7 @@ mod tests {
             }
         });
 
-        let client = build_exit_ip_client(None).expect("exit ip client");
+        let client = build_exit_ip_client(ProxyRoute::Direct).expect("exit ip client");
 
         let ok = fetch_exit_ip_from_url(&client, &format!("http://127.0.0.1:{port}/ok"))
             .await

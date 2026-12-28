@@ -196,12 +196,7 @@ async fn foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_te
         vec![],
     )));
     let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off);
-    coord.enqueue(SysproxyIntent::Enable {
-        port: active_port.get(),
-        force: false,
-        origin: SysproxyIntentOrigin::User,
-        bypass: meowoo_model::default_system_proxy_bypass(),
-    });
+    coord.request_toggle(active_port.get());
     drive_coord_until_idle(&mut coord, &emit).await;
     assert_eq!(
         inspect_sysproxy(&svc, active_port.get()).await.unwrap(),
@@ -347,7 +342,7 @@ async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_o
     };
     save_settings(&dirs, &settings).unwrap();
 
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(32);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(32);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_deps(
         BackendDeps {
@@ -435,7 +430,7 @@ async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_o
     let _ = unrelated.kill();
     let _ = unrelated.wait();
 
-    cmd_tx.send(UiCommand::Quit).expect("quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("actor shutdown timeout")

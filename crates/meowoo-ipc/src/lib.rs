@@ -26,10 +26,7 @@ pub use framing::{
     encode_frame, encode_frame_with_limit, read_frame, read_frame_with_limit, write_frame,
     write_frame_with_limit,
 };
-pub use socket_path::{
-    MACOS_SUN_PATH_LIMIT, MAX_UNIX_SOCKET_PATH_BYTES, UI_SOCKET_FILENAME, encoded_path_len,
-    resolve_ui_socket_path, resolve_ui_socket_path_with_fallback_dir,
-};
+pub use socket_path::*;
 
 /// Bump whenever IPC message schemas, framing, or handshake semantics change incompatibly.
 pub const PROTOCOL_VERSION: u32 = 4;
@@ -124,6 +121,13 @@ impl IpcMessage {
         }
     }
 
+    fn unexpected(&self, expected: &'static str) -> IpcError {
+        IpcError::UnexpectedHandshake {
+            expected,
+            actual: self.kind_name(),
+        }
+    }
+
     /// Returns a stable diagnostic tag name for this message variant.
     #[must_use]
     pub const fn kind_name(&self) -> &'static str {
@@ -175,19 +179,8 @@ pub fn validate_hello(msg: &IpcMessage) -> Result<ClientRole, IpcError> {
         IpcMessage::Hello {
             protocol_version,
             role,
-        } => {
-            if *protocol_version != PROTOCOL_VERSION {
-                return Err(IpcError::VersionMismatch {
-                    received: *protocol_version,
-                    expected: PROTOCOL_VERSION,
-                });
-            }
-            Ok(*role)
-        }
-        other => Err(IpcError::UnexpectedHandshake {
-            expected: "hello",
-            actual: other.kind_name(),
-        }),
+        } => check_version(*protocol_version, *role),
+        other => Err(other.unexpected("hello")),
     }
 }
 
@@ -201,19 +194,8 @@ pub fn validate_welcome(msg: &IpcMessage) -> Result<&AppState, IpcError> {
         IpcMessage::Welcome {
             protocol_version,
             state,
-        } => {
-            if *protocol_version != PROTOCOL_VERSION {
-                return Err(IpcError::VersionMismatch {
-                    received: *protocol_version,
-                    expected: PROTOCOL_VERSION,
-                });
-            }
-            Ok(state.as_ref())
-        }
-        other => Err(IpcError::UnexpectedHandshake {
-            expected: "welcome",
-            actual: other.kind_name(),
-        }),
+        } => check_version(*protocol_version, state.as_ref()),
+        other => Err(other.unexpected("welcome")),
     }
 }
 
@@ -223,22 +205,25 @@ pub fn validate_welcome(msg: &IpcMessage) -> Result<&AppState, IpcError> {
 /// Returns [`IpcError::UnexpectedHandshake`] if `msg` is not `Welcome`, or
 /// [`IpcError::VersionMismatch`] if `protocol_version != PROTOCOL_VERSION`.
 pub fn into_welcome_state(msg: IpcMessage) -> Result<AppState, IpcError> {
+    Ok(*into_welcome_box(msg)?)
+}
+
+fn into_welcome_box(msg: IpcMessage) -> Result<Box<AppState>, IpcError> {
     match msg {
         IpcMessage::Welcome {
             protocol_version,
             state,
-        } => {
-            if protocol_version != PROTOCOL_VERSION {
-                return Err(IpcError::VersionMismatch {
-                    received: protocol_version,
-                    expected: PROTOCOL_VERSION,
-                });
-            }
-            Ok(*state)
-        }
-        other => Err(IpcError::UnexpectedHandshake {
-            expected: "welcome",
-            actual: other.kind_name(),
-        }),
+        } => check_version(protocol_version, state),
+        other => Err(other.unexpected("welcome")),
     }
+}
+
+fn check_version<T>(received: u32, value: T) -> Result<T, IpcError> {
+    if received != PROTOCOL_VERSION {
+        return Err(IpcError::VersionMismatch {
+            received,
+            expected: PROTOCOL_VERSION,
+        });
+    }
+    Ok(value)
 }

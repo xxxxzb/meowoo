@@ -32,6 +32,28 @@ async fn failed_settings_save_restores_authoritative_snapshot_and_reports_error(
     );
 }
 
+#[tokio::test]
+async fn bypass_save_failure_restores_owned_list_and_leaves_system_proxy_idle() {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(temp.path().into());
+    std::fs::create_dir(&dirs.settings_json).unwrap();
+    let (emit, events) = test_emitter();
+    let mut rt = isolated_runtime(&dirs, &AppSettings::default(), &Default::default(), &emit);
+    rt.settings.system_proxy_bypass = vec!["old.example".into()];
+    let original = rt.settings.clone();
+    let buffer = rt.settings.system_proxy_bypass.as_ptr();
+    rt.handle_command(UiCommand::SetSystemProxyBypass(vec!["new.example".into()]))
+        .await;
+    assert_eq!(rt.settings, original);
+    assert_eq!(rt.settings.system_proxy_bypass.as_ptr(), buffer);
+    assert!(!rt.sysproxy_coord.is_busy());
+    assert!(
+        matches!(events.try_recv(), Ok(BackendEvent::Toast(t)) if t.title.contains("保存设置失败"))
+    );
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(saved)) if *saved == original));
+    assert!(events.try_recv().is_err());
+}
+
 #[test]
 fn settings_json_accepts_explicit_null_dns_strategy() {
     let raw = r#"{"dns_strategy": null, "dns_upstream": "https://1.1.1.1/dns-query"}"#;
@@ -397,8 +419,7 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
         mode: OutboundMode::Rule,
         machine,
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper: isolated_helper(),
         client: Some(CoreClient::new(ControlEndpoint::Tcp(addr), None)),
         streams: StreamSupervisor::new(),
@@ -409,7 +430,7 @@ async fn settings_json_is_0600_and_rule_and_port_persist_failures_roll_back() {
         app_updater: AppUpdateRuntime::new(&dirs, false, false, &emit),
         core_updates: CoreUpdateJobs::default(),
         subscriptions: SubscriptionJobs::default(),
-        rule_provider_refresh: None,
+        queries: QueryJobs::default(),
         shutdown: CancellationToken::new(),
         emit: Arc::clone(&emit),
     };
@@ -484,4 +505,341 @@ async fn failed_privacy_write_keeps_resident_private_until_explicit_exit() {
     std::fs::remove_dir(&dirs.settings_json).unwrap();
     rt.handle_command(UiCommand::SetPrivacyMode(false)).await;
     assert!(!rt.settings.privacy_mode);
+}
+
+#[tokio::test]
+async fn failed_bulk_edit_restores_the_original_allocation_before_publishing() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    rt.settings.system_proxy_bypass = vec!["original.test".into()];
+    let buffer = rt.settings.system_proxy_bypass.as_ptr();
+    let before = rt.settings.clone();
+    std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+    assert!(!rt.edit_settings(|next| {
+        next.system_proxy_bypass.clear();
+        next.ipv6 = !next.ipv6;
+    }));
+    assert_eq!(rt.settings, before);
+    assert_eq!(rt.settings.system_proxy_bypass.as_ptr(), buffer);
+    assert!(
+        matches!(events.try_recv(), Ok(BackendEvent::Toast(t)) if t.level == ToastLevel::Error)
+    );
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if *s == before));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn empty_profile_rejection_precedes_probe_cancellation_and_disk_writes() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    let before = rt.settings.clone();
+    let exit = rt.streams.begin_exit_probe();
+    let site = rt.streams.begin_site_probe();
+    std::fs::write(&rt.dirs.config_yaml, "mode: direct").unwrap();
+    let mut next = before.clone();
+    next.ipv6 = !before.ipv6;
+    assert!(
+        rt.commit_settings(next, SettingsChange::ActivateImport(" \n"))
+            .await
+            .is_none()
+    );
+    assert!(!exit.is_cancelled() && !site.is_cancelled());
+    assert_eq!(rt.settings, before);
+    assert_eq!(
+        std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(),
+        "mode: direct"
+    );
+    assert!(!rt.dirs.settings_json.exists());
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Toast(t))
+        if t.level == ToastLevel::Error && t.title == "应用配置失败（已保留旧配置）"
+        && t.summary.as_deref() == Some("订阅配置为空，请重新同步或导入订阅") && t.detail.is_none()));
+    assert!(events.try_recv().is_err());
+}
+
+fn prefixed_bootstrap_rules() -> meowoo_model::RulesSnapshot {
+    use meowoo_model::{RuleEntry, RulesSnapshot};
+    RulesSnapshot {
+        rules: vec![
+            RuleEntry {
+                rule_type: "Domain".into(),
+                payload: "local.test".into(),
+                proxy: "DIRECT".into(),
+                ..Default::default()
+            },
+            RuleEntry {
+                index: 1,
+                rule_type: "Match".into(),
+                proxy: "节点选择".into(),
+                ..Default::default()
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn same_index_move_still_checks_locked_and_stale_slots_without_writing() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    rt.system_hosts.routing_domains.push("local.test".into());
+    let initial = rt.settings.clone();
+    let rules = prefixed_bootstrap_rules();
+    let snapshot = rules.clone();
+    let (core, server) = live_backend_update_rules::rule_server(move |request| {
+        assert!(request.starts_with("GET /rules "));
+        Some(snapshot.clone())
+    })
+    .await;
+    rt.client = Some(core);
+    for index in [0, 2, 1] {
+        rt.edit_rule(
+            RuleEdit::Move {
+                from: index,
+                to: index,
+            },
+            None,
+        )
+        .await;
+        let first = events.try_recv().unwrap();
+        match index {
+            0 => assert!(
+                matches!(first, BackendEvent::Toast(t) if t.level == ToastLevel::Info && t.title.contains("hosts"))
+            ),
+            2 => assert!(
+                matches!(first, BackendEvent::Toast(t) if t.level == ToastLevel::Warning && t.title.contains("重新加载配置"))
+            ),
+            _ => assert!(matches!(
+                first,
+                BackendEvent::RouteChanged {
+                    selection_complete: false
+                }
+            )),
+        }
+        assert!(matches!(events.try_recv(), Ok(BackendEvent::Rules(r)) if r == rules));
+        assert!(events.try_recv().is_err());
+    }
+    assert_eq!(rt.settings, initial);
+    assert!(!rt.dirs.settings_json.exists());
+    assert!(!rt.dirs.config_yaml.exists());
+    server.abort();
+}
+
+#[tokio::test]
+async fn toggling_a_managed_rule_preserves_the_locked_hosts_prefix_and_yaml() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    rt.system_hosts.routing_domains.push("local.test".into());
+    let yaml = "rules: ['DOMAIN,local.test,DIRECT', 'MATCH,节点选择']\n";
+    std::fs::write(&rt.dirs.config_yaml, yaml).unwrap();
+    let mut live = prefixed_bootstrap_rules();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let (client, server) = live_backend_update_rules::rule_server(move |request| {
+        log.lock().unwrap().push(request.to_owned());
+        if request.starts_with("PATCH /rules/disable ") {
+            live.rules[1].extra.disabled = true;
+        }
+        Some(live.clone())
+    })
+    .await;
+    rt.client = Some(client);
+    rt.edit_rule(
+        RuleEdit::Toggle {
+            index: 1,
+            disabled: true,
+        },
+        None,
+    )
+    .await;
+    server.abort();
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].starts_with("GET /rules "));
+    assert!(requests[1].starts_with("PATCH /rules/disable "));
+    assert!(requests[2].starts_with("GET /rules "));
+    let (_, body) = requests[1].split_once("\r\n\r\n").unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(body).unwrap(),
+        serde_json::json!({"1":true})
+    );
+    assert_eq!(std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(), yaml);
+    let saved: AppSettings =
+        serde_json::from_slice(&std::fs::read(&rt.dirs.settings_json).unwrap()).unwrap();
+    assert_eq!(saved, rt.settings);
+    assert_eq!(saved.active_rule_overlay().unwrap().disabled_rules.len(), 1);
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if *s == saved));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(BackendEvent::RouteChanged {
+            selection_complete: false
+        })
+    ));
+    let mut expected = prefixed_bootstrap_rules();
+    expected.rules[1].extra.disabled = true;
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Rules(s)) if s == expected));
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn edits_keep_duplicate_identity_when_final_is_hidden_and_hosts_are_locked() {
+    use meowoo_model::{RuleRef, RulesSnapshot};
+    use serde_json::json;
+    let (_tmp, mut rt, events) = validated_runtime();
+    rt.settings.active_subscription_id = Some("work".into());
+    rt.system_hosts.routing_domains.push("local.test".into());
+    let duplicate = "DOMAIN,a,DIRECT";
+    let profile = format!("rules: ['{duplicate}', 'FINAL,DIRECT', '{duplicate}', 'MATCH,REJECT']");
+    std::fs::write(rt.dirs.profile_path("work"), &profile).unwrap();
+    let yaml = rt.render_active(Some(&profile), false).unwrap();
+    std::fs::write(&rt.dirs.config_yaml, &yaml).unwrap();
+    let mut live: RulesSnapshot = serde_json::from_value(json!({"rules": [
+        {"index":0,"type":"Domain","payload":"local.test","proxy":"DIRECT"},
+        {"index":1,"type":"Domain","payload":"a","proxy":"DIRECT"},
+        {"index":2,"type":"Domain","payload":"a","proxy":"DIRECT"},
+        {"index":3,"type":"Match","proxy":"REJECT"}
+    ]}))
+    .unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = requests.clone();
+    let (client, server) = live_backend_update_rules::rule_server(move |request| {
+        let method = request.split_whitespace().next().unwrap();
+        log.lock().unwrap().push(method.to_owned());
+        match method {
+            "PATCH" => {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                let patch: serde_json::Value = serde_json::from_str(body).unwrap();
+                let index = if live.rules[1].rule_type == "Match" {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!(patch, json!({(index.to_string()):true}));
+                live.rules[index].extra.disabled = true;
+            }
+            "PUT" => {
+                live.rules[2].extra.disabled = false;
+                live.rules[1..].rotate_right(1);
+                for (i, row) in live.rules.iter_mut().enumerate() {
+                    row.index = i;
+                }
+            }
+            "GET" => {}
+            _ => panic!("{request}"),
+        }
+        Some(live.clone())
+    })
+    .await;
+    rt.client = Some(client);
+    rt.edit_rule(
+        RuleEdit::Toggle {
+            index: 2,
+            disabled: true,
+        },
+        None,
+    )
+    .await;
+    assert_eq!(std::fs::read_to_string(&rt.dirs.config_yaml).unwrap(), yaml);
+    rt.edit_rule(RuleEdit::Move { from: 3, to: 1 }, None).await;
+    server.abort();
+    let events = drain_events(&events);
+    assert!(
+        !events.iter().any(|e| matches!(e, BackendEvent::Toast(_))),
+        "{events:?}"
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        ["GET", "PATCH", "GET", "GET", "PUT", "GET", "PATCH", "GET"]
+    );
+    assert_eq!(
+        rt.settings.active_rule_overlay().unwrap().disabled_rules,
+        [RuleRef::new(duplicate, 1)]
+    );
+    let saved = std::fs::read_to_string(&rt.dirs.config_yaml).unwrap();
+    assert_eq!(
+        extract_base_rules(Some(&saved)).unwrap(),
+        [
+            "DOMAIN,local.test,DIRECT",
+            "MATCH,REJECT",
+            duplicate,
+            "FINAL,DIRECT",
+            duplicate
+        ]
+    );
+    assert_eq!(
+        std::fs::read_to_string(rt.dirs.profile_path("work")).unwrap(),
+        profile
+    );
+}
+
+#[tokio::test]
+async fn disabling_a_fallback_repositions_a_move_with_a_missing_anchor() {
+    use meowoo_model::{RuleRef, RulesSnapshot, rule_overlay::RuleMove};
+    use serde_json::json;
+    let (_tmp, mut rt, events) = validated_runtime();
+    rt.settings.active_subscription_id = Some("work".into());
+    let profile = "rules: ['MATCH,DIRECT', 'MATCH,REJECT', 'DOMAIN,a,DIRECT']";
+    std::fs::write(rt.dirs.profile_path("work"), profile).unwrap();
+    let overlay = rt.settings.active_rule_overlay_mut();
+    overlay.moves.push(RuleMove {
+        rule: RuleRef::new("DOMAIN,a,DIRECT", 0),
+        placement: RulePlacement::Before {
+            anchor: RuleRef::new("MATCH,removed", 0),
+        },
+    });
+    let yaml = rt.render_active(Some(profile), false).unwrap();
+    std::fs::write(&rt.dirs.config_yaml, &yaml).unwrap();
+    let mut live: RulesSnapshot = serde_json::from_value(json!({"rules": [
+        {"index":0,"type":"Domain","payload":"a","proxy":"DIRECT"},
+        {"index":1,"type":"Match","proxy":"DIRECT"},
+        {"index":2,"type":"Match","proxy":"REJECT"}
+    ]}))
+    .unwrap();
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let log = methods.clone();
+    let (client, server) = live_backend_update_rules::rule_server(move |request| {
+        let method = request.split_whitespace().next().unwrap();
+        log.lock().unwrap().push(method.to_owned());
+        match method {
+            "PUT" => {
+                live.rules.swap(0, 1);
+                live.rules[0].index = 0;
+                live.rules[1].index = 1;
+            }
+            "PATCH" => {
+                let (_, body) = request.split_once("\r\n\r\n").unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                    json!({"0": true})
+                );
+                live.rules[0].extra.disabled = true;
+            }
+            "GET" => {}
+            _ => panic!("{request}"),
+        }
+        Some(live.clone())
+    })
+    .await;
+    rt.client = Some(client);
+    rt.edit_rule(
+        RuleEdit::Toggle {
+            index: 1,
+            disabled: true,
+        },
+        None,
+    )
+    .await;
+    server.abort();
+    let events = drain_events(&events);
+    assert!(
+        !events.iter().any(|e| matches!(e, BackendEvent::Toast(_))),
+        "{events:?}"
+    );
+    assert_eq!(
+        *methods.lock().unwrap(),
+        ["GET", "PUT", "GET", "PATCH", "GET"]
+    );
+    let saved = std::fs::read_to_string(&rt.dirs.config_yaml).unwrap();
+    assert_eq!(
+        extract_base_rules(Some(&saved)).unwrap(),
+        ["MATCH,DIRECT", "DOMAIN,a,DIRECT", "MATCH,REJECT"]
+    );
+    assert_eq!(
+        rt.settings.active_rule_overlay().unwrap().disabled_rules,
+        [RuleRef::new("MATCH,DIRECT", 0)]
+    );
 }

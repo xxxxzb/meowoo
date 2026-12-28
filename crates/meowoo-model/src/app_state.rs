@@ -1,6 +1,9 @@
 //! Shared read-model (`AppState`), UI-to-backend commands (`UiCommand`), and backend events.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +14,7 @@ use crate::api::{
     RuleProvidersSnapshot, RulesSnapshot, StatisticsSnapshot, TrafficSample,
 };
 use crate::app_update_machine::AppUpdateStatus;
-use crate::core_machine::{CoreStatus, UpgradeStage};
+use crate::core_machine::{CoreSession, CoreStatus, UpgradeStage};
 use crate::format::{classify_region, country_badge, is_fake_ip};
 use crate::rule_overlay::is_fallback;
 use crate::settings::{
@@ -19,9 +22,9 @@ use crate::settings::{
     SystemProxyState, SystemProxyTakeoverPrompt, TunStatus,
 };
 use crate::stats::{
-    ResolvedUsageView, SplitPeriodData, StatsRange, StatsState, StatsUsageConfig,
-    aggregate_connection_node_bytes, build_split_period_from_accounting, resolve_node_multiplier,
-    resolve_usage_view_with_totals,
+    ResolvedUsageView, SplitPeriodData, StatsRange, StatsRankDimension, StatsState,
+    StatsUsageConfig, aggregate_nodes, build_split_period_from_accounting, resolve_node_multiplier,
+    resolve_usage_view_with_totals, split_for_dimensions,
 };
 use crate::traffic_ledger::{TrafficAccountingSummary, TrafficRoute};
 use crate::traffic_stats::{TrafficCategory, classify_chains};
@@ -60,18 +63,16 @@ impl ToastNotice {
         summary: Option<String>,
         detail: Option<String>,
     ) -> Self {
-        let title = crate::format::redact_urls_in_text(&title.into());
-        let summary = summary
-            .map(|s| crate::format::redact_urls_in_text(&s))
-            .filter(|s| !s.trim().is_empty());
-        let detail = detail
-            .map(|d| crate::format::redact_urls_in_text(&d))
-            .filter(|d| !d.trim().is_empty());
+        use crate::format::redact_urls_in_text;
+        let redact = |text: Option<String>| {
+            text.map(|s| redact_urls_in_text(&s))
+                .filter(|s| !s.trim().is_empty())
+        };
         Self {
             level,
-            title,
-            summary,
-            detail,
+            title: redact_urls_in_text(&title.into()),
+            summary: redact(summary),
+            detail: redact(detail),
         }
     }
 }
@@ -424,145 +425,139 @@ struct ReleasedUsage {
     weighted_bytes: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AppState {
-    pub page: Page,
-    pub mode: OutboundMode,
-    pub settings: AppSettings,
-    pub app_version: String,
-    pub app_update: AppUpdateStatus,
-    pub update_restore: UpdateRestore,
-    pub focus_app_update: bool,
-    pub app_update_confirmed: bool,
-    pub core_status: CoreStatus,
-    pub core_compatibility: CompatibilityStatus,
+// Each declaration specifies how its fields enter the popover snapshot.
+macro_rules! app_state {
+    ($(
+        $(#[$meta:meta])* $vis:vis $first:ident $(, $field:ident)*: $ty:ty => $projection:ident;
+    )+) => {
+        #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct AppState {
+            $(
+                $(#[$meta])* $vis $first: $ty,
+                $($vis $field: $ty,)*
+            )+
+        }
+
+        impl AppState {
+            #[must_use]
+            pub fn empty_popover() -> Self {
+                Self {
+                    $($first: app_state!(@empty $first), $($field: app_state!(@empty $field),)*)+
+                }
+            }
+
+            #[must_use]
+            pub fn popover_snapshot(&self) -> Self {
+                Self {
+                    $(
+                        $first: app_state!(@project self.$first => $projection),
+                        $($field: app_state!(@project self.$field => $projection),)*
+                    )+
+                }
+            }
+        }
+    };
+    (@empty core_compatibility) => { CompatibilityStatus::Supported };
+    (@empty $field:ident) => { Default::default() };
+    (@project $app:ident.$field:ident => empty) => { app_state!(@empty $field) };
+    (@project $app:ident.$field:ident => keep) => { $app.$field.clone() };
+    (@project $app:ident.$field:ident => sparkline) => { sparkline(&$app.$field) };
+    (@project $app:ident.$field:ident => $method:ident) => { $app.$method() };
+}
+
+app_state! {
+    pub page: Page => empty;
+    pub mode: OutboundMode => keep;
+    pub settings: AppSettings => keep;
+    pub app_version: String => empty;
+    pub app_update: AppUpdateStatus => keep;
+    pub update_restore: UpdateRestore => keep;
+    pub focus_app_update, app_update_confirmed: bool => empty;
+    pub core_status: CoreStatus => keep;
+    pub core_compatibility: CompatibilityStatus => empty;
     /// Latest streaming byte progress of an in-flight core upgrade download.
-    pub core_upgrade_progress: Option<(u64, u64)>,
+    pub core_upgrade_progress: Option<(u64, u64)> => empty;
     /// A core update check is in flight.
-    pub core_update_checking: bool,
-    pub capabilities: CoreCapabilities,
-    pub dns_stats: Option<DnsCacheStats>,
-    pub active_port: Option<Port>,
-    pub system_proxy: SystemProxyState,
-    pub sysproxy_takeover: Option<SystemProxyTakeoverPrompt>,
-    pub tun_status: TunStatus,
-    pub helper_service: HelperServiceState,
-    pub config_path_display: String,
+    pub core_update_checking: bool => empty;
+    pub capabilities: CoreCapabilities => empty;
+    pub dns_stats: Option<DnsCacheStats> => empty;
+    pub active_port: Option<Port> => keep;
+    pub system_proxy: SystemProxyState => keep;
+    pub sysproxy_takeover: Option<SystemProxyTakeoverPrompt> => keep;
+    pub tun_status: TunStatus => keep;
+    pub helper_service: HelperServiceState => keep;
+    pub config_path_display: String => empty;
 
-    pub current_down_bps: u64,
-    pub current_up_bps: u64,
-    pub current_proxy_bps: u64,
-    pub current_direct_bps: u64,
-    pub session_down_bytes: u64,
-    pub session_up_bytes: u64,
-    pub down_history: VecDeque<u64>,
-    pub up_history: VecDeque<u64>,
-    pub proxy_history: VecDeque<u64>,
-    pub direct_history: VecDeque<u64>,
-    pub traffic_accounting: TrafficAccountingSummary,
-    pub client_memory_bytes: Option<u64>,
-    pub core_memory_bytes: Option<u64>,
-    pub memory_peak_bytes: u64,
-    pub uptime_secs: u64,
+    pub current_down_bps, current_up_bps, current_proxy_bps, current_direct_bps: u64 => keep;
+    pub session_down_bytes, session_up_bytes: u64 => empty;
+    pub down_history, up_history, proxy_history, direct_history: VecDeque<u64> => sparkline;
+    pub traffic_accounting: TrafficAccountingSummary => keep;
+    pub client_memory_bytes, core_memory_bytes: Option<u64> => empty;
+    pub memory_peak_bytes: u64 => empty;
+    pub uptime_secs: u64 => keep;
 
-    pub proxies: ProxiesSnapshot,
-    pub proxy_dialers: BTreeMap<String, String>,
-    pub statistics: StatisticsSnapshot,
-    pub connections: ConnectionsSnapshot,
-    pub rules: RulesSnapshot,
+    pub proxies: ProxiesSnapshot => keep;
+    pub proxy_dialers: BTreeMap<String, String> => empty;
+    pub statistics: StatisticsSnapshot => empty;
+    pub connections: ConnectionsSnapshot => empty;
+    pub rules: RulesSnapshot => popover_rules;
     /// Number of leading `/etc/hosts` `DIRECT` prefix rules locked at the top of `rules`.
-    pub system_hosts_rule_count: usize,
-    pub rule_providers: RuleProvidersSnapshot,
-    pub dns_results: Vec<DnsResultEntry>,
-    pub dns_answer: Option<DnsQueryAnswer>,
-    pub logs: VecDeque<LogEntry>,
-    pub exit_ip: Option<String>,
-    pub exit_location: Option<String>,
-    pub exit_country: Option<String>,
-    pub exit_checked_at: Option<u64>,
-    pub exit_pending: bool,
-    pub exit_failed: bool,
-    pub exit_request: Option<u64>,
-    pub route_revision: u64,
-    pub core_update: Option<CoreUpdateInfo>,
+    pub system_hosts_rule_count: usize => empty;
+    pub rule_providers: RuleProvidersSnapshot => empty;
+    pub dns_results: Vec<DnsResultEntry> => empty;
+    pub dns_answer: Option<DnsQueryAnswer> => empty;
+    pub logs: VecDeque<LogEntry> => empty;
+    pub exit_ip, exit_location, exit_country: Option<String> => keep;
+    pub exit_checked_at: Option<u64> => keep;
+    pub exit_pending, exit_failed: bool => keep;
+    pub exit_request: Option<u64> => keep;
+    pub route_revision: u64 => keep;
+    pub core_update: Option<CoreUpdateInfo> => empty;
 
-    pub testing_group: Option<String>,
-    pub toast: Option<ToastNotice>,
+    pub testing_group: Option<String> => empty;
+    pub toast: Option<ToastNotice> => empty;
 
-    pub stats: StatsState,
+    pub stats: StatsState => popover_stats;
 
     // Previous byte totals per connection id for delta speed calculation
-    prev_conn_bytes: BTreeMap<String, (u64, u64)>,
+    #[serde(serialize_with = "serialize_baseline")]
+    prev_conn_bytes: ConnectionTotals => empty;
     // Lightweight per-node proxy totals retained only in `popover_snapshot()` so menubar
     // local estimation stays bit-for-bit identical to main views without cloning connections.
-    popover_node_raw_bytes: Vec<(String, u64)>,
-    released_usage: Option<ReleasedUsage>,
+    popover_node_raw_bytes: Vec<NodeBytes> => popover_nodes;
+    released_usage: Option<ReleasedUsage> => keep;
+}
+
+fn sparkline(history: &VecDeque<u64>) -> VecDeque<u64> {
+    let skip = history
+        .len()
+        .saturating_sub(POPOVER_SPARKLINE_HISTORY_CAPACITY);
+    history.iter().skip(skip).copied().collect()
+}
+
+type NodeBytes = (Arc<str>, u64);
+type ConnectionTotals = HashMap<Arc<str>, (u64, u64)>;
+
+fn serialize_baseline<S: serde::Serializer>(
+    totals: &ConnectionTotals,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let mut rows: Vec<_> = totals.iter().collect();
+    rows.sort_unstable_by_key(|(key, _)| *key);
+    serializer.collect_map(rows)
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            page: Page::Overview,
-            mode: OutboundMode::Rule,
-            settings: AppSettings::default(),
             app_version: env!("CARGO_PKG_VERSION").into(),
-            app_update: AppUpdateStatus::Idle,
-            update_restore: UpdateRestore::Idle,
-            focus_app_update: false,
-            app_update_confirmed: false,
-            core_status: CoreStatus::Stopped,
-            core_compatibility: CompatibilityStatus::Supported,
-            core_upgrade_progress: None,
-            core_update_checking: false,
-            capabilities: CoreCapabilities::default(),
-            dns_stats: None,
-            active_port: None,
-            system_proxy: SystemProxyState::Off,
-            sysproxy_takeover: None,
-            tun_status: TunStatus::Off,
-            helper_service: HelperServiceState::NotInstalled,
             config_path_display: "~/Library/Application Support/Meowoo/config.yaml".into(),
-            current_down_bps: 0,
-            current_up_bps: 0,
-            current_proxy_bps: 0,
-            current_direct_bps: 0,
-            session_down_bytes: 0,
-            session_up_bytes: 0,
             down_history: VecDeque::from(vec![0; 60]),
             up_history: VecDeque::from(vec![0; 60]),
             proxy_history: VecDeque::from(vec![0; 60]),
             direct_history: VecDeque::from(vec![0; 60]),
-            traffic_accounting: TrafficAccountingSummary::default(),
-            client_memory_bytes: None,
-            core_memory_bytes: None,
-            memory_peak_bytes: 0,
-            uptime_secs: 0,
-            proxy_dialers: BTreeMap::new(),
-            proxies: ProxiesSnapshot::default(),
-            statistics: StatisticsSnapshot::default(),
-            connections: ConnectionsSnapshot::default(),
-            rules: RulesSnapshot::default(),
-            system_hosts_rule_count: 0,
-            rule_providers: RuleProvidersSnapshot::default(),
-            dns_results: Vec::new(),
-            dns_answer: None,
-            logs: VecDeque::new(),
-            exit_ip: None,
-            exit_location: None,
-            exit_country: None,
-            exit_checked_at: None,
-            exit_pending: false,
-            exit_failed: false,
-            exit_request: None,
-            route_revision: 0,
-            core_update: None,
-            testing_group: None,
-            toast: None,
-            stats: StatsState::default(),
-            prev_conn_bytes: BTreeMap::new(),
-            popover_node_raw_bytes: Vec::new(),
-            released_usage: None,
+            ..Self::empty_popover()
         }
     }
 }
@@ -576,6 +571,28 @@ impl AppState {
         }
     }
 
+    fn record_totals(&mut self, down: u64, up: u64) {
+        if down != 0 {
+            self.session_down_bytes = down
+        }
+        if up != 0 {
+            self.session_up_bytes = up
+        }
+    }
+
+    fn apply_route_config(&mut self, mode: OutboundMode, port: u16) {
+        if self.mode != mode || (port != 0 && self.active_mixed_port().get() != port) {
+            self.invalidate_route();
+        }
+        self.mode = mode;
+        if let Ok(port) = Port::try_new(port) {
+            self.active_port = Some(port);
+            if let Some(prompt) = &mut self.sysproxy_takeover {
+                prompt.our_port = port.get();
+            }
+        }
+    }
+
     /// Applies a backend event to UI state on the UI thread.
     pub fn apply_event(&mut self, event: BackendEvent) {
         match event {
@@ -584,57 +601,27 @@ impl AppState {
                 if !status.is_running() {
                     self.invalidate_route();
                 }
-                self.apply_core_status(status);
+                let previous = self.core_status.live_session();
+                self.core_status = status;
+                self.reconcile_core_session(previous);
             }
             BackendEvent::Capabilities {
                 capabilities,
                 dns_stats,
             } => {
-                self.capabilities = capabilities;
-                self.dns_stats = dns_stats;
+                (self.capabilities, self.dns_stats) = (capabilities, dns_stats);
             }
             BackendEvent::Traffic(sample) => {
-                self.current_down_bps = sample.down;
-                self.current_up_bps = sample.up;
-                if sample.down_total > 0 {
-                    self.session_down_bytes = sample.down_total;
-                }
-                if sample.up_total > 0 {
-                    self.session_up_bytes = sample.up_total;
-                }
-                if self.down_history.len() >= TRAFFIC_HISTORY_CAPACITY {
-                    self.down_history.pop_front();
-                }
-                if self.up_history.len() >= TRAFFIC_HISTORY_CAPACITY {
-                    self.up_history.pop_front();
-                }
-                self.down_history.push_back(sample.down);
-                self.up_history.push_back(sample.up);
-
-                let (proxy_bps, direct_bps) =
+                self.record_totals(sample.down_total, sample.up_total);
+                let (proxy, direct) =
                     self.split_live_throughput_bps(sample.down.saturating_add(sample.up));
-                self.current_proxy_bps = proxy_bps;
-                self.current_direct_bps = direct_bps;
-                if self.proxy_history.len() >= TRAFFIC_HISTORY_CAPACITY {
-                    self.proxy_history.pop_front();
-                }
-                if self.direct_history.len() >= TRAFFIC_HISTORY_CAPACITY {
-                    self.direct_history.pop_front();
-                }
-                self.proxy_history.push_back(proxy_bps);
-                self.direct_history.push_back(direct_bps);
+                self.record_rates(sample.down, sample.up, proxy, direct);
             }
-            BackendEvent::TrafficAccounting(summary) => {
-                self.traffic_accounting = *summary;
-            }
+            BackendEvent::TrafficAccounting(summary) => self.traffic_accounting = *summary,
             BackendEvent::ProcessMemory(mem) => {
                 self.client_memory_bytes = mem.client_bytes;
-                self.core_memory_bytes = if self.core_is_serving() {
-                    mem.core_bytes
-                } else {
-                    None
-                };
-                self.update_memory_peak();
+                self.core_memory_bytes = mem.core_bytes.filter(|_| self.core_is_serving());
+                self.memory_peak_bytes = self.memory_peak_bytes.max(self.total_memory_bytes());
             }
             BackendEvent::Statistics(stats) => {
                 self.session_down_bytes = self.session_down_bytes.max(stats.download_total);
@@ -648,81 +635,53 @@ impl AppState {
                 self.proxy_dialers = dialers;
             }
             BackendEvent::Proxies(snap) => {
-                if snap.proxies.iter().any(|(key, node)| {
-                    node.now.as_ref()
-                        != self
-                            .proxies
-                            .proxies
-                            .get(key)
-                            .and_then(|old| old.now.as_ref())
-                }) || self
-                    .proxies
-                    .proxies
-                    .keys()
-                    .any(|key| !snap.proxies.contains_key(key))
-                {
+                if snap.changes_route(&self.proxies) {
                     self.invalidate_route();
                 }
                 self.proxies = snap;
             }
             BackendEvent::GroupDelayTesting { group, testing } => {
-                if testing {
-                    self.testing_group = Some(group);
-                } else if self.testing_group.as_deref() == Some(group.as_str()) {
-                    self.testing_group = None;
+                if testing || self.testing_group.as_ref() == Some(&group) {
+                    self.testing_group = testing.then_some(group);
                 }
             }
             BackendEvent::Connections(mut snap) => {
-                snap.measure_rates(&self.prev_conn_bytes);
-                self.prev_conn_bytes = snap.byte_totals();
-                if snap.download_total > 0 {
-                    self.session_down_bytes = snap.download_total;
+                let mut next = ConnectionTotals::with_capacity(snap.connections.len());
+                for row in &mut snap.connections {
+                    let old = self.prev_conn_bytes.get_key_value(row.id.as_str());
+                    if !snap.rates_sampled {
+                        row.update_rates(old.map(|(_, totals)| *totals));
+                    }
+                    let id =
+                        old.map_or_else(|| Arc::from(row.id.as_str()), |(id, _)| Arc::clone(id));
+                    next.insert(id, (row.upload, row.download));
                 }
-                if snap.upload_total > 0 {
-                    self.session_up_bytes = snap.upload_total;
-                }
+                snap.rates_sampled = true;
+                self.prev_conn_bytes = next;
+                self.record_totals(snap.download_total, snap.upload_total);
                 self.released_usage = None;
                 self.popover_node_raw_bytes.clear();
                 self.connections = snap;
             }
-            BackendEvent::Rules(rules) => {
-                self.rules = rules;
-            }
-            BackendEvent::RuleProviders(providers) => {
-                self.rule_providers = providers;
-            }
-            BackendEvent::DnsResults(results) => {
-                self.dns_results = results;
-            }
-            BackendEvent::DnsQueryAnswer(answer) => {
-                self.dns_answer = Some(answer);
-            }
+            BackendEvent::Rules(rules) => self.rules = rules,
+            BackendEvent::RuleProviders(providers) => self.rule_providers = providers,
+            BackendEvent::DnsResults(results) => self.dns_results = results,
+            BackendEvent::DnsQueryAnswer(answer) => self.dns_answer = Some(answer),
             BackendEvent::LogsBatch(batch) => {
-                for entry in batch {
-                    self.logs.push_front(entry);
-                    while self.logs.len() > MAX_LOG_ENTRIES {
-                        self.logs.pop_back();
+                if !batch.is_empty() {
+                    self.logs
+                        .truncate(MAX_LOG_ENTRIES.saturating_sub(batch.len()));
+                    for entry in batch.into_iter().rev().take(MAX_LOG_ENTRIES).rev() {
+                        self.logs.push_front(entry);
                     }
                 }
             }
             BackendEvent::Config(cfg) => {
-                let mode = OutboundMode::parse_lenient(&cfg.mode);
-                if self.mode != mode
-                    || (cfg.mixed_port != 0 && self.active_mixed_port().get() != cfg.mixed_port)
-                {
-                    self.invalidate_route();
-                }
-                self.mode = mode;
-                if let Ok(port) = Port::try_new(cfg.mixed_port) {
-                    self.active_port = Some(port);
-                    if let Some(prompt) = &mut self.sysproxy_takeover {
-                        prompt.our_port = port.get();
-                    }
-                }
+                self.apply_route_config(OutboundMode::parse_lenient(&cfg.mode), cfg.mixed_port);
                 self.settings.allow_lan = cfg.allow_lan;
                 self.settings.log_level = LogLevel::parse_lenient(&cfg.log_level);
             }
-            BackendEvent::Settings(settings) => {
+            BackendEvent::Settings(mut settings) => {
                 if self.settings.active_subscription_id != settings.active_subscription_id {
                     self.invalidate_subscription_snapshots();
                 } else if self.settings.manual_exit_check != settings.manual_exit_check
@@ -731,21 +690,12 @@ impl AppState {
                     self.invalidate_route();
                 }
                 self.select_update_channel(settings.update_channel);
-                let privacy = self.settings.privacy_mode;
+                settings.privacy_mode = self.settings.privacy_mode;
                 self.settings = *settings;
-                self.settings.privacy_mode = privacy;
             }
-            BackendEvent::ActivePort(port) => {
-                if self.active_mixed_port() != port {
-                    self.invalidate_route();
-                }
-                self.active_port = Some(port);
-                if let Some(prompt) = &mut self.sysproxy_takeover {
-                    prompt.our_port = port.get();
-                }
-            }
+            BackendEvent::ActivePort(port) => self.apply_route_config(self.mode, port.get()),
             BackendEvent::SystemProxy(state) => {
-                if !matches!(&state, SystemProxyState::OtherApp { .. }) {
+                if state.other_app_endpoint().is_none() {
                     self.sysproxy_takeover = None;
                 }
                 self.system_proxy = state;
@@ -757,37 +707,25 @@ impl AppState {
                 self.sysproxy_takeover = Some(prompt);
             }
             BackendEvent::Tun(status) => {
-                match &status {
-                    TunStatus::InstallingHelper => {
-                        self.helper_service = HelperServiceState::Installing;
-                    }
-                    TunStatus::Running => {
-                        self.helper_service = HelperServiceState::Installed;
-                    }
+                self.helper_service = match status {
+                    TunStatus::InstallingHelper => HelperServiceState::Installing,
+                    TunStatus::Running => HelperServiceState::Installed,
                     TunStatus::HelperVersionMismatch {
                         installed,
                         expected,
-                    } => {
-                        self.helper_service = HelperServiceState::VersionMismatch {
-                            installed: *installed,
-                            expected: *expected,
-                        };
-                    }
-                    TunStatus::Off | TunStatus::BlockedByOther { .. } => {}
-                }
+                    } => HelperServiceState::VersionMismatch {
+                        installed,
+                        expected,
+                    },
+                    TunStatus::Off | TunStatus::BlockedByOther { .. } => self.helper_service,
+                };
                 self.tun_status = status;
             }
-            BackendEvent::HelperService(state) => {
-                self.helper_service = state;
-            }
+            BackendEvent::HelperService(state) => self.helper_service = state,
             BackendEvent::SiteDiagnosis(_) | BackendEvent::RuleSaved { .. } => {}
             BackendEvent::PrivacyMode { enabled, .. } => self.settings.privacy_mode = enabled,
             BackendEvent::RouteChanged { .. } => self.invalidate_route(),
-            BackendEvent::ExitChecking(id) => {
-                self.invalidate_exit();
-                self.exit_pending = true;
-                self.exit_request = Some(id);
-            }
+            BackendEvent::ExitChecking(id) => self.reset_exit(Some(id)),
             BackendEvent::ExitIp {
                 request,
                 ip,
@@ -824,12 +762,12 @@ impl AppState {
                 self.core_upgrade_progress = Some((received_bytes, total_bytes));
             }
             BackendEvent::CoreUpgradeStage(stage) => {
-                let mut status = self.core_status.clone();
-                if let CoreStatus::Upgrading { stage: current, .. } = &mut status
+                let previous = self.core_status.live_session();
+                if let CoreStatus::Upgrading { stage: current, .. } = &mut self.core_status
                     && stage > *current
                 {
                     *current = stage;
-                    self.apply_core_status(status);
+                    self.reconcile_core_session(previous);
                 }
             }
             BackendEvent::AppUpdateStatus(status) => {
@@ -851,15 +789,9 @@ impl AppState {
             | BackendEvent::SubscriptionImportResult { .. }
             | BackendEvent::SubscriptionSourceLoaded { .. }
             | BackendEvent::SubscriptionEditFinished { .. } => {}
-            BackendEvent::ConfigPath(path) => {
-                self.config_path_display = path;
-            }
-            BackendEvent::SystemHostsRuleCount(count) => {
-                self.system_hosts_rule_count = count;
-            }
-            BackendEvent::Toast(toast) => {
-                self.toast = Some(toast);
-            }
+            BackendEvent::ConfigPath(path) => self.config_path_display = path,
+            BackendEvent::SystemHostsRuleCount(count) => self.system_hosts_rule_count = count,
+            BackendEvent::Toast(toast) => self.toast = Some(toast),
         }
     }
 
@@ -881,8 +813,12 @@ impl AppState {
     }
 
     pub fn invalidate_exit(&mut self) {
-        self.exit_request = None;
-        self.exit_pending = false;
+        self.reset_exit(None);
+    }
+
+    fn reset_exit(&mut self, request: Option<u64>) {
+        self.exit_request = request;
+        self.exit_pending = request.is_some();
         self.exit_failed = false;
         self.exit_ip = None;
         self.exit_country = None;
@@ -934,63 +870,52 @@ impl AppState {
     /// while conserving `proxy_bps + direct_bps == total_bps`.
     #[must_use]
     pub fn split_live_throughput_bps(&self, total_bps: u64) -> (u64, u64) {
-        if total_bps == 0 {
-            return (0, 0);
-        }
-        if self.mode == OutboundMode::Direct {
+        if total_bps == 0 || self.mode == OutboundMode::Direct {
             return (0, total_bps);
         }
 
-        let mut conn_proxy = 0u64;
-        let mut conn_direct = 0u64;
+        let mut proxy = 0u64;
+        let mut direct = 0u64;
         for c in &self.connections.connections {
             let speed = c.down_speed.saturating_add(c.up_speed);
             if speed == 0 {
                 continue;
             }
             match classify_chains(&c.chains).0 {
-                TrafficCategory::Proxy => conn_proxy = conn_proxy.saturating_add(speed),
-                TrafficCategory::Direct => conn_direct = conn_direct.saturating_add(speed),
+                TrafficCategory::Proxy => proxy = proxy.saturating_add(speed),
+                TrafficCategory::Direct => direct = direct.saturating_add(speed),
                 TrafficCategory::Reject | TrafficCategory::Unattributed => {}
             }
         }
-        let conn_sum = conn_proxy.saturating_add(conn_direct);
-        if conn_sum > 0 {
-            let proxy_bps =
-                ((u128::from(total_bps) * u128::from(conn_proxy)) / u128::from(conn_sum)) as u64;
-            return (proxy_bps, total_bps.saturating_sub(proxy_bps));
+        if proxy == 0 && direct == 0 {
+            if !self.proxies.proxies.values().any(ProxyNode::is_leaf_node) {
+                return (0, total_bps);
+            }
+            let today = self.traffic_accounting.today;
+            proxy = today.proxy_total();
+            direct = today.direct_total();
         }
-
-        if self.proxies.leaf_node_count() == 0 {
-            return (0, total_bps);
+        let sum = proxy.saturating_add(direct);
+        if sum == 0 {
+            return (total_bps, 0);
         }
-
-        let today = self.traffic_accounting.today;
-        let today_sum = today.proxy_total().saturating_add(today.direct_total());
-        if today_sum > 0 {
-            let proxy_bps = ((u128::from(total_bps) * u128::from(today.proxy_total()))
-                / u128::from(today_sum)) as u64;
-            return (proxy_bps, total_bps.saturating_sub(proxy_bps));
-        }
-
-        (total_bps, 0)
+        let proxied = (u128::from(total_bps) * u128::from(proxy) / u128::from(sum)) as u64;
+        (proxied, total_bps - proxied)
     }
 
     #[must_use]
     pub fn active_subscription(&self) -> Option<&SubscriptionMeta> {
-        let id = self.settings.active_subscription_id.as_deref()?;
-        self.settings.subscriptions.iter().find(|s| s.id == id)
+        self.settings.active_subscription()
     }
 
     /// Returns the subscription currently targeted on the Subscription Usage tab.
     #[must_use]
     pub fn stats_target_subscription(&self) -> Option<&SubscriptionMeta> {
-        if let Some(id) = self.stats.selected_subscription_id.as_deref()
-            && let Some(sub) = self.settings.subscriptions.iter().find(|s| s.id == id)
-        {
-            return Some(sub);
-        }
-        self.active_subscription()
+        self.stats
+            .selected_subscription_id
+            .as_deref()
+            .and_then(|id| self.settings.subscription(id))
+            .or_else(|| self.active_subscription())
             .or_else(|| self.settings.subscriptions.first())
     }
 
@@ -1011,6 +936,31 @@ impl AppState {
         build_split_period_from_accounting(range, &self.traffic_accounting, &self.connections)
     }
 
+    /// Current totals and counts, with only the requested live ranking. Fixtures supply history separately.
+    #[must_use]
+    pub fn split_for_display(
+        &self,
+        range: StatsRange,
+        rank: Option<StatsRankDimension>,
+    ) -> SplitPeriodData {
+        split_for_dimensions(
+            range,
+            &self.traffic_accounting,
+            &self.connections,
+            rank.as_slice(),
+        )
+    }
+
+    /// Overview needs traffic totals and domain leaders, including the demo snapshot if present.
+    #[must_use]
+    pub fn overview_split(&self) -> Cow<'_, SplitPeriodData> {
+        use StatsRange::Today;
+        match self.stats.split_by_range.get(&Today) {
+            Some(data) => Cow::Borrowed(data),
+            None => Cow::Owned(self.split_for_display(Today, Some(StatsRankDimension::Domain))),
+        }
+    }
+
     /// Resolves today's (`StatsRange::Today`) split-routing dataset for the Overview page.
     #[must_use]
     pub fn resolved_today_split(&self) -> SplitPeriodData {
@@ -1028,31 +978,25 @@ impl AppState {
         sub: Option<&SubscriptionMeta>,
     ) -> ResolvedUsageView {
         let sub_id = sub.map(|s| s.id.as_str());
-        let cfg = self.settings.usage_estimate_for(sub_id);
-        let tel = sub_id.and_then(|id| self.stats.usage_telemetry_by_sub.get(id));
-        let accounting = (self.traffic_accounting.as_of_unix > 0
-            || !self.traffic_accounting.daily_history.is_empty()
-            || !self.traffic_accounting.subscription_usages.is_empty())
-        .then_some(&self.traffic_accounting);
-        let mut conn_nodes =
-            if sub_id != self.active_subscription().map(|active| active.id.as_str()) {
-                None
-            } else if !self.connections.connections.is_empty() {
-                Some(aggregate_connection_node_bytes(&self.connections))
-            } else if !self.popover_node_raw_bytes.is_empty() {
-                Some(self.popover_node_raw_bytes.clone())
-            } else {
-                None
-            };
         let scope_key = AppSettings::rule_scope_key(sub_id);
-        if let Some(nodes) = &mut conn_nodes
-            && self
-                .traffic_accounting
-                .subscription_daily_history
-                .contains_key(scope_key)
-            && !self.proxies.proxies.is_empty()
+        let cfg = self.usage_config(scope_key);
+        let tel = sub_id.and_then(|id| self.stats.usage_telemetry_by_sub.get(id));
+        let ledger = &self.traffic_accounting;
+        let proxies = &self.proxies.proxies;
+        let accounting = (ledger.as_of_unix > 0
+            || !ledger.daily_history.is_empty()
+            || !ledger.subscription_usages.is_empty())
+        .then_some(ledger);
+        let mut nodes = (tel.is_none_or(|t| t.node_raw_bytes.is_empty())
+            && sub_id == self.active_subscription().map(|s| s.id.as_str()))
+        .then(|| self.node_bytes())
+        .flatten();
+        if let Some(rows) = &mut nodes
+            && !proxies.is_empty()
+            && ledger.subscription_daily_history.contains_key(scope_key)
         {
-            nodes.retain(|(name, _)| self.proxies.proxies.contains_key(name));
+            rows.to_mut()
+                .retain(|(name, _)| proxies.contains_key(name.as_ref()));
         }
         let totals = self
             .released_usage
@@ -1061,7 +1005,7 @@ impl AppState {
                 usage.scope == scope_key && scope_key == self.settings.active_rule_scope_key()
             })
             .map(|usage| (usage.raw_bytes, usage.weighted_bytes));
-        resolve_usage_view_with_totals(sub, &cfg, tel, accounting, conn_nodes.as_deref(), totals)
+        resolve_usage_view_with_totals(sub, cfg, tel, accounting, nodes.as_deref(), totals)
     }
 
     /// Resolves the subscription usage view model for the currently active subscription
@@ -1078,18 +1022,33 @@ impl AppState {
         self.resolve_subscription_usage_view(self.stats_target_subscription())
     }
 
-    fn apply_core_status(&mut self, status: CoreStatus) {
-        let previous = self.core_status.live_session();
-        self.core_status = status;
+    pub fn clear_rates(&mut self) {
+        self.current_down_bps = 0;
+        self.current_up_bps = 0;
+        self.current_proxy_bps = 0;
+        self.current_direct_bps = 0;
+    }
+
+    fn record_rates(&mut self, down: u64, up: u64, proxy: u64, direct: u64) {
+        let record = |history: &mut VecDeque<u64>, value| {
+            if history.len() >= TRAFFIC_HISTORY_CAPACITY {
+                history.pop_front();
+            }
+            history.push_back(value);
+            value
+        };
+        self.current_down_bps = record(&mut self.down_history, down);
+        self.current_up_bps = record(&mut self.up_history, up);
+        self.current_proxy_bps = record(&mut self.proxy_history, proxy);
+        self.current_direct_bps = record(&mut self.direct_history, direct);
+    }
+
+    fn reconcile_core_session(&mut self, previous: Option<CoreSession>) {
         let live = self.core_status.live_session();
-        let upgrading = matches!(self.core_status, CoreStatus::Upgrading { .. });
         if live.is_none() {
             self.core_memory_bytes = None;
             self.uptime_secs = 0;
-            self.current_down_bps = 0;
-            self.current_up_bps = 0;
-            self.current_proxy_bps = 0;
-            self.current_direct_bps = 0;
+            self.clear_rates();
         }
         if live.is_none() || live != previous {
             self.session_down_bytes = 0;
@@ -1103,7 +1062,7 @@ impl AppState {
         {
             self.core_compatibility = v.compatibility();
         }
-        if upgrading {
+        if matches!(self.core_status, CoreStatus::Upgrading { .. }) {
             if live.is_none() {
                 self.core_update = None;
             }
@@ -1121,15 +1080,11 @@ impl AppState {
             .map_or(0, |session| {
                 now_unix.saturating_sub(session.started_at_unix)
             });
-        if self.uptime_secs == next {
-            return false;
-        }
-        self.uptime_secs = next;
-        true
+        std::mem::replace(&mut self.uptime_secs, next) != next
     }
 
     pub fn reset_connection_baseline(&mut self) {
-        self.prev_conn_bytes.clear();
+        self.prev_conn_bytes = ConnectionTotals::new();
     }
 
     fn clear_connection_snapshots(&mut self) {
@@ -1141,26 +1096,23 @@ impl AppState {
 
     /// Drops foreground tables while preserving totals, routing state.
     pub fn release_transient_buffers(&mut self) {
-        if !self.connections.connections.is_empty() || !self.popover_node_raw_bytes.is_empty() {
-            let nodes = if self.connections.connections.is_empty() {
-                std::mem::take(&mut self.popover_node_raw_bytes)
-            } else {
-                aggregate_connection_node_bytes(&self.connections)
-            };
-            let cfg = self
-                .settings
-                .usage_estimate_for(self.settings.active_subscription_id.as_deref());
+        if let Some(nodes) = self.node_bytes() {
+            let scope = self.settings.active_rule_scope_key();
+            let cfg = self.usage_config(scope);
             let mut usage = ReleasedUsage {
-                scope: self.settings.active_rule_scope_key().to_owned(),
+                scope: scope.to_owned(),
                 raw_bytes: 0,
                 weighted_bytes: 0,
             };
-            for (name, bytes) in nodes {
-                let (multiplier, _) = resolve_node_multiplier(&name, &cfg);
-                usage.raw_bytes = usage.raw_bytes.saturating_add(bytes);
+            for (name, bytes) in nodes.iter() {
+                let (multiplier, _) = resolve_node_multiplier(name, cfg);
+                usage.raw_bytes = usage.raw_bytes.saturating_add(*bytes);
                 usage.weighted_bytes = usage
                     .weighted_bytes
-                    .saturating_add(multiplier.apply_bytes(bytes));
+                    .saturating_add(multiplier.apply_bytes(*bytes));
+            }
+            if matches!(nodes, Cow::Borrowed(_)) {
+                self.popover_node_raw_bytes = Vec::new();
             }
             self.released_usage = Some(usage);
         }
@@ -1173,131 +1125,36 @@ impl AppState {
         self.statistics.proxies.clear();
     }
 
-    /// Keep at most one rule so a snapshot without a fallback stays distinct from missing rules.
-    #[must_use]
-    pub fn popover_snapshot(&self) -> Self {
-        let take_tail = |src: &VecDeque<u64>| -> VecDeque<u64> {
-            let skip = src.len().saturating_sub(POPOVER_SPARKLINE_HISTORY_CAPACITY);
-            src.iter().skip(skip).copied().collect()
-        };
-        let popover_node_raw_bytes = if !self.connections.connections.is_empty() {
-            aggregate_connection_node_bytes(&self.connections)
-        } else {
-            self.popover_node_raw_bytes.clone()
-        };
-        let popover_stats = StatsState {
-            usage_telemetry_by_sub: self.stats.usage_telemetry_by_sub.clone(),
-            ..StatsState::default()
-        };
-        Self {
-            mode: self.mode,
-            settings: self.settings.clone(),
-            app_update: self.app_update.clone(),
-            update_restore: self.update_restore,
-            core_status: self.core_status.clone(),
-            uptime_secs: self.uptime_secs,
-            active_port: self.active_port,
-            system_proxy: self.system_proxy.clone(),
-            sysproxy_takeover: self.sysproxy_takeover.clone(),
-            tun_status: self.tun_status.clone(),
-            helper_service: self.helper_service,
-            current_down_bps: self.current_down_bps,
-            current_up_bps: self.current_up_bps,
-            current_proxy_bps: self.current_proxy_bps,
-            current_direct_bps: self.current_direct_bps,
-            down_history: take_tail(&self.down_history),
-            up_history: take_tail(&self.up_history),
-            proxy_history: take_tail(&self.proxy_history),
-            direct_history: take_tail(&self.direct_history),
-            traffic_accounting: self.traffic_accounting.clone(),
-            proxies: self.proxies.clone(),
-            rules: RulesSnapshot {
-                rules: self
-                    .primary_rule()
-                    .or_else(|| self.rules.rules.first())
-                    .cloned()
-                    .into_iter()
-                    .collect(),
-            },
-            exit_ip: self.exit_ip.clone(),
-            exit_location: self.exit_location.clone(),
-            exit_country: self.exit_country.clone(),
-            exit_checked_at: self.exit_checked_at,
-            exit_pending: self.exit_pending,
-            exit_failed: self.exit_failed,
-            exit_request: self.exit_request,
-            route_revision: self.route_revision,
-            stats: popover_stats,
-            popover_node_raw_bytes,
-            released_usage: self.released_usage.clone(),
-            ..Self::empty_popover()
+    fn popover_nodes(&self) -> Vec<NodeBytes> {
+        self.node_bytes().unwrap_or_default().into_owned()
+    }
+
+    fn popover_rules(&self) -> RulesSnapshot {
+        let rule = self.primary_rule().or_else(|| self.rules.rules.first());
+        RulesSnapshot {
+            rules: rule.cloned().into_iter().collect(),
         }
     }
 
-    /// Minimal zero-buffer state used for a dismissed or not-yet-opened popover.
-    #[must_use]
-    pub fn empty_popover() -> Self {
-        Self {
-            page: Page::Overview,
-            mode: OutboundMode::Rule,
-            settings: AppSettings::default(),
-            app_version: String::new(),
-            app_update: AppUpdateStatus::Idle,
-            update_restore: UpdateRestore::Idle,
-            focus_app_update: false,
-            app_update_confirmed: false,
-            core_status: CoreStatus::Stopped,
-            core_compatibility: CompatibilityStatus::Supported,
-            core_upgrade_progress: None,
-            core_update_checking: false,
-            capabilities: CoreCapabilities::default(),
-            dns_stats: None,
-            active_port: None,
-            system_proxy: SystemProxyState::Off,
-            sysproxy_takeover: None,
-            tun_status: TunStatus::Off,
-            helper_service: HelperServiceState::NotInstalled,
-            config_path_display: String::new(),
-            current_down_bps: 0,
-            current_up_bps: 0,
-            current_proxy_bps: 0,
-            current_direct_bps: 0,
-            session_down_bytes: 0,
-            session_up_bytes: 0,
-            down_history: VecDeque::new(),
-            up_history: VecDeque::new(),
-            proxy_history: VecDeque::new(),
-            direct_history: VecDeque::new(),
-            traffic_accounting: TrafficAccountingSummary::default(),
-            client_memory_bytes: None,
-            core_memory_bytes: None,
-            memory_peak_bytes: 0,
-            uptime_secs: 0,
-            proxy_dialers: BTreeMap::new(),
-            proxies: ProxiesSnapshot::default(),
-            statistics: StatisticsSnapshot::default(),
-            connections: ConnectionsSnapshot::default(),
-            rules: RulesSnapshot::default(),
-            system_hosts_rule_count: 0,
-            rule_providers: RuleProvidersSnapshot::default(),
-            dns_results: Vec::new(),
-            dns_answer: None,
-            logs: VecDeque::new(),
-            exit_ip: None,
-            exit_location: None,
-            exit_country: None,
-            exit_checked_at: None,
-            exit_pending: false,
-            exit_failed: false,
-            exit_request: None,
-            route_revision: 0,
-            core_update: None,
-            testing_group: None,
-            toast: None,
-            stats: StatsState::default(),
-            prev_conn_bytes: BTreeMap::new(),
-            popover_node_raw_bytes: Vec::new(),
-            released_usage: None,
+    fn usage_config(&self, scope: &str) -> &StatsUsageConfig {
+        static DEFAULTS: std::sync::LazyLock<StatsUsageConfig> =
+            std::sync::LazyLock::new(StatsUsageConfig::default);
+        self.settings.usage_estimate(scope).unwrap_or(&DEFAULTS)
+    }
+
+    fn node_bytes(&self) -> Option<Cow<'_, [NodeBytes]>> {
+        if !self.connections.connections.is_empty() {
+            Some(Cow::Owned(aggregate_nodes(&self.connections)))
+        } else {
+            (!self.popover_node_raw_bytes.is_empty())
+                .then_some(Cow::Borrowed(&self.popover_node_raw_bytes))
+        }
+    }
+
+    fn popover_stats(&self) -> StatsState {
+        StatsState {
+            usage_telemetry_by_sub: self.stats.usage_telemetry_by_sub.clone(),
+            ..Default::default()
         }
     }
 
@@ -1325,13 +1182,6 @@ impl AppState {
         self.client_memory_bytes.is_some() || self.core_memory_bytes.is_some()
     }
 
-    fn update_memory_peak(&mut self) {
-        let total = self.total_memory_bytes();
-        if total > self.memory_peak_bytes {
-            self.memory_peak_bytes = total;
-        }
-    }
-
     #[must_use]
     pub fn core_version_display(&self) -> String {
         self.core_status
@@ -1343,71 +1193,49 @@ impl AppState {
     /// Derives the active exit node and full strategy-group hop chain.
     #[must_use]
     pub fn resolved_exit(&self) -> ExitInfo {
-        if self.mode == OutboundMode::Direct {
-            return ExitInfo {
-                name: "DIRECT".into(),
-                badge: self.exit_country.clone().unwrap_or_else(|| "--".into()),
-                subtitle: "直连模式 · 不经过代理节点".into(),
-                delay_ms: None,
-                route_hops: vec!["DIRECT".into()],
-                exit_ip: self.exit_ip.clone(),
-                location: self.exit_location.clone(),
-                stability: None,
-            };
-        }
-        let Some((start, rule)) = self.primary_target() else {
-            return ExitInfo {
-                name: "—".into(),
-                badge: "--".into(),
-                subtitle: "暂无主策略".into(),
-                delay_ms: None,
-                route_hops: Vec::new(),
-                exit_ip: self.exit_ip.clone(),
-                location: self.exit_location.clone(),
-                stability: None,
-            };
-        };
-        let chain = self.proxies.resolve_chain(start);
-        let leaf_name = chain.last().cloned().unwrap_or_else(|| start.into());
-        let leaf = self.proxies.proxies.get(&leaf_name);
-        let badge = if leaf_name.eq_ignore_ascii_case("DIRECT") {
-            self.exit_country.clone().unwrap_or_else(|| "--".into())
-        } else {
-            country_badge(&leaf_name).to_string()
-        };
-        let subtitle = match leaf_name.as_str() {
-            "DIRECT" => "直连 · 不经过代理节点".into(),
-            "REJECT" | "REJECT-DROP" => "拒绝连接".into(),
-            _ => leaf.map_or_else(
-                || "代理节点".into(),
-                |node| {
-                    let mut parts = vec![node.proxy_type.clone()];
-                    if node.udp {
-                        parts.push("UDP".into());
-                    }
-                    parts.join(" · ")
-                },
-            ),
-        };
-        let delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
-        let stability = leaf.and_then(ProxyNode::stability_display);
-        let mut route_hops = Vec::with_capacity(chain.len() + 1);
-        if let Some(kind) = rule {
-            route_hops.push(kind.to_ascii_uppercase());
-        } else if self.mode == OutboundMode::Global && start != "GLOBAL" {
-            route_hops.push("GLOBAL".into());
-        }
-        route_hops.extend(chain);
-        ExitInfo {
-            name: leaf_name,
-            badge,
-            subtitle,
-            delay_ms,
-            route_hops,
+        let mut exit = ExitInfo {
             exit_ip: self.exit_ip.clone(),
             location: self.exit_location.clone(),
-            stability,
+            ..ExitInfo::default()
+        };
+        let direct_badge = || self.exit_country.clone().unwrap_or_else(|| "--".into());
+        let Some((start, rule)) = self.primary_target() else {
+            if self.mode == OutboundMode::Direct {
+                exit.name = "DIRECT".into();
+                exit.badge = direct_badge();
+                exit.subtitle = "直连模式 · 不经过代理节点".into();
+                exit.route_hops = vec![exit.name.clone()];
+            } else {
+                exit.name = "—".into();
+                exit.badge = "--".into();
+                exit.subtitle = "暂无主策略".into();
+            }
+            return exit;
+        };
+        let mut hops = self.proxies.resolve_chain(start);
+        exit.name = hops.last().cloned().unwrap_or_else(|| start.into());
+        let leaf = self.proxies.proxies.get(&exit.name);
+        exit.badge = if exit.name.eq_ignore_ascii_case("DIRECT") {
+            direct_badge()
+        } else {
+            country_badge(&exit.name).into()
+        };
+        exit.subtitle = match (exit.name.as_str(), leaf) {
+            ("DIRECT", _) => "直连 · 不经过代理节点".into(),
+            ("REJECT" | "REJECT-DROP", _) => "拒绝连接".into(),
+            (_, None) => "代理节点".into(),
+            (_, Some(node)) if node.udp => format!("{} · UDP", node.proxy_type),
+            (_, Some(node)) => node.proxy_type.clone(),
+        };
+        exit.delay_ms = leaf.and_then(ProxyNode::latest_delay_ms);
+        exit.stability = leaf.and_then(ProxyNode::stability_display);
+        let global = self.mode == OutboundMode::Global && start != "GLOBAL";
+        if let Some(kind) = rule.or(global.then_some("GLOBAL")) {
+            hops.reserve_exact(1);
+            hops.insert(0, kind.to_ascii_uppercase());
         }
+        exit.route_hops = hops;
+        exit
     }
 
     fn primary_rule(&self) -> Option<&RuleEntry> {
@@ -1432,10 +1260,7 @@ impl AppState {
             return Some(("GLOBAL", None));
         }
         for preferred in ["节点选择", "PROXY", "Proxy", "Select"] {
-            if self
-                .proxy_page_group(preferred)
-                .is_some_and(ProxyNode::is_selectable)
-            {
+            if self.selectable_group(preferred).is_some() {
                 return Some((preferred, None));
             }
         }
@@ -1454,10 +1279,15 @@ impl AppState {
 
     #[must_use]
     pub fn primary_group_name(&self) -> Option<String> {
-        let (target, _) = self.primary_target()?;
-        self.proxy_page_group(target)
-            .filter(|g| g.is_selectable())
-            .map(|g| g.name.clone())
+        self.primary_name().map(str::to_owned)
+    }
+
+    fn primary_name(&self) -> Option<&str> {
+        Some(&self.selectable_group(self.primary_target()?.0)?.name)
+    }
+
+    fn selectable_group(&self, name: &str) -> Option<&ProxyNode> {
+        self.proxy_page_group(name).filter(|g| g.is_selectable())
     }
 
     /// Visible strategy groups in the user's manual order for the active subscription.
@@ -1488,96 +1318,68 @@ impl AppState {
 
     #[must_use]
     pub fn default_proxy_group(&self) -> Option<&ProxyNode> {
-        self.primary_group_name()
-            .and_then(|name| self.proxy_page_group(&name))
+        self.primary_name()
+            .and_then(|name| self.proxy_page_group(name))
             .or_else(|| self.ordered_groups().into_iter().next())
     }
 
     /// Returns the top 5 fastest/preferred options inside the primary selector group for the menubar flyout.
     #[must_use]
     pub fn quick_switch_nodes(&self) -> Vec<QuickSwitchNode> {
-        let Some(group_name) = self.primary_group_name() else {
+        let proxies = &self.proxies.proxies;
+        let Some(group) = self.primary_name().and_then(|name| proxies.get(name)) else {
             return Vec::new();
         };
-        let Some(group) = self.proxies.proxies.get(&group_name) else {
-            return Vec::new();
-        };
-        let Some(all) = &group.all else {
-            return Vec::new();
-        };
-        let current = group.now.as_deref();
-        let mut items: Vec<QuickSwitchNode> = all
-            .iter()
-            .filter(|name| !matches!(name.as_str(), "DIRECT" | "REJECT"))
-            .map(|name| {
-                let node = self.proxies.proxies.get(name);
+        let nodes = self
+            .proxies
+            .members(group)
+            .filter(|(name, _)| !matches!(*name, "DIRECT" | "REJECT"))
+            .map(|(name, node)| {
                 let is_group = node.is_some_and(ProxyNode::is_group);
-                let subtitle = if is_group {
-                    node.and_then(|n| n.now.clone())
+                let leaf = if is_group {
+                    node.and_then(|n| proxies.get(n.now.as_ref()?))
                 } else {
-                    node.map(|n| n.proxy_type.clone())
+                    node
                 };
-                let delay_ms = if is_group {
-                    node.and_then(|n| n.now.as_deref())
-                        .and_then(|leaf| self.proxies.proxies.get(leaf))
-                        .and_then(ProxyNode::latest_delay_ms)
-                } else {
-                    node.and_then(ProxyNode::latest_delay_ms)
-                };
-                let badge = if is_group {
-                    "AUTO".into()
-                } else {
-                    country_badge(name).into()
-                };
-                QuickSwitchNode {
-                    name: name.clone(),
-                    subtitle,
-                    badge,
-                    delay_ms,
-                    selected: current == Some(name.as_str()),
-                    is_group,
-                }
-            })
-            .collect();
-        items.sort_by_key(|item| (!item.is_group, item.delay_ms.unwrap_or(u16::MAX)));
-        items.truncate(5);
-        items
+                let delay = leaf.and_then(ProxyNode::latest_delay_ms);
+                (name, node, is_group, delay)
+            });
+        let best = top_five(nodes, |&(_, _, group, delay)| {
+            (!group, delay.unwrap_or(u16::MAX))
+        });
+        let mut result = Vec::with_capacity(best.len());
+        for (name, node, is_group, delay_ms) in best {
+            let (subtitle, badge) = if is_group {
+                (node.and_then(|n| n.now.clone()), "AUTO")
+            } else {
+                (node.map(|n| n.proxy_type.clone()), country_badge(name))
+            };
+            result.push(QuickSwitchNode {
+                name: name.into(),
+                subtitle,
+                badge: badge.into(),
+                delay_ms,
+                selected: group.now.as_deref() == Some(name),
+                is_group,
+            });
+        }
+        result
     }
 
     /// Top 5 rule hit percentages for the Overview card.
     #[must_use]
     pub fn top_rule_hits(&self) -> Vec<RuleHitSummary> {
-        let total = self
-            .rules
-            .rules
-            .iter()
-            .fold(0u64, |acc, r| acc.saturating_add(r.extra.hit_count));
-        if total == 0 {
-            return Vec::new();
-        }
-        let mut sorted: Vec<&RuleEntry> = self
-            .rules
-            .rules
-            .iter()
-            .filter(|r| r.extra.hit_count > 0)
-            .collect();
-        sorted.sort_by_key(|r| std::cmp::Reverse(r.extra.hit_count));
-        sorted
-            .into_iter()
-            .take(5)
-            .map(|r| {
-                let pct = ((r.extra.hit_count as f64 / total as f64) * 100.0).round() as u8;
-                let rule_text = if r.payload.is_empty() {
-                    r.rule_type.clone()
-                } else {
-                    format!("{},{}", r.rule_type, r.payload)
-                };
-                RuleHitSummary {
-                    rule_text,
-                    policy: r.proxy.clone(),
-                    pct,
-                    muted: r.proxy.eq_ignore_ascii_case("DIRECT"),
-                }
+        let mut total = 0u64;
+        let hits = self.rules.rules.iter().filter(|r| {
+            total = total.saturating_add(r.extra.hit_count);
+            r.extra.hit_count > 0
+        });
+        top_five(hits, |r| Reverse(r.extra.hit_count))
+            .map(|r| RuleHitSummary {
+                rule_text: crate::api::rule_label(&r.rule_type, &r.payload),
+                policy: r.proxy.clone(),
+                pct: ((r.extra.hit_count as f64 / total as f64) * 100.0).round() as u8,
+                muted: r.proxy.eq_ignore_ascii_case("DIRECT"),
             })
             .collect()
     }
@@ -1585,197 +1387,70 @@ impl AppState {
     /// Top 5 destination hosts by cumulative bytes across active connections.
     #[must_use]
     pub fn top_hosts(&self) -> Vec<HostTrafficSummary> {
-        let mut map: BTreeMap<String, (String, u64)> = BTreeMap::new();
+        let mut hosts = HashMap::new();
         for conn in &self.connections.connections {
-            let host = conn.metadata.display_host().to_string();
-            let app = conn.metadata.display_process().to_string();
-            let bytes = conn.download.saturating_add(conn.upload);
-            let entry = map.entry(host).or_insert((app, 0));
-            entry.1 = entry.1.saturating_add(bytes);
+            let (_, total) = hosts
+                .entry(conn.metadata.display_host())
+                .or_insert_with(|| (conn.metadata.display_process(), 0u64));
+            *total = total
+                .saturating_add(conn.download)
+                .saturating_add(conn.upload);
         }
-        let mut rows: Vec<HostTrafficSummary> = map
-            .into_iter()
-            .map(|(host, (app, total_bytes))| {
-                let badge_char = app
+        top_five(hosts, |&(host, (_, bytes))| (Reverse(bytes), host))
+            .map(|(host, (app, total_bytes))| HostTrafficSummary {
+                host: host.into(),
+                app: app.into(),
+                total_bytes,
+                badge_char: app
                     .chars()
                     .next()
                     .unwrap_or('?')
                     .to_ascii_uppercase()
-                    .to_string();
-                HostTrafficSummary {
-                    host,
-                    app,
-                    badge_char,
-                    total_bytes,
-                }
+                    .to_string(),
             })
-            .collect();
-        rows.sort_by_key(|r| std::cmp::Reverse(r.total_bytes));
-        rows.truncate(5);
-        rows
+            .collect()
     }
 
     /// Top 5 destination hosts aggregated for "Today" (`StatsRange::Today`) with Proxy/Direct/Reject route tags.
     #[must_use]
     pub fn today_top_hosts(&self) -> Vec<TodayHostItem> {
-        let today = self.resolved_today_split();
-        today
-            .top_domains
-            .into_iter()
-            .take(5)
-            .map(|item| {
-                let route = classify_rank_item_route(&item);
-                TodayHostItem {
-                    host: item.name,
-                    subtitle: item.subtitle,
-                    badge: item.badge,
-                    total_bytes: item.bytes,
-                    route,
-                }
-            })
-            .collect()
+        let project = |item: crate::SplitRankItem| TodayHostItem {
+            route: item.route(),
+            host: item.name,
+            subtitle: item.subtitle,
+            badge: item.badge,
+            total_bytes: item.bytes,
+        };
+        match self.overview_split() {
+            Cow::Owned(data) => data.top_domains.into_iter().take(5).map(project).collect(),
+            Cow::Borrowed(data) => data
+                .top_domains
+                .iter()
+                .take(5)
+                .cloned()
+                .map(project)
+                .collect(),
+        }
     }
 
     /// Top 5 rule hits for "Today" ranked strictly by connection count (descending).
     #[must_use]
     pub fn today_top_rule_hits(&self) -> Vec<TodayRuleHitItem> {
-        let (mut items, total_connections) = if let Some(fixture) =
-            self.stats.split_by_range.get(&StatsRange::Today)
-        {
-            let rows: Vec<(String, String, u64, u64, TrafficRoute)> = fixture
-                .top_rules
-                .iter()
-                .filter(|r| r.connections > 0)
-                .map(|r| {
-                    (
-                        r.name.clone(),
-                        r.subtitle.clone(),
-                        r.connections,
-                        r.bytes,
-                        classify_rank_item_route(r),
-                    )
-                })
-                .collect();
-            let sum = rows.iter().fold(0u64, |acc, r| acc.saturating_add(r.2));
-            (rows, fixture.new_connections.max(sum))
-        } else {
-            // Live mode: aggregate directly across all connections so high-connection,
-            // low-byte rules are never truncated before sorting by connection count.
-            #[derive(Default)]
-            struct RuleAcc {
-                policy: String,
-                conns: u64,
-                bytes: u64,
-                proxy_bytes: u64,
-                direct_bytes: u64,
-                proxy_conns: u64,
-                direct_conns: u64,
-                reject_conns: u64,
-            }
-            let mut by_rule: BTreeMap<String, RuleAcc> = BTreeMap::new();
-            let mut total = 0u64;
-            for conn in &self.connections.connections {
-                total = total.saturating_add(1);
-                let rule_key = if conn.rule_payload.is_empty() {
-                    if conn.rule.is_empty() {
-                        "MATCH".to_string()
-                    } else {
-                        conn.rule.clone()
-                    }
-                } else {
-                    format!("{},{}", conn.rule, conn.rule_payload)
-                };
-                let policy = conn
-                    .chains
-                    .last()
-                    .cloned()
-                    .unwrap_or_else(|| "DIRECT".into());
-                let bytes = conn.upload.saturating_add(conn.download);
-                let (cat, _) = classify_chains(&conn.chains);
-                let entry = by_rule.entry(rule_key).or_insert_with(|| RuleAcc {
-                    policy,
-                    ..RuleAcc::default()
-                });
-                entry.conns = entry.conns.saturating_add(1);
-                entry.bytes = entry.bytes.saturating_add(bytes);
-                match cat {
-                    TrafficCategory::Proxy => {
-                        entry.proxy_bytes = entry.proxy_bytes.saturating_add(bytes);
-                        entry.proxy_conns = entry.proxy_conns.saturating_add(1);
-                    }
-                    TrafficCategory::Direct => {
-                        entry.direct_bytes = entry.direct_bytes.saturating_add(bytes);
-                        entry.direct_conns = entry.direct_conns.saturating_add(1);
-                    }
-                    TrafficCategory::Reject => {
-                        entry.reject_conns = entry.reject_conns.saturating_add(1);
-                    }
-                    TrafficCategory::Unattributed => {}
-                }
-            }
-            let rows: Vec<(String, String, u64, u64, TrafficRoute)> = by_rule
-                .into_iter()
-                .map(|(rule_text, acc)| {
-                    let route =
-                        if acc.reject_conns > 0 && acc.proxy_conns == 0 && acc.direct_conns == 0 {
-                            TrafficRoute::Reject
-                        } else if acc.direct_bytes > acc.proxy_bytes
-                            || (acc.direct_bytes == acc.proxy_bytes
-                                && (acc.direct_conns > acc.proxy_conns
-                                    || (acc.direct_conns == acc.proxy_conns
-                                        && acc.policy.eq_ignore_ascii_case("DIRECT"))))
-                        {
-                            TrafficRoute::Direct
-                        } else if acc.policy.eq_ignore_ascii_case("REJECT") {
-                            TrafficRoute::Reject
-                        } else {
-                            TrafficRoute::Proxy
-                        };
-                    (rule_text, acc.policy, acc.conns, acc.bytes, route)
-                })
-                .collect();
-            (rows, total)
-        };
-
-        if total_connections == 0 || items.is_empty() {
-            return Vec::new();
-        }
-        items.sort_by(|a, b| {
-            b.2.cmp(&a.2)
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        items
-            .into_iter()
-            .take(5)
-            .map(|(rule_text, policy, connections, _bytes, route)| {
-                let pct = ((connections as f64 / total_connections as f64) * 100.0)
-                    .round()
-                    .clamp(0.0, 100.0) as u8;
-                TodayRuleHitItem {
-                    rule_text,
-                    policy,
-                    connections,
-                    pct,
-                    route,
-                }
-            })
-            .collect()
+        crate::stats::today_rule_hits(
+            &self.connections,
+            self.stats.split_by_range.get(&StatsRange::Today),
+        )
     }
 
     /// Counts `(tcp, udp)` active connections.
     #[must_use]
     pub fn tcp_udp_counts(&self) -> (usize, usize) {
-        let mut tcp = 0;
-        let mut udp = 0;
-        for c in &self.connections.connections {
-            if c.metadata.network.eq_ignore_ascii_case("udp") {
-                udp += 1;
-            } else {
-                tcp += 1;
-            }
-        }
-        (tcp, udp)
+        let rows = &self.connections.connections;
+        let udp = rows
+            .iter()
+            .filter(|c| c.metadata.network.eq_ignore_ascii_case("udp"))
+            .count();
+        (rows.len() - udp, udp)
     }
 
     #[must_use]
@@ -1783,29 +1458,17 @@ impl AppState {
         let Some(all) = group.all.as_deref() else {
             return Vec::new();
         };
-        let mut by_region = [0usize; crate::types::RegionCode::ORDER.len()];
-        for name in all {
-            if !self
-                .proxies
-                .proxies
-                .get(name)
-                .is_some_and(ProxyNode::is_leaf_node)
-            {
-                continue;
-            }
-            match classify_region(name) {
-                crate::types::RegionCode::Hk => by_region[0] += 1,
-                crate::types::RegionCode::Jp => by_region[1] += 1,
-                crate::types::RegionCode::Sg => by_region[2] += 1,
-                crate::types::RegionCode::Us => by_region[3] += 1,
-                crate::types::RegionCode::Tw => by_region[4] += 1,
-                crate::types::RegionCode::Eu => by_region[5] += 1,
-                crate::types::RegionCode::Other => {}
+        use crate::types::RegionCode;
+        let mut by_region = [0usize; RegionCode::ALL.len()];
+        for (name, node) in self.proxies.members(group) {
+            if node.is_some_and(ProxyNode::is_leaf_node) {
+                by_region[classify_region(name) as usize] += 1;
             }
         }
-        let mut counts = Vec::with_capacity(crate::types::RegionCode::ORDER.len() + 1);
+        let mut counts = Vec::with_capacity(RegionCode::ORDER.len() + 1);
         counts.push((RegionFilter::All, all.len()));
-        for (region, count) in crate::types::RegionCode::ORDER.into_iter().zip(by_region) {
+        for region in RegionCode::ORDER {
+            let count = by_region[region as usize];
             if count > 0 {
                 counts.push((RegionFilter::Region(region), count));
             }
@@ -1816,41 +1479,40 @@ impl AppState {
     /// Builds rich deterministic sample state for headless visual verification (`--scene`).
     #[must_use]
     pub fn demo_fixture(theme: ThemePreference, dns_with_caps: bool) -> Self {
-        let mut state = Self::default();
-        state.settings.theme = theme;
-        state.core_status = CoreStatus::Running {
-            version: "0.30.0".into(),
-            pid: Some(4242),
-            started_at_unix: 1_764_640_000,
-            under_helper: false,
-        };
-        state.system_proxy = SystemProxyState::Ours { port: 7890 };
-        state.uptime_secs = 3 * 3600 + 12 * 60 + 49;
-        state.session_down_bytes = 3_446_711_255;
-        state.session_up_bytes = 432_013_312;
-        state.client_memory_bytes = Some(94_162_125);
-        state.core_memory_bytes = Some(9_227_469);
-        state.memory_peak_bytes = 117_440_512;
-        state.exit_ip = Some("203.0.113.24".into());
-        state.exit_location = Some("日本 · 东京".into());
-        state.capabilities = CoreCapabilities {
-            statistics: true,
-            rules_disable: true,
-            rules_reorder: true,
-            rules_append: true,
-            dns_results: true,
-            dns_cache_stats: dns_with_caps,
-            dns_fakeip_pool_stats: dns_with_caps,
-        };
-        if dns_with_caps {
-            state.dns_stats = Some(DnsCacheStats {
+        let mut state = Self {
+            core_status: CoreStatus::Running {
+                version: "0.30.0".into(),
+                pid: Some(4242),
+                started_at_unix: 1_764_640_000,
+                under_helper: false,
+            },
+            system_proxy: SystemProxyState::Ours { port: 7890 },
+            uptime_secs: 3 * 3600 + 12 * 60 + 49,
+            session_down_bytes: 3_446_711_255,
+            session_up_bytes: 432_013_312,
+            client_memory_bytes: Some(94_162_125),
+            core_memory_bytes: Some(9_227_469),
+            memory_peak_bytes: 117_440_512,
+            exit_ip: Some("203.0.113.24".into()),
+            exit_location: Some("日本 · 东京".into()),
+            capabilities: CoreCapabilities {
+                statistics: true,
+                rules_disable: true,
+                rules_reorder: true,
+                rules_append: true,
+                dns_results: true,
+                dns_cache_stats: dns_with_caps,
+                dns_fakeip_pool_stats: dns_with_caps,
+            },
+            dns_stats: dns_with_caps.then(|| DnsCacheStats {
                 entries: 1_842,
                 hit_rate_pct: 91.4,
                 fakeip_used: 2_841,
                 fakeip_capacity: 65_534,
                 fakeip_cidr: "198.18.0.0/16".into(),
-            });
-        }
+            }),
+            ..Self::default()
+        };
 
         // Deterministic 5-minute (300-sample) traffic wave so both 60s and 5m windows render real data.
         let mut seed: u64 = 7;
@@ -1858,306 +1520,166 @@ impl AppState {
             seed = (seed.wrapping_mul(16_807)) % 2_147_483_647;
             (seed - 1) as f64 / 2_147_483_646.0
         };
-        let mut down_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
-        let mut up_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
-        let mut proxy_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
-        let mut direct_hist = VecDeque::with_capacity(TRAFFIC_HISTORY_CAPACITY);
         let mut base = 9.0e6_f64;
         for _ in 0..TRAFFIC_HISTORY_CAPACITY {
             base = (base + (next_f() - 0.48) * 3.0e6).clamp(2.5e6, 16.5e6);
             let d = (base * (0.8 + next_f() * 0.4)) as u64;
             let u = (base * 0.08 * (0.6 + next_f() * 0.8)) as u64;
             let total = d.saturating_add(u);
-            let proxy_share = 0.66 + next_f() * 0.16;
-            let p_bps = (total as f64 * proxy_share).round() as u64;
-            let dir_bps = total.saturating_sub(p_bps);
-            down_hist.push_back(d);
-            up_hist.push_back(u);
-            proxy_hist.push_back(p_bps);
-            direct_hist.push_back(dir_bps);
+            let proxy = (total as f64 * (0.66 + next_f() * 0.16)).round() as u64;
+            state.record_rates(d, u, proxy, total.saturating_sub(proxy));
         }
-        state.current_down_bps = *down_hist.back().unwrap_or(&13_002_342);
-        state.current_up_bps = *up_hist.back().unwrap_or(&966_656);
-        state.current_proxy_bps = *proxy_hist.back().unwrap_or(&10_240_000);
-        state.current_direct_bps = *direct_hist.back().unwrap_or(&3_728_998);
-        state.down_history = down_hist;
-        state.up_history = up_hist;
-        state.proxy_history = proxy_hist;
-        state.direct_history = direct_hist;
 
         // Nodes and strategy groups
-        let node_defs: &[(&str, &str, Option<u16>, bool)] = &[
-            ("香港 01", "Shadowsocks", Some(62), true),
-            ("香港 02", "Trojan", Some(71), true),
-            ("香港 03", "Shadowsocks", Some(58), true),
-            ("香港 04", "AnyTLS", Some(184), true),
-            ("东京 01", "VLESS", Some(44), true),
-            ("东京 02", "Hysteria2", Some(41), true),
-            ("东京 03", "VLESS", Some(38), true),
-            ("大阪 01", "VMess", Some(96), true),
-            ("新加坡 01", "AnyTLS", Some(79), true),
-            ("新加坡 02", "Trojan", Some(88), true),
-            ("新加坡 03", "Shadowsocks", None, false),
-            ("洛杉矶 01", "Hysteria2", Some(162), true),
-            ("圣何塞 02", "Snell", Some(148), true),
-            ("纽约 03", "VLESS", Some(231), true),
-            ("台北 01", "VMess", Some(67), true),
-            ("台北 02", "Trojan", Some(73), true),
-            ("伦敦 01", "WireGuard", Some(212), true),
-            ("法兰克福 01", "VLESS", Some(198), true),
+        let node_defs = [
+            ("香港 01", "Shadowsocks", Some(62)),
+            ("香港 02", "Trojan", Some(71)),
+            ("香港 03", "Shadowsocks", Some(58)),
+            ("香港 04", "AnyTLS", Some(184)),
+            ("东京 01", "VLESS", Some(44)),
+            ("东京 02", "Hysteria2", Some(41)),
+            ("东京 03", "VLESS", Some(38)),
+            ("大阪 01", "VMess", Some(96)),
+            ("新加坡 01", "AnyTLS", Some(79)),
+            ("新加坡 02", "Trojan", Some(88)),
+            ("新加坡 03", "Shadowsocks", None),
+            ("洛杉矶 01", "Hysteria2", Some(162)),
+            ("圣何塞 02", "Snell", Some(148)),
+            ("纽约 03", "VLESS", Some(231)),
+            ("台北 01", "VMess", Some(67)),
+            ("台北 02", "Trojan", Some(73)),
+            ("伦敦 01", "WireGuard", Some(212)),
+            ("法兰克福 01", "VLESS", Some(198)),
         ];
-        let all_names: Vec<String> = node_defs.iter().map(|(n, ..)| (*n).into()).collect();
-        for &(name, kind, delay, alive) in node_defs {
-            let history = match delay {
-                Some(ms) => vec![
-                    DelayHistoryEntry {
-                        time: "2026-12-02T12:25:00Z".into(),
-                        delay: ms,
-                    },
-                    DelayHistoryEntry {
-                        time: "2026-12-02T12:26:00Z".into(),
-                        delay: ms,
-                    },
-                    DelayHistoryEntry {
-                        time: "2026-12-02T12:27:00Z".into(),
-                        delay: ms,
-                    },
-                ],
-                None => vec![DelayHistoryEntry {
-                    time: "2026-12-02T12:27:00Z".into(),
-                    delay: 0,
-                }],
-            };
-            state.proxies.proxies.insert(
-                name.into(),
-                ProxyNode {
-                    name: name.into(),
-                    proxy_type: kind.into(),
-                    alive,
-                    history,
-                    udp: true,
-                    delay,
-                    ..Default::default()
-                },
-            );
+        let proxy = |name: &str, kind: &str| ProxyNode {
+            name: name.into(),
+            proxy_type: kind.into(),
+            alive: true,
+            ..Default::default()
+        };
+        let mut add_proxy = |proxy: ProxyNode| {
+            state.proxies.proxies.insert(proxy.name.clone(), proxy);
+        };
+        let mut all_names = Vec::with_capacity(node_defs.len());
+        for (name, kind, delay) in node_defs {
+            all_names.push(name.into());
+            let start = if delay.is_some() { 25 } else { 27 };
+            let history = (start..=27)
+                .map(|minute| DelayHistoryEntry {
+                    time: format!("2026-12-02T12:{minute}:00Z"),
+                    delay: delay.unwrap_or_default(),
+                })
+                .collect();
+            add_proxy(ProxyNode {
+                alive: delay.is_some(),
+                history,
+                udp: true,
+                delay,
+                ..proxy(name, kind)
+            });
         }
-        let mut selector_members = vec!["自动选择".into(), "故障转移".into()];
-        selector_members.extend(all_names.iter().cloned());
-        let group_defs: &[(&str, &str, &str, Vec<String>)] = &[
-            ("节点选择", "Selector", "自动选择", selector_members),
-            ("自动选择", "URLTest", "东京 03", all_names.clone()),
-            ("故障转移", "Fallback", "香港 01", all_names.clone()),
-            ("OpenAI", "Selector", "洛杉矶 01", all_names.clone()),
-            ("流媒体", "Selector", "新加坡 01", all_names.clone()),
-            (
-                "国内直连",
-                "Selector",
-                "DIRECT",
-                vec!["DIRECT".into(), "节点选择".into()],
-            ),
-            (
-                "兜底",
-                "Selector",
-                "节点选择",
-                vec!["节点选择".into(), "DIRECT".into()],
-            ),
-        ];
-        for (name, kind, now, members) in group_defs {
-            state.proxies.proxies.insert(
-                (*name).into(),
-                ProxyNode {
-                    name: (*name).into(),
-                    proxy_type: (*kind).into(),
-                    alive: true,
-                    all: Some(members.clone()),
-                    now: Some((*now).into()),
-                    ..Default::default()
-                },
-            );
+        let names = |items: &[&str]| items.iter().copied().map(String::from).collect::<Vec<_>>();
+        let mut group = |name: &str, kind: &str, now: &str, members| {
+            add_proxy(ProxyNode {
+                all: Some(members),
+                now: Some(now.into()),
+                ..proxy(name, kind)
+            });
+        };
+        let mut selector = names(&["自动选择", "故障转移"]);
+        selector.extend(all_names.iter().cloned());
+        group("节点选择", "Selector", "自动选择", selector);
+        group("自动选择", "URLTest", "东京 03", all_names.clone());
+        group("故障转移", "Fallback", "香港 01", all_names.clone());
+        group("OpenAI", "Selector", "洛杉矶 01", all_names.clone());
+        group("流媒体", "Selector", "新加坡 01", all_names);
+        for (name, now, other) in [
+            ("国内直连", "DIRECT", "节点选择"),
+            ("兜底", "节点选择", "DIRECT"),
+        ] {
+            group(name, "Selector", now, names(&[now, other]));
         }
-        state.proxies.proxies.insert(
-            "DIRECT".into(),
-            ProxyNode {
-                name: "DIRECT".into(),
-                proxy_type: "Direct".into(),
-                alive: true,
-                ..Default::default()
-            },
-        );
+        add_proxy(proxy("DIRECT", "Direct"));
 
         // Connections
+        let geosite = |payload| ("GEOSITE", payload, "节点选择");
         let conn_defs = [
             (
-                "c1",
-                "rr3---sn-a5mekn.googlevideo.com",
-                443,
-                "Chrome",
-                "/Applications/Google Chrome.app",
-                "TCP",
-                "GEOSITE",
-                "youtube",
-                vec!["东京 03", "自动选择", "节点选择"],
-                1_417_339_207u64,
-                14_000_000u64,
-                6_200_000u64,
-                84_000u64,
-                "198.18.0.14",
+                ("rr3---sn-a5mekn.googlevideo.com", "198.18.0.14", "Chrome"),
+                geosite("youtube"),
+                (1_417_339_207, 14_000_000, 6_200_000, 84_000),
             ),
             (
-                "c2",
-                "chatgpt.com",
-                443,
-                "Safari",
-                "/Applications/Safari.app",
-                "TCP",
-                "DOMAIN-SUFFIX",
-                "openai.com",
-                vec!["洛杉矶 01", "OpenAI"],
-                171_547_033,
-                6_815_744,
-                2_715_811,
-                31_744,
-                "198.18.0.21",
+                ("chatgpt.com", "198.18.0.21", "Safari"),
+                ("DOMAIN-SUFFIX", "openai.com", "OpenAI"),
+                (171_547_033, 6_815_744, 2_715_811, 31_744),
             ),
             (
-                "c3",
-                "audio-ak.spotifycdn.com",
-                443,
-                "Spotify",
-                "/Applications/Spotify.app",
-                "TCP",
-                "GEOSITE",
-                "spotify",
-                vec!["新加坡 01", "流媒体"],
-                283_954_380,
-                4_100_000,
-                1_420_000,
-                18_400,
-                "198.18.0.35",
+                ("audio-ak.spotifycdn.com", "198.18.0.35", "Spotify"),
+                ("GEOSITE", "spotify", "流媒体"),
+                (283_954_380, 4_100_000, 1_420_000, 18_400),
             ),
             (
-                "c4",
-                "api.telegram.org",
-                443,
-                "Telegram",
-                "/Applications/Telegram.app",
-                "TCP",
-                "GEOSITE",
-                "telegram",
-                vec!["东京 03", "自动选择", "节点选择"],
-                96_049_561,
-                11_200_000,
-                512_000,
-                42_000,
-                "198.18.0.17",
+                ("api.telegram.org", "198.18.0.17", "Telegram"),
+                geosite("telegram"),
+                (96_049_561, 11_200_000, 512_000, 42_000),
             ),
             (
-                "c5",
-                "github.com",
-                443,
-                "Code",
-                "/Applications/Visual Studio Code.app",
-                "TCP",
-                "GEOSITE",
-                "github",
-                vec!["东京 03", "自动选择", "节点选择"],
-                70_988_595,
-                9_300_000,
-                180_000,
-                21_000,
-                "198.18.0.23",
+                ("github.com", "198.18.0.23", "Code"),
+                geosite("github"),
+                (70_988_595, 9_300_000, 180_000, 21_000),
             ),
             (
-                "c6",
-                "www.bilibili.com",
-                443,
-                "Chrome",
-                "/Applications/Google Chrome.app",
-                "TCP",
-                "GEOIP",
-                "CN",
-                vec!["DIRECT"],
-                58_000_000,
-                2_100_000,
-                980_000,
-                12_000,
-                "120.92.78.97",
+                ("www.bilibili.com", "120.92.78.97", "Chrome"),
+                ("GEOIP", "CN", "DIRECT"),
+                (58_000_000, 2_100_000, 980_000, 12_000),
             ),
             (
-                "c7",
-                "dns.google",
-                443,
-                "Chrome",
-                "/Applications/Google Chrome.app",
-                "UDP",
-                "DOMAIN",
-                "dns.google",
-                vec!["东京 03", "自动选择", "节点选择"],
-                1_240_000,
-                840_000,
-                14_000,
-                9_200,
-                "8.8.8.8",
+                ("dns.google", "8.8.8.8", "Chrome"),
+                ("DOMAIN", "dns.google", "节点选择"),
+                (1_240_000, 840_000, 14_000, 9_200),
             ),
         ];
-        state.connections = ConnectionsSnapshot {
-            rates_sampled: false,
-            upload_total: state.session_up_bytes,
-            download_total: state.session_down_bytes,
-            memory: state.core_memory_bytes.unwrap_or(0),
-            connections: conn_defs
-                .into_iter()
-                .map(
-                    |(
-                        id,
-                        host,
-                        port,
-                        proc_name,
-                        proc_path,
-                        net,
-                        rule,
-                        payload,
-                        chains,
-                        down,
-                        up,
-                        ds,
-                        us,
-                        dst_ip,
-                    )| {
-                        ConnectionEntry {
-                            id: id.into(),
-                            metadata: ConnectionMetadata {
-                                network: net.into(),
-                                conn_type: "Mixed".into(),
-                                source_ip: "127.0.0.1".into(),
-                                destination_ip: dst_ip.into(),
-                                source_port: 51037,
-                                destination_port: port,
-                                host: host.into(),
-                                dns_mode: if is_fake_ip(dst_ip) {
-                                    "fake-ip".into()
-                                } else {
-                                    "normal".into()
-                                },
-                                process: proc_name.into(),
-                                process_path: proc_path.into(),
-                                sniff_host: host.into(),
-                                inbound_name: "Mixed".into(),
-                                inbound_port: 7890,
-                            },
-                            upload: up,
-                            download: down,
-                            start: "2026-12-02T12:28:00Z".into(),
-                            chains: chains.into_iter().map(String::from).collect(),
-                            rule: rule.into(),
-                            rule_payload: payload.into(),
-                            down_speed: ds,
-                            up_speed: us,
-                        }
-                    },
-                )
-                .collect(),
-        };
+        state.connections.upload_total = state.session_up_bytes;
+        state.connections.download_total = state.session_down_bytes;
+        state.connections.memory = state.core_memory_bytes.unwrap_or(0);
+        state.connections.connections.reserve_exact(conn_defs.len());
+        for ((host, ip, process), (rule, payload, target), counters) in conn_defs {
+            let (download, upload, down_speed, up_speed) = counters;
+            let app = match process {
+                "Chrome" => "Google Chrome",
+                "Code" => "Visual Studio Code",
+                _ => process,
+            };
+            let mut chains = state.proxies.resolve_chain(target);
+            chains.reverse();
+            state.connections.connections.push(ConnectionEntry {
+                id: format!("c{}", state.connections.connections.len() + 1),
+                metadata: ConnectionMetadata {
+                    network: if host == "dns.google" { "UDP" } else { "TCP" }.into(),
+                    conn_type: "Mixed".into(),
+                    source_ip: "127.0.0.1".into(),
+                    destination_ip: ip.into(),
+                    source_port: 51037,
+                    destination_port: 443,
+                    host: host.into(),
+                    dns_mode: if is_fake_ip(ip) { "fake-ip" } else { "normal" }.into(),
+                    process: process.into(),
+                    process_path: format!("/Applications/{app}.app"),
+                    sniff_host: host.into(),
+                    inbound_name: "Mixed".into(),
+                    inbound_port: 7890,
+                },
+                upload,
+                download,
+                start: "2026-12-02T12:28:00Z".into(),
+                chains,
+                rule: rule.into(),
+                rule_payload: payload.into(),
+                down_speed,
+                up_speed,
+            });
+        }
 
         // Rule providers & rules
         let provs = [
@@ -2180,242 +1702,129 @@ impl AppState {
                 },
             );
         }
-        let rule_defs = [
-            (
-                "DOMAIN",
-                "dns.google",
-                "节点选择",
-                2_310u64,
-                "刚刚",
-                false,
-                0i64,
-            ),
-            (
-                "DOMAIN-SUFFIX",
-                "openai.com",
-                "OpenAI",
-                18_422,
-                "刚刚",
-                false,
-                0,
-            ),
-            (
-                "DOMAIN-SUFFIX",
-                "anthropic.com",
-                "OpenAI",
-                3_120,
-                "2 分钟前",
-                false,
-                0,
-            ),
-            ("DOMAIN-KEYWORD", "ads", "REJECT", 9_841, "刚刚", false, 0),
-            ("RULE-SET", "openai", "OpenAI", 4_211, "刚刚", false, 86),
-            (
-                "RULE-SET",
-                "streaming",
-                "流媒体",
-                14_630,
-                "刚刚",
-                false,
-                1_204,
-            ),
-            (
-                "GEOSITE",
-                "geolocation-!cn",
-                "节点选择",
-                46_200,
-                "刚刚",
-                false,
-                0,
-            ),
-            ("PROCESS-NAME", "Steam", "国内直连", 612, "已停用", true, 0),
-            (
-                "DOMAIN-SUFFIX",
-                "apple.com",
-                "DIRECT",
-                6_233,
-                "刚刚",
-                false,
-                0,
-            ),
-            (
-                "IP-CIDR",
-                "192.168.0.0/16",
-                "DIRECT",
-                3_402,
-                "5 分钟前",
-                false,
-                0,
-            ),
-            ("GEOIP", "CN", "DIRECT", 35_110, "刚刚", false, 0),
-            ("MATCH", "", "兜底", 7_420, "刚刚", false, 0),
+        let now = Some(0);
+        let rules = [
+            ("DOMAIN", "dns.google", "节点选择", 2_310, now),
+            ("DOMAIN-SUFFIX", "openai.com", "OpenAI", 18_422, now),
+            ("DOMAIN-SUFFIX", "anthropic.com", "OpenAI", 3_120, Some(2)),
+            ("DOMAIN-KEYWORD", "ads", "REJECT", 9_841, now),
+            ("RULE-SET", "openai", "OpenAI", 4_211, now),
+            ("RULE-SET", "streaming", "流媒体", 14_630, now),
+            ("GEOSITE", "geolocation-!cn", "节点选择", 46_200, now),
+            ("PROCESS-NAME", "Steam", "国内直连", 612, None),
+            ("DOMAIN-SUFFIX", "apple.com", "DIRECT", 6_233, now),
+            ("IP-CIDR", "192.168.0.0/16", "DIRECT", 3_402, Some(5)),
+            ("GEOIP", "CN", "DIRECT", 35_110, now),
+            ("MATCH", "", "兜底", 7_420, now),
         ];
-        state.rules.rules = rule_defs
-            .into_iter()
-            .enumerate()
-            .map(
-                |(index, (ty, payload, proxy, hits, hit_at, disabled, size))| RuleEntry {
-                    index,
-                    rule_type: ty.into(),
-                    payload: payload.into(),
-                    proxy: proxy.into(),
-                    size,
-                    extra: RuleExtra {
-                        disabled,
-                        hit_count: hits,
-                        hit_at: hit_at.into(),
-                        miss_count: 0,
-                        miss_at: String::new(),
+        state.rules.rules.reserve_exact(rules.len());
+        for (kind, payload, proxy, hit_count, hit_at) in rules {
+            let provider = state.rule_providers.providers.get(payload);
+            state.rules.rules.push(RuleEntry {
+                index: state.rules.rules.len(),
+                rule_type: kind.into(),
+                payload: payload.into(),
+                proxy: proxy.into(),
+                size: provider.map_or(0, |p| p.rule_count as i64),
+                extra: RuleExtra {
+                    disabled: hit_at.is_none(),
+                    hit_count,
+                    hit_at: match hit_at {
+                        Some(0) => "刚刚".into(),
+                        Some(minutes) => format!("{minutes} 分钟前"),
+                        None => "已停用".into(),
                     },
+                    ..Default::default()
                 },
-            )
-            .collect();
-
-        // DNS answer & records
-        state.dns_answer = Some(DnsQueryAnswer {
-            name: "chatgpt.com".into(),
-            answer: Some("198.18.0.42".into()),
-            is_fake_ip: true,
-            source: "缓存".into(),
-            elapsed_ms: 0.2,
-            ttl: Some(598),
-        });
-        state.dns_results = vec![
-            DnsResultEntry {
-                name: "chatgpt.com".into(),
-                ips: vec!["198.18.0.42".into()],
-                from_server: Some("Fake-IP 池".into()),
-                ttl: 598,
-            },
-            DnsResultEntry {
-                name: "www.bilibili.com".into(),
-                ips: vec!["120.92.78.97".into(), "120.92.78.98".into()],
-                from_server: Some("https://223.5.5.5/dns-query".into()),
-                ttl: 212,
-            },
-            DnsResultEntry {
-                name: "api.telegram.org".into(),
-                ips: vec!["198.18.0.17".into()],
-                from_server: Some("Fake-IP 池".into()),
-                ttl: 431,
-            },
-            DnsResultEntry {
-                name: "github.com".into(),
-                ips: vec!["198.18.0.23".into()],
-                from_server: Some("Fake-IP 池".into()),
-                ttl: 377,
-            },
-            DnsResultEntry {
-                name: "api.weixin.qq.com".into(),
-                ips: vec!["101.91.42.232".into()],
-                from_server: Some("https://223.5.5.5/dns-query".into()),
-                ttl: 88,
-            },
-            DnsResultEntry {
-                name: "nflxvideo.net".into(),
-                ips: vec!["198.18.0.51".into()],
-                from_server: Some("Fake-IP 池".into()),
-                ttl: 512,
-            },
-            DnsResultEntry {
-                name: "amp-api.music.apple.com".into(),
-                ips: vec!["17.253.144.10".into(), "17.253.144.12".into()],
-                from_server: Some("https://1.1.1.1/dns-query".into()),
-                ttl: 1630,
-            },
-        ];
-
-        // Logs
-        let log_defs = [
-            (
-                "12:27:53.032",
-                LogLevel::Info,
-                "tunnel",
-                "discord.com:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03",
-            ),
-            (
-                "12:27:51.653",
-                LogLevel::Info,
-                "group::urltest",
-                "自动选择 保持 东京 03 (38 ms)，候选 东京 02 41 ms",
-            ),
-            (
-                "12:27:51.472",
-                LogLevel::Info,
-                "tunnel",
-                "www.google.com:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03",
-            ),
-            (
-                "12:27:50.320",
-                LogLevel::Info,
-                "tunnel",
-                "api.weixin.qq.com:443 匹配 GEOIP,CN → DIRECT",
-            ),
-            (
-                "12:27:49.716",
-                LogLevel::Warning,
-                "proxy::ss",
-                "新加坡 03 连接超时 (5s)，已标记不可用",
-            ),
-            (
-                "12:27:47.659",
-                LogLevel::Info,
-                "api",
-                "PUT /proxies/节点选择 → 自动选择",
-            ),
-            (
-                "12:27:47.384",
-                LogLevel::Error,
-                "proxy::trojan",
-                "香港 02 TLS 握手失败: certificate has expired",
-            ),
-            (
-                "12:27:45.028",
-                LogLevel::Info,
-                "tunnel",
-                "www.google.com:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03",
-            ),
-            (
-                "12:27:44.030",
-                LogLevel::Info,
-                "tunnel",
-                "www.bilibili.com:443 匹配 GEOIP,CN → DIRECT",
-            ),
-            (
-                "12:27:43.726",
-                LogLevel::Info,
-                "tunnel",
-                "registry.npmjs.org:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03",
-            ),
-        ];
-        for (idx, (ts, lv, module, msg)) in log_defs.into_iter().enumerate() {
-            state.logs.push_back(LogEntry {
-                id: idx as u64 + 1,
-                timestamp: ts.into(),
-                level: lv,
-                module: module.into(),
-                message: msg.into(),
             });
         }
 
+        // DNS answer & records
+        let fake = "Fake-IP 池";
+        let local = crate::settings::DEFAULT_DNS_UPSTREAM;
+        let record = |name: &str, ips: &[&str], server: &str, ttl| DnsResultEntry {
+            name: name.into(),
+            ips: names(ips),
+            from_server: Some(server.into()),
+            ttl,
+        };
+        let fake_record = |name, ip: &str, ttl| record(name, &[ip], fake, ttl);
+        state.dns_results = vec![
+            fake_record("chatgpt.com", "198.18.0.42", 598),
+            record(
+                "www.bilibili.com",
+                &["120.92.78.97", "120.92.78.98"],
+                local,
+                212,
+            ),
+            fake_record("api.telegram.org", "198.18.0.17", 431),
+            fake_record("github.com", "198.18.0.23", 377),
+            record("api.weixin.qq.com", &["101.91.42.232"], local, 88),
+            fake_record("nflxvideo.net", "198.18.0.51", 512),
+            record(
+                "amp-api.music.apple.com",
+                &["17.253.144.10", "17.253.144.12"],
+                "https://1.1.1.1/dns-query",
+                1630,
+            ),
+        ];
+
+        state.dns_answer = state.dns_results.first().map(|record| DnsQueryAnswer {
+            name: record.name.clone(),
+            answer: record.ips.first().cloned(),
+            is_fake_ip: record.from_server.as_deref() == Some(fake),
+            source: "缓存".into(),
+            elapsed_ms: 0.2,
+            ttl: Some(record.ttl),
+        });
+
+        use LogLevel::{Error, Info, Warning};
+        let abroad = |host| format!("{host}:443 匹配 GEOSITE,geolocation-!cn → 节点选择 › 东京 03");
+        let local = |host| format!("{host}:443 匹配 GEOIP,CN → DIRECT");
+        let selection = "自动选择 保持 东京 03 (38 ms)，候选 东京 02 41 ms";
+        let timeout = "新加坡 03 连接超时 (5s)，已标记不可用";
+        let change = "PUT /proxies/节点选择 → 自动选择";
+        let handshake = "香港 02 TLS 握手失败: certificate has expired";
+        let logs = [
+            ("53.032", Info, "tunnel", abroad("discord.com")),
+            ("51.653", Info, "group::urltest", selection.into()),
+            ("51.472", Info, "tunnel", abroad("www.google.com")),
+            ("50.320", Info, "tunnel", local("api.weixin.qq.com")),
+            ("49.716", Warning, "proxy::ss", timeout.into()),
+            ("47.659", Info, "api", change.into()),
+            ("47.384", Error, "proxy::trojan", handshake.into()),
+            ("45.028", Info, "tunnel", abroad("www.google.com")),
+            ("44.030", Info, "tunnel", local("www.bilibili.com")),
+            ("43.726", Info, "tunnel", abroad("registry.npmjs.org")),
+        ];
+        state.logs = logs
+            .into_iter()
+            .enumerate()
+            .map(|(index, (time, level, module, message))| LogEntry {
+                id: index as u64 + 1,
+                timestamp: format!("12:27:{time}"),
+                level,
+                module: module.into(),
+                message,
+            })
+            .collect();
+
         // Subscriptions
-        state.settings.active_subscription_id = Some("nebula".into());
-        state.settings.subscriptions = vec![
+        let settings = &mut state.settings;
+        settings.theme = theme;
+        settings.active_subscription_id = Some("nebula".into());
+        settings.subscriptions = vec![
             SubscriptionMeta {
                 id: "nebula".into(),
                 name: "Nebula Cloud".into(),
                 kind: SubscriptionKind::Remote,
                 source_label: "https://sub.nebula.example".into(),
-                has_local_source: false,
-                node_count: 18,
+                node_count: node_defs.len(),
                 used_bytes: Some(73_229_192_397),
                 total_bytes: Some(214_748_364_800),
                 expire_date: Some("2027-03-18".into()),
                 updated_label: Some("12 分钟前更新".into()),
-                updated_at_unix: None,
-                userinfo_synced_at_unix: None,
-                usage_sync_error: None,
-                display_number: None,
+                ..Default::default()
             },
             SubscriptionMeta {
                 id: "backup-local".into(),
@@ -2424,48 +1833,36 @@ impl AppState {
                 source_label: "backup.yaml".into(),
                 has_local_source: true,
                 node_count: 4,
-                used_bytes: None,
-                total_bytes: None,
-                expire_date: None,
                 updated_label: Some("已关联源文件".into()),
-                updated_at_unix: None,
-                userinfo_synced_at_unix: None,
-                usage_sync_error: None,
-                display_number: None,
+                ..Default::default()
             },
         ];
 
         // Stats fixture (split-routing 4 windows + usage telemetry + local estimate config for backup-local)
         state.stats = StatsState::demo_fixture();
-        *state.settings.usage_estimate_mut(Some("backup-local")) = StatsUsageConfig {
-            quota_bytes: Some(200 * 1_073_741_824),
-            reset_day: 1,
-            auto_parse_multiplier: true,
-            ..StatsUsageConfig::default()
-        };
+        settings
+            .usage_estimate_mut(Some("backup-local"))
+            .quota_bytes = Some(200 << 30);
 
         state
     }
 }
 
-fn classify_rank_item_route(item: &crate::stats::SplitRankItem) -> TrafficRoute {
-    if (item.blocked_count > 0 && item.proxy_bytes == 0 && item.direct_bytes == 0)
-        || item.badge.eq_ignore_ascii_case("RJ")
-        || item.subtitle.eq_ignore_ascii_case("REJECT")
-        || item.name.eq_ignore_ascii_case("REJECT")
-    {
-        return TrafficRoute::Reject;
+// Insert after equal keys so ties preserve the input order.
+pub(crate) fn top_five<T, K: Ord>(
+    rows: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> K,
+) -> std::vec::IntoIter<T> {
+    let mut best = Vec::with_capacity(5);
+    for row in rows {
+        let rank = key(&row);
+        if best.len() < 5 || key(&best[4]) > rank {
+            best.truncate(4);
+            let index = best.partition_point(|other| key(other) <= rank);
+            best.insert(index, row);
+        }
     }
-    if item.direct_bytes > item.proxy_bytes
-        || (item.direct_bytes == 0
-            && item.proxy_bytes == 0
-            && (item.badge.eq_ignore_ascii_case("CN")
-                || item.subtitle.eq_ignore_ascii_case("DIRECT")
-                || item.name.eq_ignore_ascii_case("DIRECT")))
-    {
-        return TrafficRoute::Direct;
-    }
-    TrafficRoute::Proxy
+    best.into_iter()
 }
 
 #[cfg(test)]
@@ -2480,6 +1877,160 @@ mod tests {
             started_at_unix: 1_764_640_000,
             under_helper: false,
         }
+    }
+
+    #[test]
+    fn demo_connections_logs_and_dns_retain_original_record_order() {
+        let state = AppState::demo_fixture(ThemePreference::System, true);
+        let tokyo = &["东京 03", "自动选择", "节点选择"][..];
+        let expected = [
+            ("rr3---sn-a5mekn.googlevideo.com", "Google Chrome", tokyo),
+            ("chatgpt.com", "Safari", &["洛杉矶 01", "OpenAI"]),
+            (
+                "audio-ak.spotifycdn.com",
+                "Spotify",
+                &["新加坡 01", "流媒体"],
+            ),
+            ("api.telegram.org", "Telegram", tokyo),
+            ("github.com", "Visual Studio Code", tokyo),
+            ("www.bilibili.com", "Google Chrome", &["DIRECT"]),
+            ("dns.google", "Google Chrome", tokyo),
+        ];
+        let connections = &state.connections.connections;
+        assert_eq!(connections.len(), expected.len());
+        for (i, (host, app, chain)) in expected.into_iter().enumerate() {
+            let row = &connections[i];
+            assert_eq!(row.id, format!("c{}", i + 1));
+            assert_eq!(row.metadata.host, host);
+            assert_eq!(
+                row.metadata.process_path,
+                format!("/Applications/{app}.app")
+            );
+            assert_eq!(row.chains, chain);
+        }
+        assert_eq!(connections[1].metadata.destination_ip, "198.18.0.21");
+        let answer = state.dns_answer.as_ref().unwrap();
+        assert_eq!(answer.name, "chatgpt.com");
+        assert_eq!(answer.answer.as_deref(), Some("198.18.0.42"));
+        assert_eq!(answer.ttl, Some(598));
+        assert!(answer.is_fake_ip);
+        let times = [
+            "53.032", "51.653", "51.472", "50.320", "49.716", "47.659", "47.384", "45.028",
+            "44.030", "43.726",
+        ];
+        assert_eq!(state.logs.len(), times.len());
+        for (i, time) in times.into_iter().enumerate() {
+            assert_eq!(state.logs[i].id, i as u64 + 1);
+            assert_eq!(state.logs[i].timestamp, format!("12:27:{time}"));
+        }
+        let rules = &state.rules.rules;
+        assert_eq!(rules[2].extra.hit_at, "2 分钟前");
+        assert_eq!(rules[9].extra.hit_at, "5 分钟前");
+        assert_eq!(rules[7].extra.hit_at, "已停用");
+        assert!(rules[7].extra.disabled);
+        assert_eq!(state.active_subscription().unwrap().node_count, 18);
+    }
+
+    #[test]
+    fn log_batches_keep_the_newest_entries_without_growing_a_full_queue() {
+        let mut state = AppState::default();
+        let limit = MAX_LOG_ENTRIES as u64;
+        let batch = |range: std::ops::Range<u64>| {
+            BackendEvent::LogsBatch(
+                range
+                    .map(|id| LogEntry {
+                        id,
+                        ..Default::default()
+                    })
+                    .collect(),
+            )
+        };
+        state.apply_event(batch(0..limit + 5));
+        state.logs.shrink_to_fit();
+        let capacity = state.logs.capacity();
+        state.apply_event(batch(limit + 5..limit + 8));
+        state.apply_event(batch(0..0));
+        assert_eq!(state.logs.capacity(), capacity);
+        assert!(state.logs.iter().map(|row| row.id).eq((8..limit + 8).rev()));
+    }
+
+    #[test]
+    fn mixed_port_and_mode_invalidate_once_even_with_invalid_config() {
+        let mut state = AppState::default();
+        for (mode, mixed_port, revision) in [
+            ("rule", 0, 0),
+            ("rule", 443, 1),
+            ("global", 17890, 2),
+            ("global", 0, 2),
+            ("global", 17890, 2),
+        ] {
+            state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
+                mode: mode.into(),
+                mixed_port,
+                ..Default::default()
+            }));
+            assert_eq!(state.route_revision, revision);
+            assert_eq!(
+                state.active_port,
+                (revision >= 2).then_some(Port::DEV_MIXED)
+            );
+        }
+        state.apply_event(BackendEvent::ActivePort(Port::DEV_MIXED));
+        assert_eq!(state.route_revision, 2);
+        state.apply_event(BackendEvent::ActivePort(Port::DEFAULT_MIXED));
+        assert_eq!(state.route_revision, 3);
+    }
+
+    #[test]
+    fn idle_split_preserves_leaf_requirement_rounding_and_saturated_totals() {
+        let mut state = AppState::default();
+        state.traffic_accounting.today.proxy_down = 2;
+        state.traffic_accounting.today.direct_down = 1;
+        assert_eq!(state.split_live_throughput_bps(11), (0, 11));
+        state
+            .proxies
+            .proxies
+            .insert("leaf".into(), ProxyNode::default());
+        assert_eq!(state.split_live_throughput_bps(11), (7, 4));
+        state.traffic_accounting.today.proxy_up = u64::MAX;
+        assert_eq!(state.split_live_throughput_bps(u64::MAX), (u64::MAX, 0));
+        state.traffic_accounting.today = Default::default();
+        assert_eq!(state.split_live_throughput_bps(11), (11, 0));
+    }
+
+    #[test]
+    fn popover_preserves_all_four_wrapped_history_tails_and_resets_unprojected_fields() {
+        let mut state = AppState::default();
+        for i in 0..420 {
+            state.record_rates(i, i + 1, i + 2, i + 3);
+        }
+        state.core_compatibility = CompatibilityStatus::BelowMinimum;
+        state.session_up_bytes = 45;
+        state.client_memory_bytes = Some(55);
+        state.exit_pending = true;
+        state.exit_request = Some(6);
+        let snapshot = state.popover_snapshot();
+        assert_eq!(snapshot.core_compatibility, CompatibilityStatus::Supported);
+        assert_eq!(
+            (snapshot.session_up_bytes, snapshot.client_memory_bytes),
+            (0, None)
+        );
+        assert_eq!(
+            (snapshot.exit_pending, snapshot.exit_request),
+            (true, Some(6))
+        );
+        for (i, history) in [
+            &snapshot.down_history,
+            &snapshot.up_history,
+            &snapshot.proxy_history,
+            &snapshot.direct_history,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(history.iter().copied().eq((380..420).map(|v| v + i as u64)));
+        }
+        assert_eq!(snapshot.popover_snapshot(), snapshot);
     }
 
     #[test]
@@ -2538,6 +2089,55 @@ mod tests {
         assert_eq!(state.total_memory_bytes(), 110_000_000);
         assert_eq!(state.memory_peak_bytes, 110_000_000);
         assert!(state.memory_peak_bytes >= state.total_memory_bytes());
+    }
+
+    #[test]
+    fn connection_rates_use_last_duplicate_previous_poll_and_forget_removed_rows() {
+        let mut app = AppState::default();
+        let event = |rows: &[(&str, u64, u64)], rates_sampled| {
+            BackendEvent::Connections(ConnectionsSnapshot {
+                connections: rows
+                    .iter()
+                    .map(|&(id, upload, download)| ConnectionEntry {
+                        id: id.into(),
+                        upload,
+                        download,
+                        up_speed: 91,
+                        down_speed: 92,
+                        ..Default::default()
+                    })
+                    .collect(),
+                rates_sampled,
+                ..Default::default()
+            })
+        };
+        app.apply_event(event(
+            &[("a", 1, 2), ("b", 3, 4), ("a", 5, 6), ("", 4, 3)],
+            false,
+        ));
+        let id = Arc::clone(app.prev_conn_bytes.get_key_value("a").unwrap().0);
+        app.apply_event(event(&[("a", 6, 10), ("a", 12, 4), ("", 8, 0)], false));
+        let rates = |app: &AppState| {
+            app.connections
+                .connections
+                .iter()
+                .map(|c| (c.up_speed, c.down_speed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rates(&app), [(1, 4), (7, 0), (4, 0)]);
+        assert!(Arc::ptr_eq(
+            &id,
+            app.prev_conn_bytes.get_key_value("a").unwrap().0
+        ));
+        assert!(!app.prev_conn_bytes.contains_key("b"));
+        app.apply_event(event(&[("a", 12, 8)], true));
+        assert_eq!(rates(&app), [(91, 92)]);
+        app.apply_event(event(&[("a", 20, 12), ("b", 9, 8)], false));
+        assert_eq!(rates(&app), [(8, 4), (0, 0)]);
+        app.reset_connection_baseline();
+        assert_eq!(app.prev_conn_bytes.capacity(), 0);
+        app.apply_event(event(&[("a", 30, 22)], false));
+        assert_eq!(rates(&app), [(0, 0)]);
     }
 
     #[test]
@@ -3191,6 +2791,116 @@ mod tests {
     }
 
     #[test]
+    fn overview_keeps_tied_rows_stable_and_formats_only_the_five_winners() {
+        let mut app = AppState {
+            mode: OutboundMode::Global,
+            ..AppState::default()
+        };
+        let names: Vec<_> = ["z", "b", "a", "f", "d", "c", "e"].map(String::from).into();
+        for name in &names {
+            app.rules.rules.push(RuleEntry {
+                rule_type: name.clone(),
+                extra: RuleExtra {
+                    hit_count: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            app.connections.connections.push(ConnectionEntry {
+                metadata: ConnectionMetadata {
+                    host: name.clone(),
+                    process: "original".into(),
+                    ..Default::default()
+                },
+                download: u64::MAX,
+                ..Default::default()
+            });
+        }
+        let mut last = app.connections.connections[1].clone();
+        last.metadata.process = "later".into();
+        app.connections.connections.push(last);
+        app.proxies.proxies.insert(
+            "PROXY".into(),
+            ProxyNode {
+                name: "PROXY".into(),
+                proxy_type: "Selector".into(),
+                all: Some(names.clone()),
+                ..Default::default()
+            },
+        );
+        let quick = app.quick_switch_nodes();
+        assert_eq!(
+            quick.iter().map(|n| &n.name).collect::<Vec<_>>(),
+            names[..5].iter().collect::<Vec<_>>()
+        );
+        let hits = app.top_rule_hits();
+        assert_eq!(
+            hits.iter().map(|h| &h.rule_text).collect::<Vec<_>>(),
+            names[..5].iter().collect::<Vec<_>>()
+        );
+        assert!(hits.iter().all(|h| h.pct == 14));
+        let hosts = app.top_hosts();
+        assert_eq!(
+            hosts.iter().map(|h| h.host.as_str()).collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "e"]
+        );
+        assert_eq!(hosts[1].app, "original");
+        assert_eq!(hosts[1].total_bytes, u64::MAX);
+    }
+
+    #[test]
+    fn rule_leaders_keep_ties_stable_and_count_hidden_rows_in_the_denominator() {
+        let mut state = AppState::default();
+        let today = state
+            .stats
+            .split_by_range
+            .entry(StatsRange::Today)
+            .or_default();
+        today.top_rules = ["B", "A", "A", "A", "E", "C", "F", "D"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, rule)| crate::stats::SplitRankItem {
+                name: rule.into(),
+                subtitle: i.to_string(),
+                bytes: if i == 3 { 99 } else { 10 },
+                connections: if i == 6 { 0 } else { 1 },
+                ..Default::default()
+            })
+            .collect();
+        let rows = state.today_top_rule_hits();
+        assert_eq!(
+            rows.iter().map(|r| r.policy.as_str()).collect::<Vec<_>>(),
+            ["3", "1", "2", "0", "5"]
+        );
+        assert!(rows.iter().all(|r| r.pct == 14));
+        state
+            .stats
+            .split_by_range
+            .entry(StatsRange::Today)
+            .or_default()
+            .new_connections = 10;
+        assert!(state.today_top_rule_hits().iter().all(|r| r.pct == 10));
+    }
+
+    #[test]
+    fn overview_reuses_only_today_and_does_not_compute_unrelated_live_ranks() {
+        let mut app = AppState::demo_fixture(ThemePreference::Light, false);
+        app.stats.range = StatsRange::Days90;
+        assert!(
+            matches!(app.overview_split(),Cow::Borrowed(period) if period == &app.resolved_today_split())
+        );
+        app.stats.split_by_range.remove(&StatsRange::Today);
+        let split = app.overview_split();
+        let full = app.resolved_today_split();
+        assert!(!full.top_domains.is_empty());
+        assert_eq!(split.top_domains, full.top_domains);
+        assert_eq!(split.total_bytes, full.total_bytes);
+        assert!(
+            split.top_apps.is_empty() && split.top_rules.is_empty() && split.top_nodes.is_empty()
+        );
+    }
+
+    #[test]
     fn today_top_hosts_carry_route_tags_and_today_rule_hits_rank_by_connection_count() {
         let state = AppState::demo_fixture(ThemePreference::Dark, false);
         let hosts = state.today_top_hosts();
@@ -3355,6 +3065,76 @@ mod tests {
         assert!(state.core_update.is_none());
         state.apply_event(BackendEvent::CoreStatus(running));
         assert_eq!(state.session_down_bytes, 0);
+    }
+
+    #[test]
+    fn route_invalidation_preserves_removal_selection_and_leaf_added_semantics() {
+        fn snapshot(mut n: u32) -> ProxiesSnapshot {
+            let mut snap = ProxiesSnapshot::default();
+            for name in ["A", "B", "D", "中"] {
+                let value = n % 4;
+                n /= 4;
+                if value > 0 {
+                    let now =
+                        [None, None, Some("JP"), Some("US")][value as usize].map(str::to_owned);
+                    snap.proxies.insert(
+                        name.into(),
+                        ProxyNode {
+                            name: name.into(),
+                            now,
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            snap
+        }
+        let snapshots = (0..256).map(snapshot).collect::<Vec<_>>();
+        for old in &snapshots {
+            for new in &snapshots {
+                let changed = old.proxies.keys().any(|k| !new.proxies.contains_key(k))
+                    || new.proxies.iter().any(|(k, v)| {
+                        v.now.as_ref() != old.proxies.get(k).and_then(|o| o.now.as_ref())
+                    });
+                assert_eq!(new.changes_route(old), changed, "old={old:?} new={new:?}");
+            }
+        }
+        let mut app = AppState {
+            exit_ip: Some("192.0.2.4".into()),
+            ..Default::default()
+        };
+        app.apply_event(BackendEvent::Proxies(snapshot(5)));
+        assert!(app.exit_ip.is_some());
+        app.apply_event(BackendEvent::Proxies(snapshot(4)));
+        assert!(app.exit_ip.is_none());
+        assert_eq!(app.route_revision, 1);
+    }
+
+    #[test]
+    fn advancing_a_stage_reuses_session_metadata_and_ignores_stale_progress() {
+        let mut app = AppState::default();
+        let source = String::from("0.30.0");
+        let buffer = source.as_ptr();
+        app.apply_event(BackendEvent::CoreStatus(CoreStatus::Upgrading {
+            previous: crate::PreUpgradeCore::Alive(CoreSession {
+                pid: Some(90),
+                started_at_unix: 14,
+                under_helper: true,
+            }),
+            from_version: source,
+            to_version: "0.31.0".into(),
+            stage: UpgradeStage::Verifying,
+        }));
+        app.apply_event(BackendEvent::CoreUpgradeStage(UpgradeStage::Authorizing));
+        assert_eq!(
+            app.core_status.running_version().map(str::as_ptr),
+            Some(buffer)
+        );
+        let copy = app.clone();
+        for stage in [UpgradeStage::Downloading, UpgradeStage::Authorizing] {
+            app.apply_event(BackendEvent::CoreUpgradeStage(stage));
+            assert_eq!(app, copy);
+        }
     }
 
     #[test]
@@ -3561,5 +3341,94 @@ mod tests {
         assert!(state.connections.connections.is_empty());
         assert!(state.prev_conn_bytes.is_empty());
         assert_eq!((state.session_up_bytes, state.session_down_bytes), (0, 0));
+    }
+
+    #[test]
+    fn late_group_completion_does_not_cancel_a_new_test_or_restore_a_previous_scope() {
+        let mut app = AppState::default();
+        let event = |group: &str, testing| BackendEvent::GroupDelayTesting {
+            group: group.into(),
+            testing,
+        };
+        app.apply_event(event("old", true));
+        app.apply_event(event("new", true));
+        app.apply_event(event("old", false));
+        assert_eq!(app.testing_group.as_deref(), Some("new"));
+        app.apply_event(event("new", false));
+        assert_eq!(app.testing_group, None);
+        app.apply_event(event("old", true));
+        app.apply_event(BackendEvent::Subscriptions(vec![], Some("next".into())));
+        app.apply_event(event("old", false));
+        assert_eq!(app.testing_group, None);
+    }
+
+    #[test]
+    fn region_counts_exclude_unknown_nodes_and_keep_all_members_in_the_total() {
+        let mut app = AppState::default();
+        for name in ["unknown", "东京", "香港", "DIRECT"] {
+            app.proxies.proxies.insert(
+                name.into(),
+                ProxyNode {
+                    name: name.into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let group = ProxyNode {
+            all: Some(
+                ["东京", "unknown", "香港", "missing", "DIRECT", "东京"]
+                    .map(String::from)
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        use crate::RegionCode::{Hk, Jp};
+        assert_eq!(
+            app.group_region_counts(&group),
+            [
+                (RegionFilter::All, 6),
+                (RegionFilter::Region(Hk), 1),
+                (RegionFilter::Region(Jp), 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn quick_switch_ranks_group_delay_and_preserves_unresolved_members() {
+        let mut app = AppState::default();
+        let group = |name: &str, now: &str, members: &[&str]| ProxyNode {
+            name: name.into(),
+            proxy_type: "Selector".into(),
+            all: Some(members.iter().copied().map(String::from).collect()),
+            now: Some(now.into()),
+            ..Default::default()
+        };
+        let entries = [
+            group(
+                "PROXY",
+                "missing",
+                &["missing", "DIRECT", "REJECT", "leaf", "auto", "stale"],
+            ),
+            ProxyNode {
+                name: "leaf".into(),
+                delay: Some(42),
+                ..Default::default()
+            },
+            group("auto", "leaf", &[]),
+            group("stale", "gone", &[]),
+        ];
+        app.proxies.proxies = entries
+            .into_iter()
+            .map(|node| (node.name.clone(), node))
+            .collect();
+        let rows = app.quick_switch_nodes();
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["auto", "stale", "leaf", "missing"]
+        );
+        assert_eq!(rows[0].delay_ms, Some(42));
+        assert_eq!(rows[1].delay_ms, None);
+        assert_eq!(rows[1].subtitle.as_deref(), Some("gone"));
+        assert!(rows[3].selected && !rows[3].is_group);
     }
 }

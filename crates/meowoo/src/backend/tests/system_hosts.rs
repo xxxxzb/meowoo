@@ -56,7 +56,7 @@ rules:
     let sysproxy = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let waker: SharedWaker = Arc::new(Mutex::new(None));
     let shutdown = CancellationToken::new();
@@ -102,7 +102,7 @@ rules:
     // 1. Toggle system proxy ON -> InMemorySystemProxy must merge defaults + api.dev.test,
     //    while settings.system_proxy_bypass stays unpolluted.
     cmd_tx
-        .send(UiCommand::ToggleSystemProxy)
+        .try_send(UiCommand::ToggleSystemProxy)
         .expect("send ToggleSystemProxy");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut proxy_on = false;
@@ -136,7 +136,7 @@ rules:
 
     // 2. Reject invalid CLI-flag bypass entry without mutating settings or OS bypass.
     cmd_tx
-        .send(UiCommand::SetSystemProxyBypass(vec!["-setwebproxy".into()]))
+        .try_send(UiCommand::SetSystemProxyBypass(vec!["-setwebproxy".into()]))
         .expect("send invalid bypass");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut saw_invalid_toast = false;
@@ -163,7 +163,7 @@ rules:
 
     // 3. Hot-update custom user bypass -> persisted and merged with /etc/hosts live.
     cmd_tx
-        .send(UiCommand::SetSystemProxyBypass(vec![
+        .try_send(UiCommand::SetSystemProxyBypass(vec![
             "127.0.0.1".into(),
             "corp.local".into(),
         ]))
@@ -193,7 +193,7 @@ rules:
     // 4. Toggle & Reorder a user rule with /etc/hosts prefix present (index 0 is api.dev.test,
     //    index 1 is alpha.test, index 2 is beta.test, index 3 is MATCH).
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 1,
             disabled: true,
@@ -204,7 +204,7 @@ rules:
     })
     .await;
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 2,
             to: 1,
@@ -275,7 +275,7 @@ rules:
 
     // 6. Cleanly clear user bypass -> user list is empty, /etc/hosts domains stay in effective bypass.
     cmd_tx
-        .send(UiCommand::SetSystemProxyBypass(Vec::new()))
+        .try_send(UiCommand::SetSystemProxyBypass(Vec::new()))
         .expect("send empty bypass");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
@@ -294,7 +294,7 @@ rules:
             .is_empty()
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send Quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("backend shutdown timeout")
@@ -356,7 +356,7 @@ rules:
     let sysproxy = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_deps_and_hosts(
         BackendDeps {
@@ -404,21 +404,21 @@ rules:
     // 1. Attempting to disable or cross `/etc/hosts` prefix rules must be rejected without
     //    mutating live meow or corrupting RuleOverlay.
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 0,
             disabled: true,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 2,
             to: 1,
         })
         .unwrap();
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 0,
             to: 1,
@@ -465,7 +465,7 @@ rules:
     // 2. Valid managed-rule reorder (beta 3 -> 2) and disable (beta at 2) stay consistent across
     //    live meow, RuleOverlay, and config.yaml.
     cmd_tx
-        .send(UiCommand::ReorderRule {
+        .try_send(UiCommand::ReorderRule {
             revision,
             from: 3,
             to: 2,
@@ -476,7 +476,7 @@ rules:
     })
     .await;
     cmd_tx
-        .send(UiCommand::ToggleRule {
+        .try_send(UiCommand::ToggleRule {
             revision,
             index: 2,
             disabled: true,
@@ -530,7 +530,7 @@ rules:
         "persisted RuleOverlay must match live meow order identically"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send Quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("shutdown timeout")
@@ -592,7 +592,7 @@ rules:
     let sysproxy = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<UiCommand>(64);
+    let (cmd_tx, cmd_rx) = async_mpsc::channel::<UiCommand>(64);
     let (ev_tx, ev_rx) = mpsc::sync_channel::<BackendEvent>(256);
     let actor = tokio::spawn(run_backend_with_deps_and_hosts(
         BackendDeps {
@@ -629,7 +629,7 @@ rules:
     }
     assert!(running, "meow core did not reach Running");
 
-    cmd_tx.send(UiCommand::ToggleSystemProxy).unwrap();
+    cmd_tx.try_send(UiCommand::ToggleSystemProxy).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         if sysproxy.backend().bypass_domains() == vec!["127.0.0.1", "initial.dev.test"] {
@@ -653,7 +653,7 @@ rules:
         "127.0.0.1 initial.dev.test\n10.0.0.55 retry.dev.test\n",
     )
     .expect("update hosts");
-    cmd_tx.send(UiCommand::ReloadConfig).unwrap();
+    cmd_tx.try_send(UiCommand::ReloadConfig).unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut saw_reload_err = false;
     while tokio::time::Instant::now() < deadline && !saw_reload_err {
@@ -699,9 +699,56 @@ rules:
         "retried /etc/hosts domain must land in config.yaml:\n{runtime_yaml}"
     );
 
-    cmd_tx.send(UiCommand::Quit).expect("send Quit");
+    cmd_tx.try_send(UiCommand::Quit).expect("send Quit");
     tokio::time::timeout(Duration::from_secs(10), actor)
         .await
         .expect("shutdown timeout")
         .expect("actor join");
+}
+
+#[tokio::test]
+async fn failed_manual_reload_does_not_consume_the_next_automatic_hosts_update() {
+    let (_temp, mut rt, events) = validated_runtime();
+    let initial = rt.system_hosts.clone();
+    std::fs::write(&rt.system_hosts_path, "192.0.2.1 retry.test\n").unwrap();
+    std::fs::create_dir(&rt.dirs.settings_json).unwrap();
+    rt.handle_command(UiCommand::ReloadConfig).await;
+    assert_eq!(rt.system_hosts, initial);
+    assert!(rt.system_hosts_fingerprint.is_none());
+    assert!(!rt.dirs.config_yaml.exists());
+    assert!(matches!(drain_events(&events).as_slice(), [
+        BackendEvent::RouteChanged { selection_complete: false },
+        BackendEvent::Toast(notice)
+    ] if notice.level == ToastLevel::Error && notice.title.contains("已撤销变更")));
+
+    rt.reload_config(network::Reload::HostsChanged).await;
+    assert_eq!(rt.system_hosts.routing_domains, ["retry.test"]);
+    assert!(rt.system_hosts_fingerprint.is_some());
+    assert!(
+        std::fs::read_to_string(&rt.dirs.config_yaml)
+            .unwrap()
+            .contains("DOMAIN,retry.test,DIRECT")
+    );
+    assert!(matches!(
+        drain_events(&events).as_slice(),
+        [
+            BackendEvent::RouteChanged {
+                selection_complete: false
+            },
+            BackendEvent::SystemHostsRuleCount(1)
+        ]
+    ));
+    rt.reload_config(network::Reload::HostsChanged).await;
+    assert!(events.try_recv().is_err());
+
+    std::fs::remove_dir(&rt.dirs.settings_json).unwrap();
+    rt.handle_command(UiCommand::ReloadConfig).await;
+    assert!(rt.dirs.settings_json.is_file());
+    assert!(matches!(drain_events(&events).as_slice(), [
+        BackendEvent::RouteChanged { selection_complete: false },
+        BackendEvent::Settings(_),
+        BackendEvent::ProxyDialers(_),
+        BackendEvent::Toast(notice),
+        BackendEvent::SystemHostsRuleCount(1)
+    ] if notice.title == "配置已重新载入"));
 }

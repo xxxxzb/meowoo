@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.10.4"
+version = "0.10.5"
 edition = "2024"
 license-file = "LICENSE"
 publish = false
@@ -86,3 +86,11 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 tempfile = "3"
+
+# The event parser runs faster at level 2 on arm64. See scripts/bench-hot-paths.py.
+[profile.release.package.meowoo-helper-proto]
+opt-level = 2
+
+# Keep the model's snapshot and projection routines in one codegen unit to reduce resident code.
+[profile.release.package.meowoo-model]
+codegen-units = 1

@@ -4,25 +4,27 @@
 //! plus sanitized `dns` / `hosts` under `DnsConfigStrategy::Subscription`, are taken from
 //! subscription YAML; Meowoo owns every other runtime key.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::error::Error as StdError;
 use std::io::ErrorKind as IoErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Component, Path};
 use std::time::{Duration, UNIX_EPOCH};
 
-use futures_util::StreamExt as _;
-use meowoo_helper_proto::config_policy::RESERVED_HOME_FILENAMES;
+use meowoo_helper_proto::config_policy::{
+    is_nameserver_key, normalize_key, sanitize_subscription_providers as sanitize_providers,
+};
 use meowoo_helper_proto::{
     ALLOWED_LAN_SOURCES, MAX_HOSTS_ENTRIES, MAX_HOSTS_VALUES_PER_ENTRY, SAFE_SUBSCRIPTION_DNS_KEYS,
-    parse_yaml_no_duplicate_keys, sanitize_hosts_map, sanitize_providers_section,
-    validate_delay_probe_url, validate_dns_listen, validate_proxy_entry,
+    is_dns_loopback, parse_yaml_no_duplicate_keys, sanitize_hosts_map, validate_delay_probe_url,
+    validate_proxy_entry,
 };
 use meowoo_model::format::{redact_subscription_url, redact_urls_in_text};
+use meowoo_model::rule_overlay::{apply_meow_rule_overlay, rule_references_provider};
 use meowoo_model::settings::alias_repeats_credential_field;
 use meowoo_model::{
     AppSettings, DEFAULT_DNS_UPSTREAM, DnsConfigStrategy, OutboundMode, ResolvedRules, RuleOverlay,
-    SystemHostsSnapshot, hosts_pattern_matches_domain, rule_overlay::apply_meow_rule_overlay,
+    RulePlacement, RuleRef, SystemHostsSnapshot, hosts_pattern_matches_domain,
 };
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -30,15 +32,6 @@ use thiserror::Error;
 const DEFAULT_BOOTSTRAP_RULE: &str = "MATCH,节点选择";
 /// Hard byte cap on remote subscription HTTP responses (16 MiB) to prevent OOM on hostile feeds.
 pub const MAX_SUBSCRIPTION_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-const SUBSCRIPTION_WHITELIST: &[&str] = &[
-    "proxies",
-    "proxy-groups",
-    "proxy-providers",
-    "rules",
-    "rule-providers",
-    "sub-rules",
-];
 
 /// Classified failure cause for subscription HTTP downloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +68,8 @@ pub enum ConfigGenError {
     },
 }
 
+type ConfigResult<T = ()> = Result<T, ConfigGenError>;
+
 impl ConfigGenError {
     /// Returns a concise, user-facing Chinese explanation suitable for default display.
     #[must_use]
@@ -98,249 +93,280 @@ impl ConfigGenError {
                 "target: {host}\nkind: {kind:?}\nerror: {}",
                 redact_urls_in_text(reason)
             ),
-            Self::YamlParse(_) | Self::YamlSerialize(_) | Self::NotAMapping | Self::NoticesOnly => {
-                redact_urls_in_text(&self.to_string())
-            }
+            _ => redact_urls_in_text(&self.to_string()),
         }
     }
 }
 
-pub(crate) fn format_download_kind_zh(target: &str, kind: DownloadErrorKind) -> String {
-    match kind {
-        DownloadErrorKind::ClientInit => "初始化网络下载客户端失败，请稍后重试。".into(),
-        DownloadErrorKind::InvalidUrl => "订阅链接格式无效，请检查后重新输入。".into(),
-        DownloadErrorKind::Timeout => {
-            format!("连接订阅服务器（{target}）超时，请检查网络连接或稍后重试。")
+fn format_download_kind_zh(target: &str, kind: DownloadErrorKind) -> String {
+    use DownloadErrorKind::*;
+    let (subject, detail) = match kind {
+        ClientInit => return "初始化网络下载客户端失败，请稍后重试。".into(),
+        InvalidUrl => return "订阅链接格式无效，请检查后重新输入。".into(),
+        Timeout => ("连接订阅服务器", "超时，请检查网络连接或稍后重试。"),
+        DnsLookup => (
+            "无法解析订阅域名",
+            "，请检查订阅链接是否正确以及当前 DNS 设置。",
+        ),
+        ConnectionRefused => (
+            "无法连接到订阅服务器",
+            "，目标地址拒绝连接，请检查链接或服务状态。",
+        ),
+        Tls => (
+            "与订阅服务器",
+            "建立安全连接（TLS）失败，请检查系统时间或证书配置。",
+        ),
+        Connection => ("无法连接到订阅服务器", "，请检查网络连接后重试。"),
+        Redirect => ("订阅地址", "重定向异常，请检查订阅链接是否有效。"),
+        ResponseBody => ("读取订阅服务器", "返回内容失败，请检查网络连接后重试。"),
+        Other => ("下载订阅失败", "，请检查链接或网络连接后重试。"),
+        HttpStatus(code) => {
+            let (summary, advice) = match code {
+                401 | 403 => {
+                    return format!(
+                        "订阅服务器（{target}）拒绝访问（HTTP {code}），请检查订阅链接是否有效或已过期。"
+                    );
+                }
+                429 => {
+                    return format!("订阅服务器（{target}）请求过于频繁（HTTP 429），请稍后再试。");
+                }
+                404 => ("订阅地址不存在", "核对订阅链接是否正确"),
+                400..=499 => ("订阅请求被服务器拒绝", "检查订阅链接是否有效"),
+                500..=599 => ("订阅服务器暂时不可用", "稍后重试"),
+                _ => ("订阅服务器返回异常状态", "稍后重试"),
+            };
+            return format!("{summary}（HTTP {code}，{target}），请{advice}。");
         }
-        DownloadErrorKind::DnsLookup => {
-            format!("无法解析订阅域名（{target}），请检查订阅链接是否正确以及当前 DNS 设置。")
-        }
-        DownloadErrorKind::ConnectionRefused => {
-            format!("无法连接到订阅服务器（{target}），目标地址拒绝连接，请检查链接或服务状态。")
-        }
-        DownloadErrorKind::Tls => {
-            format!("与订阅服务器（{target}）建立安全连接（TLS）失败，请检查系统时间或证书配置。")
-        }
-        DownloadErrorKind::Connection => {
-            format!("无法连接到订阅服务器（{target}），请检查网络连接后重试。")
-        }
-        DownloadErrorKind::HttpStatus(code @ (401 | 403)) => {
-            format!(
-                "订阅服务器（{target}）拒绝访问（HTTP {code}），请检查订阅链接是否有效或已过期。"
-            )
-        }
-        DownloadErrorKind::HttpStatus(404) => {
-            format!("订阅地址不存在（HTTP 404，{target}），请核对订阅链接是否正确。")
-        }
-        DownloadErrorKind::HttpStatus(429) => {
-            format!("订阅服务器（{target}）请求过于频繁（HTTP 429），请稍后再试。")
-        }
-        DownloadErrorKind::HttpStatus(code @ 400..=499) => {
-            format!("订阅请求被服务器拒绝（HTTP {code}，{target}），请检查订阅链接是否有效。")
-        }
-        DownloadErrorKind::HttpStatus(code @ 500..=599) => {
-            format!("订阅服务器暂时不可用（HTTP {code}，{target}），请稍后重试。")
-        }
-        DownloadErrorKind::HttpStatus(code) => {
-            format!("订阅服务器返回异常状态（HTTP {code}，{target}），请稍后重试。")
-        }
-        DownloadErrorKind::Redirect => {
-            format!("订阅地址（{target}）重定向异常，请检查订阅链接是否有效。")
-        }
-        DownloadErrorKind::ResponseBody => {
-            format!("读取订阅服务器（{target}）返回内容失败，请检查网络连接后重试。")
-        }
-        DownloadErrorKind::Other => {
-            format!("下载订阅失败（{target}），请检查链接或网络连接后重试。")
-        }
-    }
+    };
+    format!("{subject}（{target}）{detail}")
 }
 
-pub(crate) fn classify_reqwest_error(err: &reqwest::Error) -> DownloadErrorKind {
-    if err.is_timeout() {
-        return DownloadErrorKind::Timeout;
-    }
-    if err.is_redirect() {
-        return DownloadErrorKind::Redirect;
-    }
-    if err.is_builder() {
-        return DownloadErrorKind::InvalidUrl;
-    }
-    if let Some(status) = err.status() {
-        return DownloadErrorKind::HttpStatus(status.as_u16());
-    }
-
-    let mut io_refused = false;
-    let mut io_timeout = false;
-    let mut chain_lower = String::new();
-    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
-    while let Some(source) = current {
-        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
-            match io_err.kind() {
-                IoErrorKind::ConnectionRefused => io_refused = true,
-                IoErrorKind::TimedOut => io_timeout = true,
-                _ => {}
-            }
+pub(crate) fn http_diagnostic(err: &reqwest::Error) -> (DownloadErrorKind, String) {
+    use DownloadErrorKind::*;
+    let mut refused = false;
+    let mut timed_out = false;
+    let mut parts = Vec::new();
+    let root: &(dyn StdError + 'static) = err;
+    for source in std::iter::successors(Some(root), |&cause| cause.source()) {
+        if let Some(io) = source.downcast_ref::<std::io::Error>() {
+            refused |= io.kind() == IoErrorKind::ConnectionRefused;
+            timed_out |= io.kind() == IoErrorKind::TimedOut;
         }
-        if !chain_lower.is_empty() {
-            chain_lower.push('\n');
+        let message = redact_urls_in_text(&source.to_string());
+        if !message.is_empty() && parts.last() != Some(&message) {
+            parts.push(message);
         }
-        // Strip embedded URLs before keyword matching so query/path words like `?timeout=` or `tls`
-        // never pollute error classification.
-        chain_lower.push_str(&redact_urls_in_text(&source.to_string()).to_ascii_lowercase());
-        current = source.source();
     }
-
-    if io_timeout || chain_lower.contains("timed out") || chain_lower.contains("timeout") {
-        return DownloadErrorKind::Timeout;
-    }
-    if io_refused || chain_lower.contains("connection refused") {
-        return DownloadErrorKind::ConnectionRefused;
-    }
-    if is_dns_error_text(&chain_lower) {
-        return DownloadErrorKind::DnsLookup;
-    }
-    if is_tls_error_text(&chain_lower) {
-        return DownloadErrorKind::Tls;
-    }
-    if err.is_body() || err.is_decode() {
-        return DownloadErrorKind::ResponseBody;
-    }
-    if err.is_connect() || is_connection_error_text(&chain_lower) {
-        return DownloadErrorKind::Connection;
-    }
-    DownloadErrorKind::Other
-}
-
-fn is_connection_error_text(lower: &str) -> bool {
-    [
-        "connection closed before message completed",
-        "connection reset",
-        "broken pipe",
-        "unexpected eof",
-        "network is unreachable",
-        "host is unreachable",
-        "tcp connect error",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn is_dns_error_text(lower: &str) -> bool {
-    [
-        "dns error",
-        "failed to lookup address information",
-        "nodename nor servname",
-        "name or service not known",
-        "no such host",
-        "temporary failure in name resolution",
-        "lookup address",
-        "resolve dns",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn is_tls_error_text(lower: &str) -> bool {
-    [
-        "certificate",
-        "invalid peer certificate",
-        "unknown issuer",
-        "tls",
-        "ssl",
-        "handshake",
-        "rustls",
-        "webpki",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-pub(crate) fn format_reqwest_diagnostic(err: &reqwest::Error) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut current: Option<&(dyn StdError + 'static)> = Some(err);
-    while let Some(source) = current {
-        let msg = redact_urls_in_text(&source.to_string());
-        if !msg.is_empty() && parts.last().map(String::as_str) != Some(msg.as_str()) {
-            parts.push(msg);
-        }
-        current = source.source();
-    }
-    if parts.is_empty() {
-        "unknown HTTP client error".into()
+    let reason = match parts.len() {
+        0 => "unknown HTTP client error".into(),
+        1 => parts.remove(0),
+        _ => parts.join(": "),
+    };
+    drop(parts);
+    let kind = if err.is_timeout() {
+        Timeout
+    } else if err.is_redirect() {
+        Redirect
+    } else if err.is_builder() {
+        InvalidUrl
+    } else if let Some(status) = err.status() {
+        HttpStatus(status.as_u16())
     } else {
-        parts.join(": ")
-    }
-}
-
-fn parse_subscription_map(
-    subscription_yaml: Option<&str>,
-) -> Result<Option<Map<String, Value>>, ConfigGenError> {
-    let Some(raw_yaml) = subscription_yaml else {
-        return Ok(None);
-    };
-    let clean_yaml = raw_yaml.strip_prefix('\u{feff}').unwrap_or(raw_yaml);
-    let parsed: Value =
-        parse_yaml_no_duplicate_keys(clean_yaml).map_err(ConfigGenError::YamlParse)?;
-    let Value::Object(map) = parsed else {
-        return Err(ConfigGenError::NotAMapping);
-    };
-    Ok(Some(map))
-}
-
-struct SubscriptionRules {
-    base: Vec<String>,
-    providers: Option<Map<String, Value>>,
-}
-
-impl SubscriptionRules {
-    fn from_map(map: Option<&Map<String, Value>>) -> Self {
-        let (providers, removed) = map
-            .and_then(|m| m.get("rule-providers"))
-            .map(|value| sanitize_subscription_providers(value, "rule-providers"))
-            .unwrap_or_default();
-        let mut base: Vec<String> = match map.and_then(|m| m.get("rules")) {
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|rule| {
-                    removed.is_empty() || !rule_references_dropped_provider(rule, &removed)
-                })
-                .map(str::to_owned)
-                .collect(),
-            _ => vec![DEFAULT_BOOTSTRAP_RULE.into()],
-        };
-        if !removed.is_empty() && base.is_empty() {
-            base.push(DEFAULT_BOOTSTRAP_RULE.into());
+        let lower = reason.to_ascii_lowercase();
+        let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+        if timed_out || contains(&["timed out", "timeout"]) {
+            Timeout
+        } else if refused || lower.contains("connection refused") {
+            ConnectionRefused
+        } else if contains(&[
+            "dns error",
+            "nodename nor servname",
+            "name or service not known",
+            "no such host",
+            "temporary failure in name resolution",
+            "lookup address",
+            "resolve dns",
+        ]) {
+            DnsLookup
+        } else if contains(&[
+            "certificate",
+            "unknown issuer",
+            "tls",
+            "ssl",
+            "handshake",
+            "webpki",
+        ]) {
+            Tls
+        } else if err.is_body() || err.is_decode() {
+            ResponseBody
+        } else if err.is_connect()
+            || contains(&[
+                "connection closed before message completed",
+                "connection reset",
+                "broken pipe",
+                "unexpected eof",
+                "network is unreachable",
+                "host is unreachable",
+                "tcp connect error",
+            ])
+        {
+            Connection
+        } else {
+            Other
         }
-        Self { base, providers }
-    }
+    };
+    (kind, reason)
+}
 
-    fn resolve(
-        &self,
-        overlay: Option<&RuleOverlay>,
-        system_hosts: &SystemHostsSnapshot,
-    ) -> ResolvedRules {
-        apply_meow_rule_overlay(&self.base, overlay).with_prefix_rules(system_hosts.direct_rules())
+fn without_bom(s: &str) -> &str {
+    s.strip_prefix('\u{feff}').unwrap_or(s)
+}
+
+fn parse_subscription_map(subscription_yaml: Option<&str>) -> ConfigResult<Map<String, Value>> {
+    let Some(raw_yaml) = subscription_yaml else {
+        return Ok(Map::new());
+    };
+    match parse_yaml_no_duplicate_keys(without_bom(raw_yaml)).map_err(ConfigGenError::YamlParse)? {
+        Value::Object(map) => Ok(map),
+        _ => Err(ConfigGenError::NotAMapping),
     }
 }
 
-/// Returns the base rules used for online edits, after dropping references to rejected providers.
-pub fn extract_base_rules(subscription_yaml: Option<&str>) -> Result<Vec<String>, ConfigGenError> {
-    let map = parse_subscription_map(subscription_yaml)?;
-    Ok(SubscriptionRules::from_map(map.as_ref()).base)
+fn prune_dns_sets(dns: &mut Map<String, Value>, removed: &HashSet<String>) {
+    let surviving_key = |entry: &str, changed_only: bool| {
+        let (kind, names) = entry.trim().split_once(':')?;
+        let names = names.split(',').map(str::trim).filter(|s| !s.is_empty());
+        if !kind.eq_ignore_ascii_case("rule-set")
+            || (changed_only && !names.clone().any(|name| removed.contains(name)))
+        {
+            return None;
+        }
+        let mut key = String::new();
+        for name in names.filter(|name| !removed.contains(*name)) {
+            key.push_str(if key.is_empty() { "rule-set:" } else { "," });
+            key.push_str(name);
+        }
+        Some(key)
+    };
+    for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+        let Some(Value::Object(policy)) = dns.get_mut(key) else {
+            continue;
+        };
+        let mut shortened = BTreeMap::new();
+        policy.retain(|key, value| {
+            let Some(target) = surviving_key(key, true) else {
+                return true;
+            };
+            if !target.is_empty() {
+                shortened.entry(target).or_insert_with(|| value.take());
+            }
+            false
+        });
+        if !shortened.is_empty() {
+            for key in policy.keys().filter_map(|name| surviving_key(name, false)) {
+                shortened.remove(&key);
+            }
+            policy.extend(shortened);
+        }
+    }
+    let prune = |entries: Option<&mut Value>, rules: bool| {
+        if let Some(Value::Array(lines)) = entries {
+            lines.retain_mut(|v| {
+                let Value::String(line) = v else { return true };
+                if let Some(target) = surviving_key(line, true) {
+                    if target.is_empty() {
+                        return false;
+                    }
+                    *line = target;
+                }
+                !rules || !rule_references_provider(line, removed)
+            });
+        }
+    };
+    prune(dns.get_mut("fake-ip-filter"), true);
+    prune(
+        dns.get_mut("fallback-filter")
+            .and_then(|filter| filter.get_mut("domain")),
+        false,
+    );
+}
+
+fn take_base_rules(sub: &mut Map<String, Value>) -> RuleSource {
+    let removed = sanitize_providers(sub, "rule-providers");
+    if !removed.is_empty() {
+        if let Some(Value::Object(dns)) = sub.get_mut("dns") {
+            prune_dns_sets(dns, &removed);
+        }
+        if let Some(Value::Object(groups)) = sub.get_mut("sub-rules") {
+            for lines in groups.values_mut().filter_map(Value::as_array_mut) {
+                lines.retain(|v| {
+                    v.as_str()
+                        .is_none_or(|s| !rule_references_provider(s, &removed))
+                });
+            }
+        }
+    }
+    let rules = take_array(sub, "rules");
+    let fallback = rules.is_none() || !removed.is_empty();
+    let mut base: Vec<_> = rules
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|rule| match rule {
+            Value::String(line) if !rule_references_provider(&line, &removed) => Some(line),
+            _ => None,
+        })
+        .collect();
+    if fallback && base.is_empty() {
+        base.push(DEFAULT_BOOTSTRAP_RULE.to_owned());
+    }
+    RuleSource { base, removed }
+}
+
+pub struct RuleSource {
+    pub base: Vec<String>,
+    removed: HashSet<String>,
+}
+
+impl RuleSource {
+    pub fn parse(yaml: Option<&str>) -> ConfigResult<Self> {
+        Ok(take_base_rules(&mut parse_subscription_map(yaml)?))
+    }
+
+    pub fn rejects(&self, rule: &str) -> bool {
+        rule_references_provider(rule, &self.removed)
+    }
+
+    pub fn record_move(&self, overlay: &mut RuleOverlay, rule: RuleRef, placement: RulePlacement) {
+        overlay.record_visible_move(rule, placement, &self.base, &self.removed);
+    }
+
+    pub fn project(&self, mut rules: ResolvedRules) -> ResolvedRules {
+        if !self.removed.is_empty() {
+            rules.entries.retain(|e| !self.rejects(e.raw()));
+        }
+        rules
+    }
+
+    pub fn resolve(&self, overlay: Option<&RuleOverlay>) -> ResolvedRules {
+        self.project(apply_meow_rule_overlay(&self.base, overlay))
+    }
+}
+
+fn take_array(sub: &mut Map<String, Value>, key: &str) -> Option<Vec<Value>> {
+    sub.remove(key)?.as_array_mut().map(std::mem::take)
+}
+
+/// Returns base rules visible to the runtime after filtering rejected providers.
+pub fn extract_base_rules(subscription_yaml: Option<&str>) -> ConfigResult<Vec<String>> {
+    Ok(RuleSource::parse(subscription_yaml)?.base)
 }
 
 /// Resolves the merged runtime rule list (and disabled flags) for a subscription + optional overlay.
 pub fn resolve_runtime_rules(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
-) -> Result<ResolvedRules, ConfigGenError> {
-    resolve_runtime_rules_with_system_hosts(
-        subscription_yaml,
-        overlay,
-        &SystemHostsSnapshot::default(),
-    )
+) -> ConfigResult<ResolvedRules> {
+    Ok(RuleSource::parse(subscription_yaml)?.resolve(overlay))
 }
 
 /// Resolves the merged runtime rule list preceded by highest-priority `/etc/hosts` `DIRECT` rules.
@@ -348,9 +374,9 @@ pub fn resolve_runtime_rules_with_system_hosts(
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
     system_hosts: &SystemHostsSnapshot,
-) -> Result<ResolvedRules, ConfigGenError> {
-    let map = parse_subscription_map(subscription_yaml)?;
-    Ok(SubscriptionRules::from_map(map.as_ref()).resolve(overlay, system_hosts))
+) -> ConfigResult<ResolvedRules> {
+    Ok(resolve_runtime_rules(subscription_yaml, overlay)?
+        .with_prefix_rules(system_hosts.direct_rules()))
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings (including the active scope's
@@ -362,14 +388,9 @@ pub fn build_runtime_config(
     mode: OutboundMode,
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
-) -> Result<String, ConfigGenError> {
-    build_runtime_config_with_system_hosts(
-        settings,
-        mode,
-        tun_enabled,
-        subscription_yaml,
-        &SystemHostsSnapshot::default(),
-    )
+) -> ConfigResult<String> {
+    let hosts = SystemHostsSnapshot::default();
+    build_runtime_config_with_system_hosts(settings, mode, tun_enabled, subscription_yaml, &hosts)
 }
 
 /// Builds a complete runtime `config.yaml` combining user settings, active `RuleOverlay`, a
@@ -377,41 +398,26 @@ pub fn build_runtime_config(
 pub fn build_runtime_config_with_system_hosts(
     settings: &AppSettings,
     mode: OutboundMode,
-    tun_enabled: bool,
+    tun: bool,
     subscription_yaml: Option<&str>,
-    system_hosts: &SystemHostsSnapshot,
-) -> Result<String, ConfigGenError> {
-    render_config(
-        settings,
-        mode,
-        tun_enabled,
-        subscription_yaml,
-        settings.active_rule_overlay(),
-        system_hosts,
-        settings
-            .active_subscription_id
-            .as_ref()
-            .and_then(|id| settings.dialer_overrides(id)),
-    )
+    hosts: &SystemHostsSnapshot,
+) -> ConfigResult<String> {
+    let sub = parse_subscription_map(subscription_yaml)?;
+    let overlay = settings.active_rule_overlay();
+    let dialers = settings
+        .active_subscription_id
+        .as_ref()
+        .and_then(|id| settings.dialer_overrides(id));
+    render_config(settings, mode, tun, sub, overlay, hosts, dialers)
 }
 
-const DNS_SERVER_LIST_KEYS: &[&str] = &[
-    "proxy-server-nameserver",
-    "nameserver",
-    "direct-nameserver",
-    "default-nameserver",
-    "fallback",
-];
-
 fn build_override_dns_block(settings: &AppSettings) -> Value {
-    let mut nameservers: Vec<String> = Vec::with_capacity(2);
     let primary = settings.dns_upstream.trim();
-    if !primary.is_empty() {
-        nameservers.push(primary.to_string());
-    }
-    if !nameservers.iter().any(|ns| ns == DEFAULT_DNS_UPSTREAM) {
-        nameservers.push(DEFAULT_DNS_UPSTREAM.to_string());
-    }
+    let nameservers = if primary.is_empty() || primary == DEFAULT_DNS_UPSTREAM {
+        &[DEFAULT_DNS_UPSTREAM][..]
+    } else {
+        &[primary, DEFAULT_DNS_UPSTREAM][..]
+    };
     json!({
         "enable": true,
         "enhanced-mode": settings.dns_mode.as_yaml_str(),
@@ -430,227 +436,138 @@ fn build_override_dns_block(settings: &AppSettings) -> Value {
     })
 }
 
-enum DnsListenResolution {
-    Keep(String),
-    Strip { stripped_port: Option<u16> },
-}
-
 fn parse_strict_port(raw: &str) -> Option<u16> {
-    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     raw.parse().ok()
 }
 
-fn resolve_subscription_dns_listen(raw: &str) -> DnsListenResolution {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DnsListenResolution::Strip {
-            stripped_port: None,
-        };
-    }
-    if validate_dns_listen(trimmed).is_ok() {
-        return DnsListenResolution::Keep(trimmed.to_string());
-    }
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        let port = addr.port();
-        if addr.ip().is_unspecified() {
-            if port >= 1024 {
-                let rewritten = match addr {
-                    SocketAddr::V4(_) => format!("127.0.0.1:{port}"),
-                    SocketAddr::V6(_) => format!("[::1]:{port}"),
-                };
-                return DnsListenResolution::Keep(rewritten);
-            }
-            return DnsListenResolution::Strip {
-                stripped_port: Some(port),
-            };
+fn apply_dns_listen(clean: &mut Map<String, Value>, raw: &str, mixed_port: u16) {
+    let raw = raw.trim();
+    let (port, rewritten) = match raw.parse::<SocketAddr>() {
+        Ok(addr) if is_dns_loopback(addr.ip()) => (addr.port(), None),
+        Ok(addr) if addr.ip().is_unspecified() => {
+            let host = if addr.is_ipv4() { "127.0.0.1" } else { "[::1]" };
+            (addr.port(), Some(host))
         }
-        if addr.ip().is_loopback() {
-            return DnsListenResolution::Strip {
-                stripped_port: Some(port),
-            };
+        Ok(addr) if addr.ip().is_loopback() => {
+            return prune_dangling_loopback_nameservers(clean, addr.port());
         }
-        return DnsListenResolution::Strip {
-            stripped_port: None,
-        };
-    }
-    if let Some((host, port_str)) = trimmed.rsplit_once(':')
-        && let Some(port) = parse_strict_port(port_str)
-    {
-        if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host == "0.0.0.0" {
-            if port >= 1024 {
-                return DnsListenResolution::Keep(format!("127.0.0.1:{port}"));
-            }
-            return DnsListenResolution::Strip {
-                stripped_port: Some(port),
+        Ok(_) => return,
+        Err(_) => {
+            let Some((host, port)) = raw.rsplit_once(':') else {
+                return;
             };
-        }
-        if host == "::" || host == "::1" {
-            if port >= 1024 {
-                return DnsListenResolution::Keep(format!("[::1]:{port}"));
-            }
-            return DnsListenResolution::Strip {
-                stripped_port: Some(port),
+            let Some(port) = parse_strict_port(port) else {
+                return;
             };
+            let host = match host {
+                "::" | "::1" => "[::1]",
+                "" | "0.0.0.0" => "127.0.0.1",
+                _ if host.eq_ignore_ascii_case("localhost") => "127.0.0.1",
+                _ => return,
+            };
+            (port, Some(host))
         }
+    };
+    if port < 1024 || port == mixed_port {
+        prune_dangling_loopback_nameservers(clean, port);
+    } else {
+        let listen = rewritten.map_or_else(|| raw.to_owned(), |host| format!("{host}:{port}"));
+        clean.insert("listen".into(), listen.into());
     }
-    DnsListenResolution::Strip {
-        stripped_port: None,
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 fn nameserver_targets_loopback_port(entry: &str, stripped_port: u16) -> bool {
-    let trimmed = entry.trim();
-    let before_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    let (default_port, rest) = if let Some((scheme, after_scheme)) = before_frag.split_once("://") {
-        let port = match scheme.to_ascii_lowercase().as_str() {
-            "udp" | "tcp" => Some(53),
-            "tls" | "quic" => Some(853),
-            "https" | "h3" => Some(443),
-            "http" => Some(80),
-            _ => None,
-        };
-        (port, after_scheme)
-    } else {
-        (Some(53), before_frag)
-    };
-    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
-    if authority.is_empty() {
-        return false;
-    }
+    let server = entry.trim().split('#').next().unwrap_or_default();
+    let (scheme, rest) = server.split_once("://").unwrap_or(("udp", server));
+    let authority = rest.split(['/', '?']).next().unwrap_or_default();
     if let Ok(sock) = authority.parse::<SocketAddr>() {
         return sock.ip().is_loopback() && sock.port() == stripped_port;
     }
+    let default = match scheme.to_ascii_lowercase().as_str() {
+        "udp" | "tcp" => Some(53),
+        "tls" | "quic" => Some(853),
+        "https" | "h3" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    };
     if let Ok(ip) = authority.parse::<IpAddr>() {
-        return ip.is_loopback() && default_port == Some(stripped_port);
+        return ip.is_loopback() && default == Some(stripped_port);
     }
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((host_inner, tail)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        if !is_loopback_host(host_inner) {
-            return false;
-        }
-        if tail.is_empty() {
-            return default_port == Some(stripped_port);
-        }
-        return tail
-            .strip_prefix(':')
-            .and_then(parse_strict_port)
-            .is_some_and(|p| p == stripped_port);
-    }
-    if let Some((host, port_str)) = authority.rsplit_once(':')
-        && let Some(port) = parse_strict_port(port_str)
-    {
-        return is_loopback_host(host) && port == stripped_port;
-    }
-    is_loopback_host(authority) && default_port == Some(stripped_port)
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, parse_strict_port(port)),
+        _ => (authority, default),
+    };
+    let host = crate::unbracketed(host);
+    port == Some(stripped_port)
+        && (host.eq_ignore_ascii_case("localhost")
+            || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 fn prune_dangling_loopback_nameservers(clean: &mut Map<String, Value>, stripped_port: u16) {
-    for &key in DNS_SERVER_LIST_KEYS {
-        match clean.get_mut(key) {
-            Some(Value::Array(arr)) => {
-                arr.retain(|item| {
-                    !item
-                        .as_str()
-                        .is_some_and(|s| nameserver_targets_loopback_port(s, stripped_port))
-                });
-                if arr.is_empty() {
-                    clean.remove(key);
-                }
-            }
-            Some(Value::String(s)) if nameserver_targets_loopback_port(s, stripped_port) => {
-                clean.remove(key);
-            }
-            _ => {}
+    let dangling = |value: &Value| {
+        value
+            .as_str()
+            .is_some_and(|s| nameserver_targets_loopback_port(s, stripped_port))
+    };
+    clean.retain(|key, value| {
+        if !is_nameserver_key(key) {
+            return true;
         }
-    }
-}
-
-fn has_non_empty_nameserver(dns: &Map<String, Value>) -> bool {
-    dns.get("nameserver")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
-        })
+        if let Value::Array(items) = value {
+            items.retain(|item| !dangling(item));
+            !items.is_empty()
+        } else {
+            !dangling(value)
+        }
+    });
 }
 
 fn build_subscription_dns_block(
-    sub_dns: &Map<String, Value>,
+    dns: Option<Value>,
     tun_enabled: bool,
     mixed_port: u16,
 ) -> Option<Value> {
-    let mut clean: Map<String, Value> = Map::new();
-    for &key in SAFE_SUBSCRIPTION_DNS_KEYS {
-        if let Some(val) = sub_dns.get(key)
-            && !val.is_null()
-        {
-            clean.insert(key.into(), val.clone());
-        }
-    }
-    if let Some(listen_raw) = sub_dns.get("listen").and_then(Value::as_str) {
-        match resolve_subscription_dns_listen(listen_raw) {
-            DnsListenResolution::Keep(addr) => {
-                let conflicts_with_mixed = addr
-                    .parse::<SocketAddr>()
-                    .is_ok_and(|sock| sock.port() == mixed_port);
-                if conflicts_with_mixed {
-                    prune_dangling_loopback_nameservers(&mut clean, mixed_port);
-                } else {
-                    clean.insert("listen".into(), Value::String(addr));
-                }
-            }
-            DnsListenResolution::Strip { stripped_port } => {
-                if let Some(port) = stripped_port {
-                    prune_dangling_loopback_nameservers(&mut clean, port);
-                }
-            }
-        }
+    let Value::Object(mut clean) = dns? else {
+        return None;
+    };
+    let listen = clean.remove("listen");
+    clean.retain(|key, value| {
+        SAFE_SUBSCRIPTION_DNS_KEYS.contains(&key.as_str()) && !value.is_null()
+    });
+    if let Some(Value::String(raw)) = listen {
+        apply_dns_listen(&mut clean, &raw, mixed_port);
     }
     if clean.is_empty() {
         return None;
     }
-    if tun_enabled {
-        clean.insert("enable".into(), json!(true));
-    }
-    let dns_enabled = clean
-        .get("enable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if dns_enabled {
-        if !has_non_empty_nameserver(&clean) {
-            return None;
+    if tun_enabled || clean.get("enable") == Some(&Value::Bool(true)) {
+        clean
+            .get("nameserver")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|s| !s.trim().is_empty())?;
+        for key in ["enable", "use-hosts", "use-system-hosts"] {
+            clean.insert(key.into(), true.into());
         }
-        clean.insert("use-hosts".into(), json!(true));
-        clean.insert("use-system-hosts".into(), json!(true));
     }
     Some(Value::Object(clean))
 }
 
-fn hosts_value_from_ips(ips: &[String]) -> Option<Value> {
-    match ips {
-        [] => None,
-        [single] => Some(Value::String(single.clone())),
-        many => Some(Value::Array(
-            many.iter()
-                .take(MAX_HOSTS_VALUES_PER_ENTRY)
-                .cloned()
-                .map(Value::String)
-                .collect(),
-        )),
+fn subscription_hosts(raw: Value) -> Option<Map<String, Value>> {
+    if meowoo_helper_proto::validate_hosts_section(&raw).is_ok()
+        && let Value::Object(hosts) = raw
+    {
+        return (!hosts.is_empty()).then_some(hosts);
     }
+    sanitize_hosts_map(&raw)
 }
 
 fn is_wildcard_hosts_key(key: &str) -> bool {
-    key.starts_with("*.") || key.starts_with("+.") || key.starts_with('.') || key.contains('*')
+    key.starts_with("+.") || key.starts_with('.') || key.contains('*')
 }
 
 /// Ensures `/etc/hosts` takes priority over subscription YAML `hosts:` for every exact collision
@@ -664,29 +581,44 @@ fn apply_system_hosts_overrides(
         return;
     }
 
-    let sub_keys: Vec<String> = clean_hosts.keys().cloned().collect();
-    let mut protected: HashSet<String> = HashSet::new();
-
+    fn domain(key: &str) -> &str {
+        key.trim().trim_end_matches('.')
+    }
+    fn folded(key: &str) -> impl Iterator<Item = u8> + '_ {
+        domain(key).bytes().map(|b| b.to_ascii_lowercase())
+    }
+    // Keep the original keys even after eviction so later overrides still see their patterns.
+    let (patterns, mut exact): (Vec<_>, Vec<_>) = clean_hosts
+        .keys()
+        .cloned()
+        .partition(|key| is_wildcard_hosts_key(key.trim()));
+    exact.sort_unstable_by(|a, b| folded(a).cmp(folded(b)));
+    let mut protected = HashSet::new();
     for (host, ips) in &system_hosts.entries {
-        let Some(value) = hosts_value_from_ips(ips) else {
+        if ips.is_empty() {
             continue;
-        };
-        let exact_collisions: Vec<String> = sub_keys
+        }
+        let target = domain(host);
+        let start = exact.partition_point(|key| folded(key).lt(folded(host)));
+        let matches = exact[start..]
             .iter()
-            .filter(|k| k.trim().trim_end_matches('.').eq_ignore_ascii_case(host))
-            .cloned()
-            .collect();
-        let shadowed = !exact_collisions.is_empty()
-            || sub_keys
-                .iter()
-                .any(|k| hosts_pattern_matches_domain(k, host));
+            .take_while(|key| domain(key).eq_ignore_ascii_case(target));
+        let mut shadowed = false;
+        for key in matches.chain(patterns.iter()) {
+            if domain(key).eq_ignore_ascii_case(host) {
+                clean_hosts.remove(key);
+                shadowed = true;
+            } else if !shadowed {
+                shadowed = hosts_pattern_matches_domain(key, host);
+            }
+        }
         if !shadowed {
             continue;
         }
-
-        for colliding in exact_collisions {
-            clean_hosts.remove(&colliding);
-        }
+        let value = match ips.as_slice() {
+            [single] => Value::String(single.clone()),
+            many => json!(&many[..many.len().min(MAX_HOSTS_VALUES_PER_ENTRY)]),
+        };
         if !clean_hosts.contains_key(host) && clean_hosts.len() >= MAX_HOSTS_ENTRIES {
             let evict_key = clean_hosts
                 .keys()
@@ -700,89 +632,14 @@ fn apply_system_hosts_overrides(
             }
         }
         clean_hosts.insert(host.clone(), value);
-        protected.insert(host.clone());
+        protected.insert(host.as_str());
     }
-}
-
-fn normalize_subscription_provider_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || trimmed.starts_with('/')
-        || trimmed.starts_with('~')
-        || trimmed.contains('\\')
-        || trimmed.chars().any(char::is_control)
-    {
-        return None;
-    }
-    let path = Path::new(trimmed);
-    if path.is_absolute() {
-        return None;
-    }
-    let mut segments = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(seg) => {
-                let seg_str = seg.to_str()?;
-                if seg_str.is_empty() || seg_str.starts_with('.') {
-                    return None;
-                }
-                segments.push(seg_str);
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-    if segments.is_empty() {
-        return None;
-    }
-    if segments[0] == "providers" {
-        return (segments.len() >= 2).then(|| segments.join("/"));
-    }
-    if segments.len() == 1
-        && RESERVED_HOME_FILENAMES.contains(&segments[0].to_ascii_lowercase().as_str())
-    {
-        return None;
-    }
-    Some(format!("providers/{}", segments.join("/")))
-}
-
-fn sanitize_subscription_providers(
-    providers: &Value,
-    section_key: &str,
-) -> (Option<Map<String, Value>>, HashSet<String>) {
-    let Some(raw_map) = providers.as_object() else {
-        return (None, HashSet::new());
-    };
-    let mut normalized_input = Map::with_capacity(raw_map.len());
-    for (name, entry) in raw_map {
-        let mut next_entry = entry.clone();
-        if let Some(obj) = next_entry.as_object_mut() {
-            let is_file_provider = obj
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("file"));
-            if !is_file_provider
-                && let Some(path_str) = obj.get("path").and_then(Value::as_str)
-                && let Some(safe_path) = normalize_subscription_provider_path(path_str)
-            {
-                obj.insert("path".into(), Value::String(safe_path));
-            }
-        }
-        normalized_input.insert(name.clone(), next_entry);
-    }
-    let clean = sanitize_providers_section(&Value::Object(normalized_input), section_key);
-    let mut removed = HashSet::new();
-    for name in raw_map.keys() {
-        let kept = clean.as_ref().is_some_and(|m| m.contains_key(name));
-        if !kept {
-            removed.insert(name.clone());
-        }
-    }
-    (clean, removed)
 }
 
 pub(crate) fn is_subscription_notice(name: &str) -> bool {
+    if !name.contains([':', '：']) {
+        return false;
+    }
     static NOTICE: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
         std::sync::LazyLock::new(|| {
             regex::Regex::new(concat!(
@@ -798,104 +655,57 @@ pub(crate) fn is_subscription_notice(name: &str) -> bool {
     NOTICE.as_ref().is_ok_and(|pattern| pattern.is_match(name))
 }
 
-fn is_notice_entry(entry: &Value) -> bool {
-    entry
-        .get("name")
-        .and_then(Value::as_str)
-        .is_some_and(is_subscription_notice)
+pub(crate) fn is_notice_entry(entry: &Value) -> bool {
+    entry["name"].as_str().is_some_and(is_subscription_notice)
 }
 
-fn sanitize_subscription_proxy_groups(
-    items: &[Value],
+fn sanitize_group(
+    group: &mut Value,
     removed_proxies: &HashSet<String>,
-    removed_proxy_providers: &HashSet<String>,
-) -> Result<Vec<Value>, ConfigGenError> {
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            out.push(item.clone());
+    removed_providers: &HashSet<String>,
+) -> ConfigResult {
+    let Some(fields) = group.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(url) = fields.get("url").and_then(Value::as_str)
+        && !url.trim().is_empty()
+        && validate_delay_probe_url(url).is_err()
+    {
+        fields.remove("url");
+    }
+    let mut dropped = false;
+    let mut remaining = false;
+    let mut notice = false;
+    for (key, removed) in [("use", removed_providers), ("proxies", removed_proxies)] {
+        let Some(Value::Array(list)) = fields.get_mut(key) else {
             continue;
         };
-        let mut clean = obj.clone();
-        if let Some(url_str) = clean.get("url").and_then(Value::as_str)
-            && !url_str.trim().is_empty()
-            && validate_delay_probe_url(url_str).is_err()
-        {
-            clean.remove("url");
-        }
-        let mut dropped_all_use = false;
-        if !removed_proxy_providers.is_empty()
-            && let Some(Value::Array(use_list)) = clean.get_mut("use")
-        {
-            let had_use = !use_list.is_empty();
-            use_list.retain(|v| {
-                !v.as_str()
-                    .is_some_and(|name| removed_proxy_providers.contains(name))
-            });
-            if use_list.is_empty() {
-                clean.remove("use");
-                dropped_all_use = had_use;
-            }
-        }
-        let has_use = clean
-            .get("use")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        let mut dropped_all_proxies = false;
-        if !removed_proxies.is_empty()
-            && let Some(Value::Array(proxies_list)) = clean.get_mut("proxies")
-        {
-            let had_proxies = !proxies_list.is_empty();
-            let mut removed_notice = false;
-            proxies_list.retain(|v| {
-                let Some(name) = v.as_str() else { return true };
-                if !removed_proxies.contains(name) {
+        if !removed.is_empty() {
+            list.retain(|item| {
+                let Some(name) = item.as_str().filter(|name| removed.contains(*name)) else {
                     return true;
-                }
-                removed_notice |= is_subscription_notice(name);
+                };
+                notice |= key == "proxies" && is_subscription_notice(name);
+                dropped = true;
                 false
             });
-            if proxies_list.is_empty() && had_proxies {
-                if removed_notice && !has_use {
-                    if [
-                        "include-all",
-                        "include-all-proxies",
-                        "include-all-providers",
-                    ]
-                    .iter()
-                    .any(|key| clean.get(*key) == Some(&Value::Bool(true)))
-                    {
-                        out.push(Value::Object(clean));
-                        continue;
-                    }
-                    return Err(ConfigGenError::NoticesOnly);
-                }
-                dropped_all_proxies = true;
-            }
         }
-        let has_proxies = clean
-            .get("proxies")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty());
-        if (dropped_all_use || dropped_all_proxies) && !has_use && !has_proxies {
-            clean.insert("proxies".into(), json!(["DIRECT"]));
+        remaining |= !list.is_empty();
+        if key == "use" && list.is_empty() && !removed.is_empty() {
+            fields.remove(key);
         }
-        out.push(Value::Object(clean));
     }
-    Ok(out)
-}
-
-fn rule_references_dropped_provider(rule: &str, removed_rule_providers: &HashSet<String>) -> bool {
-    let mut parts = rule.split(',');
-    let Some(rule_type) = parts.next() else {
-        return false;
-    };
-    if !rule_type.trim().eq_ignore_ascii_case("RULE-SET") {
-        return false;
+    if dropped && !remaining {
+        if !notice {
+            group["proxies"] = json!(["DIRECT"]);
+        } else if group["include-all"] != true
+            && group["include-all-proxies"] != true
+            && group["include-all-providers"] != true
+        {
+            return Err(ConfigGenError::NoticesOnly);
+        }
     }
-    parts
-        .next()
-        .is_some_and(|provider| removed_rule_providers.contains(provider.trim()))
+    Ok(())
 }
 
 /// Builds a complete runtime `config.yaml` using an explicit `RuleOverlay` (e.g. when validating a
@@ -906,7 +716,7 @@ pub fn build_runtime_config_with_overlay(
     tun_enabled: bool,
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
-) -> Result<String, ConfigGenError> {
+) -> ConfigResult<String> {
     build_runtime_config_with_overlay_and_system_hosts(
         settings,
         mode,
@@ -922,21 +732,14 @@ pub fn build_runtime_config_with_overlay(
 pub fn build_runtime_config_with_overlay_and_system_hosts(
     settings: &AppSettings,
     mode: OutboundMode,
-    tun_enabled: bool,
+    tun: bool,
     subscription_yaml: Option<&str>,
     overlay: Option<&RuleOverlay>,
-    system_hosts: &SystemHostsSnapshot,
-) -> Result<String, ConfigGenError> {
+    hosts: &SystemHostsSnapshot,
+) -> ConfigResult<String> {
     // A candidate profile must never inherit the currently active subscription's dialers.
-    render_config(
-        settings,
-        mode,
-        tun_enabled,
-        subscription_yaml,
-        overlay,
-        system_hosts,
-        None,
-    )
+    let sub = parse_subscription_map(subscription_yaml)?;
+    render_config(settings, mode, tun, sub, overlay, hosts, None)
 }
 
 #[must_use]
@@ -963,170 +766,101 @@ fn render_config(
     settings: &AppSettings,
     mode: OutboundMode,
     tun_enabled: bool,
-    subscription_yaml: Option<&str>,
+    mut sub: Map<String, Value>,
     overlay: Option<&RuleOverlay>,
     system_hosts: &SystemHostsSnapshot,
     dialers: Option<&BTreeMap<String, String>>,
-) -> Result<String, ConfigGenError> {
-    let sub_map = parse_subscription_map(subscription_yaml)?;
-
-    let mut out: Map<String, Value> = Map::new();
-
-    out.insert("mixed-port".into(), json!(settings.mixed_port.get()));
-    out.insert("mode".into(), json!(mode.as_api_str()));
-    out.insert("log-level".into(), json!(settings.log_level.as_api_str()));
-    out.insert("ipv6".into(), json!(settings.ipv6));
-    out.insert("allow-lan".into(), json!(settings.allow_lan));
+) -> ConfigResult<String> {
+    let port = settings.mixed_port.get();
+    let bind = if settings.allow_lan { "*" } else { "127.0.0.1" };
+    let mut out = BTreeMap::from([
+        ("mixed-port", Value::from(port)),
+        ("mode", mode.as_api_str().into()),
+        ("log-level", settings.log_level.as_api_str().into()),
+        ("ipv6", settings.ipv6.into()),
+        ("allow-lan", settings.allow_lan.into()),
+        ("bind-address", bind.into()),
+    ]);
     if settings.allow_lan {
-        out.insert("bind-address".into(), json!("*"));
-        out.insert("lan-allowed-ips".into(), json!(ALLOWED_LAN_SOURCES));
-    } else {
-        out.insert("bind-address".into(), json!("127.0.0.1"));
+        out.insert("lan-allowed-ips", json!(ALLOWED_LAN_SOURCES));
     }
-
-    let dns_block = match settings.dns_strategy {
-        DnsConfigStrategy::Subscription => sub_map
-            .as_ref()
-            .and_then(|map| map.get("dns"))
-            .and_then(Value::as_object)
-            .and_then(|sub_dns| {
-                build_subscription_dns_block(sub_dns, tun_enabled, settings.mixed_port.get())
-            })
-            .unwrap_or_else(|| build_override_dns_block(settings)),
-        DnsConfigStrategy::Override => build_override_dns_block(settings),
-    };
-    out.insert("dns".into(), dns_block);
-
-    if settings.dns_strategy == DnsConfigStrategy::Subscription
-        && let Some(hosts_val) = sub_map.as_ref().and_then(|map| map.get("hosts"))
-        && let Some(mut clean_hosts) = sanitize_hosts_map(hosts_val)
-    {
-        apply_system_hosts_overrides(&mut clean_hosts, system_hosts);
-        out.insert("hosts".into(), Value::Object(clean_hosts));
-    }
-
     if tun_enabled {
-        out.insert(
-            "tun".into(),
-            json!({
-                "enable": true,
-                "stack": "system",
-                "auto-route": true,
-                "dns-hijack": ["any:53"]
-            }),
-        );
+        let tun = json!({
+            "enable": true, "stack": "system", "auto-route": true, "dns-hijack": ["any:53"]
+        });
+        out.insert("tun", tun);
     }
-
-    let mut has_groups = false;
-    if let Some(map) = sub_map.as_ref() {
-        let mut removed_proxy_providers = HashSet::new();
-        if let Some(pp_val) = map.get("proxy-providers") {
-            let (clean, removed) = sanitize_subscription_providers(pp_val, "proxy-providers");
-            removed_proxy_providers = removed;
-            if let Some(clean_map) = clean {
-                out.insert("proxy-providers".into(), Value::Object(clean_map));
-            }
+    let source = take_base_rules(&mut sub);
+    if settings.dns_strategy == DnsConfigStrategy::Subscription {
+        if let Some(mut hosts) = sub.remove("hosts").and_then(subscription_hosts) {
+            apply_system_hosts_overrides(&mut hosts, system_hosts);
+            out.insert("hosts", Value::Object(hosts));
         }
-
-        let mut removed_proxies = HashSet::new();
-        if let Some(proxies_val) = map.get("proxies") {
-            let mut kept_proxies = Vec::new();
-            if let Some(items) = proxies_val.as_array() {
-                for (idx, entry) in items.iter().enumerate() {
-                    if !is_notice_entry(entry) && validate_proxy_entry(entry, idx).is_ok() {
-                        let mut node = entry.clone();
-                        if let Some(front) =
-                            node["name"].as_str().and_then(|name| dialers?.get(name))
-                        {
-                            node["dialer-proxy"] = Value::String(front.clone());
-                        }
-                        kept_proxies.push(node);
-                    } else if let Some(name) = entry.get("name").and_then(Value::as_str) {
-                        removed_proxies.insert(name.to_string());
-                    }
-                }
-            }
-            if kept_proxies.is_empty()
-                && removed_proxies
-                    .iter()
-                    .any(|name| is_subscription_notice(name))
-                && !out.contains_key("proxy-providers")
-            {
-                return Err(ConfigGenError::NoticesOnly);
-            }
-            out.insert("proxies".into(), Value::Array(kept_proxies));
-        }
-
-        if let Some(groups_val) = map.get("proxy-groups") {
-            match groups_val {
-                Value::Null => {}
-                Value::Array(items) if items.is_empty() => {}
-                Value::Array(items) => {
-                    let clean_groups = sanitize_subscription_proxy_groups(
-                        items,
-                        &removed_proxies,
-                        &removed_proxy_providers,
-                    )?;
-                    has_groups = true;
-                    out.insert("proxy-groups".into(), Value::Array(clean_groups));
-                }
-                other => {
-                    // Preserve malformed non-null/non-sequence values so `meow -t` rejects them.
-                    has_groups = true;
-                    out.insert("proxy-groups".into(), other.clone());
-                }
-            }
-        }
-
-        for &allowed in SUBSCRIPTION_WHITELIST {
-            if matches!(
-                allowed,
-                "rules" | "proxies" | "proxy-groups" | "proxy-providers" | "rule-providers"
-            ) {
-                continue;
-            }
-            if let Some(val) = map.get(allowed)
-                && !val.is_null()
-            {
-                out.insert(allowed.into(), val.clone());
-            }
+        if let Some(dns) = build_subscription_dns_block(sub.remove("dns"), tun_enabled, port) {
+            out.insert("dns", dns);
         }
     }
+    out.entry("dns")
+        .or_insert_with(|| build_override_dns_block(settings));
 
-    if !out.contains_key("proxies") {
-        out.insert("proxies".into(), json!([]));
+    let removed_providers = sanitize_providers(&mut sub, "proxy-providers");
+    let mut removed = HashSet::new();
+    let mut proxies = take_array(&mut sub, "proxies").unwrap_or_default();
+    let mut had_notice = false;
+    let mut index = 0;
+    proxies.retain_mut(|node| {
+        let idx = index;
+        index += 1;
+        let notice = is_notice_entry(node);
+        had_notice |= notice;
+        if notice || validate_proxy_entry(node, idx).is_err() {
+            if let Some(Value::String(name)) = node.get_mut("name") {
+                removed.insert(std::mem::take(name));
+            }
+            return false;
+        }
+        if let Some(front) = node["name"].as_str().and_then(|name| dialers?.get(name)) {
+            node["dialer-proxy"] = Value::String(front.clone());
+        }
+        true
+    });
+    if proxies.is_empty() && !sub.contains_key("proxy-providers") && had_notice {
+        return Err(ConfigGenError::NoticesOnly);
     }
-    if !has_groups {
-        out.insert(
-            "proxy-groups".into(),
-            json!([
-                {
-                    "name": "节点选择",
-                    "type": "select",
-                    "proxies": ["DIRECT"]
-                }
-            ]),
-        );
-    }
+    out.insert("proxies", Value::Array(proxies));
 
-    let rules = SubscriptionRules::from_map(sub_map.as_ref());
-    let resolved_rules = rules.resolve(overlay, system_hosts);
-    if let Some(providers) = rules.providers {
-        out.insert("rule-providers".into(), Value::Object(providers));
+    // Leave malformed non-null groups intact so the core can reject them.
+    let mut groups = sub.remove("proxy-groups").unwrap_or_default();
+    if groups.is_null() || groups.as_array().is_some_and(Vec::is_empty) {
+        groups = json!([{"name": "节点选择", "type": "select", "proxies": ["DIRECT"]}]);
+    } else if let Value::Array(items) = &mut groups {
+        for group in items {
+            sanitize_group(group, &removed, &removed_providers)?;
+        }
     }
-    out.insert(
-        "rules".into(),
-        Value::Array(
-            resolved_rules
-                .raw_rules()
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        ),
-    );
-
-    let ordered: BTreeMap<String, Value> = out.into_iter().collect();
-    serde_saphyr::to_string(&ordered).map_err(|e| ConfigGenError::YamlSerialize(e.to_string()))
+    out.insert("proxy-groups", groups);
+    for key in ["proxy-providers", "rule-providers", "sub-rules"] {
+        if let Some(value) = sub.remove(key).filter(|v| !v.is_null()) {
+            out.insert(key, value);
+        }
+    }
+    drop(sub);
+    let prefix = system_hosts.direct_rules().into_iter().map(Value::String);
+    let rules = if let Some(overlay) = overlay.filter(|o| !o.is_empty()) {
+        let entries = source.resolve(Some(overlay)).entries;
+        prefix
+            .chain(entries.into_iter().map(|e| Value::String(e.id.rule)))
+            .collect()
+    } else {
+        let lines = source.base.into_iter().filter_map(|mut line| {
+            line.truncate(line.trim_end().len());
+            line.drain(..line.len() - line.trim_start().len());
+            (!line.is_empty()).then_some(Value::String(line))
+        });
+        prefix.chain(lines).collect()
+    };
+    out.insert("rules", Value::Array(rules));
+    serde_saphyr::to_string(&out).map_err(|e| ConfigGenError::YamlSerialize(e.to_string()))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1141,37 +875,31 @@ pub struct SubscriptionUserInfo {
 /// Parses standard Clash `subscription-userinfo: upload=X; download=Y; total=Z; expire=T` header.
 #[must_use]
 pub fn parse_subscription_userinfo(header: &str) -> SubscriptionUserInfo {
+    let mut info = SubscriptionUserInfo::default();
     let mut upload = None;
     let mut download = None;
-    let mut total = None;
-    let mut expire = None;
-    for part in header.split(';') {
-        let Some((k, v)) = part.trim().split_once('=') else {
+    for (key, value) in header.split(';').filter_map(|part| part.split_once('=')) {
+        let Ok(num) = value.trim().parse::<u64>() else {
             continue;
         };
-        let Ok(num) = v.trim().parse::<u64>() else {
-            continue;
-        };
-        match k.trim().to_ascii_lowercase().as_str() {
-            "upload" => upload = Some(num),
-            "download" => download = Some(num),
-            "total" => total = Some(num),
-            "expire" => expire = Some(num),
+        match key.trim() {
+            k if k.eq_ignore_ascii_case("upload") => upload = Some(num),
+            k if k.eq_ignore_ascii_case("download") => download = Some(num),
+            k if k.eq_ignore_ascii_case("total") => info.total_bytes = Some(num),
+            k if k.eq_ignore_ascii_case("expire") => info.expire_unix = Some(num),
             _ => {}
         }
     }
-    let used_bytes = match (upload, download) {
+    info.used_bytes = match (upload, download) {
         (Some(u), Some(d)) => Some(u.saturating_add(d)),
-        (Some(u), None) => Some(u),
-        (None, Some(d)) => Some(d),
-        (None, None) => None,
+        _ => upload.or(download),
     };
-    SubscriptionUserInfo {
-        used_bytes,
-        total_bytes: total,
-        expire_unix: expire,
-        ..Default::default()
-    }
+    info
+}
+
+pub struct SubscriptionDownload {
+    pub body: String,
+    pub userinfo: SubscriptionUserInfo,
 }
 
 #[derive(Clone, Debug)]
@@ -1192,12 +920,20 @@ fn is_https_downgrade(previous: &[url::Url], next: &url::Url) -> bool {
     next.scheme() == "http" && previous.last().is_some_and(|url| url.scheme() == "https")
 }
 
+fn download_error(url: &str, (kind, reason): (DownloadErrorKind, String)) -> ConfigGenError {
+    ConfigGenError::DownloadFailed {
+        host: redact_subscription_url(url),
+        kind,
+        reason,
+    }
+}
+
 impl SubscriptionFetcher {
-    pub fn new() -> Result<Self, ConfigGenError> {
+    pub fn new() -> ConfigResult<Self> {
         Self::with_timeout(Duration::from_secs(20))
     }
 
-    pub fn with_timeout(timeout: Duration) -> Result<Self, ConfigGenError> {
+    pub fn with_timeout(timeout: Duration) -> ConfigResult<Self> {
         let client = reqwest::Client::builder()
             .no_proxy()
             .referer(false)
@@ -1213,7 +949,7 @@ impl SubscriptionFetcher {
             .map_err(|e| ConfigGenError::DownloadFailed {
                 host: "client".into(),
                 kind: DownloadErrorKind::ClientInit,
-                reason: format_reqwest_diagnostic(&e.without_url()),
+                reason: http_diagnostic(&e.without_url()).1,
             })?;
         Ok(Self {
             client,
@@ -1227,28 +963,18 @@ impl SubscriptionFetcher {
         self
     }
 
-    async fn request(
-        &self,
-        url: &str,
-    ) -> Result<(reqwest::Response, SubscriptionUserInfo), ConfigGenError> {
-        let resp = self.client.get(url).send().await.map_err(|e| {
-            let e = e.without_url();
-            let kind = classify_reqwest_error(&e);
-            let reason = format_reqwest_diagnostic(&e);
-            ConfigGenError::DownloadFailed {
-                host: redact_subscription_url(url),
-                kind,
-                reason,
-            }
-        })?;
+    async fn request(&self, url: &str) -> ConfigResult<(reqwest::Response, SubscriptionUserInfo)> {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| download_error(url, http_diagnostic(&e.without_url())))?;
         let received_at_unix = UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(ConfigGenError::DownloadFailed {
-                host: redact_subscription_url(url),
-                kind: DownloadErrorKind::HttpStatus(status.as_u16()),
-                reason: format!("HTTP {status}"),
-            });
+        let status = resp.status();
+        if !status.is_success() {
+            let kind = DownloadErrorKind::HttpStatus(status.as_u16());
+            return Err(download_error(url, (kind, format!("HTTP {status}"))));
         }
         let userinfo = resp
             .headers()
@@ -1262,57 +988,42 @@ impl SubscriptionFetcher {
         Ok((resp, userinfo))
     }
 
-    pub async fn fetch(&self, url: &str) -> Result<SubscriptionFetchResult, ConfigGenError> {
+    pub async fn download(&self, url: &str) -> ConfigResult<SubscriptionDownload> {
         let (resp, userinfo) = self.request(url).await?;
-        let host = redact_subscription_url(url);
-        if let Some(len) = resp.content_length()
-            && len > self.max_body_bytes as u64
-        {
-            return Err(ConfigGenError::DownloadFailed {
-                host,
-                kind: DownloadErrorKind::ResponseBody,
-                reason: format!(
-                    "subscription response length {len} exceeds limit of {} bytes",
-                    self.max_body_bytes
-                ),
-            });
-        }
-        let mut buf: Vec<u8> = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| {
+        let body_error = |reason| download_error(url, (DownloadErrorKind::ResponseBody, reason));
+        let limit = self.max_body_bytes;
+        let buf = crate::read_bounded_body(
+            resp,
+            limit as u64,
+            |length| {
+                body_error(match length {
+                    Some(len) => {
+                        format!("subscription response length {len} exceeds limit of {limit} bytes")
+                    }
+                    None => format!("subscription response stream exceeded limit of {limit} bytes"),
+                })
+            },
+            |e| {
                 let kind = if e.is_timeout() {
                     DownloadErrorKind::Timeout
                 } else {
                     DownloadErrorKind::ResponseBody
                 };
-                let reason = format_reqwest_diagnostic(&e.without_url());
-                ConfigGenError::DownloadFailed {
-                    host: host.clone(),
-                    kind,
-                    reason,
-                }
-            })?;
-            if buf.len().saturating_add(chunk.len()) > self.max_body_bytes {
-                return Err(ConfigGenError::DownloadFailed {
-                    host,
-                    kind: DownloadErrorKind::ResponseBody,
-                    reason: format!(
-                        "subscription response stream exceeded limit of {} bytes",
-                        self.max_body_bytes
-                    ),
-                });
-            }
-            buf.extend_from_slice(&chunk);
-        }
-        let body = String::from_utf8(buf).map_err(|e| ConfigGenError::DownloadFailed {
-            host,
-            kind: DownloadErrorKind::ResponseBody,
-            reason: format!("subscription response is not valid UTF-8: {e}"),
-        })?;
-        let (normalized_yaml, node_count) = normalize_profile_content(&body)?;
+                download_error(url, (kind, http_diagnostic(&e.without_url()).1))
+            },
+            |_, _| {},
+        )
+        .await?;
+        let body = String::from_utf8(buf)
+            .map_err(|e| body_error(format!("subscription response is not valid UTF-8: {e}")))?;
+        Ok(SubscriptionDownload { body, userinfo })
+    }
+
+    pub async fn fetch(&self, url: &str) -> ConfigResult<SubscriptionFetchResult> {
+        let SubscriptionDownload { body, userinfo } = self.download(url).await?;
+        let (body, node_count) = normalize_profile(Cow::Owned(body))?;
         Ok(SubscriptionFetchResult {
-            body: normalized_yaml,
+            body,
             userinfo,
             node_count,
         })
@@ -1320,7 +1031,7 @@ impl SubscriptionFetcher {
 
     /// Probes the remote subscription URL solely for its `subscription-userinfo` HTTP header
     /// without parsing or replacing the local Clash YAML profile.
-    pub async fn fetch_userinfo(&self, url: &str) -> Result<SubscriptionUserInfo, ConfigGenError> {
+    pub async fn fetch_userinfo(&self, url: &str) -> ConfigResult<SubscriptionUserInfo> {
         let (_, userinfo) = self.request(url).await?;
         Ok(userinfo)
     }
@@ -1332,16 +1043,10 @@ fn alias_repeats_credential(name: &str, key: &str, value: &Value) -> bool {
             .iter()
             .any(|(k, v)| alias_repeats_credential(name, k, v)),
         Value::Array(items) => items.iter().any(|v| alias_repeats_credential(name, key, v)),
-        Value::String(opts)
-            if key
-                .trim()
-                .replace('_', "-")
-                .eq_ignore_ascii_case("plugin-opts") =>
-        {
-            opts.split(';')
-                .filter_map(|pair| pair.split_once('='))
-                .any(|(k, v)| alias_repeats_credential_field(name, k, v))
-        }
+        Value::String(opts) if normalize_key(key) == "plugin-opts" => opts
+            .split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .any(|(k, v)| alias_repeats_credential_field(name, k, v)),
         Value::String(s) => alias_repeats_credential_field(name, key, s),
         Value::Number(_) | Value::Bool(_) => {
             alias_repeats_credential_field(name, key, &value.to_string())
@@ -1350,14 +1055,21 @@ fn alias_repeats_credential(name: &str, key: &str, value: &Value) -> bool {
     }
 }
 
+fn usable_nodes(proxies: &Value) -> impl Iterator<Item = &Value> {
+    proxies
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| !is_notice_entry(node))
+}
+
 #[must_use]
 pub fn single_node_name(yaml: &str) -> Option<String> {
-    let profile = parse_yaml_no_duplicate_keys(yaml).ok()?;
-    let mut nodes = profile
-        .get("proxies")?
-        .as_array()?
-        .iter()
-        .filter(|node| !is_notice_entry(node));
+    suggest_from_nodes(&parse_yaml_no_duplicate_keys(yaml).ok()?["proxies"])
+}
+
+fn suggest_from_nodes(profile: &Value) -> Option<String> {
+    let mut nodes = usable_nodes(profile);
     let node = nodes.next()?;
     let name = node.get("name")?.as_str()?.trim();
     if nodes.next().is_some()
@@ -1373,32 +1085,296 @@ pub fn single_node_name(yaml: &str) -> Option<String> {
 
 /// Normalizes a Clash YAML profile, plaintext node-URI list, or Base64 subscription body
 /// into a validated Clash YAML string and returns `(yaml, node_count)`.
-pub fn normalize_profile_content(raw: &str) -> Result<(String, usize), ConfigGenError> {
-    let clean = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    if let Ok(Value::Object(map)) = parse_yaml_no_duplicate_keys(clean) {
-        let is_clash = map.contains_key("proxies")
-            || map.contains_key("proxy-groups")
-            || map.contains_key("proxy-providers")
-            || map.contains_key("rules");
-        if is_clash {
-            let count = map
-                .get("proxies")
-                .and_then(Value::as_array)
-                .map_or(0, |items| {
-                    items.iter().filter(|entry| !is_notice_entry(entry)).count()
-                });
-            return Ok((clean.to_string(), count));
+pub fn normalize_profile_content(raw: &str) -> ConfigResult<(String, usize)> {
+    normalize_profile(Cow::Borrowed(raw))
+}
+
+fn normalize_profile(raw: Cow<'_, str>) -> ConfigResult<(String, usize)> {
+    let (profile, count) = Profile::parse(raw)?;
+    Ok((profile.into_yaml(), count))
+}
+
+// Only maps built by the URI converter have fixed keys and no aliases or merge keys.
+fn reusable_link_map(root: &Map<String, Value>, yaml_bytes: usize) -> bool {
+    fn consume(value: &Value, left: &mut usize, depth: usize) -> bool {
+        let keys = value.as_object().map_or(0, Map::len);
+        if depth == 0 || *left <= keys {
+            return false;
+        }
+        *left -= 1 + keys;
+        match value {
+            Value::Object(map) => map.values().all(|v| consume(v, left, depth - 1)),
+            Value::Array(items) => items.iter().all(|v| consume(v, left, depth - 1)),
+            Value::String(s) => {
+                s.len() <= 1024
+                    && s.chars()
+                        .all(|c| c.is_alphanumeric() || " /:.,_-".contains(c))
+            }
+            Value::Number(n) => n.is_u64(),
+            Value::Null | Value::Bool(_) => true,
         }
     }
-    if let Some((yaml, count)) = crate::uri_convert::convert_uri_subscription_to_yaml(clean) {
-        return Ok((yaml, count));
+    let budget = serde_saphyr::Budget::default();
+    // Reserve document events and count both the opening and closing event of every container.
+    let max_nodes = budget
+        .max_nodes
+        .min(budget.max_events.saturating_sub(4) / 2);
+    let mut left = max_nodes.saturating_sub(1 + root.len());
+    yaml_bytes <= MAX_SUBSCRIPTION_BODY_BYTES.min(budget.max_total_scalar_bytes)
+        && root.values().all(|v| consume(v, &mut left, 8))
+}
+
+/// Keep the source and its matching document together until the first render.
+/// Rerenders always start from the unmodified source, never a sanitized projection.
+pub struct Profile<'a> {
+    yaml: Cow<'a, str>,
+    parsed: Option<Map<String, Value>>,
+}
+
+impl<'a> Profile<'a> {
+    pub fn stored(yaml: impl Into<Cow<'a, str>>) -> Self {
+        Self {
+            yaml: yaml.into(),
+            parsed: None,
+        }
     }
-    Err(ConfigGenError::NotAMapping)
+
+    pub fn parse(input: impl Into<Cow<'a, str>>) -> ConfigResult<(Self, usize)> {
+        let mut raw = input.into();
+        match &mut raw {
+            Cow::Borrowed(s) => *s = without_bom(s),
+            Cow::Owned(s) if s.starts_with('\u{feff}') => {
+                s.remove(0);
+            }
+            _ => {}
+        }
+        let clean = raw.as_ref();
+        // A plain ASCII link per line cannot supply a YAML profile key. Mixed input
+        // (including explicit keys and block scalars) must still go through strict YAML first.
+        let (parsed, count) = if clean.contains([':', '{', '?'])
+            && !clean.lines().all(|line| {
+                crate::looks_like_proxy_uri(line) && line.bytes().all(|b| b.is_ascii_graphic())
+            })
+            && let Ok(Value::Object(root)) = parse_yaml_no_duplicate_keys(clean)
+            && ["proxies", "proxy-groups", "proxy-providers", "rules"]
+                .iter()
+                .any(|key| root.contains_key(*key))
+        {
+            let count = root
+                .get("proxies")
+                .map_or(0, |nodes| usable_nodes(nodes).count());
+            (Some(root), count)
+        } else {
+            let (root, count) = crate::uri_convert::subscription_from_uris(clean)
+                .ok_or(ConfigGenError::NotAMapping)?;
+            drop(raw);
+            let yaml = serde_saphyr::to_string(&root).map_err(|_| ConfigGenError::NotAMapping)?;
+            let reuse = count <= 4096 && reusable_link_map(&root, yaml.len());
+            raw = Cow::Owned(yaml);
+            (reuse.then_some(root), count)
+        };
+        Ok((Self { yaml: raw, parsed }, count))
+    }
+
+    #[must_use]
+    pub fn into_yaml(self) -> String {
+        drop(self.parsed);
+        self.yaml.into_owned()
+    }
+
+    #[must_use]
+    pub fn single_node_name(&self) -> Option<String> {
+        match &self.parsed {
+            Some(doc) => suggest_from_nodes(doc.get("proxies")?),
+            None => single_node_name(&self.yaml),
+        }
+    }
+
+    pub fn render_candidate(
+        &mut self,
+        settings: &AppSettings,
+        mode: OutboundMode,
+        id: Option<&str>,
+        hosts: &SystemHostsSnapshot,
+        with_dialers: bool,
+    ) -> ConfigResult<String> {
+        let map = match self.parsed.take() {
+            Some(map) => map,
+            None => parse_subscription_map(Some(&self.yaml))?,
+        };
+        render_config(
+            settings,
+            mode,
+            false,
+            map,
+            id.and_then(|scope| settings.rule_overlay_for(Some(scope))),
+            hosts,
+            id.filter(|_| with_dialers)
+                .and_then(|scope| settings.dialer_overrides(scope)),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_candidates_match_the_saved_profile_including_aliases_and_scalar_types() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let prefs = AppSettings::default();
+        let hosts = SystemHostsSnapshot::default();
+        let check = |raw: &str| {
+            let (mut profile, count) = Profile::parse(raw).unwrap();
+            let source = profile.yaml.as_ref();
+            let serialized = crate::uri_convert::convert_uri_subscription_to_yaml(raw).unwrap();
+            assert_eq!((serialized.0.as_str(), serialized.1), (source, count));
+            if let Some(map) = &profile.parsed {
+                assert_eq!(*map, parse_subscription_map(Some(source)).unwrap());
+            }
+            assert_eq!(profile.single_node_name(), single_node_name(source));
+            let expected = build_runtime_config_with_overlay(
+                &prefs,
+                OutboundMode::Rule,
+                false,
+                Some(source),
+                None,
+            )
+            .unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    profile
+                        .render_candidate(&prefs, OutboundMode::Rule, None, &hosts, false)
+                        .unwrap(),
+                    expected
+                );
+            }
+            assert_eq!(profile.into_yaml(), serialized.0);
+        };
+        let ss = STANDARD.encode("aes-128-gcm:demo");
+        let vmess=STANDARD.encode(json!({"id":"id","add":"vm.example","port":443,"aid":u64::MAX,"scy":"auto","net":"ws","ps":"Tokyo 02"}).to_string());
+        let list = format!(
+            "ss://{ss}@host.test:443#Tokyo%2002\ntrojan://id@host.test?type=grpc&servicename=api#Tokyo%2002\nvmess://{vmess}\nhysteria2://id@host.test?obfs=salamander&obfs-password=abc\nvless://id@host.test?security=reality&pbk=test&sid=a&type=ws&path=%2Fws&host=cdn.test#上海\nanytls://id@host.test:443#DIRECT"
+        );
+        check(&list);
+        check(&STANDARD.encode(list.as_bytes()));
+        for scalar in [
+            "0x3A",
+            "0123",
+            "1e3",
+            "yes",
+            "TrUe",
+            "on",
+            "off",
+            "n",
+            "null",
+            "-.INF",
+            "2001:db8::1",
+            "2026-02-03",
+            "a%3A%20b",
+            "a%0Ab",
+            "%EF%BB%BFa",
+            "%00",
+            "%E2%80%A8",
+            "%2Aref",
+            "%22",
+            "%F0%9F%90%88",
+            "%20a%20",
+        ] {
+            check(&format!(
+                "hy2://{scalar}@host.test:443?obfs=salamander&obfs-password={scalar}#{scalar}"
+            ));
+        }
+    }
+
+    #[test]
+    fn reuse_counts_keys_and_bounds_the_shape_even_if_the_converter_grows() {
+        let value = json!({"key": true});
+        let mut root = Map::new();
+        root.insert("list".into(), Value::Array(vec![value; 84_000]));
+        assert!(!reusable_link_map(&root, 1_000_000));
+        let mut deep = Value::Bool(true);
+        for _ in 0..8 {
+            deep = Value::Array(vec![deep]);
+        }
+        root.insert("list".into(), deep);
+        assert!(!reusable_link_map(&root, 32));
+        root.insert("list".into(), json!(["node", 443, true]));
+        assert!(!reusable_link_map(&root, MAX_SUBSCRIPTION_BODY_BYTES + 1));
+        assert!(reusable_link_map(&root, 32));
+    }
+
+    #[test]
+    fn only_bounded_generated_link_documents_can_skip_a_second_parse() {
+        let simple =
+            "vless://id@host.test:443?security=tls&type=ws&host=cdn.test&path=%2Fws#New%20York";
+        assert!(Profile::parse(simple).unwrap().0.parsed.is_some());
+        for input in [
+            format!("{simple}%00"),
+            format!("{simple}{}", "a".repeat(1024)),
+            format!("{simple}\n").repeat(4097),
+        ] {
+            let (profile, _) = Profile::parse(input).unwrap();
+            assert!(profile.parsed.is_none());
+        }
+        let invalid = "proxies: []\nproxies: []\nrules: [MATCH,DIRECT]\n";
+        assert!(Profile::parse(invalid).is_err());
+        assert!(
+            Profile::stored(invalid)
+                .render_candidate(
+                    &AppSettings::default(),
+                    OutboundMode::Rule,
+                    None,
+                    &SystemHostsSnapshot::default(),
+                    false
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_projection_reuses_only_the_unmodified_document_and_its_own_scope() {
+        let yaml = "\u{feff}proxies:\n  - {name: Exit, type: http, server: safe.example, port: 80}\nrules: [\"MATCH,DIRECT\"]\n";
+        let mut prefs = AppSettings {
+            active_subscription_id: Some("old".into()),
+            ..Default::default()
+        };
+        prefs.set_dialer_override("old".into(), "Exit".into(), "Wrong".into());
+        prefs.set_dialer_override("new".into(), "Exit".into(), "Own".into());
+        let hosts = SystemHostsSnapshot::default();
+        for input in [Cow::Borrowed(yaml), Cow::Owned(yaml.to_owned())] {
+            let (mut profile, count) = Profile::parse(input).unwrap();
+            assert!(profile.parsed.is_some());
+            assert_eq!(count, 1);
+            assert_eq!(profile.single_node_name().as_deref(), Some("Exit"));
+            let render = |p: &mut Profile<'_>, apply| {
+                p.render_candidate(&prefs, OutboundMode::Rule, Some("new"), &hosts, apply)
+                    .unwrap()
+            };
+            let original = render(&mut profile, false);
+            assert!(profile.parsed.is_none());
+            assert_eq!(
+                original,
+                build_runtime_config_with_overlay(
+                    &prefs,
+                    OutboundMode::Rule,
+                    false,
+                    Some(yaml),
+                    None
+                )
+                .unwrap()
+            );
+            assert!(runtime_dialers(&original).is_empty());
+            assert_eq!(
+                runtime_dialers(&render(&mut profile, true))
+                    .get("Exit")
+                    .map(String::as_str),
+                Some("Own")
+            );
+            assert_eq!(render(&mut profile, false), original);
+            assert_eq!(profile.into_yaml(), without_bom(yaml));
+        }
+    }
 
     #[test]
     fn single_node_name_avoids_credential_values_in_links_and_yaml() {
@@ -1528,6 +1504,28 @@ rules: ['MATCH,Exit']"#;
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn notice_separator_filter_keeps_both_spellings_and_rejects_lookalikes() {
+        for (label, value) in [
+            ("套餐到期", "永久"),
+            ("总流量", "18Gb"),
+            ("到期日期", "2027/1/1"),
+            ("可用流量", "3.5 MiB"),
+        ] {
+            for separator in [":", "："] {
+                assert!(is_subscription_notice(&format!(
+                    "  📊 {label} {separator} {value} (3)"
+                )));
+            }
+            for separator in ["", "∶", " – ", "﹕"] {
+                assert!(!is_subscription_notice(&format!(
+                    "{label}{separator}{value}"
+                )));
+            }
+        }
+        assert!(!is_subscription_notice("HK node:443"));
     }
 
     #[test]
@@ -1877,7 +1875,7 @@ rules:
                 parsed["dns"]["listen"], expected_listen,
                 "listen '{raw_listen}' should rewrite to '{expected_listen}'"
             );
-            assert!(validate_dns_listen(expected_listen).is_ok());
+            assert!(meowoo_helper_proto::validate_dns_listen(expected_listen).is_ok());
             assert_eq!(
                 parsed["dns"]["proxy-server-nameserver"],
                 json!(["udp://127.0.0.1:1053"]),
@@ -3043,5 +3041,854 @@ rules:
 
         meowoo_helper_proto::verify_and_canonicalize_privileged_config(&yaml)
             .expect("50k-blackhole config must satisfy helper policy");
+    }
+
+    #[test]
+    fn unedited_rules_match_online_resolution_with_prefixes_and_duplicates() {
+        let sub = r#"
+rules: [" DOMAIN,a.test,DIRECT ", 1, "", "   ", "DOMAIN,a.test,DIRECT", " FINAL,DIRECT "]
+sub-rules: {test: ["MATCH,DIRECT"]}
+"#;
+        let hosts = meowoo_model::parse_system_hosts("10.1.1.1 test.local\n");
+        let settings = AppSettings::default();
+        for overlay in [None, Some(&RuleOverlay::default())] {
+            let expected =
+                resolve_runtime_rules_with_system_hosts(Some(sub), overlay, &hosts).unwrap();
+            let rendered = build_runtime_config_with_overlay_and_system_hosts(
+                &settings,
+                OutboundMode::Rule,
+                false,
+                Some(sub),
+                overlay,
+                &hosts,
+            )
+            .unwrap();
+            let parsed: Value = serde_saphyr::from_str(&rendered).unwrap();
+            assert_eq!(parsed["rules"], json!(expected.raw_rules()));
+            assert_eq!(parsed["sub-rules"]["test"], json!(["MATCH,DIRECT"]));
+        }
+    }
+
+    #[test]
+    fn explicit_file_names_survive_import_without_silently_falling_back_to_direct() {
+        let sub = r#"
+proxy-providers:
+  local: {type: file, path: './providers/ /.'}
+proxy-groups: [{name: Route, type: select, use: [local]}]
+rule-providers:
+  rules: {type: file, behavior: domain, path: './providers/ /.'}
+rules: ["RULE-SET,rules,REJECT", "MATCH,Route"]
+"#;
+        let runtime = build_runtime_config(
+            &AppSettings::default(),
+            OutboundMode::Rule,
+            false,
+            Some(sub),
+        )
+        .unwrap();
+        let doc = parse_yaml_no_duplicate_keys(&runtime).unwrap();
+        assert_eq!(doc["proxy-providers"]["local"]["path"], "providers/ ");
+        assert_eq!(doc["proxy-groups"][0]["use"], json!(["local"]));
+        assert_eq!(doc["rule-providers"]["rules"]["path"], "providers/ ");
+        assert_eq!(
+            doc["rules"],
+            json!(["RULE-SET,rules,REJECT", "MATCH,Route"])
+        );
+        assert!(meowoo_helper_proto::verify_and_canonicalize_privileged_config(&runtime).is_err());
+    }
+
+    #[test]
+    fn legacy_http_aliases_keep_group_and_block_rule_on_initial_render_and_reloads() {
+        let sub = r#"
+proxy-providers:
+  edges: {type: http, url: https://example.org/edges, Path: ./cache/edges.yaml}
+proxy-groups:
+  - {name: Route, type: select, use: [edges]}
+rule-providers:
+  feed: {TYPE: HTTP, behavior: domain, URL: https://example.org/feed, PATH: cache.yaml}
+rules: ["RULE-SET,feed,REJECT", "MATCH,Route"]
+"#;
+        let settings = AppSettings::default();
+        let hosts = SystemHostsSnapshot::default();
+        let (mut profile, _) = Profile::parse(sub).unwrap();
+        let stored = profile.yaml.to_string();
+        let imported = profile
+            .render_candidate(&settings, OutboundMode::Rule, None, &hosts, false)
+            .unwrap();
+        let reload = build_runtime_config_with_overlay_and_system_hosts(
+            &settings,
+            OutboundMode::Rule,
+            false,
+            Some(&stored),
+            None,
+            &hosts,
+        )
+        .unwrap();
+        assert_eq!(imported, reload);
+        assert_eq!(profile.into_yaml(), stored);
+        for yaml in [
+            &imported,
+            &meowoo_helper_proto::verify_and_canonicalize_privileged_config(&imported)
+                .unwrap()
+                .canonical_yaml,
+        ] {
+            let doc = parse_yaml_no_duplicate_keys(yaml).unwrap();
+            assert_eq!(
+                doc["proxy-providers"]["edges"]["path"],
+                "providers/cache/edges.yaml"
+            );
+            assert_eq!(doc["proxy-groups"][0]["use"], json!(["edges"]));
+            assert!(doc["proxy-groups"][0].get("proxies").is_none());
+            assert_eq!(
+                doc["rule-providers"]["feed"]["path"],
+                "providers/cache.yaml"
+            );
+            assert_eq!(doc["rules"], json!(["RULE-SET,feed,REJECT", "MATCH,Route"]));
+        }
+        assert_eq!(
+            extract_base_rules(Some(sub)).unwrap(),
+            ["RULE-SET,feed,REJECT", "MATCH,Route"]
+        );
+    }
+
+    #[test]
+    fn undo_with_a_missing_provider_restores_the_last_visible_order_after_reload() {
+        use meowoo_model::RulePlacement::*;
+        let news = "RULE-SET,news,REJECT";
+        let [a, b, c, d, e, f] =
+            ["a", "b", "c", "d", "e", "f"].map(|name| format!("DOMAIN,{name}.test,DIRECT"));
+        let rules = [&a[..], &b, &c, &d, &e, &f, "MATCH,DIRECT"];
+        for (index, prior) in [
+            (None, vec![6, 5, 4, 3, 2]),
+            (Some(0), vec![1]),
+            (Some(1), vec![4, 2, 1, 1]),
+        ] {
+            let mut rows = rules.to_vec();
+            if let Some(i) = index {
+                rows.insert(i, news);
+            }
+            let valid = format!(
+                "rule-providers: {{news: {{type: http, url: 'https://example.org/news'}}}}\nrules: {}",
+                serde_json::to_string(&rows).unwrap()
+            );
+            let conflict = valid.replace("type: http", "type: http, Type: file");
+            let full = RuleSource::parse(Some(&valid)).unwrap();
+            let filtered = RuleSource::parse(Some(&conflict)).unwrap();
+            let press = |source: &RuleSource, overlay: &mut RuleOverlay, from: usize, to: usize| {
+                let current = source.resolve(Some(overlay));
+                let anchor = current.entries[to].id.clone();
+                let placement = if from < to {
+                    After { anchor }
+                } else if to == 0 {
+                    Top
+                } else {
+                    Before { anchor }
+                };
+                let mut expected = current.raw_rules();
+                expected.swap(from, to);
+                source.record_move(overlay, current.entries[from].id.clone(), placement);
+                *overlay = serde_json::from_slice(&serde_json::to_vec(overlay).unwrap()).unwrap();
+                assert_eq!(source.resolve(Some(overlay)).raw_rules(), expected);
+            };
+            let mut original = RuleOverlay::default();
+            if index.is_none() {
+                original.insert_user_rule(news, &full.base);
+            }
+            for i in prior {
+                press(&full, &mut original, i, i - 1);
+            }
+            let expected = full.resolve(Some(&original));
+            assert_eq!(
+                expected.entries[if index == Some(1) { 2 } else { 1 }].raw(),
+                news
+            );
+            for i in 1..rules.len() {
+                for (from, to) in [(i, i - 1), (i - 1, i)] {
+                    for (undo_from, undo_to) in [(from, to), (to, from)] {
+                        let mut overlay = original.clone();
+                        press(&filtered, &mut overlay, from, to);
+                        press(&filtered, &mut overlay, undo_from, undo_to);
+                        assert_eq!(
+                            full.resolve(Some(&overlay)),
+                            expected,
+                            "index={index:?}, {from}->{to}, {undo_from}->{undo_to}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_providers_keep_interleaved_priorities_when_visible_moves_cancel() {
+        use meowoo_model::{RulePlacement, RuleRef};
+        let a = "DOMAIN,local.test,DIRECT";
+        let b = "DOMAIN,b.test,DIRECT";
+        let hidden = "RULE-SET,news,REJECT";
+        let valid = format!(
+            "rule-providers: {{news: {{type: http, url: 'https://example.org/news'}}}}\nrules: ['{a}', '{hidden}', '{b}', 'MATCH,DIRECT']"
+        );
+        let conflict = valid.replace("type: http", "type: http, Type: file");
+        let source = RuleSource::parse(Some(&conflict)).unwrap();
+        let mut overlay = RuleOverlay::default();
+        overlay.set_disabled(RuleRef::new("MATCH,DIRECT", 0), true);
+        let expected = resolve_runtime_rules(Some(&valid), Some(&overlay)).unwrap();
+        let id = RuleRef::new(b, 0);
+        source.record_move(&mut overlay, id.clone(), RulePlacement::Top);
+        assert_eq!(
+            source.resolve(Some(&overlay)).raw_rules(),
+            [b, a, "MATCH,DIRECT"]
+        );
+        source.record_move(
+            &mut overlay,
+            id,
+            RulePlacement::After {
+                anchor: RuleRef::new(a, 0),
+            },
+        );
+        let saved = serde_json::to_vec(&overlay).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            source.resolve(Some(&restored)).raw_rules(),
+            [a, b, "MATCH,DIRECT"]
+        );
+        assert_eq!(
+            resolve_runtime_rules(Some(&valid), Some(&restored)).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn rejected_providers_preserve_legacy_priority_when_visible_moves_cancel() {
+        use meowoo_model::{RulePlacement, RuleRef};
+        let a = "DOMAIN,a.test,DIRECT";
+        let b = "DOMAIN,b.test,DIRECT";
+        let direct = "RULE-SET,news,DIRECT";
+        let reject = "RULE-SET,news,REJECT";
+        let valid = format!(
+            "rule-providers: {{news: {{type: http, behavior: domain, url: 'https://example.org/news'}}}}\nrules: ['{a}', '{b}', '{direct}', 'MATCH,DIRECT']"
+        );
+        let original = RuleSource::parse(Some(&valid)).unwrap();
+        let mut overlay = RuleOverlay::default();
+        overlay.record_append(reject);
+        overlay.record_move(
+            RuleRef::new(reject, 0),
+            RulePlacement::Before {
+                anchor: RuleRef::new(direct, 0),
+            },
+            &original.base,
+        );
+        let conflict = valid.replace("type: http", "type: http, Type: file");
+        let source = RuleSource::parse(Some(&conflict)).unwrap();
+        let id = RuleRef::new(b, 0);
+        source.record_move(&mut overlay, id.clone(), RulePlacement::Top);
+        assert_eq!(
+            source.resolve(Some(&overlay)).raw_rules(),
+            [b, a, "MATCH,DIRECT"]
+        );
+        source.record_move(
+            &mut overlay,
+            id,
+            RulePlacement::After {
+                anchor: RuleRef::new(a, 0),
+            },
+        );
+        let saved = serde_json::to_vec(&overlay).unwrap();
+        let restored = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            source.resolve(Some(&restored)).raw_rules(),
+            [a, b, "MATCH,DIRECT"]
+        );
+        assert_eq!(
+            original.resolve(Some(&restored)).raw_rules(),
+            [a, b, reject, direct, "MATCH,DIRECT"]
+        );
+    }
+
+    #[test]
+    fn rejected_providers_match_trimmed_rule_set_members_unless_a_valid_sibling_exists() {
+        let direct = "RULE-SET, news ,REJECT";
+        let nested = "AND,((NETWORK,tcp),(RULE-SET, news )),DIRECT";
+        let mut overlay = RuleOverlay::default();
+        overlay.record_append(nested);
+        for valid in [false, true] {
+            let sibling = if valid {
+                "  news: {type: http, behavior: domain, url: 'https://example.org/news'}\n"
+            } else {
+                ""
+            };
+            let yaml = format!(
+                "rule-providers:\n  ' news ': {{type: file, path: providers/old}}\n{sibling}dns: {{nameserver-policy: {{'rule-set: news ': '1.1.1.1'}}}}\nrules: ['{direct}', 'MATCH,DIRECT']"
+            );
+            let source = RuleSource::parse(Some(&yaml)).unwrap();
+            assert_eq!(source.rejects(direct), !valid);
+            assert_eq!(source.rejects(nested), !valid);
+            let resolved = source.resolve(Some(&overlay));
+            assert_eq!(
+                resolved.raw_rules(),
+                if valid {
+                    vec![direct, "MATCH,DIRECT", nested]
+                } else {
+                    vec!["MATCH,DIRECT"]
+                }
+            );
+            let mut doc = parse_subscription_map(Some(&yaml)).unwrap();
+            take_base_rules(&mut doc);
+            assert_eq!(
+                doc["dns"]["nameserver-policy"]["rule-set: news "].is_string(),
+                valid
+            );
+            assert_eq!(
+                extract_base_rules(Some(&yaml)).unwrap(),
+                if valid {
+                    vec![direct, "MATCH,DIRECT"]
+                } else {
+                    vec!["MATCH,DIRECT"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn rejected_providers_hide_saved_rules_until_the_subscription_recovers() {
+        let yaml = r#"
+proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
+rule-providers:
+  news: {type: http, behavior: domain, url: https://example.org/news, path: providers/news}
+rules: ['RULE-SET,news,REJECT', 'MATCH,DIRECT']
+"#;
+        let conflict = yaml.replace("type: http, behavior", "type: http, Type: file, behavior");
+        let base = extract_base_rules(Some(yaml)).unwrap();
+        let mut prefs = AppSettings {
+            active_subscription_id: Some("daily".into()),
+            subscriptions: vec![meowoo_model::SubscriptionMeta {
+                id: "daily".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let overlay = prefs.active_rule_overlay_mut();
+        let nested = "AND,((NETWORK,tcp),(RULE-SET,news)),REJECT";
+        let direct = "RULE-SET,news,DIRECT";
+        let local = "DOMAIN,local.example,DIRECT";
+        for rule in [nested, direct, local] {
+            overlay.insert_user_rule(rule, &base);
+        }
+        overlay.set_disabled(meowoo_model::RuleRef::new(direct, 0), true);
+        overlay.set_disabled(meowoo_model::RuleRef::new(local, 0), true);
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        let prefs: AppSettings = serde_json::from_slice(&saved).unwrap();
+        let hosts = SystemHostsSnapshot::default();
+        for (body, expected, flags) in [
+            (
+                conflict.as_str(),
+                vec![local, "MATCH,DIRECT"],
+                vec![true, false],
+            ),
+            (
+                yaml,
+                vec![
+                    "RULE-SET,news,REJECT",
+                    nested,
+                    direct,
+                    local,
+                    "MATCH,DIRECT",
+                ],
+                vec![false, false, true, true, false],
+            ),
+        ] {
+            let (mut profile, _) = Profile::parse(body).unwrap();
+            let candidate = profile
+                .render_candidate(&prefs, OutboundMode::Rule, Some("daily"), &hosts, false)
+                .unwrap();
+            let reload = build_runtime_config_with_system_hosts(
+                &prefs,
+                OutboundMode::Rule,
+                false,
+                Some(body),
+                &hosts,
+            )
+            .unwrap();
+            for runtime in [candidate, reload] {
+                let doc = parse_yaml_no_duplicate_keys(&runtime).unwrap();
+                assert_eq!(doc["rules"], json!(expected));
+                assert_eq!(doc["rule-providers"]["news"].is_object(), body == yaml);
+            }
+            let resolved = resolve_runtime_rules(Some(body), prefs.active_rule_overlay()).unwrap();
+            assert_eq!(resolved.raw_rules(), expected);
+            assert!(resolved.entries.iter().map(|e| e.disabled).eq(flags));
+        }
+        assert_eq!(serde_json::to_vec(&prefs).unwrap(), saved);
+    }
+
+    #[test]
+    fn removed_rule_providers_do_not_survive_inside_sub_rules_or_logical_conditions() {
+        let sub = r#"
+proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
+rule-providers:
+  news: {type: http, behavior: domain, url: https://example.org/news, path: providers/a, Path: providers/b}
+  sports: {type: http, behavior: domain, url: https://example.org/sports, path: providers/sports}
+rules:
+  - SUB-RULE,(NETWORK,tcp),traffic
+  - SUB-RULE,(RULE-SET,news),traffic
+  - AND,((DOMAIN,z.test),(RULE-SET,news)),REJECT
+  - RULE-SET,news,edge
+  - MATCH,DIRECT
+sub-rules:
+  traffic:
+    - RULE-SET,news,edge
+    - RULE-SET,sports,edge
+    - NOT,((RULE-SET,news)),REJECT
+    - OR,((NETWORK,udp),(AND,((RULE-SET,news),(DOMAIN,x.test)))),edge
+    - MATCH,REJECT
+  independent:
+    - RULE-SET,sports,edge
+    - MATCH,DIRECT
+"#;
+        let rendered = build_runtime_config(
+            &AppSettings::default(),
+            OutboundMode::Rule,
+            false,
+            Some(sub),
+        )
+        .unwrap();
+        let verified =
+            meowoo_helper_proto::verify_and_canonicalize_privileged_config(&rendered).unwrap();
+        let doc = parse_yaml_no_duplicate_keys(&verified.canonical_yaml).unwrap();
+        assert!(doc["rule-providers"].get("news").is_none());
+        assert!(doc["rule-providers"].get("sports").is_some());
+        assert_eq!(
+            doc["sub-rules"]["traffic"],
+            json!(["RULE-SET,sports,edge", "MATCH,REJECT"])
+        );
+        assert_eq!(
+            doc["sub-rules"]["independent"],
+            json!(["RULE-SET,sports,edge", "MATCH,DIRECT"])
+        );
+        assert_eq!(
+            doc["rules"],
+            json!(["SUB-RULE,(NETWORK,tcp),traffic", "MATCH,DIRECT"])
+        );
+        assert_eq!(doc["rules"], json!(extract_base_rules(Some(sub)).unwrap()));
+    }
+
+    #[test]
+    fn rejected_rule_providers_leave_no_dns_references_after_import_or_reload() {
+        let sub = r#"
+proxies: [{name: edge, type: http, server: edge.example.org, port: 8080}]
+rule-providers:
+  news: {type: http, behavior: domain, url: https://example.org/news, path: providers/a, Path: providers/b}
+  sports: {type: http, behavior: domain, url: https://example.org/sports, path: providers/sports}
+  News: {type: http, behavior: domain, url: https://example.org/News, path: providers/other}
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  nameserver: [192.0.2.1]
+  nameserver-policy:
+    'rule-set:news': 192.0.2.2
+    'rule-set:sports': 192.0.2.3
+    'rule-set: news, sports': 192.0.2.4
+    'RULE-SET:News,news, sports': [192.0.2.5]
+    'geosite:news': 192.0.2.6
+    '+.news': 192.0.2.7
+  proxy-server-nameserver-policy:
+    'rUle-seT:news': 192.0.2.8
+    'rule-set:sports, news': 192.0.2.9
+  fake-ip-filter-mode: rule
+  fake-ip-filter:
+    - RULE-SET,news,real-ip
+    - RULE-SET,sports,real-ip
+    - NOT,((RULE-SET,news)),fake-ip
+    - DOMAIN,news,real-ip
+    - MATCH,fake-ip
+rules: ['MATCH,edge']
+"#;
+        let settings = AppSettings::default();
+        let (mut profile, _) = Profile::parse(sub).unwrap();
+        let first = profile
+            .render_candidate(
+                &settings,
+                OutboundMode::Rule,
+                None,
+                &Default::default(),
+                false,
+            )
+            .unwrap();
+        let raw = profile.into_yaml();
+        assert_eq!(raw, sub);
+        let reload =
+            build_runtime_config(&settings, OutboundMode::Rule, false, Some(&raw)).unwrap();
+        assert_eq!(first, reload);
+        let verified =
+            meowoo_helper_proto::verify_and_canonicalize_privileged_config(&reload).unwrap();
+        for config in [first, verified.canonical_yaml] {
+            let doc = parse_yaml_no_duplicate_keys(&config).unwrap();
+            let dns = &doc["dns"];
+            assert!(doc["rule-providers"].get("news").is_none());
+            assert_eq!(
+                dns["nameserver-policy"],
+                json!({
+                    "rule-set:sports": "192.0.2.3",
+                    "rule-set:News,sports": ["192.0.2.5"],
+                    "geosite:news": "192.0.2.6",
+                    "+.news": "192.0.2.7"
+                })
+            );
+            assert_eq!(
+                dns["proxy-server-nameserver-policy"],
+                json!({"rule-set:sports":"192.0.2.9"})
+            );
+            assert_eq!(
+                dns["fake-ip-filter"],
+                json!([
+                    "RULE-SET,sports,real-ip",
+                    "DOMAIN,news,real-ip",
+                    "MATCH,fake-ip"
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_dns_policy_wins_even_with_equivalent_prefix_case_and_spacing() {
+        let mut dns = json!({
+            "nameserver-policy": {
+                "rule-set:one,old,two": ["192.0.2.1"],
+                " RULE-SET: one, two ": ["192.0.2.2"],
+                "rule-set:One,old,two": "192.0.2.3"
+            },
+            "proxy-server-nameserver-policy": {
+                "rule-set:old,docs": "192.0.2.1",
+                "Rule-set:docs": "192.0.2.4"
+            },
+            "fake-ip-filter": [format!("rule-set:old,{}video", "live,".repeat(8192))]
+        });
+        prune_dns_sets(dns.as_object_mut().unwrap(), &HashSet::from(["old".into()]));
+        assert_eq!(
+            dns["nameserver-policy"],
+            json!({
+                " RULE-SET: one, two ": ["192.0.2.2"],
+                "rule-set:One,two":"192.0.2.3"
+            })
+        );
+        assert_eq!(
+            dns["proxy-server-nameserver-policy"],
+            json!({"Rule-set:docs":"192.0.2.4"})
+        );
+        assert_eq!(
+            dns["fake-ip-filter"][0],
+            format!("rule-set:{}video", "live,".repeat(8192))
+        );
+    }
+
+    #[test]
+    fn provider_pruning_preserves_dns_patterns_and_unrelated_colon_keys() {
+        let mut map = json!({
+            "rule-providers":{"old":{"type":"http","url":"https://localhost/private"}},
+            "dns": {
+                "fake-ip-filter":["*.old","geosite:old","rule-set:old","rule-set:one,old,two","rule-set:Old","old"],
+                "nameserver-policy":{"localhost":"old","RULE-SET:one":"ok","rule-set:other":"keep"},
+                "fallback-filter":{"domain":["+.old", "rule-set:old", "rule-set:one,old"]}
+            }
+        });
+        take_base_rules(map.as_object_mut().unwrap());
+        assert_eq!(
+            map["dns"]["fake-ip-filter"],
+            json!([
+                "*.old",
+                "geosite:old",
+                "rule-set:one,two",
+                "rule-set:Old",
+                "old"
+            ])
+        );
+        assert_eq!(
+            map["dns"]["nameserver-policy"],
+            json!({"localhost":"old","RULE-SET:one":"ok","rule-set:other":"keep"})
+        );
+        assert_eq!(
+            map["dns"]["fallback-filter"]["domain"],
+            json!(["+.old", "rule-set:one"])
+        );
+    }
+
+    #[test]
+    fn provider_aliases_cannot_promote_local_files_or_leave_dangling_references() {
+        let sub = r#"
+proxy-providers:
+  local: {TYPE: FILE, path: repo}
+  hidden: {path: 'a/. /'}
+  remote: {TYPE: http, URL: 'https://example.org', path: repo}
+proxy-groups:
+  - {name: g, type: select, use: [local, hidden, remote]}
+rule-providers:
+  local: {tYpE: ' File ', path: repo}
+  hidden: {path: 'secret/. /./'}
+  safe: {TYPE: file, PATH: './providers//ok'}
+rules: ['RULE-SET,local,DIRECT', 'RULE-SET,hidden,DIRECT', 'RULE-SET,safe,DIRECT', 'MATCH,g']
+"#;
+        let rendered = build_runtime_config(
+            &AppSettings::default(),
+            OutboundMode::Rule,
+            false,
+            Some(sub),
+        )
+        .unwrap();
+        let doc = parse_yaml_no_duplicate_keys(&rendered).unwrap();
+        assert_eq!(
+            doc["proxy-providers"],
+            json!({"remote":{"type":"http","url":"https://example.org","path":"providers/repo"}})
+        );
+        assert_eq!(doc["proxy-groups"][0]["use"], json!(["remote"]));
+        assert_eq!(
+            doc["rule-providers"],
+            json!({"safe":{"type":"file","path":"providers/ok"}})
+        );
+        assert_eq!(doc["rules"], json!(["RULE-SET,safe,DIRECT", "MATCH,g"]));
+        assert_eq!(doc["rules"], json!(extract_base_rules(Some(sub)).unwrap()));
+        meowoo_helper_proto::verify_and_canonicalize_privileged_config(&rendered).unwrap();
+    }
+
+    #[test]
+    fn provider_paths_reuse_helper_validation_without_promoting_unsafe_local_files() {
+        for section in ["rule-providers", "proxy-providers"] {
+            let mut map = Map::new();
+            map.insert(section.into(), json!({
+                "legacy": {"type":"http","url":"https://sample.test/rules","path":" ./cache//./a.yaml "},
+                "scoped": {"type":"file","path":"./providers//b.yaml"},
+                "hidden": {"path":"cache/.private"},
+                "escape": {"path":"a/../b"},
+                "reserved": {"path":"./CoNfIg.YaMl/"},
+                "root": {"path":"/absolute"},
+                "home": {"path":"~/secret"},
+                "local": {"type":" FILE ","path":"cache/a.yaml"},
+                "bare": {"path":"./providers/"},
+                "trailing": {"path":"cache/data /./"},
+                "empty": {"path":"providers/ /."},
+                "wrong": "bad"
+            }));
+            let removed = sanitize_providers(&mut map, section);
+            assert_eq!(map[section]["trailing"]["path"], "providers/cache/data");
+            assert!(removed.contains("empty"));
+            assert_eq!(removed.len(), 9);
+            assert_eq!(map[section]["legacy"]["path"], "providers/cache/a.yaml");
+            assert_eq!(map[section]["scoped"]["path"], "providers/b.yaml");
+        }
+    }
+
+    #[test]
+    fn group_fallback_distinguishes_notices_and_provider_membership() {
+        let notice = "剩余流量: 10 GB";
+        let proxies = HashSet::from([notice.to_owned(), "bad".to_owned()]);
+        let providers = HashSet::from(["gone".to_owned()]);
+        let mut group = json!({"use":["gone","kept"],"proxies":[notice]});
+        sanitize_group(&mut group, &proxies, &providers).unwrap();
+        assert_eq!(group, json!({"use":["kept"],"proxies":[]}));
+        let mut group = json!({"use":["gone"],"proxies":[notice,"bad"]});
+        assert!(matches!(
+            sanitize_group(&mut group, &proxies, &providers),
+            Err(ConfigGenError::NoticesOnly)
+        ));
+        for key in [
+            "include-all",
+            "include-all-proxies",
+            "include-all-providers",
+        ] {
+            let mut group = json!({"use":["gone"],"proxies":[notice],key:true});
+            sanitize_group(&mut group, &proxies, &providers).unwrap();
+            assert_eq!(group, json!({"proxies":[],key:true}));
+        }
+        let mut group = json!({"use":["gone"],"proxies":["bad"]});
+        sanitize_group(&mut group, &proxies, &providers).unwrap();
+        assert_eq!(group, json!({"proxies":["DIRECT"]}));
+    }
+
+    #[test]
+    fn large_hosts_merge_preserves_case_collisions_wildcards_and_entry_limit() {
+        let mut hosts = Map::new();
+        let mut system = SystemHostsSnapshot::default();
+        for i in 0..MAX_HOSTS_ENTRIES - 2 {
+            hosts.insert(format!("H{i}.EXAMPLE."), "192.0.2.1".into());
+            system
+                .entries
+                .insert(format!("h{i}.example"), vec!["127.0.0.1".into()]);
+        }
+        hosts.insert("*.dev.test".into(), "192.0.2.1".into());
+        hosts.insert("z.example".into(), "192.0.2.2".into());
+        system.entries.insert(
+            "web.dev.test".into(),
+            vec!["::1".into(), "127.0.0.1".into()],
+        );
+        system
+            .entries
+            .insert("notdev.test".into(), vec!["::1".into()]);
+        apply_system_hosts_overrides(&mut hosts, &system);
+        assert_eq!(hosts.len(), MAX_HOSTS_ENTRIES);
+        assert_eq!(hosts["web.dev.test"], json!(["::1", "127.0.0.1"]));
+        assert_eq!(hosts["*.dev.test"], "192.0.2.1");
+        assert!(!hosts.contains_key("notdev.test"));
+        assert!(!hosts.contains_key("z.example"));
+        for i in 0..MAX_HOSTS_ENTRIES - 2 {
+            assert_eq!(hosts[&format!("h{i}.example")], "127.0.0.1");
+        }
+    }
+
+    #[test]
+    fn plain_and_wrapped_links_share_notice_filtering_and_stable_names() {
+        use base64::Engine as _;
+        let mut links = String::from("trojan://token@host.test#剩余流量%3A%201%20GB\n");
+        for i in 0..768 {
+            links.push_str(&format!(
+                "trojan://token@host-{i}.test:443?type=ws&host=ws.test&path=%2Fx#node\n"
+            ));
+        }
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&links);
+        let (plain, count) = normalize_profile_content(&links).unwrap();
+        assert_eq!(count, 768);
+        assert!(plain.contains("node (768)"));
+        assert_eq!(normalize_profile_content(&encoded).unwrap(), (plain, count));
+    }
+
+    #[test]
+    fn explicit_yaml_keys_win_over_embedded_links_for_owned_and_borrowed_profiles() {
+        let yaml = concat!(
+            "? proxies\n",
+            ": [{name: normal, dialer-proxy: upstream}, {name: '剩余流量: 3 GB'}]\n",
+            "description: |\n  trojan://token@host.test#embedded\n",
+            "rules: ['  MATCH,DIRECT  ']\n"
+        );
+        let source = format!("\u{feff}{yaml}");
+        let borrowed = normalize_profile_content(&source).unwrap();
+        assert_eq!(borrowed, (yaml.into(), 1));
+        assert_eq!(normalize_profile(Cow::Owned(source)).unwrap(), borrowed);
+        assert_eq!(single_node_name(yaml).as_deref(), Some("normal"));
+        assert_eq!(runtime_dialers(yaml)["normal"], "upstream");
+        assert_eq!(
+            extract_base_rules(Some(yaml)).unwrap(),
+            ["  MATCH,DIRECT  "]
+        );
+    }
+
+    #[test]
+    fn nameserver_pruning_distinguishes_implicit_ports_fragments_and_invalid_ports() {
+        for (uri, port) in [
+            ("[::1]", 53),
+            ("::1#proxy", 53),
+            ("UDP://LOCALHOST/", 53),
+            ("tls://127.0.0.2", 853),
+            ("quic://[::1]#fallback", 853),
+            ("https://[::1]/dns-query", 443),
+            ("h3://localhost?param=1", 443),
+            ("unknown://[localhost]:1199", 1199),
+            ("http://localhost:53/dns", 53),
+        ] {
+            assert!(nameserver_targets_loopback_port(uri, port), "{uri}");
+            assert!(!nameserver_targets_loopback_port(uri, port + 1), "{uri}");
+        }
+        for invalid in [
+            "[::1]:+53",
+            "localhost:+53",
+            "localhost:５３",
+            "unknown://127.0.0.1",
+            "localhost.example:53",
+        ] {
+            assert!(!nameserver_targets_loopback_port(invalid, 53), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn link_lists_never_override_explicit_or_escaped_yaml_keys() {
+        let link = "trojan://user@edge.example#first";
+        let yaml = format!("{link}: ignored\n\"pro\\u0078ies\": [{{name: from-yaml}}]\n");
+        assert_eq!(normalize_profile_content(&yaml).unwrap(), (yaml, 1));
+        let plain = format!("{link}\r\n{link}\r\n");
+        assert_eq!(
+            normalize_profile_content(&plain).unwrap(),
+            crate::uri_convert::convert_uri_subscription_to_yaml(&plain).unwrap()
+        );
+        let nested = "description: {rules: [], proxies: [{name: hidden}]}";
+        assert!(normalize_profile_content(nested).is_err());
+    }
+
+    #[test]
+    fn owned_hosts_match_filtered_hosts_even_for_malformed_and_overlong_lists() {
+        for raw in [
+            Value::Null,
+            json!({}),
+            json!({"a":"::1","*.A":"test.example."}),
+            json!({"valid":["127.0.0.1",null,"bad","::1"],"bad key":"::1","empty":[]}),
+            json!({"overflow":vec!["::1";MAX_HOSTS_VALUES_PER_ENTRY+1]}),
+        ] {
+            let filtered = sanitize_hosts_map(&raw);
+            assert_eq!(subscription_hosts(raw), filtered);
+        }
+    }
+
+    #[test]
+    fn download_summaries_keep_target_position_and_status_specific_advice() {
+        use DownloadErrorKind::*;
+        for (kind, expected) in [
+            (ClientInit, "初始化网络下载客户端失败，请稍后重试。"),
+            (InvalidUrl, "订阅链接格式无效，请检查后重新输入。"),
+            (
+                Timeout,
+                "连接订阅服务器（站点）超时，请检查网络连接或稍后重试。",
+            ),
+            (
+                DnsLookup,
+                "无法解析订阅域名（站点），请检查订阅链接是否正确以及当前 DNS 设置。",
+            ),
+            (
+                ConnectionRefused,
+                "无法连接到订阅服务器（站点），目标地址拒绝连接，请检查链接或服务状态。",
+            ),
+            (
+                Tls,
+                "与订阅服务器（站点）建立安全连接（TLS）失败，请检查系统时间或证书配置。",
+            ),
+            (
+                Connection,
+                "无法连接到订阅服务器（站点），请检查网络连接后重试。",
+            ),
+            (
+                HttpStatus(401),
+                "订阅服务器（站点）拒绝访问（HTTP 401），请检查订阅链接是否有效或已过期。",
+            ),
+            (
+                HttpStatus(403),
+                "订阅服务器（站点）拒绝访问（HTTP 403），请检查订阅链接是否有效或已过期。",
+            ),
+            (
+                HttpStatus(404),
+                "订阅地址不存在（HTTP 404，站点），请核对订阅链接是否正确。",
+            ),
+            (
+                HttpStatus(429),
+                "订阅服务器（站点）请求过于频繁（HTTP 429），请稍后再试。",
+            ),
+            (
+                HttpStatus(499),
+                "订阅请求被服务器拒绝（HTTP 499，站点），请检查订阅链接是否有效。",
+            ),
+            (
+                HttpStatus(500),
+                "订阅服务器暂时不可用（HTTP 500，站点），请稍后重试。",
+            ),
+            (
+                HttpStatus(302),
+                "订阅服务器返回异常状态（HTTP 302，站点），请稍后重试。",
+            ),
+            (
+                Redirect,
+                "订阅地址（站点）重定向异常，请检查订阅链接是否有效。",
+            ),
+            (
+                ResponseBody,
+                "读取订阅服务器（站点）返回内容失败，请检查网络连接后重试。",
+            ),
+            (Other, "下载订阅失败（站点），请检查链接或网络连接后重试。"),
+        ] {
+            assert_eq!(format_download_kind_zh("站点", kind), expected);
+        }
     }
 }

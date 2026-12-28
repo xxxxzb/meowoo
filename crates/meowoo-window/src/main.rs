@@ -16,9 +16,9 @@ compile_error!(
 
 mod ipc_bridge;
 
-use std::ffi::OsStr;
 use std::path::PathBuf;
 
+use meowoo_ipc::client::{DEFAULT_HANDSHAKE_TIMEOUT, connect_ui_session_with_controls};
 use meowoo_ipc::resolve_ui_socket_path;
 use meowoo_model::{AppState, Page, ThemePreference};
 use meowoo_ui::run_window_app_with_args;
@@ -32,50 +32,23 @@ struct WindowCli {
     rune_args: Vec<String>,
 }
 
-fn parse_cli_args<I, S>(args: I) -> WindowCli
-where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-{
-    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+fn parse_cli_args(args: impl IntoIterator<Item = impl Into<String>>) -> WindowCli {
+    let mut args = args.into_iter().map(Into::into);
     let mut cli = WindowCli::default();
-    let mut i = 0;
-    while i < raw.len() {
-        match raw[i].as_str() {
-            "--socket" => {
-                if let Some(val) = raw.get(i + 1) {
-                    cli.socket = Some(PathBuf::from(val));
-                    i += 2;
-                    continue;
-                }
-            }
-            "--page" => {
-                if let Some(val) = raw.get(i + 1) {
-                    cli.page = Page::from_scene_name(val);
-                    i += 2;
-                    continue;
-                }
-            }
-            "--list-page-scenes" => {
-                cli.list_page_scenes = true;
-                i += 1;
-                continue;
-            }
-            other => {
-                if let Some(val) = other.strip_prefix("--socket=") {
-                    cli.socket = Some(PathBuf::from(val));
-                    i += 1;
-                    continue;
-                }
-                if let Some(val) = other.strip_prefix("--page=") {
-                    cli.page = Page::from_scene_name(val);
-                    i += 1;
-                    continue;
-                }
-            }
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--list-page-scenes" => cli.list_page_scenes = true,
+            "--socket" | "--page" => match args.next() {
+                Some(value) if arg == "--socket" => cli.socket = Some(value.into()),
+                Some(value) => cli.page = Page::from_scene_name(&value),
+                None => cli.rune_args.push(arg),
+            },
+            _ => match arg.split_once('=') {
+                Some(("--socket", path)) => cli.socket = Some(path.into()),
+                Some(("--page", page)) => cli.page = Page::from_scene_name(page),
+                _ => cli.rune_args.push(arg),
+            },
         }
-        cli.rune_args.push(raw[i].clone());
-        i += 1;
     }
     cli
 }
@@ -103,41 +76,27 @@ fn has_rune_headless_flag(rune_args: &[String]) -> bool {
     })
 }
 
-fn resolve_default_data_dir(env_data_dir: Option<&OsStr>) -> PathBuf {
-    if let Some(dir) = env_data_dir
-        && !dir.is_empty()
-    {
-        return PathBuf::from(dir);
+fn default_socket() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MEOWOO_DATA_DIR").filter(|dir| !dir.is_empty()) {
+        return resolve_ui_socket_path(dir.as_ref());
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        #[cfg(target_os = "macos")]
-        {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("Meowoo");
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("meowoo");
-        }
-    }
-    PathBuf::from(".meowoo")
+    #[cfg(target_os = "macos")]
+    let relative = "Library/Application Support/Meowoo";
+    #[cfg(not(target_os = "macos"))]
+    let relative = ".local/share/meowoo";
+    let root = std::env::var_os("HOME").map_or_else(
+        || ".meowoo".into(),
+        |home| PathBuf::from(home).join(relative),
+    );
+    resolve_ui_socket_path(&root)
 }
 
-fn init_tracing() {
+fn main() {
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "meowoo_window=info,meowoo_ipc=info".into());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .try_init();
-}
-
-fn main() {
-    init_tracing();
 
     let cli = parse_cli_args(std::env::args().skip(1));
     if cli.list_page_scenes {
@@ -146,57 +105,70 @@ fn main() {
         }
         return;
     }
-    let headless = has_rune_headless_flag(&cli.rune_args);
-
-    // Pure headless Rune tooling (`--scene`, `--snap`, `--tree`, `--list-scenes`, etc.) without
-    // an explicit `--socket` runs deterministically offscreen without contacting any live daemon.
-    if headless && cli.socket.is_none() {
-        run_window_app_with_args(AppState::default(), None, None, cli.rune_args);
-        return;
+    if cli.socket.is_none() && has_rune_headless_flag(&cli.rune_args) {
+        return run_window_app_with_args(AppState::default(), None, None, cli.rune_args);
     }
-
-    if !headless && cli.socket.is_none() && std::env::var_os("MEOWOO_DEMO").is_some() {
-        let mut demo = AppState::demo_fixture(ThemePreference::Dark, false);
+    let run = |mut state: AppState, bridge, controls| {
         if let Some(page) = cli.page {
-            demo.page = page;
+            state.page = page;
         }
-        run_window_app_with_args(demo, None, None, cli.rune_args);
-        return;
-    }
-
-    let socket_path = cli.socket.unwrap_or_else(|| {
-        let data_dir = resolve_default_data_dir(std::env::var_os("MEOWOO_DATA_DIR").as_deref());
-        resolve_ui_socket_path(&data_dir)
-    });
-
-    let conn = match ipc_bridge::connect_ui_bridge(&socket_path) {
-        Ok(conn) => conn,
-        Err(err) => {
-            error!(
-                socket = %socket_path.display(),
-                error = %err,
-                "failed to connect meowoo-window to resident meowoo daemon"
-            );
-            eprintln!(
-                "meowoo-window: failed to connect to resident daemon at {}: {err}",
-                socket_path.display()
-            );
-            std::process::exit(1);
-        }
+        run_window_app_with_args(state, bridge, controls, cli.rune_args);
     };
-
-    let (mut initial_state, bridge, control_rx, shutdown) = conn.into_parts();
-    if let Some(page) = cli.page {
-        initial_state.page = page;
+    if cli.socket.is_none() && std::env::var_os("MEOWOO_DEMO").is_some() {
+        return run(
+            AppState::demo_fixture(ThemePreference::Dark, false),
+            None,
+            None,
+        );
     }
 
-    run_window_app_with_args(initial_state, Some(bridge), Some(control_rx), cli.rune_args);
-    shutdown.disconnect_and_join();
+    let socket_path = cli.socket.unwrap_or_else(default_socket);
+    let session = connect_ui_session_with_controls(
+        &socket_path,
+        DEFAULT_HANDSHAKE_TIMEOUT,
+        ipc_bridge::window_controls(),
+    )
+    .unwrap_or_else(|err| {
+        error!(
+            socket = %socket_path.display(),
+            error = %err,
+            "failed to connect meowoo-window to resident meowoo daemon"
+        );
+        eprintln!(
+            "meowoo-window: failed to connect to resident daemon at {}: {err}",
+            socket_path.display()
+        );
+        std::process::exit(1);
+    });
+    ipc_bridge::with_ui_bridge(session, |state, bridge, controls| {
+        run(state, Some(bridge), Some(controls));
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_options_preserve_raw_arguments_and_last_value_wins() {
+        let cli = parse_cli_args([
+            "--page=settings",
+            "--socket",
+            "first",
+            "--other=a=b",
+            "--socket=dir=a/ui.sock",
+            "--page",
+            "invalid",
+            "--socket",
+        ]);
+        assert_eq!(cli.socket, Some("dir=a/ui.sock".into()));
+        assert_eq!(cli.page, None);
+        assert_eq!(cli.rune_args, ["--other=a=b", "--socket"]);
+        let cli = parse_cli_args(["--socket", "--scene", "--page"]);
+        assert_eq!(cli.socket, Some("--scene".into()));
+        assert_eq!(cli.rune_args, ["--page"]);
+        assert!(!has_rune_headless_flag(&cli.rune_args));
+    }
 
     #[test]
     fn parses_socket_and_page_while_preserving_rune_flags() {

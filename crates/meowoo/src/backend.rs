@@ -3,35 +3,33 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+#[cfg(test)]
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::error_format::{
-    FormattedError, format_client_error, format_config_gen_error, format_helper_error,
-    format_io_error, format_keychain_error, format_login_item_error, format_release_error,
-    format_sysproxy_error, format_text_error,
-};
+use crate::error_format::{FormattedError, format_io_error, format_text_error};
 use crate::helper_bridge::{
-    HELPER_STARTUP_WAIT_TIMEOUT, HelperAsyncMsg, HelperBridge, HelperOpError, wait_for_helper_ready,
+    HELPER_PROBE_TIMEOUT, HELPER_STARTUP_WAIT_TIMEOUT, HelperAction, HelperBridge, HelperOpError,
 };
 use crate::traffic_accounting::{ACCOUNTING_RPC_TIMEOUT, TrafficAccountingRuntime};
-use meowoo_core_client::{ControlEndpoint, CoreClient, StreamHandle};
-use meowoo_core_manager::paths::{AppDirs, atomic_write_private};
+use meowoo_core_client::{ClientError, ControlEndpoint, CoreClient, StreamHandle};
+use meowoo_core_manager::paths::{AppDirs, atomic_write_private, if_present};
 use meowoo_core_manager::process::{
     ManagedCore, ensure_secret_file, health_check, reap_stale_pid, validate_config,
     validate_version,
 };
 use meowoo_core_manager::{
     CoreStore, ReleaseClient, SubscriptionFetcher, SystemHostsFingerprint,
-    build_runtime_config_with_overlay_and_system_hosts, build_runtime_config_with_system_hosts,
-    extract_base_rules, load_system_hosts_with_fingerprint, normalize_profile_content,
-    read_system_hosts_from_path, resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
+    build_runtime_config_with_system_hosts, config_gen::RuleSource,
+    load_system_hosts_with_fingerprint, read_system_hosts_from_path,
+    resolve_runtime_rules_with_system_hosts, system_hosts_fingerprint,
 };
 use meowoo_model::format::{format_bytes, format_unix_date_utc, redact_subscription_url};
 use meowoo_model::{
     AppSettings, AppUpdateEffect, AppUpdateEvent, AppUpdateFailureStage, AppUpdateMachine,
-    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreStatus, CoreUpdateInfo,
-    CoreVersion, HelperServiceState, LiveRuleSlot, LogEntry, OutboundMode, Port,
+    AppVersion, BackendEvent, CoreEffect, CoreEvent, CoreMachine, CoreSession, CoreStatus,
+    CoreUpdateInfo, CoreVersion, HelperServiceState, LiveRuleSlot, LogEntry, OutboundMode, Port,
     ProcessMemorySnapshot, RulePlacement, SubscriptionKind, SubscriptionMeta,
     SubscriptionSourceInputKind, SystemHostsSnapshot, SystemProxyState, SystemProxyTakeoverPrompt,
     ToastLevel, ToastNotice, TunStatus, UiCommand, UpdateChannel, UpdateRestore, UpgradeStage,
@@ -47,8 +45,7 @@ use meowoo_platform::app_update::{
 };
 use meowoo_platform::helper::{
     HelperClient, HelperClientError, HelperEndpointPolicy, HelperInstallError,
-    HelperInstallRequest, HelperServiceInstaller, MacHelperInstaller, collect_seed_geodata_files,
-    current_effective_uid, locate_helper_binary,
+    HelperServiceInstaller, MacHelperInstaller, current_effective_uid,
 };
 use meowoo_platform::{
     CredentialStore, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
@@ -76,10 +73,10 @@ mod sysproxy;
 mod usage;
 mod usage_alerts;
 
-use app_update::*;
+use app_update::{AppUpdateInternalMsg::Event as AppEvent, *};
 use core_update::*;
 use helper::*;
-use network::NetworkEdit;
+use proxy::*;
 use queries::QueryJobs;
 pub(crate) use settings::migrate_rule_placements;
 use settings::*;
@@ -89,33 +86,33 @@ use supervisor::*;
 use sysproxy::*;
 use usage_alerts::UsageRefresh;
 
+type BackendError = Box<dyn std::error::Error + Send + Sync>;
+type BackendResult<T> = Result<T, BackendError>;
+
 const DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 const DELAY_TIMEOUT_MS: u16 = 5000;
 const MEMORY_POLL_INTERVAL: Duration = Duration::from_millis(2500);
 const SNAPSHOT_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const SYSPROXY_POLL_INTERVAL: Duration = Duration::from_secs(4);
-const SYSTEM_HOSTS_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const HELPER_SUPERVISE_INTERVAL: Duration = Duration::from_secs(2);
 const CHILD_SUPERVISE_INTERVAL: Duration = Duration::from_secs(1);
-/// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
-const ACCOUNTING_POLL_INTERVAL: Duration = Duration::from_secs(10);
-/// Periodic expiry check and atomic flush for `traffic_ledger.json`.
-const ACCOUNTING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 const APP_UPDATE_INITIAL_CHECK_DELAY: Duration = Duration::from_secs(10);
 const APP_UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 
 #[derive(Clone, Copy, Debug)]
 struct BackendIntervals {
+    /// Low-frequency background `/connections` poll interval kept active even in `StreamProfile::Hibernate`.
     accounting_poll: Duration,
+    /// Periodic expiry check and atomic flush for `traffic_ledger.json`.
     accounting_flush: Duration,
     system_hosts_poll: Duration,
 }
 
 impl BackendIntervals {
     const PRODUCTION: Self = Self {
-        accounting_poll: ACCOUNTING_POLL_INTERVAL,
-        accounting_flush: ACCOUNTING_FLUSH_INTERVAL,
-        system_hosts_poll: SYSTEM_HOSTS_POLL_INTERVAL,
+        accounting_poll: Duration::from_secs(10),
+        accounting_flush: Duration::from_secs(60),
+        system_hosts_poll: Duration::from_secs(4),
     };
 }
 
@@ -168,26 +165,40 @@ struct BackendDeps<
     shutdown: CancellationToken,
 }
 
-struct BackendRuntime<
+trait BackendServices {
+    type Proxy: SystemProxyBackend + 'static;
+    type Installer: HelperServiceInstaller + 'static;
+    type Keychain: CredentialStore + 'static;
+}
+
+impl<
     B: SystemProxyBackend + 'static,
     H: HelperServiceInstaller + 'static,
     K: CredentialStore + 'static,
-> {
+> BackendServices for BackendDeps<B, H, K>
+{
+    type Proxy = B;
+    type Installer = H;
+    type Keychain = K;
+}
+
+type BackendRuntime<B, H, K> = Runtime<BackendDeps<B, H, K>>;
+
+struct Runtime<S: BackendServices> {
     dirs: AppDirs,
     store: CoreStore,
-    sysproxy_coord: SysproxyCoordinator<B>,
+    sysproxy_coord: SysproxyCoordinator<S::Proxy>,
     system_hosts_path: PathBuf,
     system_hosts: SystemHostsSnapshot,
     system_hosts_fingerprint: Option<SystemHostsFingerprint>,
-    keychain: Arc<K>,
+    keychain: Arc<S::Keychain>,
     settings: AppSettings,
     active_port: Port,
     mode: OutboundMode,
     machine: CoreMachine,
     managed_core: Option<ManagedCore>,
-    pending_under_helper: bool,
-    pending_core_version: Option<CoreVersion>,
-    helper: HelperBridge<H>,
+    pending_core: SpawnedCoreMeta,
+    helper: HelperBridge<S::Installer>,
     client: Option<CoreClient>,
     streams: StreamSupervisor,
     accounting: TrafficAccountingRuntime,
@@ -197,7 +208,7 @@ struct BackendRuntime<
     app_updater: AppUpdateRuntime,
     core_updates: CoreUpdateJobs,
     subscriptions: SubscriptionJobs,
-    rule_provider_refresh: Option<CancellationToken>,
+    queries: QueryJobs,
     shutdown: CancellationToken,
     emit: Arc<Emitter>,
 }
@@ -217,10 +228,20 @@ impl From<mpsc::SyncSender<BackendEvent>> for EventSink {
 
 struct Emitter {
     tx: EventSink,
-    waker: SharedWaker,
+    waker: Option<SharedWaker>,
 }
 
 impl Emitter {
+    fn new(tx: impl Into<EventSink>, mut waker: SharedWaker) -> Self {
+        // A shared or weak handle can still install a callback after launch.
+        let unused = Arc::get_mut(&mut waker)
+            .is_some_and(|slot| slot.get_mut().is_ok_and(|callback| callback.is_none()));
+        Self {
+            tx: tx.into(),
+            waker: (!unused).then_some(waker),
+        }
+    }
+
     fn send(&self, ev: BackendEvent) {
         self.deliver(ev, true);
     }
@@ -237,7 +258,8 @@ impl Emitter {
             EventSink::Probe(tx) => tx.try_send(ev).is_ok(),
         };
         if sent
-            && let Ok(guard) = self.waker.lock()
+            && let Some(waker) = &self.waker
+            && let Ok(guard) = waker.lock()
             && let Some(wake) = guard.as_ref()
         {
             wake();
@@ -246,29 +268,60 @@ impl Emitter {
     }
 
     fn toast(&self, level: ToastLevel, title: impl Into<String>, summary: Option<String>) {
-        self.toast_with_detail(level, title, summary, None);
-    }
-
-    fn toast_with_detail(
-        &self,
-        level: ToastLevel,
-        title: impl Into<String>,
-        summary: Option<String>,
-        detail: Option<String>,
-    ) {
         self.send(BackendEvent::Toast(ToastNotice::new(
-            level, title, summary, detail,
+            level, title, summary, None,
         )));
     }
 
-    fn toast_formatted_error(&self, title: impl Into<String>, err: FormattedError) {
-        self.toast_with_detail(ToastLevel::Error, title, Some(err.summary), err.detail);
+    fn formatted(
+        &self,
+        level: ToastLevel,
+        title: impl Into<String>,
+        error: impl Into<FormattedError>,
+    ) {
+        let err = error.into();
+        self.send(BackendEvent::Toast(ToastNotice::new(
+            level,
+            title,
+            Some(err.summary),
+            err.detail,
+        )));
+    }
+
+    fn error(&self, title: impl Into<String>, error: impl Into<FormattedError>) {
+        self.formatted(ToastLevel::Error, title, error);
+    }
+
+    fn command_ok(&self, title: &str, result: Result<(), ClientError>) -> bool {
+        result.inspect_err(|err| self.error(title, err)).is_ok()
+    }
+
+    fn explain(&self, title: impl Into<String>, fallback: &str, detail: &str) {
+        self.error(title, format_text_error(fallback, detail));
+    }
+
+    fn snapshot<T>(&self, value: Option<T>, event: fn(T) -> BackendEvent) -> bool {
+        let Some(value) = value else { return false };
+        self.send(event(value));
+        true
+    }
+
+    fn success(&self, title: impl Into<String>) {
+        self.toast(ToastLevel::Success, title, None);
+    }
+
+    fn info(&self, title: impl Into<String>) {
+        self.toast(ToastLevel::Info, title, None);
+    }
+
+    fn warn(&self, title: impl Into<String>) {
+        self.toast(ToastLevel::Warning, title, None);
     }
 }
 
 pub async fn run_backend_with_launch(
     launch: BackendLaunch,
-    cmd_rx: mpsc::Receiver<UiCommand>,
+    cmd_rx: async_mpsc::Receiver<UiCommand>,
     ev_tx: impl Into<EventSink>,
     waker: SharedWaker,
 ) {
@@ -308,7 +361,7 @@ async fn run_backend_with_deps<
     K: CredentialStore + 'static,
 >(
     deps: BackendDeps<B, H, K>,
-    cmd_rx: mpsc::Receiver<UiCommand>,
+    cmd_rx: async_mpsc::Receiver<UiCommand>,
     ev_tx: mpsc::SyncSender<BackendEvent>,
     waker: SharedWaker,
 ) {
@@ -325,25 +378,19 @@ async fn run_backend_with_deps_and_hosts<
     system_hosts_path: PathBuf,
     after_app_update: bool,
     tray_usage: Option<crate::traffic_accounting::TrayUsage>,
-    cmd_rx: mpsc::Receiver<UiCommand>,
+    cmd_rx: async_mpsc::Receiver<UiCommand>,
     ev_tx: impl Into<EventSink>,
     waker: SharedWaker,
 ) {
     let BackendDeps {
         dirs,
         mut settings,
-        allow_auto_app_update,
         sysproxy,
         mut helper,
-        keychain,
-        intervals,
-        on_before_app_update_handoff,
         shutdown,
+        ..
     } = deps;
-    let emit = Arc::new(Emitter {
-        tx: ev_tx.into(),
-        waker,
-    });
+    let emit = Arc::new(Emitter::new(ev_tx, waker));
     emit.send(BackendEvent::ConfigPath(
         dirs.config_yaml.to_string_lossy().into_owned(),
     ));
@@ -361,99 +408,44 @@ async fn run_backend_with_deps_and_hosts<
     // Probe helper daemon first (isolated dev/headless/test runs skip production socket cleanly)
     // so an already-running helper-managed `meow` holding `settings.mixed_port` (e.g. after GUI
     // SIGKILL) is not misdiagnosed as a foreign port conflict.
-    let (init_helper_state, init_tun_state) = helper.probe().await;
-    emit.send(BackendEvent::HelperService(init_helper_state));
-    emit.send(BackendEvent::Tun(init_tun_state));
+    helper.probe().await;
+    helper.publish(&emit);
 
-    if helper.tun_status.is_active() && settings.last_session_tun_enabled != Some(true) {
-        persist_session_tun_expectation(&mut settings, &helper, &dirs, &emit);
-    } else if settings.last_session_tun_enabled == Some(true) && !helper.tun_status.is_active() {
+    if helper.tun_status.is_active() {
+        LAST_TUN.save(&mut settings, &dirs, &emit, true);
+    } else if settings.last_session_tun_enabled == Some(true) {
         helper.tun_desired = true;
     }
 
-    let mut helper_already_owns_saved_port = false;
-    let mut checkpoint = after_app_update
-        .then(|| UpdateSession::take(&dirs))
-        .flatten();
-    let resumed = if after_app_update {
-        find_update_core(&dirs, &mut helper, &emit).await
+    let saved = settings.mixed_port;
+    let (checkpoint, resumed, inherited_helper_mode, active_port) = if after_app_update {
+        let checkpoint = UpdateSession::take(&dirs);
+        let resumed = find_update_core(&dirs, &mut helper, &emit).await;
+        let port = resumed.as_ref().map(|session| session.port).or_else(|| {
+            checkpoint
+                .as_ref()
+                .filter(|s| s.process_exists())
+                .map(|s| s.port)
+        });
+        (checkpoint, resumed, None, port.unwrap_or(saved))
     } else {
-        None
-    };
-    let mut inherited_helper_mode = None;
-    if !after_app_update
-        && helper.should_supervise_under_helper()
-        && helper.core_pid.is_some()
-        && let Some(hc) = helper.client()
-        && let Ok(st) = hc
-            .clone()
-            .with_timeout(Duration::from_secs(2))
-            .status()
+        let inherited = helper.inherited_config(saved, &emit).await;
+        let mode = inherited
+            .as_ref()
+            .map(|cfg| OutboundMode::parse_lenient(&cfg.mode));
+        let port = if inherited.is_some_and(|cfg| cfg.mixed_port == saved.get()) {
+            saved
+        } else {
+            reap_stale_pid(&dirs).await;
+            pick_startup_port_with_grace(
+                saved,
+                Duration::from_secs(3),
+                Duration::from_millis(150),
+                &emit,
+            )
             .await
-        && st.core_running
-    {
-        match make_helper_core_client(&st) {
-            Ok(c) => match c.with_timeout(Duration::from_secs(2)).configs().await {
-                Ok(cfg) => {
-                    inherited_helper_mode = Some(OutboundMode::parse_lenient(&cfg.mode));
-                    if cfg.mixed_port == settings.mixed_port.get() {
-                        helper_already_owns_saved_port = true;
-                    }
-                }
-                Err(err) => {
-                    if !is_loopback_port_free(settings.mixed_port.get()) {
-                        warn!(
-                            error = %err,
-                            port = settings.mixed_port.get(),
-                            "helper core running but unresponsive on startup; stopping stale helper core before port selection"
-                        );
-                        let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
-                        helper.core_pid = None;
-                        if helper.tun_status.is_active() {
-                            helper.tun_status = TunStatus::Off;
-                            emit.send(BackendEvent::Tun(TunStatus::Off));
-                        }
-                    }
-                }
-            },
-            Err(err) => {
-                if !is_loopback_port_free(settings.mixed_port.get()) {
-                    warn!(
-                        error = %err,
-                        port = settings.mixed_port.get(),
-                        "helper core control endpoint unavailable on startup; stopping stale helper core before port selection"
-                    );
-                    let _ = hc.with_timeout(Duration::from_secs(8)).stop_core().await;
-                    helper.core_pid = None;
-                    if helper.tun_status.is_active() {
-                        helper.tun_status = TunStatus::Off;
-                        emit.send(BackendEvent::Tun(TunStatus::Off));
-                    }
-                }
-            }
-        }
-    }
-
-    if !after_app_update && !helper_already_owns_saved_port {
-        reap_stale_pid(&dirs).await;
-    }
-
-    // Never collide with another proxy already holding the saved mixed port on startup,
-    // and never overwrite `settings.mixed_port` with a temporary fallback port.
-    let active_port = if let Some(session) = &resumed {
-        session.port
-    } else if let Some(previous) = checkpoint.as_ref().filter(|s| s.process_exists()) {
-        previous.port
-    } else if after_app_update || helper_already_owns_saved_port {
-        settings.mixed_port
-    } else {
-        pick_startup_port_with_grace(
-            settings.mixed_port,
-            Duration::from_secs(3),
-            Duration::from_millis(150),
-            &emit,
-        )
-        .await
+        };
+        (None, None, mode, port)
     };
     emit.send(BackendEvent::ActivePort(active_port));
 
@@ -467,26 +459,20 @@ async fn run_backend_with_deps_and_hosts<
         && let Some(mode) = inherited_helper_mode
         && mode != OutboundMode::Rule
     {
-        persist_session_outbound_mode(&mut settings, mode, &dirs, &emit);
+        LAST_MODE.save(&mut settings, &dirs, &emit, mode);
     }
-    emit.send(BackendEvent::Config(meowoo_model::CoreConfigSnapshot {
-        mixed_port: active_port.get(),
-        allow_lan: settings.allow_lan,
-        mode: initial_mode.as_api_str().to_string(),
-        log_level: settings.log_level.as_api_str().to_string(),
-        ..meowoo_model::CoreConfigSnapshot::default()
-    }));
+    emit.mode_config(&settings, active_port, initial_mode);
 
     let mut app_updater = AppUpdateRuntime::new(
         &dirs,
-        allow_auto_app_update,
+        deps.allow_auto_app_update,
         settings.auto_check_app_update,
         &emit,
     );
     if after_app_update {
         app_updater.set_auto_check(settings.auto_check_app_update);
     }
-    app_updater.on_before_handoff = on_before_app_update_handoff;
+    app_updater.on_before_handoff = deps.on_before_app_update_handoff;
 
     let (system_hosts, system_hosts_fingerprint) =
         load_system_hosts_with_fingerprint(&system_hosts_path);
@@ -501,7 +487,7 @@ async fn run_backend_with_deps_and_hosts<
     let awaiting_core = checkpoint
         .as_ref()
         .is_some_and(UpdateSession::process_exists);
-    let mut waiting_for_port = after_app_update
+    let waiting_for_port = after_app_update
         && resumed.is_none()
         && (awaiting_core
             || !update_port_available(active_port, helper.should_supervise_under_helper()).await);
@@ -519,79 +505,32 @@ async fn run_backend_with_deps_and_hosts<
     sysproxy_coord.restore_when_ready =
         settings.last_session_sysproxy_enabled == Some(true) || inherited_sysproxy;
     if inherited_sysproxy {
-        if settings.last_session_sysproxy_enabled != Some(true) {
-            persist_session_proxy_expectation_value(&mut settings, true, &dirs, &emit);
-        }
+        LAST_PROXY.save(&mut settings, &dirs, &emit, true);
         if !after_app_update {
             sysproxy_coord.sync_effective_bypass_if_ours(active_port.get());
         }
     }
 
     let mut streams = StreamSupervisor::with_shutdown(shutdown.clone());
-    streams.taking_over = sysproxy_coord.known_state().is_ours() || helper.tun_status.is_active();
+    streams.taking_over = inherited_sysproxy || helper.tun_status.is_active();
 
-    let mut initial_cmds = Vec::new();
-    while let Ok(cmd) = cmd_rx.try_recv() {
-        if let UiCommand::SetUiVisibility {
-            main_visible,
-            popover_visible,
-        } = cmd
-        {
-            streams.visibility = UiVisibility {
-                main_visible,
-                popover_visible,
-            };
-        } else {
-            initial_cmds.push(cmd);
-        }
-    }
+    let commands = streams.command_bridge(cmd_rx);
+    let (internal_tx, internal_rx) = async_mpsc::channel::<CoreEvent>(32);
 
-    // Bridge blocking UI command receiver onto an async channel so UI commands wake the backend
-    // immediately without polling.
-    let (async_cmd_tx, mut async_cmd_rx) = async_mpsc::channel::<UiCommand>(128);
-    let bridge_shutdown = shutdown.clone();
-    for cmd in initial_cmds {
-        if matches!(cmd, UiCommand::Quit) {
-            bridge_shutdown.cancel();
-        }
-        if async_cmd_tx.try_send(cmd).is_err() {
-            break;
-        }
-    }
-    if let Err(err) = std::thread::Builder::new()
-        .name("meowoo-cmd-bridge".into())
-        .spawn(move || {
-            while let Ok(cmd) = cmd_rx.recv() {
-                let is_quit = matches!(cmd, UiCommand::Quit);
-                if is_quit {
-                    bridge_shutdown.cancel();
-                }
-                if async_cmd_tx.blocking_send(cmd).is_err() || is_quit {
-                    break;
-                }
-            }
-        })
-    {
-        warn!(error = %err, "failed to spawn UI command bridge thread");
-    }
-
-    let (internal_tx, mut internal_rx) = async_mpsc::channel::<CoreEvent>(32);
-
-    let mut rt = BackendRuntime {
+    let mut rt = BackendRuntime::<B, H, K> {
         dirs,
         store,
         sysproxy_coord,
         system_hosts_path,
         system_hosts,
         system_hosts_fingerprint,
-        keychain,
+        keychain: deps.keychain,
         settings,
         active_port,
         mode: initial_mode,
         machine: CoreMachine::new(),
         managed_core: None,
-        pending_under_helper: false,
-        pending_core_version: None,
+        pending_core: Default::default(),
         helper,
         client: None,
         streams,
@@ -601,378 +540,41 @@ async fn run_backend_with_deps_and_hosts<
         internal_tx,
         app_updater,
         core_updates: CoreUpdateJobs::default(),
-        subscriptions: SubscriptionJobs::with_shutdown(shutdown.clone()),
-        rule_provider_refresh: None,
+        subscriptions: SubscriptionJobs::default(),
+        queries: QueryJobs::default(),
         shutdown,
         emit,
     };
 
-    let mut queries = QueryJobs::default();
-    let mut last_emitted_memory: Option<ProcessMemorySnapshot> = None;
-    let mut handed_off = false;
-    let mut restoring = after_app_update;
-    if let Some(session) = resumed {
-        rt.attach_update_core(session, checkpoint.take()).await;
-    } else if waiting_for_port {
+    let recovery = if waiting_for_port {
         rt.emit.send(BackendEvent::UpdateRestore(if awaiting_core {
             UpdateRestore::Reconnecting
         } else {
             UpdateRestore::WaitingForPort
         }));
+        Recovery::Waiting(checkpoint)
     } else {
-        rt.handle_core_event(CoreEvent::StartRequested).await;
-    }
+        rt.start_or_attach(resumed, checkpoint).await;
+        if after_app_update {
+            Recovery::Restoring
+        } else {
+            Recovery::Idle
+        }
+    };
     rt.refresh_usage(UsageRefresh::Sample);
-    if rt.streams.is_main_visible() {
-        sample_and_emit_memory(
-            rt.machine.has_live_core(),
-            active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-            &rt.streams,
-            &mut last_emitted_memory,
-            &rt.emit,
-        );
-    }
+    rt.run_actor(commands, internal_rx, deps.intervals, recovery)
+        .await;
+}
 
-    let mut memory_ticker = delayed_interval(MEMORY_POLL_INTERVAL);
-    let mut snapshot_ticker = delayed_interval(SNAPSHOT_POLL_INTERVAL);
-    let mut sysproxy_ticker = delayed_interval(SYSPROXY_POLL_INTERVAL);
-    let mut system_hosts_ticker = delayed_interval(intervals.system_hosts_poll);
-    let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
-    let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
-    let mut port_retry = delayed_interval(Duration::from_secs(1));
-    let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
-    let mut accounting_flush_ticker = delayed_interval(intervals.accounting_flush);
+enum ActorExit {
+    Quit,
+    HandedOff,
+}
 
-    loop {
-        if rt.shutdown.is_cancelled() {
-            break;
-        }
-        rt.reconcile_queries(&mut queries);
-        rt.sysproxy_coord
-            .reconcile_core(&rt.machine.status, rt.active_port.get(), &rt.emit)
-            .await;
-        if restoring
-            && (matches!(rt.machine.status, CoreStatus::GaveUp { .. })
-                || (rt.machine.status.is_running()
-                    && (rt.sysproxy_coord.known_state().is_ours() || !rt.sysproxy_coord.is_busy())))
-            && rt
-                .emit
-                .try_send(BackendEvent::UpdateRestore(UpdateRestore::Idle))
-        {
-            restoring = false;
-        }
-        tokio::select! {
-            _ = rt.shutdown.cancelled() => {
-                break;
-            }
-            maybe_cmd = async_cmd_rx.recv() => {
-                let Some(first_cmd) = maybe_cmd else {
-                    break;
-                };
-                let batch = command_batch(first_cmd, &mut async_cmd_rx, rt.streams.is_main_visible()).await;
-
-                let mut should_quit = false;
-                let mut should_sample_memory = false;
-                let mut force_memory_sample = false;
-                for cmd in batch {
-                    if matches!(cmd, UiCommand::Quit) {
-                        should_quit = true;
-                        break;
-                    }
-                    if matches!(cmd, UiCommand::InstallHelper | UiCommand::UninstallHelper)
-                        && matches!(rt.machine.status, CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }) {
-                        rt.emit.toast(ToastLevel::Info, "请等待内核更新完成后再管理特权助手", None);
-                        continue;
-                    }
-                    if waiting_for_port && let UiCommand::SetMixedPort(port) = cmd {
-                        if checkpoint.as_ref().is_some_and(UpdateSession::process_exists) {
-                            rt.emit.toast(ToastLevel::Info, "正在连接原内核，请稍后再修改端口", None);
-                        } else if !is_loopback_port_free(port.get()) {
-                            rt.emit.toast(ToastLevel::Warning, format!("端口 {port} 仍被占用"), None);
-                        } else if edit_settings(&rt.dirs, &mut rt.settings, &rt.emit, |s| s.mixed_port = port) {
-                            rt.active_port = port;
-                            rt.emit.send(BackendEvent::ActivePort(port));
-                            port_retry.reset_immediately();
-                        }
-                        continue;
-                    }
-                    if restoring && matches!(cmd, UiCommand::ToggleTun | UiCommand::ToggleSystemProxy
-                        | UiCommand::InstallHelper | UiCommand::UninstallHelper
-                        | UiCommand::StartCoreUpgrade { .. } | UiCommand::RestartToApplyAppUpdate) {
-                        rt.emit.toast(ToastLevel::Info, "正在恢复代理，请稍后再试", None);
-                        continue;
-                    }
-                    if matches!(cmd, UiCommand::RestartToApplyAppUpdate) {
-                        if rt
-                            .step_app_update(AppUpdateEvent::RestartToUpdateRequested)
-                            .await
-                        {
-                            handed_off = true;
-                            should_quit = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    let was_main_visible = rt.streams.is_main_visible();
-                    let is_visibility_cmd = matches!(cmd, UiCommand::SetUiVisibility { .. });
-                    if !is_visibility_cmd && !matches!(cmd, UiCommand::RefreshExit | UiCommand::DiagnoseSite { .. }) {
-                        rt.streams.cancel_bootstrap();
-                    }
-                    if matches!(cmd, UiCommand::FlushDnsCache | UiCommand::FlushFakeIp) {
-                        queries.cancel_dns();
-                    }
-                    rt.dispatch_command(cmd, &mut queries).await;
-                    rt.reconcile_queries(&mut queries);
-                    rt.sync_streams_taking_over();
-                    if is_visibility_cmd {
-                        if !was_main_visible && rt.streams.is_main_visible() {
-                            force_memory_sample = true;
-                            memory_ticker.reset();
-                            snapshot_ticker.reset();
-                        }
-                    } else if rt.streams.is_main_visible() {
-                        should_sample_memory = true;
-                    }
-                }
-                if should_quit {
-                    break;
-                }
-                if force_memory_sample {
-                    last_emitted_memory = None;
-                    should_sample_memory = true;
-                }
-                if should_sample_memory && rt.streams.is_main_visible() {
-                    sample_and_emit_memory(
-                        rt.machine.has_live_core(),
-                        active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                        &rt.streams,
-                        &mut last_emitted_memory,
-                        &rt.emit,
-                    );
-                }
-            }
-            reply = queries.next() => rt.complete_query(&mut queries, reply),
-            Some(result) = rt.subscriptions.tasks.join_next_with_id() => {
-                if let Some(download) = rt.subscriptions.complete(result, &rt.emit) {
-                    rt.streams.cancel_bootstrap();
-                    rt.finish_subscription(download).await;
-                }
-            }
-            Some(result) = rt.core_updates.checks.join_next() => {
-                match result {
-                    Ok(Ok(info)) if info.channel == rt.settings.update_channel => {
-                        rt.emit.send(BackendEvent::CoreUpdateChecked(info));
-                    }
-                    other => {
-                        rt.emit.send(BackendEvent::CoreUpdateChecking(false));
-                        match other {
-                            Ok(Err(err)) => rt.emit.toast_formatted_error(
-                                "检查内核更新失败",
-                                format_release_error(&err),
-                            ),
-                            Err(err) => rt.emit.toast_formatted_error(
-                                "检查内核更新失败",
-                                format_text_error(
-                                    "检查内核更新任务异常中断，请稍后重试。",
-                                    &err.to_string(),
-                                ),
-                            ),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-            Some(result) = rt.core_updates.downloads.join_next() => {
-                rt.handle_core_upgrade_download_result(result).await;
-            }
-            Some(done) = rt.sysproxy_coord.done_rx.recv() => {
-                rt.sysproxy_coord
-                    .finish_task(done, &mut rt.settings, &rt.dirs, &rt.emit);
-                rt.sync_streams_taking_over();
-            }
-            Some((started_gen, observed)) = rt.sysproxy_coord.inspect_rx.recv() => {
-                let policy = if rt.streams.is_hibernating() {
-                    InspectEmitPolicy::OnChangeOnly
-                } else {
-                    InspectEmitPolicy::Always
-                };
-                rt.sysproxy_coord.on_periodic_inspect_done(
-                    started_gen,
-                    observed,
-                    !async_cmd_rx.is_empty(),
-                    policy,
-                    &rt.emit,
-                );
-                rt.sync_streams_taking_over();
-            }
-            _ = sleep_until_opt(rt.app_updater.next_auto_check), if rt.app_updater.next_auto_check.is_some() => {
-                rt.app_updater.set_auto_check(rt.settings.auto_check_app_update);
-                if rt.settings.auto_check_app_update {
-                    let _ = rt
-                        .step_app_update(AppUpdateEvent::CheckRequested { manual: false })
-                        .await;
-                }
-            }
-            _ = sleep_until_opt(rt.backoff_deadline), if rt.backoff_deadline.is_some() => {
-                rt.backoff_deadline = None;
-                let fx = rt.machine.step(CoreEvent::BackoffElapsed);
-                rt.emit
-                    .send(BackendEvent::CoreStatus(rt.machine.status.clone()));
-                rt.execute_effects(fx).await;
-                if rt.streams.is_main_visible() {
-                    sample_and_emit_memory(
-                        rt.machine.has_live_core(),
-                        active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                        &rt.streams,
-                        &mut last_emitted_memory,
-                        &rt.emit,
-                    );
-                }
-            }
-            _ = child_supervise_ticker.tick(), if rt.managed_core.is_some() => {
-                if rt.reap_exited_user_core().await && rt.streams.is_main_visible() {
-                    sample_and_emit_memory(
-                        rt.machine.has_live_core(),
-                        active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                        &rt.streams,
-                        &mut last_emitted_memory,
-                        &rt.emit,
-                    );
-                }
-            }
-            _ = port_retry.tick(), if waiting_for_port => {
-                if let Some(session) = find_update_core(&rt.dirs, &mut rt.helper, &rt.emit).await {
-                    waiting_for_port = false;
-                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
-                    rt.attach_update_core(session, checkpoint.take()).await;
-                } else if checkpoint.as_ref().is_some_and(UpdateSession::process_exists) {
-                    continue;
-                } else if update_port_available(rt.active_port, rt.helper.should_supervise_under_helper()).await {
-                    waiting_for_port = false;
-                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
-                    rt.handle_core_event(CoreEvent::StartRequested).await;
-                } else if checkpoint.take().is_some() {
-                    rt.emit.send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort));
-                }
-            }
-            _ = helper_supervise_ticker.tick(), if (rt.machine.status.is_under_helper() || rt.machine.is_pre_swap_under_helper()) && !rt.helper.op_in_flight => {
-                if let Some(exit_reason) = supervise_helper_core(&mut rt.helper, &rt.emit).await {
-                    rt.handle_helper_core_exit(exit_reason).await;
-                    if rt.streams.is_main_visible() {
-                        sample_and_emit_memory(
-                            rt.machine.has_live_core(),
-                            active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                            &rt.streams,
-                            &mut last_emitted_memory,
-                            &rt.emit,
-                        );
-                    }
-                }
-            }
-            _ = rt.streams.ws_memory_ready.notified(), if rt.streams.visibility.main_visible => {
-                sample_and_emit_memory(
-                    rt.machine.has_live_core(),
-                    active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                    &rt.streams,
-                    &mut last_emitted_memory,
-                    &rt.emit,
-                );
-            }
-            _ = memory_ticker.tick(), if rt.streams.visibility.main_visible => {
-                let _ = rt.reap_exited_user_core().await;
-                sample_and_emit_memory(
-                    rt.machine.has_live_core(),
-                    active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                    &rt.streams,
-                    &mut last_emitted_memory,
-                    &rt.emit,
-                );
-            }
-            _ = snapshot_ticker.tick(), if rt.streams.visibility.main_visible && rt.machine.has_live_core() => {
-                if let Some(c) = rt.client.as_ref() {
-                    rt.streams.poll_snapshots(c);
-                }
-            }
-            Some(result) = rt.streams.snapshots.join_next() => {
-                if let Ok(events) = result && rt.streams.is_main_visible() && rt.machine.has_live_core() {
-                    for event in events {
-                        rt.emit.send(event);
-                    }
-                }
-            }
-            _ = accounting_poll_ticker.tick(), if rt.machine.has_live_core() || rt.streams.is_main_visible() => {
-                rt.poll_usage(&mut queries);
-            }
-            _ = accounting_flush_ticker.tick() => {
-                let _ = rt.accounting.flush_if_dirty(unix_now());
-                if !rt.machine.has_live_core() && !rt.streams.is_main_visible() {
-                    rt.refresh_usage(UsageRefresh::Sample);
-                }
-            }
-            _ = sysproxy_ticker.tick(), if rt.machine.status.is_running() => {
-                if async_cmd_rx.is_empty() {
-                    rt.sysproxy_coord
-                        .request_periodic_inspect(rt.active_port.get());
-                }
-            }
-            _ = system_hosts_ticker.tick(), if rt.machine.status.is_running() => {
-                if async_cmd_rx.is_empty() {
-                    rt.sync_system_hosts_if_changed().await;
-                }
-            }
-            Some(ev) = internal_rx.recv() => {
-                rt.handle_core_event(ev).await;
-                if rt.streams.is_main_visible() {
-                    sample_and_emit_memory(
-                        rt.machine.has_live_core(),
-                        active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                        &rt.streams,
-                        &mut last_emitted_memory,
-                        &rt.emit,
-                    );
-                }
-            }
-            Some(helper_msg) = rt.helper.rx.recv() => {
-                rt.handle_helper_async_msg(helper_msg).await;
-                persist_session_tun_expectation(&mut rt.settings, &rt.helper, &rt.dirs, &rt.emit);
-                rt.sync_streams_taking_over();
-                if rt.streams.is_main_visible() {
-                    sample_and_emit_memory(
-                        rt.machine.has_live_core(),
-                        active_core_pid(rt.managed_core.as_ref(), &rt.helper),
-                        &rt.streams,
-                        &mut last_emitted_memory,
-                        &rt.emit,
-                    );
-                }
-            }
-            Some(msg) = rt.app_updater.rx.recv() => {
-                let quit_for_update = rt.handle_app_update_internal(msg).await;
-                if quit_for_update {
-                    handed_off = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    rt.shutdown.cancel();
-    queries.shutdown().await;
-    rt.streams.cancel_bootstrap();
-    if let Some(cancel) = rt.rule_provider_refresh.take() {
-        cancel.cancel();
-    }
-    rt.subscriptions.tasks.abort_all();
-    rt.core_updates.checks.abort_all();
-    rt.core_updates.downloads.abort_all();
-    if !handed_off
-        && (!waiting_for_port || rt.confirm_update_owner_for_quit(checkpoint.as_ref()).await)
-    {
-        // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
-        rt.teardown_core_and_proxy().await;
-    }
-    rt.accounting.save_rollback_snapshot();
-    crate::rollback_preferences::save(&rt.dirs);
+enum Recovery {
+    Idle,
+    Waiting(Option<UpdateSession>),
+    Restoring,
 }
 
 fn delayed_interval(period: Duration) -> tokio::time::Interval {
@@ -988,88 +590,507 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
     }
 }
 
-async fn recv_opt<T>(rx: &mut Option<async_mpsc::Receiver<T>>) -> Option<T> {
-    match rx {
-        Some(r) => r.recv().await,
-        None => std::future::pending().await,
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
-impl<
-    B: SystemProxyBackend + 'static,
-    H: HelperServiceInstaller + 'static,
-    K: CredentialStore + 'static,
-> BackendRuntime<B, H, K>
-{
-    fn effective_sysproxy_bypass(&self) -> Vec<String> {
-        merge_effective_system_proxy_bypass(
-            &self.settings.system_proxy_bypass,
-            &self.system_hosts.routing_domains,
+impl TemporaryFile {
+    async fn process<T: Send + 'static>(
+        self,
+        work: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        tokio::task::spawn_blocking(move || work(self.path()))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+fn spawn_cancellable(shutdown: CancellationToken, work: impl Future<Output = ()> + Send + 'static) {
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = shutdown.cancelled() => {},
+            () = work => {},
+        }
+    });
+}
+
+fn spawn_reply<T: Send + 'static>(
+    tx: &async_mpsc::Sender<T>,
+    task: impl Future<Output = Option<T>> + Send + 'static,
+) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        if let Some(message) = task.await {
+            let _ = tx.send(message).await;
+        }
+    });
+}
+
+async fn cancel_first<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = token.cancelled() => None,
+        res = fut => Some(res),
+    }
+}
+
+// A superseded probe must not publish even if cancellation raced its final poll.
+async fn while_current<T>(token: &CancellationToken, fut: impl Future<Output = T>) -> Option<T> {
+    cancel_first(token, fut)
+        .await
+        .filter(|_| !token.is_cancelled())
+}
+
+fn joined_id<T>(result: &Result<(tokio::task::Id, T), tokio::task::JoinError>) -> tokio::task::Id {
+    result
+        .as_ref()
+        .map_or_else(tokio::task::JoinError::id, |(id, _)| *id)
+}
+
+fn live_client<'a>(
+    machine: &CoreMachine,
+    client: &'a Option<CoreClient>,
+) -> Option<&'a CoreClient> {
+    client.as_ref().filter(|_| machine.has_live_core())
+}
+
+impl<S: BackendServices> Runtime<S> {
+    async fn start_or_attach(
+        &mut self,
+        session: Option<ResumedCore>,
+        checkpoint: Option<UpdateSession>,
+    ) {
+        if let Some(session) = session {
+            self.attach_update_core(session, checkpoint).await;
+        } else {
+            self.handle_core_event(CoreEvent::StartRequested).await;
+        }
+    }
+
+    async fn retry_attachment(&mut self, recovery: &mut Recovery) {
+        let Recovery::Waiting(checkpoint) = recovery else {
+            return;
+        };
+        let session = find_update_core(&self.dirs, &mut self.helper, &self.emit).await;
+        if session.is_none() {
+            if checkpoint
+                .as_ref()
+                .is_some_and(UpdateSession::process_exists)
+            {
+                return;
+            }
+            if !update_port_available(
+                self.active_port,
+                self.helper.should_supervise_under_helper(),
+            )
+            .await
+            {
+                if checkpoint.take().is_some() {
+                    self.emit
+                        .send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort));
+                }
+                return;
+            }
+        }
+        self.emit
+            .send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
+        self.start_or_attach(session, checkpoint.take()).await;
+        *recovery = Recovery::Restoring;
+    }
+
+    async fn dispatch_batch(
+        &mut self,
+        batch: impl Iterator<Item = UiCommand>,
+        recovery: &Recovery,
+        port_retry: &mut tokio::time::Interval,
+        memory_ticker: &mut tokio::time::Interval,
+        snapshot_ticker: &mut tokio::time::Interval,
+    ) -> Option<ActorExit> {
+        use UiCommand::*;
+        let mut sample = false;
+        for cmd in batch {
+            match cmd {
+                Quit => return Some(ActorExit::Quit),
+                InstallHelper | UninstallHelper if self.core_updating() => {
+                    self.emit.info("请等待内核更新完成后再管理特权助手");
+                    continue;
+                }
+                SetMixedPort(port) if matches!(recovery, Recovery::Waiting(_)) => {
+                    if matches!(recovery, Recovery::Waiting(Some(session)) if session.process_exists())
+                    {
+                        self.emit.info("正在连接原内核，请稍后再修改端口");
+                    } else if !is_loopback_port_free(port.get()) {
+                        self.emit.warn(format!("端口 {port} 仍被占用"));
+                    } else if self.set_field(|s| &mut s.mixed_port, port) {
+                        self.active_port = port;
+                        self.emit.send(BackendEvent::ActivePort(port));
+                        port_retry.reset_immediately();
+                    }
+                    continue;
+                }
+                ToggleTun
+                | ToggleSystemProxy
+                | InstallHelper
+                | UninstallHelper
+                | StartCoreUpgrade { .. }
+                | RestartToApplyAppUpdate
+                    if !matches!(recovery, Recovery::Idle) =>
+                {
+                    self.emit.info("正在恢复代理，请稍后再试");
+                    continue;
+                }
+                RestartToApplyAppUpdate => {
+                    if self
+                        .step_app_update(AppEvent(AppUpdateEvent::RestartToUpdateRequested))
+                        .await
+                    {
+                        return Some(ActorExit::HandedOff);
+                    }
+                    continue;
+                }
+                SetUiVisibility { .. } => {}
+                _ => {
+                    sample |= self.streams.is_main_visible();
+                    if !matches!(cmd, RefreshExit | DiagnoseSite { .. }) {
+                        self.streams.cancel_bootstrap();
+                    }
+                }
+            }
+            let visible = self.streams.is_main_visible();
+            self.handle_command(cmd).await;
+            self.reconcile_queries();
+            self.sync_streams_taking_over();
+            if !visible && self.streams.is_main_visible() {
+                self.streams.last_emitted_memory = None;
+                sample = true;
+                memory_ticker.reset();
+                snapshot_ticker.reset();
+            }
+        }
+        if sample {
+            self.sample_visible_memory();
+        }
+        None
+    }
+
+    async fn run_actor(
+        mut self,
+        mut commands: async_mpsc::Receiver<UiCommand>,
+        mut internal_rx: async_mpsc::Receiver<CoreEvent>,
+        intervals: BackendIntervals,
+        mut recovery: Recovery,
+    ) {
+        self.sample_visible_memory();
+        let mut memory_ticker = delayed_interval(MEMORY_POLL_INTERVAL);
+        let mut snapshot_ticker = delayed_interval(SNAPSHOT_POLL_INTERVAL);
+        let mut sysproxy_ticker = delayed_interval(SYSPROXY_POLL_INTERVAL);
+        let mut system_hosts_ticker = delayed_interval(intervals.system_hosts_poll);
+        let mut helper_supervise_ticker = delayed_interval(HELPER_SUPERVISE_INTERVAL);
+        let mut child_supervise_ticker = delayed_interval(CHILD_SUPERVISE_INTERVAL);
+        let mut port_retry = delayed_interval(Duration::from_secs(1));
+        let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
+        let mut accounting_flush_ticker = delayed_interval(intervals.accounting_flush);
+
+        let exit = loop {
+            if self.shutdown.is_cancelled() {
+                break ActorExit::Quit;
+            }
+            self.reconcile_queries();
+            self.sysproxy_coord
+                .reconcile_core(&self.machine.status, self.active_port.get(), &self.emit)
+                .await;
+            let visible = self.streams.is_main_visible();
+            let live = self.machine.has_live_core();
+            let running = self.machine.status.is_running();
+            if matches!(recovery, Recovery::Restoring)
+                && (matches!(self.machine.status, CoreStatus::GaveUp { .. })
+                    || (running
+                        && (self.sysproxy_coord.known_state().is_ours()
+                            || !self.sysproxy_coord.is_busy())))
+                && self
+                    .emit
+                    .try_send(BackendEvent::UpdateRestore(UpdateRestore::Idle))
+            {
+                recovery = Recovery::Idle;
+            }
+            tokio::select! {
+                _ = self.shutdown.cancelled() => break ActorExit::Quit,
+                maybe_cmd = commands.recv() => {
+                    let Some(first_cmd) = maybe_cmd else { break ActorExit::Quit };
+                    let batch = command_batch(first_cmd, &mut commands, visible).await;
+
+                    if let Some(exit) = self.dispatch_batch(
+                        batch, &recovery, &mut port_retry, &mut memory_ticker, &mut snapshot_ticker,
+                    ).await {
+                        break exit;
+                    }
+                }
+                reply = self.queries.next() => self.complete_query(reply),
+                Some(result) = self.subscriptions.tasks.join_next_with_id(),
+                    if !self.subscriptions.tasks.is_empty() => {
+                    if let Some(download) = self.subscriptions.complete(result, &self.emit) {
+                        self.streams.cancel_bootstrap();
+                        self.finish_subscription(download).await;
+                    }
+                }
+                Some(result) = self.core_updates.checks.join_next(),
+                    if !self.core_updates.checks.is_empty() => {
+                    self.finish_core_check(result);
+                }
+                Some(result) = self.core_updates.downloads.join_next(),
+                    if !self.core_updates.downloads.is_empty() => {
+                    self.handle_core_upgrade_download_result(result).await;
+                }
+                Some(done) = self.sysproxy_coord.writes.join_next(),
+                    if !self.sysproxy_coord.writes.is_empty() => {
+                    self.sysproxy_coord
+                        .finish_task(done, &mut self.settings, &self.dirs, &self.emit);
+                    self.sync_streams_taking_over();
+                }
+                Some(Ok((started_gen, observed))) = self.sysproxy_coord.inspections.join_next(),
+                    if !self.sysproxy_coord.inspections.is_empty() => {
+                    let policy = if self.streams.is_hibernating() {
+                        InspectEmitPolicy::OnChangeOnly
+                    } else {
+                        InspectEmitPolicy::Always
+                    };
+                    self.sysproxy_coord.on_periodic_inspect_done(
+                        started_gen,
+                        observed,
+                        !commands.is_empty(),
+                        policy,
+                        &self.emit,
+                    );
+                    self.sync_streams_taking_over();
+                }
+                _ = sleep_until_opt(self.app_updater.next_auto_check) => {
+                    self.app_updater.set_auto_check(self.settings.auto_check_app_update);
+                    if self.settings.auto_check_app_update {
+                        let check = AppUpdateEvent::CheckRequested { manual: false };
+                        self.step_app_update(AppEvent(check)).await;
+                    }
+                }
+                _ = sleep_until_opt(self.backoff_deadline) => {
+                    self.backoff_deadline = None;
+                    self.step_core(CoreEvent::BackoffElapsed).await;
+                    self.sample_visible_memory();
+                }
+                _ = child_supervise_ticker.tick(), if self.managed_core.is_some() => {
+                    if self.reap_exited_user_core().await {
+                        self.sample_visible_memory();
+                    }
+                }
+                _ = port_retry.tick(), if matches!(recovery, Recovery::Waiting(_)) => {
+                    self.retry_attachment(&mut recovery).await;
+                }
+                _ = helper_supervise_ticker.tick(),
+                    if core_is_under_helper(&self.machine) && !self.helper.busy() => {
+                    if let Some(exit_reason) = supervise_helper_core(&mut self.helper, &self.emit).await {
+                        self.handle_helper_core_exit(exit_reason).await;
+                        self.sample_visible_memory();
+                    }
+                }
+                _ = self.streams.ws_memory_ready.notified(), if visible => {
+                    self.sample_visible_memory();
+                }
+                _ = memory_ticker.tick(), if visible => {
+                    let _ = self.reap_exited_user_core().await;
+                    self.sample_visible_memory();
+                }
+                _ = snapshot_ticker.tick(), if visible && live => {
+                    if let Some(c) = self.client.as_ref() {
+                        self.streams.poll_snapshots(c);
+                    }
+                }
+                Some(Ok(events)) = self.streams.snapshots.join_next(),
+                    if !self.streams.snapshots.is_empty() => {
+                    if visible && live {
+                        events.publish(&self.emit, false);
+                    }
+                }
+                _ = accounting_poll_ticker.tick(), if live || visible => {
+                    self.poll_usage();
+                }
+                _ = accounting_flush_ticker.tick() => {
+                    let _ = self.accounting.flush_if_dirty(unix_now());
+                    if !live && !visible {
+                        self.refresh_usage(UsageRefresh::Sample);
+                    }
+                }
+                _ = sysproxy_ticker.tick(), if running => {
+                    if commands.is_empty() {
+                        self.sysproxy_coord
+                            .request_periodic_inspect(self.active_port.get());
+                    }
+                }
+                _ = system_hosts_ticker.tick(), if running => {
+                    if commands.is_empty() {
+                        self.reload_config(network::Reload::HostsChanged).await;
+                    }
+                }
+                Some(ev) = internal_rx.recv() => {
+                    self.handle_core_event(ev).await;
+                    self.sample_visible_memory();
+                }
+                (action, result) = self.helper.next(), if self.helper.busy() => {
+                    self.handle_helper_async_msg(action, result).await;
+                    self.persist_tun();
+                    self.sync_streams_taking_over();
+                    self.sample_visible_memory();
+                }
+                Some(msg) = self.app_updater.rx.recv() => {
+                    if self.step_app_update(msg).await {
+                        break ActorExit::HandedOff;
+                    }
+                }
+            }
+        };
+
+        self.shutdown.cancel();
+        self.queries.shutdown().await;
+        self.streams.cancel_bootstrap();
+        self.subscriptions.tasks.abort_all();
+        self.core_updates.checks.abort_all();
+        self.core_updates.downloads.abort_all();
+        let should_stop = matches!(exit, ActorExit::Quit)
+            && match recovery {
+                Recovery::Waiting(checkpoint) => {
+                    self.confirm_update_owner_for_quit(checkpoint.as_ref())
+                        .await
+                }
+                _ => true,
+            };
+        if should_stop {
+            // Strict §7.3 teardown order: sample & flush traffic ledger -> restore system proxy -> drop streams -> stop core -> exit.
+            self.teardown_core_and_proxy().await;
+        }
+        self.accounting.save_rollback_snapshot();
+        crate::rollback_preferences::save(&self.dirs);
+    }
+
+    fn sample_visible_memory(&mut self) {
+        if self.streams.is_main_visible() {
+            sample_and_emit_memory(
+                self.machine.has_live_core(),
+                active_core_pid(self.managed_core.as_ref(), &self.helper),
+                &mut self.streams,
+                &self.emit,
+            );
+        }
+    }
+
+    fn persist_tun(&mut self) {
+        LAST_TUN.save(
+            &mut self.settings,
+            &self.dirs,
+            &self.emit,
+            self.helper.wants_tun(),
+        );
+    }
+
+    fn core_updating(&self) -> bool {
+        matches!(
+            self.machine.status,
+            CoreStatus::Upgrading { .. } | CoreStatus::RollingBack { .. }
         )
     }
 
-    fn reload_system_hosts_from_disk(&mut self) {
-        let (next_hosts, next_fp) = load_system_hosts_with_fingerprint(&self.system_hosts_path);
-        self.system_hosts = next_hosts;
-        self.system_hosts_fingerprint = next_fp;
+    async fn send_core_event(&self, event: CoreEvent) {
+        let _ = self.internal_tx.send(event).await;
     }
 
-    async fn sync_system_hosts_if_changed(&mut self) {
-        let next_fp = system_hosts_fingerprint(&self.system_hosts_path);
-        if next_fp == self.system_hosts_fingerprint {
-            return;
+    fn publish_core_status(&self) {
+        self.emit
+            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
+    }
+
+    fn advance_core(&mut self, event: CoreEvent) -> Vec<CoreEffect> {
+        let effects = self.machine.step(event);
+        self.publish_core_status();
+        effects
+    }
+
+    async fn step_core(&mut self, event: CoreEvent) {
+        let effects = self.advance_core(event);
+        self.execute_effects(effects).await;
+    }
+
+    fn render_config(
+        &self,
+        settings: &AppSettings,
+        profile: Option<&str>,
+        tun: bool,
+    ) -> Result<String, meowoo_core_manager::ConfigGenError> {
+        build_runtime_config_with_system_hosts(
+            settings,
+            self.mode,
+            tun,
+            profile,
+            &self.system_hosts,
+        )
+    }
+
+    fn render_active(
+        &self,
+        profile: Option<&str>,
+        tun: bool,
+    ) -> Result<String, meowoo_core_manager::ConfigGenError> {
+        self.render_config(
+            &settings_for_port(&self.settings, self.active_port),
+            profile,
+            tun,
+        )
+    }
+
+    async fn stop_managed_core(&mut self) {
+        if let Some(mut core) = self.managed_core.take() {
+            core.stop_gracefully().await;
         }
-        let next_hosts = if next_fp.is_some() {
-            read_system_hosts_from_path(&self.system_hosts_path)
-        } else {
-            SystemHostsSnapshot::default()
-        };
-        if next_hosts == self.system_hosts {
-            self.system_hosts_fingerprint = next_fp;
-            return;
-        }
-        let prev_hosts = std::mem::replace(&mut self.system_hosts, next_hosts);
-        if let Err(err) = self.hot_apply_system_hosts_update().await {
-            warn!(error = %err, "failed to hot-apply updated /etc/hosts config");
-            self.system_hosts = prev_hosts;
-            return;
-        }
-        self.system_hosts_fingerprint = next_fp;
-        self.emit.send(BackendEvent::SystemHostsRuleCount(
-            self.system_hosts.routing_domains.len(),
-        ));
-        let effective = self.effective_sysproxy_bypass();
-        let _ = self.sysproxy_coord.update_effective_bypass(
-            effective,
-            self.active_port.get(),
-            UpdateBypassOrigin::SystemHostsSync,
-        );
+    }
+
+    async fn finalize_usage(&mut self) {
+        self.accounting
+            .finalize_before_core_stop(self.client.as_ref(), self.mode, &self.settings, unix_now())
+            .await;
+    }
+
+    async fn disconnect_for_restart(&mut self) {
+        self.finalize_usage().await;
+        self.streams.disconnect();
     }
 
     fn sync_streams_taking_over(&mut self) {
-        self.streams.set_taking_over(
-            self.sysproxy_coord.known_state().is_ours() || self.helper.tun_status.is_active(),
-            self.client.as_ref(),
-            self.machine.has_live_core(),
-            self.settings.log_level,
-            &self.emit,
-        );
+        let active =
+            self.sysproxy_coord.known_state().is_ours() || self.helper.tun_status.is_active();
+        if active != self.streams.taking_over {
+            self.update_streams(StreamChange::Takeover(active));
+        }
+    }
+
+    fn live_client(&self) -> Option<&CoreClient> {
+        live_client(&self.machine, &self.client)
+    }
+
+    async fn drain_live_usage(&mut self, timeout: Duration) -> bool {
+        let Some(client) = live_client(&self.machine, &self.client) else {
+            return true;
+        };
+        self.accounting
+            .sample_interval(client, self.mode, &self.settings, unix_now(), timeout)
+            .await
+            .is_some()
     }
 
     async fn sample_usage(&mut self, reason: UsageRefresh) {
-        if self.machine.has_live_core()
-            && let Some(c) = self.client.as_ref()
-        {
-            self.accounting
-                .sample_from_client(
-                    c,
-                    self.mode,
-                    &self.settings,
-                    unix_now(),
-                    ACCOUNTING_RPC_TIMEOUT,
-                )
-                .await;
-        }
+        self.drain_live_usage(ACCOUNTING_RPC_TIMEOUT).await;
         self.refresh_usage(reason);
     }
 
@@ -1085,98 +1106,47 @@ impl<
         );
     }
 
+    fn update_streams(&mut self, change: StreamChange) -> VisibilityTransition {
+        let client = live_client(&self.machine, &self.client);
+        self.streams
+            .update(change, client, self.settings.log_level, &self.emit)
+    }
+
     pub(super) async fn handle_core_event(&mut self, ev: CoreEvent) {
         if let CoreEvent::UpgradeStageChanged(stage) = ev {
             self.advance_upgrade_stage(stage);
             return;
         }
-        let completed_upgrade = matches!(
-            (&self.machine.status, &ev),
-            (
-                CoreStatus::Upgrading { .. },
-                CoreEvent::UpgradeSucceeded { .. }
-            )
-        );
-        let clear_pending_upgrade = matches!(
-            ev,
-            CoreEvent::UpgradeSucceeded { .. }
-                | CoreEvent::UpgradeFailed { .. }
-                | CoreEvent::UpgradeAborted { .. }
-                | CoreEvent::UpgradeCanceled
-                | CoreEvent::StopRequested
-        );
-        let fx = self.machine.step(ev);
-        self.emit
-            .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-        if clear_pending_upgrade {
-            let pending_channel = self.core_updates.pending_upgrade_channel.take();
-            if completed_upgrade
-                && let CoreStatus::Running { version, .. } = &self.machine.status
-                && let Some(upgrade_channel) = pending_channel
-                && upgrade_channel == self.settings.update_channel
-            {
-                let compatibility = CoreVersion::parse_api_version(version)
-                    .map_or(meowoo_model::CompatibilityStatus::UnverifiedHigher, |v| {
-                        v.compatibility()
-                    });
-                self.emit
-                    .send(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
-                        latest_version: version.clone(),
-                        channel: upgrade_channel,
-                        compatibility,
-                        is_newer: false,
-                    }));
-            }
+        use CoreEvent::*;
+        let completed = matches!(ev, UpgradeSucceeded(..))
+            && matches!(self.machine.status, CoreStatus::Upgrading { .. });
+        let channel = match ev {
+            UpgradeSucceeded(..)
+            | UpgradeFailed { .. }
+            | UpgradeAborted { .. }
+            | UpgradeCanceled
+            | StopRequested => self.core_updates.pending_upgrade_channel.take(),
+            _ => None,
+        };
+        let fx = self.advance_core(ev);
+        if completed
+            && channel == Some(self.settings.update_channel)
+            && let CoreStatus::Running { version, .. } = &self.machine.status
+        {
+            let compatibility = CoreVersion::parse_api_version(version)
+                .map_or(meowoo_model::CompatibilityStatus::UnverifiedHigher, |v| {
+                    v.compatibility()
+                });
+            self.emit
+                .send(BackendEvent::CoreUpdateChecked(CoreUpdateInfo {
+                    latest_version: version.clone(),
+                    channel: self.settings.update_channel,
+                    compatibility,
+                    is_newer: false,
+                }));
         }
         self.execute_effects(fx).await;
-        self.streams.reconcile(
-            self.client.as_ref(),
-            self.machine.has_live_core(),
-            self.settings.log_level,
-            &self.emit,
-        );
-    }
-
-    async fn handle_core_upgrade_download_result(
-        &mut self,
-        result: Result<Result<PreparedCore, String>, tokio::task::JoinError>,
-    ) {
-        let prepared = result
-            .map_err(|err| err.to_string())
-            .and_then(|result| result);
-        match prepared {
-            Ok(prepared)
-                if prepared.channel == self.settings.update_channel
-                    && matches!(self.machine.status, CoreStatus::Upgrading { .. }) =>
-            {
-                self.run_upgrade_flow(prepared).await;
-            }
-            result => {
-                self.core_updates.pending_upgrade_channel = None;
-                let reason = result
-                    .err()
-                    .unwrap_or_else(|| "内核或更新通道已改变，请重新检查更新".into());
-                let fx = self.machine.step(CoreEvent::UpgradeAborted {
-                    reason: reason.clone(),
-                });
-                self.emit
-                    .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                if fx.is_empty() {
-                    self.emit.toast_formatted_error(
-                        "内核升级未执行",
-                        format_text_error("内核升级准备失败，请展开详情查看原因。", &reason),
-                    );
-                } else {
-                    self.execute_effects(fx).await;
-                }
-                self.streams.reconcile(
-                    self.client.as_ref(),
-                    self.machine.has_live_core(),
-                    self.settings.log_level,
-                    &self.emit,
-                );
-            }
-        }
+        self.update_streams(StreamChange::Reconcile);
     }
 
     fn invalidate_route(&mut self, selection_complete: bool) {
@@ -1185,88 +1155,101 @@ impl<
             .send(BackendEvent::RouteChanged { selection_complete });
     }
 
-    #[cfg(test)]
-    async fn handle_command(&mut self, cmd: UiCommand) {
-        self.dispatch_command(cmd, &mut QueryJobs::default()).await;
+    fn refresh_exit(&mut self) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let request = NEXT.fetch_add(1, Ordering::Relaxed);
+        let shutdown = self.streams.begin_exit_probe();
+        let port = self.client.as_ref().map(|_| self.active_port.get());
+        let emit = self.emit.clone();
+        emit.send(BackendEvent::ExitChecking(request));
+        tokio::spawn(async move {
+            let query = async { lookup_exit_ip(port?).await };
+            let Some(exit) = cancel_first(&shutdown, query).await else {
+                return;
+            };
+            let (ip, location, country) = exit
+                .map(|info| (Some(info.ip), info.location_label, info.country_code))
+                .unwrap_or_default();
+            emit.send(BackendEvent::ExitIp {
+                request,
+                checked_at: unix_now(),
+                ip,
+                location,
+                country,
+            });
+        });
     }
 
-    async fn dispatch_command(&mut self, cmd: UiCommand, queries: &mut QueryJobs) {
+    async fn close_connection(&self, id: Option<&str>) {
+        let Some(c) = &self.client else { return };
+        let (result, title) = match id {
+            Some(id) => (c.close_connection(id).await, "断开连接失败"),
+            None => (c.close_all_connections().await, "断开全部连接失败"),
+        };
+        if self.emit.command_ok(title, result) {
+            self.emit
+                .snapshot(c.connections().await.ok(), BackendEvent::Connections);
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: UiCommand) {
+        use UiCommand::*;
         match cmd {
-            UiCommand::SetMode(next_mode) => self.set_mode(next_mode).await,
-            UiCommand::ToggleSystemProxy => self.toggle_system_proxy(),
-            UiCommand::ForceTakeoverSystemProxy => self.force_takeover_system_proxy(),
-            UiCommand::ToggleTun => {
+            SetMode(next_mode) => self.set_mode(next_mode).await,
+            ToggleSystemProxy | ForceTakeoverSystemProxy => {
+                let running = self.machine.status.is_running();
+                let port = self.active_port.get();
+                // Persist intent immediately in case the user quits before the OS write settles.
+                let intended = if matches!(cmd, ForceTakeoverSystemProxy) {
+                    if !running {
+                        return self.emit.warn("请等待内核运行后再接管系统代理");
+                    }
+                    self.sysproxy_coord.request_force_takeover(port);
+                    true
+                } else {
+                    self.sysproxy_coord
+                        .toggle_for_core(running, port, &self.emit)
+                };
+                LAST_PROXY.save(&mut self.settings, &self.dirs, &self.emit, intended);
+            }
+            ToggleTun => {
                 self.handle_toggle_tun().await;
-                persist_session_tun_expectation(
-                    &mut self.settings,
-                    &self.helper,
-                    &self.dirs,
-                    &self.emit,
-                );
+                self.persist_tun();
             }
-            UiCommand::InstallHelper => {
-                self.handle_install_helper().await;
-            }
-            UiCommand::UninstallHelper => {
+            InstallHelper => self.handle_install_helper().await,
+            UninstallHelper => {
                 self.handle_uninstall_helper();
-                persist_session_tun_expectation(
-                    &mut self.settings,
-                    &self.helper,
-                    &self.dirs,
-                    &self.emit,
-                );
+                self.persist_tun();
             }
-            UiCommand::SelectProxy {
+            SelectProxy {
                 subscription_id,
                 group,
                 node,
             } => self.select_proxy(subscription_id, group, node).await,
-            UiCommand::SetDialerProxy {
+            SetDialerProxy {
                 subscription_id,
                 exit,
                 front,
             } => self.set_dialer_proxy(subscription_id, exit, front).await,
-            UiCommand::TestChainDelay {
+            TestChainDelay {
                 subscription_id,
                 exit,
             } => self.test_delay(subscription_id, exit, DelayTestOrigin::Chain),
-            UiCommand::TestGroupDelay {
+            TestGroupDelay {
                 subscription_id,
                 group,
             } => self.test_delay(subscription_id, group, DelayTestOrigin::Manual),
-            UiCommand::CloseConnection(id) => {
-                if let Some(c) = self.client.as_ref() {
-                    if let Err(e) = c.close_connection(&id).await {
-                        self.emit
-                            .toast_formatted_error("断开连接失败", format_client_error(&e));
-                    } else if let Ok(snap) = c.connections().await {
-                        self.emit.send(BackendEvent::Connections(snap));
-                    }
-                }
-            }
-            UiCommand::CloseConnections(ids) => {
+            CloseConnection(id) => self.close_connection(Some(&id)).await,
+            CloseConnections(ids) => {
                 if let Some(client) = self.client.clone() {
-                    let emit = self.emit.clone();
-                    let shutdown = self.shutdown.clone();
-                    tokio::spawn(async move {
-                        tokio::select! {
-                            _=shutdown.cancelled()=>{},
-                            ()=close_connections(client,ids,emit)=>{},
-                        }
-                    });
+                    spawn_cancellable(
+                        self.shutdown.clone(),
+                        close_connections(client, ids, self.emit.clone()),
+                    );
                 }
             }
-            UiCommand::CloseAllConnections => {
-                if let Some(c) = self.client.as_ref() {
-                    if let Err(e) = c.close_all_connections().await {
-                        self.emit
-                            .toast_formatted_error("断开全部连接失败", format_client_error(&e));
-                    } else if let Ok(snap) = c.connections().await {
-                        self.emit.send(BackendEvent::Connections(snap));
-                    }
-                }
-            }
-            UiCommand::ToggleRule {
+            CloseAllConnections => self.close_connection(None).await,
+            ToggleRule {
                 revision,
                 index,
                 disabled,
@@ -1274,37 +1257,20 @@ impl<
                 self.edit_rule(RuleEdit::Toggle { index, disabled }, Some(revision))
                     .await;
             }
-            UiCommand::ReorderRule { revision, from, to } => {
+            ReorderRule { revision, from, to } => {
                 self.edit_rule(RuleEdit::Move { from, to }, Some(revision))
                     .await;
             }
-            UiCommand::AppendRule {
+            AppendRule {
                 request_id,
                 subscription_id,
                 rule,
             } => {
-                let index = if subscription_id == self.settings.active_subscription_id {
-                    let canonical = rule.trim().split_once(',').and_then(|(kind, policy)| {
-                        kind.trim()
-                            .eq_ignore_ascii_case("final")
-                            .then(|| format!("MATCH,{policy}"))
-                    });
-                    self.edit_rule(
-                        RuleEdit::Add(canonical.as_deref().unwrap_or(rule.trim())),
-                        None,
-                    )
-                    .await
-                } else {
-                    self.emit
-                        .toast(ToastLevel::Warning, "当前订阅已切换，未添加规则", None);
-                    None
-                };
-                self.emit
-                    .send(BackendEvent::RuleSaved { request_id, index });
+                self.append_rule(request_id, subscription_id, &rule).await;
             }
-            UiCommand::RefreshRuleProvider(name) => self.refresh_providers(queries, Some(name)),
-            UiCommand::RefreshAllRuleProviders => self.refresh_providers(queries, None),
-            UiCommand::SetDomainHistory(enabled) => {
+            RefreshRuleProvider(name) => self.refresh_providers(Some(name)),
+            RefreshAllRuleProviders => self.refresh_providers(None),
+            SetDomainHistory(enabled) => {
                 if !self
                     .accounting
                     .set_domain_history(
@@ -1328,23 +1294,9 @@ impl<
                 }
                 self.refresh_usage(UsageRefresh::Snapshot);
             }
-            UiCommand::RefreshExit => {
-                let token = self.shutdown.child_token();
-                if let Some(old) = self.streams.exit_probe.replace(token.clone()) {
-                    old.cancel();
-                }
-                spawn_exit_ip_refresh(
-                    self.active_port.get(),
-                    token,
-                    &self.emit,
-                    self.client.is_some(),
-                );
-            }
-            UiCommand::DiagnoseSite { request, domain } => {
-                let token = self.shutdown.child_token();
-                if let Some(old) = self.streams.site_probe.replace(token.clone()) {
-                    old.cancel();
-                }
+            RefreshExit => self.refresh_exit(),
+            DiagnoseSite { request, domain } => {
+                let token = self.streams.begin_site_probe();
                 let result = meowoo_model::diagnosis::SiteDiagnosis {
                     request,
                     domain,
@@ -1355,338 +1307,164 @@ impl<
                     return;
                 };
                 let emit = self.emit.clone();
-                let port = self.active_port.get();
-                tokio::spawn(async move {
-                    tokio::select! {
-                        _=token.cancelled()=>{},
-                        done=diagnose_site(client,port,result)=>emit.send(BackendEvent::SiteDiagnosis(done)),
-                    }
+                let work = diagnose_site(client, self.active_port.get(), result);
+                spawn_cancellable(token, async move {
+                    emit.send(BackendEvent::SiteDiagnosis(work.await));
                 });
             }
-            UiCommand::QueryDns(domain) => {
+            QueryDns(domain) => {
                 if self.streams.is_main_visible()
-                    && self.machine.has_live_core()
-                    && let Some(client) = self.client.clone()
+                    && let Some(client) = self.live_client().cloned()
                 {
-                    queries.dns(client, domain);
+                    self.queries.dns(client, domain);
                 }
             }
-            UiCommand::FlushDnsCache => {
-                if let Some(c) = self.client.as_ref() {
-                    if let Err(e) = c.flush_dns_cache().await {
-                        self.emit
-                            .toast_formatted_error("清空 DNS 缓存失败", format_client_error(&e));
-                    } else {
-                        if let Ok(list) = c.dns_results(None, 256).await {
-                            self.emit.send(BackendEvent::DnsResults(list));
-                        }
-                        self.emit
-                            .toast(ToastLevel::Success, "已清空 DNS 缓存", None);
-                    }
+            FlushDnsCache | FlushFakeIp => {
+                self.queries.cancel_dns();
+                let Some(c) = &self.client else { return };
+                let (failure, success, result) = if matches!(cmd, FlushDnsCache) {
+                    (
+                        "清空 DNS 缓存失败",
+                        "已清空 DNS 缓存",
+                        c.flush_dns_cache().await,
+                    )
+                } else {
+                    (
+                        "清空 Fake-IP 失败",
+                        "已清空 Fake-IP 缓存",
+                        c.flush_fakeip_cache().await,
+                    )
+                };
+                if self.emit.command_ok(failure, result) {
+                    self.emit.snapshot(
+                        c.dns_results(None, 256).await.ok(),
+                        BackendEvent::DnsResults,
+                    );
+                    self.emit.success(success);
                 }
             }
-            UiCommand::FlushFakeIp => {
-                if let Some(c) = self.client.as_ref() {
-                    if let Err(e) = c.flush_fakeip_cache().await {
-                        self.emit
-                            .toast_formatted_error("清空 Fake-IP 失败", format_client_error(&e));
-                    } else {
-                        if let Ok(list) = c.dns_results(None, 256).await {
-                            self.emit.send(BackendEvent::DnsResults(list));
-                        }
-                        self.emit
-                            .toast(ToastLevel::Success, "已清空 Fake-IP 缓存", None);
-                    }
-                }
-            }
-            UiCommand::SetMixedPort(new_port) => self.set_mixed_port(new_port).await,
-            UiCommand::SetAllowLan(v) => self.edit_network(NetworkEdit::AllowLan(v)).await,
-            UiCommand::SetSystemProxyBypass(raw_entries) => {
-                self.set_system_proxy_bypass(raw_entries)
-            }
-            UiCommand::SetDnsStrategy(strategy) => {
-                self.edit_network(NetworkEdit::DnsStrategy(strategy)).await
-            }
-            UiCommand::SetIpv6(enabled) => self.edit_network(NetworkEdit::Ipv6(enabled)).await,
-            UiCommand::SetDnsMode(m) => self.edit_network(NetworkEdit::DnsMode(m)).await,
-            UiCommand::SetDnsUpstream(up) => self.edit_network(NetworkEdit::DnsUpstream(up)).await,
-            UiCommand::SetLogLevel(level) => self.set_log_level(level).await,
-            UiCommand::SetLaunchAtLogin(enabled) => self.set_login_item(enabled),
-            UiCommand::SetAutoCheckAppUpdate(enabled) => self.set_auto_check_app_update(enabled),
-            UiCommand::CheckAppUpdate => {
-                let _ = self
-                    .step_app_update(AppUpdateEvent::CheckRequested { manual: true })
+            SetMixedPort(new_port) => self.set_mixed_port(new_port).await,
+            SetSystemProxyBypass(raw_entries) => self.set_system_proxy_bypass(raw_entries),
+            SetAllowLan(v) => self.edit_network(true, |s| s.allow_lan = v).await,
+            SetDnsStrategy(v) => self.edit_network(false, |s| s.dns_strategy = v).await,
+            SetIpv6(v) => self.edit_network(false, |s| s.ipv6 = v).await,
+            SetDnsMode(v) => self.edit_network(false, |s| s.dns_mode = v).await,
+            SetDnsUpstream(v) => self.edit_network(false, |s| s.dns_upstream = v).await,
+            SetLogLevel(level) => self.set_log_level(level).await,
+            SetLaunchAtLogin(enabled) => self.set_login_item(enabled),
+            SetAutoCheckAppUpdate(enabled) => self.set_auto_check_app_update(enabled),
+            CheckAppUpdate => {
+                self.step_app_update(AppEvent(AppUpdateEvent::CheckRequested { manual: true }))
                     .await;
             }
-            UiCommand::RestartToApplyAppUpdate => {}
-            UiCommand::OpenAppReleasePage(url) => {
+            RestartToApplyAppUpdate => {}
+            OpenAppReleasePage(url) => {
                 if matches!(
                     self.app_updater.machine.status,
                     meowoo_model::AppUpdateStatus::ManualDownloadRequired { .. }
                 ) {
-                    let _ = self
-                        .step_app_update(AppUpdateEvent::OpenManualDownloadRequested)
+                    self.step_app_update(AppEvent(AppUpdateEvent::OpenManualDownloadRequested))
                         .await;
-                } else if let Err(err) = open_external_url(&url) {
-                    self.emit.toast_formatted_error(
-                        "无法打开发布页",
-                        format_text_error("无法调用系统浏览器打开发布页面，请手动访问。", &err),
-                    );
+                } else {
+                    self.open_release_page(&url);
                 }
             }
-            UiCommand::SetUpdateChannel(ch) => self.set_update_channel(ch).await,
-            UiCommand::CheckCoreUpdate => {
-                if !self.core_updates.checks.is_empty() || !self.core_updates.downloads.is_empty() {
-                    return;
-                }
-                let cur = self
-                    .machine
-                    .status
-                    .running_version()
-                    .unwrap_or("0.30.0")
-                    .to_string();
-                let ch = self.settings.update_channel;
-                let port = self.active_port.get();
-                let store = self.store.clone();
-                let under_helper = self.machine.status.is_under_helper();
-                self.emit.send(BackendEvent::CoreUpdateChecking(true));
-                self.core_updates.checks.spawn(async move {
-                    let active_sha = resolve_active_core_sha256(&store, &cur, under_helper).await;
-                    ReleaseClient::new(Some(port))?
-                        .check_update(&cur, active_sha.as_deref(), ch)
-                        .await
-                });
-            }
-            UiCommand::StartCoreUpgrade { version, channel } => {
-                if self.helper.op_in_flight
-                    || matches!(
-                        self.app_updater.machine.status,
-                        meowoo_model::AppUpdateStatus::Installing { .. }
-                    )
-                {
-                    self.emit.toast(
-                        ToastLevel::Info,
-                        "请等待应用和特权助手就绪后再升级内核",
-                        None,
-                    );
-                    return;
-                }
-                if channel != self.settings.update_channel {
-                    self.emit
-                        .toast(ToastLevel::Warning, "更新通道已改变，请重新检查更新", None);
-                    return;
-                }
-                if !self.core_updates.downloads.is_empty() || !self.core_updates.checks.is_empty() {
-                    return;
-                }
-                let effects = self.machine.step(CoreEvent::UpgradeRequested {
-                    target_version: version.clone(),
-                });
-                if !matches!(effects.as_slice(), [CoreEffect::RunUpgrade { .. }]) {
-                    self.emit
-                        .toast(ToastLevel::Warning, "请等待内核运行后再升级", None);
-                    return;
-                }
-                self.emit
-                    .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                self.core_updates.pending_upgrade_channel = None;
-                self.core_updates.downloads.spawn(prepare_core_update(
-                    self.store.clone(),
-                    self.active_port.get(),
-                    channel,
-                    version,
-                    self.shutdown.clone(),
-                    Arc::clone(&self.emit),
-                    self.internal_tx.clone(),
-                ));
-            }
-            UiCommand::ReloadConfig => self.reload_config().await,
-            UiCommand::PreviewSubscription { request_id, source } => {
+            SetUpdateChannel(ch) => self.set_update_channel(ch).await,
+            CheckCoreUpdate => self.check_core_update(),
+            StartCoreUpgrade { version, channel } => self.start_core_upgrade(version, channel),
+            ReloadConfig => self.reload_config(network::Reload::Manual).await,
+            PreviewSubscription { request_id, source } => {
                 self.preview_subscription(request_id, source).await
             }
-            UiCommand::ConfirmSubscription {
+            ConfirmSubscription {
                 request_id,
                 name,
                 activate,
             } => {
                 self.confirm_import(request_id, &name, activate).await;
             }
-            UiCommand::DiscardSubscriptionPreview(id) => {
-                self.subscriptions.discard_preview(Some(id))
-            }
-            UiCommand::AddRemoteSubscription { name, url } => {
+            DiscardSubscriptionPreview(id) => self.subscriptions.discard_preview(Some(id)),
+            AddRemoteSubscription { name, url } => {
                 self.start_import(SubscriptionSourceInputKind::RemoteUrl, url, name, None)
                     .await;
             }
-            UiCommand::AddLocalProfile { name, path } => {
+            AddLocalProfile { name, path } => {
                 self.start_import(SubscriptionSourceInputKind::LocalPath, path, name, None)
                     .await;
             }
-            UiCommand::AddProxyLinks { name, content } => {
+            AddProxyLinks { name, content } => {
                 self.start_import(SubscriptionSourceInputKind::ProxyLinks, content, name, None)
                     .await;
             }
-            UiCommand::SwitchSubscription(id) => self.switch_subscription(id).await,
-            UiCommand::RefreshSubscription(id) => self.refresh_subscription(id).await,
-            UiCommand::LoadSubscriptionSource(id) => self.load_subscription_source(id).await,
-            UiCommand::EditSubscription { id, name, source } => {
-                self.edit_subscription(id, name, source).await
-            }
-            UiCommand::DeleteSubscription(id) => self.delete_subscription(id).await,
-            UiCommand::SaveUsagePreferences {
+            SwitchSubscription(id) => self.switch_subscription(id).await,
+            RefreshSubscription(id) => self.refresh_subscription(id).await,
+            LoadSubscriptionSource(id) => self.load_subscription_source(id).await,
+            EditSubscription { id, name, source } => self.edit_subscription(id, name, source).await,
+            DeleteSubscription(id) => self.delete_subscription(id).await,
+            SaveUsagePreferences {
                 request_id,
                 subscription_id,
                 preferences,
             } => self.save_usage_preferences(request_id, subscription_id, preferences),
-            UiCommand::CalibrateSubscriptionUsage {
+            CalibrateSubscriptionUsage {
                 subscription_id,
                 used_bytes,
             } => self.calibrate_usage(subscription_id, used_bytes).await,
-            UiCommand::SyncSubscriptionUsage {
+            SyncSubscriptionUsage {
                 request_id,
                 subscription_id,
             } => self.sync_usage(request_id, subscription_id).await,
-            UiCommand::RetryCore => {
-                let fx = self.machine.step(CoreEvent::RetryRequested);
-                self.emit
-                    .send(BackendEvent::CoreStatus(self.machine.status.clone()));
-                self.execute_effects(fx).await;
+            RetryCore => self.step_core(CoreEvent::RetryRequested).await,
+            OpenLogFolder => open_directory(&self.dirs.logs_dir),
+            RevealConfigFile => reveal_in_file_manager(&self.dirs.config_yaml),
+            SetPrivacyMode(enabled) => self.set_privacy_mode(enabled),
+            SetTheme(theme) => {
+                self.set_field(|s| &mut s.theme, theme);
             }
-            UiCommand::OpenLogFolder => open_directory(&self.dirs.logs_dir),
-            UiCommand::RevealConfigFile => reveal_in_file_manager(&self.dirs.config_yaml),
-            UiCommand::SetPrivacyMode(enabled) => self.set_privacy_mode(enabled),
-            UiCommand::SetTheme(theme) => {
-                edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
-                    s.theme = theme
-                });
+            SetWindowMaterial(material) => {
+                self.set_field(|s| &mut s.window_material, material);
             }
-            UiCommand::SetWindowMaterial(material) => {
-                edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
-                    s.window_material = material
-                });
-            }
-            UiCommand::SetManualExitCheck(manual) => {
-                if edit_settings(&self.dirs, &mut self.settings, &self.emit, |s| {
-                    s.manual_exit_check = manual
-                }) && manual
-                    && let Some(token) = self.streams.exit_probe.take()
-                {
-                    token.cancel();
+            SetManualExitCheck(manual) => {
+                if self.set_field(|s| &mut s.manual_exit_check, manual) && manual {
+                    self.streams.exit_probe = None;
                 }
             }
-            UiCommand::SetProxyGroupOrder {
+            SetProxyGroupOrder {
                 subscription_id,
                 order,
             } => {
                 self.edit_active_preferences(subscription_id, |s| s.set_proxy_group_order(order));
             }
-            UiCommand::ToggleFavoriteNode {
+            ToggleFavoriteNode {
                 subscription_id,
                 node,
             } => {
                 self.edit_active_preferences(subscription_id, |s| s.toggle_favorite_node(&node));
             }
-            UiCommand::SetUiVisibility {
+            SetUiVisibility {
                 main_visible,
                 popover_visible,
             } => {
-                if !main_visible {
-                    self.subscriptions.discard_preview(None);
-                }
-                let core_live = self.machine.has_live_core();
-                let closing = !main_visible && self.streams.is_main_visible();
-                let transition = self.streams.set_visibility(
-                    UiVisibility {
-                        main_visible,
-                        popover_visible,
-                    },
-                    self.client.as_ref(),
-                    core_live,
-                    self.settings.log_level,
-                    &self.emit,
-                );
-                if closing {
-                    self.sample_usage(UsageRefresh::Sample).await;
-                }
-                if transition.main_became_visible {
-                    self.sample_usage(UsageRefresh::Reopen).await;
-                    if core_live && let Some(c) = self.client.clone() {
-                        let need_initial_probes =
-                            !self.streams.full_bootstrap_done.load(Ordering::Acquire);
-                        let cancel = self.streams.begin_bootstrap();
-                        let done = Arc::clone(&self.streams.full_bootstrap_done);
-                        let emit_c = Arc::clone(&self.emit);
-                        tokio::spawn(async move {
-                            bootstrap_main_visible_state(
-                                &c,
-                                &emit_c,
-                                need_initial_probes,
-                                cancel,
-                                done,
-                            )
-                            .await;
-                        });
-                    }
-                } else if transition.popover_became_visible_alone
-                    && core_live
-                    && let Some(c) = self.client.clone()
-                {
-                    let emit_c = Arc::clone(&self.emit);
-                    let shutdown = self.shutdown.clone();
-                    tokio::spawn(async move {
-                        let res = tokio::select! {
-                            biased;
-                            _ = shutdown.cancelled() => return,
-                            res = c.proxies() => res,
-                        };
-                        if let Ok(proxies) = res {
-                            emit_c.send(BackendEvent::Proxies(proxies));
-                        }
-                    });
-                }
+                self.set_visibility(UiVisibility {
+                    main_visible,
+                    popover_visible,
+                })
+                .await;
             }
-            UiCommand::WindowPage(_) | UiCommand::Quit => {}
+            WindowPage(_) | Quit => {}
         }
     }
 }
 
-fn effective_settings(settings: &AppSettings, active_port: Port) -> AppSettings {
-    let mut eff = settings.clone();
-    eff.mixed_port = active_port;
-    eff
-}
-
-/// Persists the desired TUN state after helper operations settle. Only writes when changed.
-fn persist_session_tun_expectation<H: HelperServiceInstaller + 'static>(
-    settings: &mut AppSettings,
-    helper: &HelperBridge<H>,
-    dirs: &AppDirs,
-    emit: &Emitter,
-) {
-    let desired = Some(helper.tun_desired || helper.tun_status.is_active());
-    if settings.last_session_tun_enabled != desired {
-        let previous = settings.last_session_tun_enabled;
-        settings.last_session_tun_enabled = desired;
-        if !save_or_notify(dirs, settings, emit) {
-            settings.last_session_tun_enabled = previous;
-        }
+fn settings_for_port(
+    settings: &AppSettings,
+    active_port: Port,
+) -> std::borrow::Cow<'_, AppSettings> {
+    let mut effective = std::borrow::Cow::Borrowed(settings);
+    if settings.mixed_port != active_port {
+        effective.to_mut().mixed_port = active_port;
     }
-}
-
-fn persist_session_outbound_mode(
-    settings: &mut AppSettings,
-    mode: OutboundMode,
-    dirs: &AppDirs,
-    emit: &Emitter,
-) {
-    let desired = Some(mode);
-    if settings.last_session_outbound_mode != desired {
-        let previous = settings.last_session_outbound_mode;
-        settings.last_session_outbound_mode = desired;
-        if !save_or_notify(dirs, settings, emit) {
-            settings.last_session_outbound_mode = previous;
-        }
-    }
+    effective
 }
 
 async fn close_connections(client: CoreClient, ids: Vec<String>, emit: Arc<Emitter>) {
@@ -1706,11 +1484,9 @@ async fn close_connections(client: CoreClient, ids: Vec<String>, emit: Arc<Emitt
         }
     }
     if let Some(e) = failed {
-        emit.toast_formatted_error("部分连接已结束或断开失败", format_client_error(&e));
+        emit.error("部分连接已结束或断开失败", &e);
     }
-    if let Ok(snapshot) = client.connections().await {
-        emit.send(BackendEvent::Connections(snapshot));
-    }
+    emit.snapshot(client.connections().await.ok(), BackendEvent::Connections);
 }
 
 async fn diagnose_site(
@@ -1771,54 +1547,20 @@ async fn diagnose_site(
     report
 }
 
-fn spawn_exit_ip_refresh(
-    port: u16,
-    shutdown: CancellationToken,
-    emit: &Arc<Emitter>,
-    running: bool,
-) {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let request = NEXT.fetch_add(1, Ordering::Relaxed);
-    emit.send(BackendEvent::ExitChecking(request));
-    let emit_c = Arc::clone(emit);
-    tokio::spawn(async move {
-        let exit = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return,
-            exit = async {if running {lookup_exit_ip(port).await} else {None}} => exit,
-        };
-        let (ip, location, country) = exit
-            .map(|info| (Some(info.ip), info.location_label, info.country_code))
-            .unwrap_or_default();
-        emit_c.send(BackendEvent::ExitIp {
-            request,
-            checked_at: unix_now(),
-            ip,
-            location,
-            country,
-        });
-    });
-}
-
 fn sample_process_memory(
     core_running: bool,
     core_pid: Option<u32>,
     ws_fallback_bytes: Option<u64>,
 ) -> ProcessMemorySnapshot {
     let client_bytes = current_process_memory_bytes();
-    let core_bytes = if core_running {
-        match core_pid {
-            Some(pid) => match sample_os_process_memory(pid) {
-                ProcessMemorySample::Bytes(bytes) => Some(bytes),
-                // Only fall back to `/memory` WS when OS denied inspection (e.g. privileged helper);
-                // never fall back to stale RSS when the managed core PID has already exited.
-                ProcessMemorySample::PermissionDenied => ws_fallback_bytes.filter(|&b| b > 0),
-                ProcessMemorySample::Unavailable => None,
-            },
-            None => ws_fallback_bytes.filter(|&b| b > 0),
-        }
-    } else {
-        None
+    // An exited PID cannot use a stale WebSocket sample. A privileged core may deny inspection.
+    let core_bytes = match core_pid
+        .filter(|_| core_running)
+        .map(sample_os_process_memory)
+    {
+        Some(ProcessMemorySample::Bytes(bytes)) => Some(bytes),
+        Some(ProcessMemorySample::Unavailable) => None,
+        _ => ws_fallback_bytes.filter(|&bytes| core_running && bytes > 0),
     };
     ProcessMemorySnapshot {
         client_bytes,
@@ -1831,26 +1573,33 @@ fn emit_memory_if_changed(
     next: ProcessMemorySnapshot,
     emit: &Emitter,
 ) -> bool {
-    if *last_emitted == Some(next) {
-        return false;
-    }
-    if emit.try_send(BackendEvent::ProcessMemory(next)) {
+    let sent = *last_emitted != Some(next) && emit.try_send(BackendEvent::ProcessMemory(next));
+    if sent {
         *last_emitted = Some(next);
-        true
-    } else {
-        false
     }
+    sent
 }
 
 fn sample_and_emit_memory(
     core_running: bool,
     core_pid: Option<u32>,
-    streams: &StreamSupervisor,
-    last_emitted: &mut Option<ProcessMemorySnapshot>,
+    streams: &mut StreamSupervisor,
     emit: &Emitter,
 ) {
     let snapshot = sample_process_memory(core_running, core_pid, streams.last_ws_memory_bytes());
-    emit_memory_if_changed(last_emitted, snapshot, emit);
+    emit_memory_if_changed(&mut streams.last_emitted_memory, snapshot, emit);
+}
+
+async fn wait_for_port(preferred: Port, grace: Duration, poll_interval: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + grace;
+    while !is_loopback_port_free(preferred.get()) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        tokio::time::sleep(poll_interval.min(remaining)).await;
+    }
+    true
 }
 
 async fn pick_startup_port_with_grace(
@@ -1859,17 +1608,8 @@ async fn pick_startup_port_with_grace(
     poll_interval: Duration,
     emit: &Arc<Emitter>,
 ) -> Port {
-    let deadline = tokio::time::Instant::now() + grace;
-    loop {
-        if is_loopback_port_free(preferred.get()) {
-            return preferred;
-        }
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
-        tokio::time::sleep(sleep_dur).await;
+    if wait_for_port(preferred, grace, poll_interval).await {
+        return preferred;
     }
     for candidate in [17890, 17893, 17894, 17895, 17896] {
         if is_loopback_port_free(candidate)
@@ -1914,12 +1654,32 @@ mod event_delivery_tests {
     use super::*;
 
     #[test]
+    fn a_shared_empty_waker_can_be_registered_late_and_only_wakes_on_delivery() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waker = SharedWaker::default();
+        let weak = Arc::downgrade(&waker);
+        let emit = Emitter::new(tx, waker);
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let slot = weak.upgrade().unwrap();
+        *slot.lock().unwrap() = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        let event = BackendEvent::CoreUpdateChecking(true);
+        emit.send(event.clone());
+        assert!(!emit.try_send(event.clone()));
+        assert_eq!(rx.recv().unwrap(), event);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        *slot.lock().unwrap() = None;
+        assert!(emit.try_send(event));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn paused_pump_retains_ordered_subscription_results_through_log_flood() {
         let (tx, mut rx) = meowoo::ipc::events::channel(256);
-        let emit = Emitter {
-            tx: EventSink::Pump(tx),
-            waker: Arc::new(Mutex::new(None)),
-        };
+        let emit = Emitter::new(EventSink::Pump(tx), Default::default());
+        assert!(emit.waker.is_none());
         let result = |request_id| BackendEvent::SubscriptionImportResult {
             request_id,
             result: Ok("plan".into()),

@@ -1,20 +1,18 @@
 //! Runtime install-location evaluation determining whether the current `.app` bundle
 //! supports atomic in-place replacement or must degrade safely to manual download.
 
-use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::time::Duration;
 
 use meowoo_model::{ManualUpdateReason, UpdateCapability};
 
 use super::EMBEDDED_UPDATE_PUBLIC_KEY;
 use super::verify::parse_verifying_key_base64;
-use crate::util::{has_app_translocation_component, run_command_with_timeout};
+use crate::util::{self, has_app_translocation_component, run_command_with_timeout};
 
-static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
 const PATH_WRITABLE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Detailed evaluation of whether the current process can perform in-place `.app` replacement.
@@ -74,8 +72,7 @@ pub fn evaluate_install_capability(
     evaluate_install_capability_for_os(
         cfg!(target_os = "macos"),
         exe_path,
-        is_debug_build,
-        is_dev_env,
+        is_debug_build || is_dev_env,
         has_public_key,
     )
 }
@@ -83,36 +80,32 @@ pub fn evaluate_install_capability(
 fn evaluate_install_capability_for_os(
     is_macos: bool,
     exe_path: &Path,
-    is_debug_build: bool,
-    is_dev_env: bool,
+    development: bool,
     has_public_key: bool,
 ) -> InstallEnvEvaluation {
     if !is_macos {
         return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::UnsupportedPlatform);
     }
-    if is_debug_build || is_dev_env {
-        return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::DevelopmentBuild);
-    }
-
-    let Some((bundle_path, exe_rel)) = extract_bundle_from_exe(exe_path) else {
+    let bundle = exe_path.ancestors().nth(3);
+    let (Some(bundle), Some(dir), Some(name)) = (bundle, exe_path.parent(), exe_path.file_name())
+    else {
         return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::DevelopmentBuild);
     };
-
-    if has_app_translocation_component(&bundle_path) || has_app_translocation_component(exe_path) {
+    if development
+        || !dir.ends_with("Contents/MacOS")
+        || bundle.extension().is_none_or(|ext| ext != "app")
+    {
+        return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::DevelopmentBuild);
+    }
+    if has_app_translocation_component(exe_path) {
         return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::AppTranslocation);
     }
 
-    let Ok(bundle_meta) = fs::symlink_metadata(&bundle_path) else {
-        return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory);
-    };
-    if bundle_meta.file_type().is_symlink() || !bundle_meta.is_dir() {
-        return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory);
-    }
-
-    let Some(parent) = bundle_path.parent() else {
-        return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory);
-    };
-    if !probe_dir_writable(parent) || !is_path_writable(&bundle_path) {
+    if !fs::symlink_metadata(bundle).is_ok_and(|meta| meta.is_dir())
+        || !bundle
+            .parent()
+            .is_some_and(|dir| probe_replacement(dir, bundle))
+    {
         return InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory);
     }
 
@@ -121,66 +114,21 @@ fn evaluate_install_capability_for_os(
     }
 
     InstallEnvEvaluation::Replaceable {
-        bundle_path,
-        exe_rel,
+        bundle_path: bundle.to_owned(),
+        exe_rel: Path::new("Contents/MacOS").join(name),
     }
 }
 
-fn extract_bundle_from_exe(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
-    let exe_name = exe_path.file_name()?;
-    let macos_dir = exe_path.parent()?;
-    if macos_dir.file_name() != Some(OsStr::new("MacOS")) {
-        return None;
+fn probe_replacement(dir: &Path, bundle: &Path) -> bool {
+    let probe = util::temp_path(dir, ".meowoo-update-write-probe");
+    if util::exclusive_file_options(0o600).open(&probe).is_err() {
+        return false;
     }
-    let contents_dir = macos_dir.parent()?;
-    if contents_dir.file_name() != Some(OsStr::new("Contents")) {
-        return None;
-    }
-    let bundle_path = contents_dir.parent()?;
-    if bundle_path.extension() != Some(OsStr::new("app")) {
-        return None;
-    }
-    Some((
-        bundle_path.to_path_buf(),
-        PathBuf::from("Contents").join("MacOS").join(exe_name),
-    ))
-}
-
-fn probe_dir_writable(dir: &Path) -> bool {
-    let nonce = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let probe = dir.join(format!(
-        ".meowoo-update-write-probe-{}-{nonce}",
-        std::process::id()
-    ));
-    let mut open = OpenOptions::new();
-    open.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.mode(0o600);
-    }
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        open.custom_flags(crate::util::O_NOFOLLOW);
-    }
-    match open.open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
-fn is_path_writable(path: &Path) -> bool {
-    run_command_with_timeout(
-        Command::new("/bin/test").arg("-w").arg(path),
-        None,
-        PATH_WRITABLE_PROBE_TIMEOUT,
-    )
-    .is_ok_and(|out| out.status.success())
+    let _ = fs::remove_file(probe);
+    let mut test = Command::new("/bin/test");
+    test.arg("-w").arg(bundle);
+    run_command_with_timeout(&mut test, None, PATH_WRITABLE_PROBE_TIMEOUT)
+        .is_ok_and(|out| out.status.success())
 }
 
 #[cfg(test)]
@@ -199,12 +147,43 @@ mod tests {
     }
 
     #[test]
+    fn install_location_failures_take_precedence_over_missing_key_and_leave_no_probe() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = create_fake_bundle_exe(tmp.path());
+        let alias = tmp.path().join("Linked.app");
+        symlink(tmp.path().join("Meowoo.app"), &alias).unwrap();
+        let evaluate = |path: &Path| evaluate_install_capability_for_os(true, path, false, false);
+        assert_eq!(
+            evaluate(&alias.join("Contents/MacOS/meowoo")),
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::ReadOnlyDirectory)
+        );
+        assert_eq!(
+            evaluate(&exe),
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::MissingPublicKey)
+        );
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 2);
+        let moved = tmp
+            .path()
+            .join("AppTranslocation/Other.app/Contents/MacOS/exe");
+        assert_eq!(
+            evaluate(&moved),
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::AppTranslocation)
+        );
+        assert_eq!(
+            evaluate(&moved.with_file_name("..")),
+            InstallEnvEvaluation::ManualOnly(ManualUpdateReason::DevelopmentBuild)
+        );
+    }
+
+    #[test]
     fn evaluates_replaceable_and_all_manual_degradation_reasons() {
         let tmp = tempfile::tempdir().unwrap();
         let exe = create_fake_bundle_exe(tmp.path());
 
         assert_eq!(
-            evaluate_install_capability_for_os(false, &exe, false, false, true),
+            evaluate_install_capability_for_os(false, &exe, false, true),
             InstallEnvEvaluation::ManualOnly(ManualUpdateReason::UnsupportedPlatform)
         );
         assert_eq!(

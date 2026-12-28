@@ -64,7 +64,7 @@ fn fields_clipboard_and_name_paste_share_masked_preview_and_cancel_at_960() {
         clip.set_text(NODE);
         let empty = page == Page::Proxies;
         if empty {
-            rt.update(|st, _| crate::load_empty_proxies_scene(st, ThemePreference::Light));
+            rt.update(|st, _| crate::apply_scene(st, "proxies-empty-light"));
         }
         rt.frame(0.05);
         if !empty {
@@ -144,6 +144,49 @@ fn one_line_yaml_never_goes_into_a_public_name_field() {
     assert_eq!(rt.state.subscriptions.edit_name.text, "Nebula Cloud");
     assert!(rt.find("sub-edit-error").is_some());
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn multiline_replacement_masks_the_source_and_resets_stale_edit_validation() {
+    let (mut rt, rx) = make_runtime(Page::Settings);
+    click_key(&mut rt, "sub-edit-nebula", 0.1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::LoadSubscriptionSource("nebula".into())
+    );
+    click_key(&mut rt, "sub-edit-name-in", 0.2);
+    rt.paste(NODE);
+    rt.frame(0.3);
+    assert!(matches!(
+        rt.state.subscriptions.edit_error,
+        Some((crate::state::SubscriptionFormErrorField::Name, _))
+    ));
+    rt.update(|s, _| s.subscriptions.edit_source.replace_text(YAML));
+    rt.frame(0.35);
+    click_key(&mut rt, "sub-edit-reveal", 0.4);
+    assert!(rt.state.subscriptions.edit_source.is_revealed());
+    click_key(&mut rt, "sub-edit-url-in", 0.5);
+    assert!(matches!(
+        rt.state.subscriptions.edit_error,
+        Some((crate::state::SubscriptionFormErrorField::Name, _))
+    ));
+    rt.paste(format!("  {YAML}\n"));
+    rt.frame(0.6);
+    let form = &rt.state.subscriptions;
+    assert!(form.edit_source_dirty);
+    assert!(!form.edit_source.is_revealed());
+    assert_eq!(form.edit_source.text, YAML);
+    assert!(form.edit_error.is_none());
+    assert!(rt.find("sub-edit-error").is_none());
+    click_key(&mut rt, "sub-edit-save", 0.7);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::EditSubscription {
+            id: "nebula".into(),
+            name: "Nebula Cloud".into(),
+            source: Some(YAML.into())
+        }
+    );
 }
 
 #[test]
@@ -561,5 +604,333 @@ fn stats_viewing_duplicate_backup_never_switches_the_active_subscription() {
         "backup-local"
     );
     assert_eq!(rt.state.app.active_subscription().unwrap().id, "nebula");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn reopened_subscription_ignores_late_source_and_previous_save_failure() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
+    for (t, source) in [(0.1, NODE), (0.7, YAML)] {
+        click_key(&mut rt, "sub-edit-nebula", t);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::LoadSubscriptionSource("nebula".into())
+        );
+        click_key(&mut rt, "sub-edit-url-in", t + 0.1);
+        rt.paste(source);
+        rt.frame(t + 0.15);
+        deliver(
+            &mut rt,
+            &tx,
+            BackendEvent::SubscriptionSourceLoaded {
+                id: "nebula".into(),
+                source: Some("https://old.invalid/sub".into()),
+            },
+            t + 0.2,
+        );
+        assert_eq!(rt.state.subscriptions.edit_source.text, source);
+        click_key(&mut rt, "sub-edit-reveal", t + 0.25);
+        assert!(rt.state.subscriptions.edit_source.is_revealed());
+        click_key(&mut rt, "sub-edit-save", t + 0.3);
+        assert!(!rt.state.subscriptions.edit_source.is_revealed());
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::EditSubscription {
+                id: "nebula".into(),
+                name: "Nebula Cloud".into(),
+                source: Some(source.into()),
+            }
+        );
+        if source == NODE {
+            click_key(&mut rt, "sub-edit-cancel", t + 0.4);
+        }
+    }
+    let failed = |reason: &str| BackendEvent::SubscriptionEditFinished {
+        id: "nebula".into(),
+        ok: false,
+        error: Some(reason.into()),
+    };
+    deliver(&mut rt, &tx, failed("旧请求失败"), 1.1);
+    assert!(rt.state.subscriptions.edit_saving);
+    assert!(rt.find("sub-edit-error").is_none());
+    click_key(&mut rt, "sub-edit-save", 1.2);
+    assert!(rx.try_recv().is_err());
+    deliver(&mut rt, &tx, failed("当前请求失败"), 1.3);
+    assert!(!rt.state.subscriptions.edit_saving);
+    assert_eq!(rt.state.subscriptions.edit_source.text, YAML);
+    assert!(!rt.state.subscriptions.edit_source.is_revealed());
+    assert_eq!(
+        texts_under_key(&rt, "sub-edit-error").join(""),
+        "当前请求失败"
+    );
+}
+
+#[test]
+fn pasting_a_source_over_a_preview_name_discards_only_that_preview_and_remasks() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
+    click_key(&mut rt, "sub-add-btn", 0.1);
+    click_key(&mut rt, "sub-name-in", 0.2);
+    rt.paste("办公");
+    rt.frame(0.25);
+    click_key(&mut rt, "sub-url-in", 0.3);
+    rt.paste(YAML);
+    rt.frame(0.35);
+    click_key(&mut rt, "sub-save", 0.4);
+    let old = next_preview(&rx, YAML);
+    deliver(&mut rt, &tx, node_preview(old), 0.45);
+    assert_eq!(texts_under_key(&rt, "sub-preview-name"), ["办公"]);
+    click_key(&mut rt, "sub-reveal", 0.5);
+    assert!(rt.state.subscriptions.source_edit.is_revealed());
+    click_key(&mut rt, "sub-name-in", 0.55);
+    rt.paste(NODE);
+    rt.frame(0.6);
+    let form = &rt.state.subscriptions;
+    assert_eq!(form.name_edit.text, "办公");
+    assert_eq!(form.source_edit.text, NODE);
+    assert!(form.source_edit.is_secure() && !form.source_edit.is_revealed());
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::DiscardSubscriptionPreview(old)
+    );
+    assert!(rt.find("sub-import-activate").is_none());
+    key(&mut rt, Key::Enter, 0.65);
+    let new = next_preview(&rx, NODE);
+    assert_ne!(new, old);
+    deliver(&mut rt, &tx, node_preview(old), 0.7);
+    assert!(rt.find("sub-preview").is_none());
+    deliver(&mut rt, &tx, node_preview(new), 0.75);
+    click_key(&mut rt, "sub-import-activate", 0.8);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::ConfirmSubscription {
+            request_id: new,
+            name: "办公".into(),
+            activate: true,
+        }
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(unix)]
+fn invalid_profile_path() -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::OsStr::from_bytes(b"./private-\xff.yaml").into()
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_paste_and_file_picker_errors_preserve_the_masked_draft() {
+    let (mut rt, rx) = make_runtime(Page::Settings);
+    let clip = rune::clipboard::memory();
+    rt.use_clipboard(&clip);
+    clip.set_text("  \n ");
+    click_key(&mut rt, "sub-add-btn", 0.1);
+    click_key(&mut rt, "sub-url-in", 0.2);
+    rt.paste(NODE);
+    rt.frame(0.3);
+    click_key(&mut rt, "sub-paste", 0.4);
+    rt.frame(0.45);
+    assert_eq!(texts_under_key(&rt, "sub-add-error"), ["剪贴板里没有内容"]);
+    assert_eq!(rt.state.subscriptions.source_edit.text, NODE);
+
+    click_key(&mut rt, "sub-import-file", 0.5);
+    click_key(&mut rt, "sub-import-file", 0.6);
+    rt.frame(0.7);
+    assert_eq!(
+        texts_under_key(&rt, "sub-add-error"),
+        ["无法打开文件选择器，请检查文件访问权限。"]
+    );
+    rt.resolve_file_dialog(Some(invalid_profile_path()))
+        .unwrap();
+    rt.frame(0.8);
+    assert_eq!(
+        texts_under_key(&rt, "sub-add-error"),
+        ["文件路径编码无效，请重新选择文件。"]
+    );
+    let source = &rt.state.subscriptions.source_edit;
+    assert_eq!(source.text, NODE);
+    assert!(source.is_secure() && !source.is_revealed());
+    assert!(!rt.state.subscriptions.importing && rx.try_recv().is_err());
+}
+
+#[test]
+fn retry_discards_the_old_preview_and_only_confirms_the_corrected_name() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
+    click_key(&mut rt, "sub-add-btn", 0.1);
+    click_key(&mut rt, "sub-url-in", 0.2);
+    rt.paste(NODE);
+    rt.frame(0.3);
+    click_key(&mut rt, "sub-save", 0.4);
+    let old = next_preview(&rx, NODE);
+    deliver(&mut rt, &tx, node_preview(old), 0.5);
+    click_key(&mut rt, "sub-name-in", 0.6);
+    key(&mut rt, Key::Text("password: example-password".into()), 0.7);
+    assert_eq!(texts_under_key(&rt, "sub-preview-name"), ["请修改名称"]);
+    click_key(&mut rt, "sub-import-only", 0.8);
+    assert_eq!(
+        texts_under_key(&rt, "sub-add-error"),
+        ["请将链接或配置粘贴到来源输入框。"]
+    );
+    assert!(rx.try_recv().is_err());
+    click_key(&mut rt, "sub-name-in", 0.9);
+    replace_focused_input_via_keyboard(&mut rt, "办公", 1.0);
+    click_key(&mut rt, "sub-retry-preview", 1.1);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::DiscardSubscriptionPreview(old)
+    );
+    let new = next_preview(&rx, NODE);
+    assert_ne!(old, new);
+    deliver(&mut rt, &tx, node_preview(old), 1.2);
+    assert!(rt.find("sub-import-only").is_none());
+    deliver(&mut rt, &tx, node_preview(new), 1.3);
+    assert_eq!(texts_under_key(&rt, "sub-preview-name"), ["办公"]);
+    click_key(&mut rt, "sub-import-only", 1.4);
+    assert_eq!(
+        rx.try_recv().unwrap(),
+        UiCommand::ConfirmSubscription {
+            request_id: new,
+            name: "办公".into(),
+            activate: false,
+        }
+    );
+    assert!(rx.try_recv().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn late_file_picker_result_cannot_inject_an_error_during_import() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
+    click_key(&mut rt, "sub-add-btn", 0.1);
+    click_key(&mut rt, "sub-import-file", 0.2);
+    rt.drop_files(vec!["./current.yaml".into()], None);
+    rt.frame(0.3);
+    let request_id = next_preview(&rx, "./current.yaml");
+    deliver(&mut rt, &tx, node_preview(request_id), 0.4);
+    click_key(&mut rt, "sub-import-only", 0.5);
+    assert!(
+        matches!(rx.try_recv(), Ok(UiCommand::ConfirmSubscription {request_id: id, ..}) if id == request_id)
+    );
+    rt.resolve_file_dialog(Some(invalid_profile_path()))
+        .unwrap();
+    rt.frame(0.6);
+    assert!(rt.state.saving_subscription());
+    assert!(rt.state.subscriptions.import_error.is_none());
+    assert_eq!(rt.state.subscriptions.source_edit.text, "./current.yaml");
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn local_rename_only_loads_linked_sources_and_never_resubmits_the_path() {
+    for (linked, label) in [(false, ""), (true, ""), (true, "office.yaml")] {
+        let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
+        rt.update(|s, _| {
+            let sub = &mut s.app.settings.subscriptions[1];
+            sub.has_local_source = linked;
+            sub.source_label = label.into();
+        });
+        rt.frame(0.1);
+        click_key(&mut rt, "sub-edit-backup-local", 0.2);
+        if linked {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                UiCommand::LoadSubscriptionSource("backup-local".into())
+            );
+            let source = "./private/office.yaml";
+            deliver(
+                &mut rt,
+                &tx,
+                BackendEvent::SubscriptionSourceLoaded {
+                    id: "backup-local".into(),
+                    source: Some(source.into()),
+                },
+                0.25,
+            );
+            let field = &rt.state.subscriptions.edit_source;
+            assert_eq!(field.text, source);
+            assert!(field.is_secure() && !field.is_revealed());
+        }
+        assert!(rx.try_recv().is_err());
+        click_key(&mut rt, "sub-edit-name-in", 0.3);
+        key(&mut rt, Key::Command('a'), 0.4);
+        rt.paste("本地办公");
+        rt.frame(0.5);
+        click_key(&mut rt, "sub-edit-save", 0.6);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::EditSubscription {
+                id: "backup-local".into(),
+                name: "本地办公".into(),
+                source: None,
+            }
+        );
+        assert!(rt.state.subscriptions.editing_id.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
+fn disconnected_import_actions_remain_retryable_without_optimistic_activation() {
+    for (id, action) in [
+        ("backup-local", "sub-enable"),
+        ("nebula", "sub-enable-proxy"),
+    ] {
+        let (mut rt, rx) = make_runtime(Page::Proxies);
+        drop(rx);
+        rt.update(|s, _| {
+            s.subscriptions.imported_id = Some(id.into());
+            s.app.system_proxy = SystemProxyState::Off;
+            s.app.tun_status = TunStatus::Off;
+        });
+        rt.frame(0.1);
+        click_key(&mut rt, action, 0.2);
+        assert_eq!(
+            rt.state.app.toast,
+            Some(ToastNotice::new(
+                ToastLevel::Error,
+                "无法连接后台，请重试。",
+                None,
+                None
+            ))
+        );
+        assert_eq!(
+            rt.state.app.settings.active_subscription_id.as_deref(),
+            Some("nebula")
+        );
+        assert_eq!(rt.state.app.system_proxy, SystemProxyState::Off);
+        let form = &rt.state.subscriptions;
+        assert_eq!(form.imported_id.as_deref(), Some(id));
+        assert!(!form.switch_pending && !form.proxy_pending);
+        assert!(rt.find(action).is_some());
+    }
+}
+
+#[test]
+fn active_tun_hides_proxy_activation_and_direct_mode_explains_bypass() {
+    let (mut rt, rx, tx) = make_event_runtime(Page::Proxies);
+    rt.update(|s, _| {
+        s.subscriptions.imported_id = Some("nebula".into());
+        s.app.mode = OutboundMode::Direct;
+        s.app.tun_status = TunStatus::Running;
+        s.app.system_proxy = SystemProxyState::Off;
+    });
+    rt.frame(0.1);
+    assert_eq!(
+        texts_under_key(&rt, "sub-takeover-status"),
+        ["TUN 已开启 · 系统代理未开启"]
+    );
+    assert!(rt.find("sub-enable-proxy").is_none());
+    deliver(
+        &mut rt,
+        &tx,
+        BackendEvent::SystemProxy(SystemProxyState::Ours { port: 7890 }),
+        0.2,
+    );
+    assert_eq!(
+        texts_under_key(&rt, "sub-takeover-status"),
+        ["系统代理和 TUN 已开启"]
+    );
+    assert!(texts_under_key(&rt, "sub-takeover-hint")[0].contains("流量仍将直连"));
+    assert!(rt.find("sub-enable-proxy").is_none());
     assert!(rx.try_recv().is_err());
 }

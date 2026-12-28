@@ -2,85 +2,54 @@
 
 use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use url::Url;
 
-fn spawn_and_reap(mut cmd: Command) -> io::Result<()> {
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
-    let thread_slot = std::sync::Arc::clone(&slot);
-    if std::thread::Builder::new()
-        .name("meowoo-open-reaper".into())
-        .spawn(move || {
-            let taken = thread_slot.lock().ok().and_then(|mut g| g.take());
-            if let Some(mut child) = taken {
-                let _ = child.wait();
-            }
-        })
-        .is_err()
-    {
-        let taken = slot.lock().ok().and_then(|mut g| g.take());
-        if let Some(mut child) = taken {
-            let _ = child.wait();
-        }
+#[cfg(target_os = "macos")]
+const FILE_MANAGER: &str = "/usr/bin/open";
+#[cfg(target_os = "linux")]
+const FILE_MANAGER: &str = "xdg-open";
+#[cfg(target_os = "windows")]
+const FILE_MANAGER: &str = "explorer";
+
+struct Reap(std::process::Child);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        let _ = self.0.wait();
     }
+}
+
+fn spawn_and_reap(cmd: &mut Command) -> io::Result<()> {
+    let child = Reap(crate::util::spawn_silent(cmd)?);
+    // A failed thread spawn drops the closure and waits on this thread instead.
+    let _ = std::thread::Builder::new()
+        .name("meowoo-open-reaper".into())
+        .spawn(move || drop(child));
     Ok(())
 }
 
 fn ensure_openable_directory(path: &Path) -> bool {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return path.is_dir();
-        }
-        return meta.is_dir();
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => path.is_dir(),
+        Ok(meta) => meta.is_dir(),
+        Err(_) => std::fs::create_dir_all(path).is_ok() && path.is_dir(),
     }
-    if std::fs::create_dir_all(path).is_err() {
-        return false;
-    }
-    path.is_dir()
 }
 
 pub fn open_directory(path: &Path) {
-    if !ensure_openable_directory(path) {
-        return;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("/usr/bin/open");
-        cmd.arg(path);
-        let _ = spawn_and_reap(cmd);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let mut cmd = Command::new("xdg-open");
-        cmd.arg(path);
-        let _ = spawn_and_reap(cmd);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = Command::new("explorer");
-        cmd.arg(path);
-        let _ = spawn_and_reap(cmd);
+    if ensure_openable_directory(path) {
+        let _ = spawn_and_reap(Command::new(FILE_MANAGER).arg(path));
     }
 }
 
 pub fn reveal_in_file_manager(path: &Path) {
     #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("/usr/bin/open");
-        cmd.arg("-R").arg(path);
-        let _ = spawn_and_reap(cmd);
-    }
+    let _ = spawn_and_reap(Command::new(FILE_MANAGER).arg("-R").arg(path));
     #[cfg(not(target_os = "macos"))]
-    {
-        if let Some(parent) = path.parent() {
-            open_directory(parent);
-        }
+    if let Some(parent) = path.parent() {
+        open_directory(parent);
     }
 }
 
@@ -96,7 +65,7 @@ fn validate_external_https_url(raw_url: &str) -> Result<String, String> {
     if normalized.contains(['\0', '\r', '\n']) {
         return Err("链接包含非法控制字符".into());
     }
-    Ok(normalized.to_string())
+    Ok(parsed.into())
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -116,22 +85,12 @@ pub fn open_external_url(raw_url: &str) -> Result<(), String> {
     let normalized = validate_external_https_url(raw_url)?;
 
     #[cfg(target_os = "macos")]
-    {
-        let mut cmd = Command::new("/usr/bin/open");
-        cmd.args(["-u", &normalized]);
-        spawn_and_reap(cmd).map_err(|e| format!("无法打开外部浏览器：{e}"))
-    }
+    let result = spawn_and_reap(Command::new(FILE_MANAGER).args(["-u", &normalized]));
     #[cfg(target_os = "linux")]
-    {
-        let mut cmd = Command::new("xdg-open");
-        cmd.arg(&normalized);
-        spawn_and_reap(cmd).map_err(|e| format!("无法打开外部浏览器：{e}"))
-    }
+    let result = spawn_and_reap(Command::new(FILE_MANAGER).arg(&normalized));
     #[cfg(target_os = "windows")]
-    {
-        let cmd = build_windows_open_url_command(&normalized);
-        spawn_and_reap(cmd).map_err(|e| format!("无法打开外部浏览器：{e}"))
-    }
+    let result = spawn_and_reap(&mut build_windows_open_url_command(&normalized));
+    result.map_err(|e| format!("无法打开外部浏览器：{e}"))
 }
 
 #[cfg(test)]
@@ -189,7 +148,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn spawn_and_reap_executes_and_reaps_short_lived_child() {
-        let cmd = Command::new("/usr/bin/true");
-        spawn_and_reap(cmd).expect("spawn and reap /usr/bin/true");
+        spawn_and_reap(&mut Command::new("/usr/bin/true")).expect("spawn and reap /usr/bin/true");
     }
 }

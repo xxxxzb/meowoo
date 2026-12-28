@@ -65,6 +65,8 @@ MEOWOO_DEMO=1 cargo run -p meowoo-window
 
 本地 CI 和 macOS 打包将成品放在当前工作区的 `target/debug` 或 `target/release`，中间文件按工作区路径存入 `target/worktrees/`。脚本会忽略外部指定的 Cargo 构建目录，避免复用其他工作区中带有旧路径的测试程序。首次切换后需要重新编译一次。
 
+涉及性能和代码规模的改动，可按[生产代码、性能与覆盖率复测](docs/refactoring-measurements.md)在同一台机器上比较两版结果。
+
 ## 维护者提交同仓库 PR
 
 只在受信任的 Apple Silicon Mac 上执行已经审阅的代码。同步 `origin/main` 后提交改动，在工作区干净时运行以下命令。

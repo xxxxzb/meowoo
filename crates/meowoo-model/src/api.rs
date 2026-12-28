@@ -1,6 +1,6 @@
 //! Lenient mihomo/meow-api wire types (`#[serde(default)]`, null-tolerant fields, unknown fields ignored).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 use serde::de::{self, Deserializer, Unexpected, Visitor};
@@ -64,107 +64,206 @@ where
     deserializer.deserialize_any(PortVisitor)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct VersionInfo {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub version: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub meta: bool,
-    pub api: Option<String>,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub features: Vec<String>,
+// Adjacent fields share a type. Parentheses give the wire name, in declaration order.
+macro_rules! wire_records {
+    ($(
+        $(#[$attr:meta])* $name:ident $(: $first:ident $(+ $more:ident)*)? {
+            $(
+                $($(#[$field_attr:meta])* $field:ident $(($wire:literal))?),+: $ty:ty;
+                $(@port $port:ident($key:literal);)*
+            )*
+        }
+    )+) => {
+        $(
+            $(#[$attr])*
+            #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize $(, $first $(, $more)*)?)]
+            #[serde(default)]
+            pub struct $name {
+                $(
+                    $(
+                        $(#[$field_attr])*
+                        $(#[serde(rename = $wire)])?
+                        #[serde(deserialize_with = "deserialize_null_default")]
+                        pub $field: $ty,
+                    )+
+                    $(
+                        #[serde(rename = $key, deserialize_with = "deserialize_port_lenient")]
+                        pub $port: u16,
+                    )*
+                )*
+            }
+        )+
+
+        #[cfg(test)]
+        #[test]
+        fn every_wire_record_accepts_null_for_all_fields() {
+            $(tests::assert_null_record::<$name>(&[
+                $($(stringify!($field),)+ $(stringify!($port),)*)*
+            ]);)+
+        }
+    };
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TrafficSample {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub up: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub down: u64,
-    #[serde(rename = "upTotal", deserialize_with = "deserialize_null_default")]
-    pub up_total: u64,
-    #[serde(rename = "downTotal", deserialize_with = "deserialize_null_default")]
-    pub down_total: u64,
-}
+wire_records! {
+    VersionInfo: Eq {
+        version: String;
+        meta: bool;
+        api: Option<String>;
+        features: Vec<String>;
+    }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MemorySample {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub inuse: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub oslimit: u64,
-}
+    TrafficSample: Copy + Eq {
+        up, down, up_total("upTotal"), down_total("downTotal"): u64;
+    }
 
-/// Dual-process physical memory reading in bytes (Meowoo GUI client + supervised `meow` proxy core).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProcessMemorySnapshot {
-    /// Physical memory footprint of the Meowoo GUI process (`None` before first sample).
-    pub client_bytes: Option<u64>,
-    /// Physical memory footprint of the supervised `meow` core process (`None` when stopped/unavailable).
-    pub core_bytes: Option<u64>,
-}
+    MemorySample: Copy + Eq {
+        inuse, oslimit: u64;
+    }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProxyTrafficTotals {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub upload: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub download: u64,
-}
+    /// Dual-process physical memory reading in bytes (Meowoo GUI client + supervised `meow` proxy core).
+    ProcessMemorySnapshot: Copy + Eq {
+        /// Physical memory footprint of the Meowoo GUI process (`None` before first sample).
+        client_bytes: Option<u64>;
+        /// Physical memory footprint of the supervised `meow` core process (`None` when stopped/unavailable).
+        core_bytes: Option<u64>;
+    }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct StatisticsSnapshot {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub upload_total: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub download_total: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub proxies: BTreeMap<String, ProxyTrafficTotals>,
-}
+    ProxyTrafficTotals: Copy + Eq {
+        upload, download: u64;
+    }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DelayHistoryEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub time: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub delay: u16,
-}
+    StatisticsSnapshot: Eq {
+        upload_total("uploadTotal"), download_total("downloadTotal"): u64;
+        proxies: BTreeMap<String, ProxyTrafficTotals>;
+    }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProxyNode {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub name: String,
-    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
-    pub proxy_type: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub alive: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub history: Vec<DelayHistoryEntry>,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub udp: bool,
-    pub all: Option<Vec<String>>,
-    pub now: Option<String>,
-    pub fixed: Option<String>,
-    #[serde(rename = "testUrl")]
-    pub test_url: Option<String>,
-    #[serde(rename = "expectedStatus")]
-    pub expected_status: Option<String>,
-    pub delay: Option<u16>,
-    #[serde(
-        rename = "provider-name",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub provider_name: String,
-    pub hidden: Option<bool>,
-    pub icon: Option<String>,
+    DelayHistoryEntry: Eq {
+        time: String;
+        delay: u16;
+    }
+
+    ProxyNode: Eq {
+        name, proxy_type("type"): String;
+        alive: bool;
+        history: Vec<DelayHistoryEntry>;
+        udp: bool;
+        all: Option<Vec<String>>;
+        now: Option<String>;
+        fixed, test_url("testUrl"), expected_status("expectedStatus"): Option<Box<str>>;
+        delay: Option<u16>;
+        provider_name("provider-name"): Box<str>;
+        hidden: Option<bool>;
+        icon: Option<Box<str>>;
+    }
+
+    ProxiesSnapshot: Eq {
+        proxies: BTreeMap<String, ProxyNode>;
+    }
+
+    ConnectionMetadata: Eq {
+        network, conn_type("type"), source_ip("sourceIP"): String;
+        destination_ip("destinationIP"): String;
+        @port source_port("sourcePort");
+        @port destination_port("destinationPort");
+        host, dns_mode("dnsMode"), process, process_path("processPath"): String;
+        sniff_host("sniffHost"), inbound_name("inboundName"): String;
+        @port inbound_port("inboundPort");
+    }
+
+    CoreConfigSnapshot: Eq {
+        mode, log_level("log-level"): String;
+        @port mixed_port("mixed-port");
+        @port socks_port("socks-port");
+        @port http_port("port");
+        allow_lan("allow-lan"): bool;
+        bind_address("bind-address"): String;
+        ipv6, tun_enable("tun-enable"): bool;
+    }
+
+    ConnectionEntry: Eq {
+        id: String;
+        metadata: ConnectionMetadata;
+        upload, download: u64;
+        start: String;
+        chains: Vec<String>;
+        rule, rule_payload("rulePayload"): String;
+        /// Client-computed instantaneous download rate (bytes/sec) between polls.
+        down_speed: u64;
+        /// Client-computed instantaneous upload rate (bytes/sec) between polls.
+        up_speed: u64;
+    }
+
+    ConnectionsSnapshot: Eq {
+        /// The last interval was measured before the queue discarded an intermediate sample.
+        rates_sampled("ratesSampled"): bool;
+        upload_total("uploadTotal"), download_total("downloadTotal"), memory: u64;
+        connections: Vec<ConnectionEntry>;
+    }
+
+    RuleExtra: Eq {
+        disabled: bool;
+        hit_count("hitCount"): u64;
+        hit_at("hitAt"): String;
+        miss_count("missCount"): u64;
+        miss_at("missAt"): String;
+    }
+
+    RuleEntry: Eq {
+        index: usize;
+        rule_type("type"), payload, proxy: String;
+        size: i64;
+        extra: RuleExtra;
+    }
+
+    RulesSnapshot: Eq {
+        rules: Vec<RuleEntry>;
+    }
+
+    RuleProviderEntry: Eq {
+        name, provider_type("type"), behavior, format: String;
+        rule_count("ruleCount"): usize;
+        updated_at("updatedAt"), vehicle_type("vehicleType"): String;
+    }
+
+    RuleProvidersSnapshot: Eq {
+        providers: BTreeMap<String, RuleProviderEntry>;
+    }
+
+    DnsQueryAnswer {
+        name: String;
+        answer: Option<String>;
+        is_fake_ip: bool;
+        source: String;
+        elapsed_ms: f64;
+        ttl: Option<u64>;
+    }
+
+    DnsResultEntry: Eq {
+        name: String;
+        ips: Vec<String>;
+        from_server: Option<String>;
+        ttl: u64;
+    }
+
+    LogEntry: Eq {
+        id: u64;
+        timestamp: String;
+        level: LogLevel;
+        module, message: String;
+    }
+
+    /// Runtime capability flags discovered by probing the running core rather than guessing by version.
+    CoreCapabilities: Eq {
+        statistics, rules_disable, rules_reorder, rules_append, dns_results: bool;
+        dns_cache_stats, dns_fakeip_pool_stats: bool;
+    }
+
+    DnsCacheStats {
+        entries: u64;
+        hit_rate_pct: f64;
+        fakeip_used, fakeip_capacity: u64;
+        fakeip_cidr: String;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -208,13 +307,18 @@ impl ProxyNode {
         )
     }
 
+    fn group_rank(&self) -> u8 {
+        match self.proxy_type.as_str() {
+            "Selector" => 0,
+            "URLTest" => 1,
+            "Fallback" => 2,
+            _ => 3,
+        }
+    }
+
     #[must_use]
     pub fn is_selectable(&self) -> bool {
-        self.is_group()
-            && matches!(
-                self.proxy_type.as_str(),
-                "Selector" | "URLTest" | "Fallback"
-            )
+        self.is_group() && self.group_rank() < 3
     }
 
     #[must_use]
@@ -262,28 +366,26 @@ impl ProxyNode {
         }
         let total = self.history.len() as u128;
         let ok = self.history.iter().filter(|h| h.delay > 0).count() as u128;
-        let mut tenths = (ok * 1000 + total / 2) / total;
-        if ok < total && tenths == 1000 {
-            tenths = 999;
-        } else if ok > 0 && tenths == 0 {
-            tenths = 1;
-        }
+        let min = u128::from(ok > 0);
+        let max = 1000 - u128::from(ok < total);
+        let tenths = ((ok * 1000 + total / 2) / total).clamp(min, max);
         if tenths.is_multiple_of(10) {
             Some(format!("{}%", tenths / 10))
         } else {
-            Some(format!("{}.{}%", tenths / 10, tenths % 10))
+            Some(crate::format::format_tenths(tenths as u64, '%'))
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ProxiesSnapshot {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub proxies: BTreeMap<String, ProxyNode>,
-}
-
 impl ProxiesSnapshot {
+    pub(crate) fn changes_route(&self, old: &Self) -> bool {
+        let mut previous = old.proxies.iter().peekable();
+        self.proxies.iter().any(|(key, node)| {
+            let prior = previous.next_if(|(k, _)| *k == key);
+            node.now.as_ref() != prior.and_then(|(_, p)| p.now.as_ref())
+        }) || previous.next().is_some()
+    }
+
     /// Returns visible strategy groups ordered with `Selector`/`URLTest`/`Fallback` first.
     #[must_use]
     pub fn visible_groups(&self) -> Vec<&ProxyNode> {
@@ -292,15 +394,7 @@ impl ProxiesSnapshot {
             .values()
             .filter(|p| p.is_group() && p.name != "GLOBAL" && !p.hidden.unwrap_or(false))
             .collect();
-        groups.sort_by(|a, b| {
-            let rank = |p: &ProxyNode| match p.proxy_type.as_str() {
-                "Selector" => 0,
-                "URLTest" => 1,
-                "Fallback" => 2,
-                _ => 3,
-            };
-            rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
-        });
+        groups.sort_by_key(|group| (group.group_rank(), group.name.as_str()));
         groups
     }
 
@@ -309,15 +403,57 @@ impl ProxiesSnapshot {
     #[must_use]
     pub fn visible_groups_in(&self, order: &[String]) -> Vec<&ProxyNode> {
         let mut groups = self.visible_groups();
-        if !order.is_empty() {
-            groups.sort_by_key(|g| {
-                order
+        if !order.is_empty() && groups.len() > 1 {
+            if groups.len().min(order.len()) <= 8 {
+                groups.sort_by_cached_key(|g| {
+                    order
+                        .iter()
+                        .position(|name| *name == g.name)
+                        .unwrap_or(usize::MAX)
+                });
+            } else {
+                let mut positions: HashMap<_, _> = groups
                     .iter()
-                    .position(|n| *n == g.name)
-                    .unwrap_or(usize::MAX)
-            });
+                    .map(|g| (g.name.as_str(), usize::MAX))
+                    .collect();
+                for (i, name) in order.iter().enumerate().rev() {
+                    if let Some(pos) = positions.get_mut(name.as_str()) {
+                        *pos = i;
+                    }
+                }
+                groups.sort_by_cached_key(|g| positions[g.name.as_str()]);
+            }
         }
         groups
+    }
+
+    pub(crate) fn members<'a>(
+        &'a self,
+        group: &'a ProxyNode,
+    ) -> impl Iterator<Item = (&'a str, Option<&'a ProxyNode>)> {
+        let names = group.all.as_deref().unwrap_or_default();
+        // Limit failed seeks on shuffled groups, retrying each block for ordered runs.
+        names.chunks(64).flat_map(move |block| {
+            let mut entries = self.proxies.range::<String, _>(..);
+            let mut misses = 0;
+            block.iter().map(move |name| {
+                let node = if block.len() < 16 || misses >= 4 {
+                    self.proxies.get(name)
+                } else if let Some((key, node)) = entries.next()
+                    && key == name
+                {
+                    misses = 0;
+                    Some(node)
+                } else {
+                    misses += 1;
+                    entries = self.proxies.range::<String, _>(name..);
+                    entries
+                        .next()
+                        .and_then(|(key, node)| (key == name).then_some(node))
+                };
+                (name.as_str(), node)
+            })
+        })
     }
 
     /// Counts non-group, non-builtin leaf proxy nodes.
@@ -329,72 +465,27 @@ impl ProxiesSnapshot {
     /// Follows `now` links from `start_group` until reaching a leaf node, breaking any cycle.
     #[must_use]
     pub fn resolve_chain(&self, start_group: &str) -> Vec<String> {
-        let mut chain = Vec::new();
         let mut visited = HashSet::new();
-        let mut current = start_group.to_string();
-        while visited.insert(current.clone()) {
-            chain.push(current.clone());
-            let Some(node) = self.proxies.get(&current) else {
-                break;
-            };
-            let Some(next) = node.now.as_deref().filter(|s| !s.is_empty()) else {
-                break;
-            };
-            current = next.to_string();
-        }
-        chain
+        std::iter::successors(Some(start_group), |&name| {
+            self.proxies
+                .get(name)?
+                .now
+                .as_deref()
+                .filter(|s| !s.is_empty())
+        })
+        .take_while(|&name| visited.insert(name))
+        .map(str::to_owned)
+        .collect()
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ConnectionMetadata {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub network: String,
-    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
-    pub conn_type: String,
-    #[serde(rename = "sourceIP", deserialize_with = "deserialize_null_default")]
-    pub source_ip: String,
-    #[serde(
-        rename = "destinationIP",
-        deserialize_with = "deserialize_null_default"
-    )]
-    pub destination_ip: String,
-    #[serde(rename = "sourcePort", deserialize_with = "deserialize_port_lenient")]
-    pub source_port: u16,
-    #[serde(
-        rename = "destinationPort",
-        deserialize_with = "deserialize_port_lenient"
-    )]
-    pub destination_port: u16,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub host: String,
-    #[serde(rename = "dnsMode", deserialize_with = "deserialize_null_default")]
-    pub dns_mode: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub process: String,
-    #[serde(rename = "processPath", deserialize_with = "deserialize_null_default")]
-    pub process_path: String,
-    #[serde(rename = "sniffHost", deserialize_with = "deserialize_null_default")]
-    pub sniff_host: String,
-    #[serde(rename = "inboundName", deserialize_with = "deserialize_null_default")]
-    pub inbound_name: String,
-    #[serde(rename = "inboundPort", deserialize_with = "deserialize_port_lenient")]
-    pub inbound_port: u16,
 }
 
 impl ConnectionMetadata {
     #[must_use]
     pub fn display_host(&self) -> &str {
-        if !self.host.is_empty() {
-            &self.host
-        } else if !self.sniff_host.is_empty() {
-            &self.sniff_host
-        } else if !self.destination_ip.is_empty() {
-            &self.destination_ip
-        } else {
-            "—"
-        }
+        [&self.host, &self.sniff_host, &self.destination_ip]
+            .into_iter()
+            .find(|value| !value.is_empty())
+            .map_or("—", String::as_str)
     }
 
     #[must_use]
@@ -407,34 +498,13 @@ impl ConnectionMetadata {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ConnectionEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub id: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub metadata: ConnectionMetadata,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub upload: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub download: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub start: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub chains: Vec<String>,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rule: String,
-    #[serde(rename = "rulePayload", deserialize_with = "deserialize_null_default")]
-    pub rule_payload: String,
-    /// Client-computed instantaneous download rate (bytes/sec) between polls.
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub down_speed: u64,
-    /// Client-computed instantaneous upload rate (bytes/sec) between polls.
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    pub up_speed: u64,
-}
-
 impl ConnectionEntry {
+    pub(crate) fn update_rates(&mut self, previous: Option<(u64, u64)>) {
+        let (up, down) = previous.unwrap_or((self.upload, self.download));
+        self.up_speed = self.upload.saturating_sub(up);
+        self.down_speed = self.download.saturating_sub(down);
+    }
+
     #[must_use]
     pub fn is_direct(&self) -> bool {
         crate::traffic_stats::classify_chains(&self.chains).0
@@ -443,28 +513,16 @@ impl ConnectionEntry {
 
     #[must_use]
     pub fn display_rule(&self) -> String {
-        if self.rule_payload.is_empty() {
-            self.rule.clone()
-        } else {
-            format!("{},{}", self.rule, self.rule_payload)
-        }
+        rule_label(&self.rule, &self.rule_payload)
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct ConnectionsSnapshot {
-    /// The last interval was measured before the queue discarded an intermediate sample.
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rates_sampled: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub upload_total: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub download_total: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub memory: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub connections: Vec<ConnectionEntry>,
+pub(crate) fn rule_label(kind: &str, payload: &str) -> String {
+    if payload.is_empty() {
+        kind.into()
+    } else {
+        format!("{kind},{payload}")
+    }
 }
 
 impl ConnectionsSnapshot {
@@ -477,189 +535,163 @@ impl ConnectionsSnapshot {
     }
 
     pub fn measure_rates(&mut self, previous: &BTreeMap<String, (u64, u64)>) {
+        if !self.rates_sampled {
+            self.sample_from(|id| previous.get(id).copied());
+        }
+    }
+
+    pub fn measure_rates_from(&mut self, previous: &Self) {
         if self.rates_sampled {
             return;
         }
+        let totals: HashMap<_, _> = previous
+            .connections
+            .iter()
+            .map(|row| (row.id.as_str(), (row.upload, row.download)))
+            .collect();
+        self.sample_from(|id| totals.get(id).copied());
+    }
+
+    fn sample_from(&mut self, get: impl Fn(&str) -> Option<(u64, u64)>) {
         for conn in &mut self.connections {
-            let (up, down) = previous
-                .get(&conn.id)
-                .copied()
-                .unwrap_or((conn.upload, conn.download));
-            conn.up_speed = conn.upload.saturating_sub(up);
-            conn.down_speed = conn.download.saturating_sub(down);
+            conn.update_rates(get(&conn.id));
         }
         self.rates_sampled = true;
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct RuleExtra {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub disabled: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub hit_count: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub hit_at: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub miss_count: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub miss_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RuleEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub index: usize,
-    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
-    pub rule_type: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub payload: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub proxy: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub size: i64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub extra: RuleExtra,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RulesSnapshot {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rules: Vec<RuleEntry>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RuleProviderEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub name: String,
-    #[serde(rename = "type", deserialize_with = "deserialize_null_default")]
-    pub provider_type: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub behavior: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub format: String,
-    #[serde(rename = "ruleCount", deserialize_with = "deserialize_null_default")]
-    pub rule_count: usize,
-    #[serde(rename = "updatedAt", deserialize_with = "deserialize_null_default")]
-    pub updated_at: String,
-    #[serde(rename = "vehicleType", deserialize_with = "deserialize_null_default")]
-    pub vehicle_type: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RuleProvidersSnapshot {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub providers: BTreeMap<String, RuleProviderEntry>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DnsQueryAnswer {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub name: String,
-    pub answer: Option<String>,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub is_fake_ip: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub source: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub elapsed_ms: f64,
-    pub ttl: Option<u64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DnsResultEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub name: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub ips: Vec<String>,
-    pub from_server: Option<String>,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub ttl: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LogEntry {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub id: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub timestamp: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub level: LogLevel,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub module: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub message: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CoreConfigSnapshot {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub mode: String,
-    #[serde(rename = "log-level", deserialize_with = "deserialize_null_default")]
-    pub log_level: String,
-    #[serde(rename = "mixed-port", deserialize_with = "deserialize_port_lenient")]
-    pub mixed_port: u16,
-    #[serde(rename = "socks-port", deserialize_with = "deserialize_port_lenient")]
-    pub socks_port: u16,
-    #[serde(rename = "port", deserialize_with = "deserialize_port_lenient")]
-    pub http_port: u16,
-    #[serde(rename = "allow-lan", deserialize_with = "deserialize_null_default")]
-    pub allow_lan: bool,
-    #[serde(rename = "bind-address", deserialize_with = "deserialize_null_default")]
-    pub bind_address: String,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub ipv6: bool,
-    #[serde(rename = "tun-enable", deserialize_with = "deserialize_null_default")]
-    pub tun_enable: bool,
-}
-
-/// Runtime capability flags discovered by probing the running core rather than guessing by version.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CoreCapabilities {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub statistics: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rules_disable: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rules_reorder: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub rules_append: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub dns_results: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub dns_cache_stats: bool,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub dns_fakeip_pool_stats: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DnsCacheStats {
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub entries: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub hit_rate_pct: f64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub fakeip_used: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub fakeip_capacity: u64,
-    #[serde(deserialize_with = "deserialize_null_default")]
-    pub fakeip_cidr: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_fields_preserve_wire_names_positions_and_missing_defaults() {
+        let traffic: TrafficSample = mini_json::from_str("[1,2,3,4]").unwrap();
+        assert_eq!(
+            traffic,
+            TrafficSample {
+                up: 1,
+                down: 2,
+                up_total: 3,
+                down_total: 4
+            }
+        );
+        assert_eq!(
+            mini_json::from_str::<TrafficSample>(
+                r#"{"downTotal":4,"upTotal":3,"up":1,"down":2,"down_total":99}"#
+            )
+            .unwrap(),
+            traffic
+        );
+        let node: ProxyNode = mini_json::from_str(
+            r#"{"name":"g","type":"Selector","now":"a","fixed":null,"testUrl":"u","expectedStatus":"204","provider-name":"p","icon":"i"}"#
+        ).unwrap();
+        assert_eq!(
+            node,
+            ProxyNode {
+                name: "g".into(),
+                proxy_type: "Selector".into(),
+                now: Some("a".into()),
+                test_url: Some("u".into()),
+                expected_status: Some("204".into()),
+                provider_name: "p".into(),
+                icon: Some("i".into()),
+                ..Default::default()
+            }
+        );
+        let cfg: CoreConfigSnapshot =
+            mini_json::from_str(r#"["rule","info",1234,"2345",null,true,"*",false,true]"#).unwrap();
+        assert_eq!(
+            (cfg.mixed_port, cfg.socks_port, cfg.http_port),
+            (1234, 2345, 0)
+        );
+        assert!(cfg.allow_lan && !cfg.ipv6 && cfg.tun_enable);
+        assert_eq!(cfg.bind_address, "*");
+    }
+
+    #[test]
+    fn compact_proxy_metadata_keeps_empty_missing_and_unicode_distinct() {
+        let node: ProxyNode = mini_json::from_str(
+            r#"{"fixed":"東京","testUrl":"","expectedStatus":null,"provider-name":"订阅","icon":"猫"}"#
+        ).unwrap();
+        assert_eq!(node.fixed.as_deref(), Some("東京"));
+        assert_eq!(node.test_url.as_deref(), Some(""));
+        assert!(node.expected_status.is_none());
+        assert_eq!(&*node.provider_name, "订阅");
+        assert_eq!(node.icon.as_deref(), Some("猫"));
+        assert!(std::mem::size_of::<ProxyNode>() <= 208);
+    }
+
+    #[test]
+    fn group_member_lookup_matches_map_order_independent_of_gaps_and_duplicates() {
+        let snapshot = ProxiesSnapshot {
+            proxies: (0..160)
+                .map(|i| {
+                    (
+                        format!("k{i:03}"),
+                        ProxyNode {
+                            name: format!("alias-{i}"),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let mut names = snapshot.proxies.keys().cloned().collect::<Vec<_>>();
+        names[4] = "k003".into();
+        names[7] = "k007a".into();
+        names[9] = "z".into();
+        names[12..64].reverse();
+        names[128] = "".into();
+        for len in [0, 1, 15, 16, 64, 65, 160] {
+            let group = ProxyNode {
+                all: Some(names[..len].to_vec()),
+                ..Default::default()
+            };
+            let expected = names[..len]
+                .iter()
+                .map(|name| (name.as_str(), snapshot.proxies.get(name)));
+            assert!(snapshot.members(&group).eq(expected));
+        }
+    }
+
+    #[test]
+    fn config_and_metadata_keep_port_aliases_and_distinguish_invalid_values() {
+        let config: CoreConfigSnapshot = mini_json::from_str(
+            r#"{"mixed-port":" 65535 ","socks-port":0,"port":"443","http-port":1,"log-level":"info","allow-lan":true,"bind-address":"::","tun-enable":true}"#
+        ).expect("legacy keys");
+        assert_eq!(
+            (config.mixed_port, config.socks_port, config.http_port),
+            (65535, 0, 443)
+        );
+        assert_eq!(config.log_level, "info");
+        assert_eq!(config.bind_address, "::");
+        assert!(config.allow_lan && config.tun_enable);
+        for bad in ["-1", "65536", "true", r#""bad""#, "1.5"] {
+            let raw = format!(r#"{{"mixed-port":{bad}}}"#);
+            assert!(
+                mini_json::from_str::<CoreConfigSnapshot>(&raw).is_err(),
+                "{raw}"
+            );
+        }
+        let row: ConnectionMetadata = mini_json::from_str(
+            r#"{"sourceIP":"v4","destinationIP":"v6","destinationPort":" ","type":"HTTP","processPath":"p","sniffHost":"s","inboundPort":"8080","inboundName":"i","dnsMode":"normal"}"#
+        ).expect("metadata");
+        assert_eq!(row.display_host(), "s");
+        assert_eq!(row.source_ip, "v4");
+        assert_eq!(row.destination_ip, "v6");
+        assert_eq!(row.destination_port, 0);
+        assert_eq!(row.inbound_port, 8080);
+        assert_eq!(
+            [
+                row.conn_type,
+                row.process_path,
+                row.inbound_name,
+                row.dns_mode
+            ],
+            ["HTTP", "p", "i", "normal"]
+        );
+    }
 
     #[test]
     fn visible_groups_in_puts_manual_order_first_and_keeps_new_groups() {
@@ -703,6 +735,35 @@ mod tests {
             .filter(|n| *n != "自动选择" && *n != "流媒体")
             .collect();
         assert_eq!(ordered[2..].iter().collect::<Vec<_>>(), rest);
+    }
+
+    #[test]
+    fn group_order_keeps_first_occurrence_and_unlisted_groups_stable() {
+        let mut snap = ProxiesSnapshot::default();
+        for i in 0..12 {
+            let name = format!("g{i:02}");
+            snap.proxies.insert(
+                name.clone(),
+                ProxyNode {
+                    name,
+                    proxy_type: "Selector".into(),
+                    all: Some(vec!["DIRECT".into()]),
+                    hidden: Some(i == 3),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut order = vec!["g08".to_string(), "g03".into(), "g02".into(), "g08".into()];
+        for extra in [0, 200] {
+            order.extend((0..extra).map(|i| format!("removed{i}")));
+            let groups = snap.visible_groups_in(&order);
+            assert_eq!(
+                groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+                [
+                    "g08", "g02", "g00", "g01", "g04", "g05", "g06", "g07", "g09", "g10", "g11"
+                ]
+            );
+        }
     }
 
     /// Minimal zero-dependency JSON parser + `serde::Deserializer` for testing wire types
@@ -986,6 +1047,16 @@ mod tests {
             }
             T::deserialize(value)
         }
+    }
+
+    pub(super) fn assert_null_record<T>(fields: &[&str])
+    where
+        T: serde::de::DeserializeOwned + Default + PartialEq + std::fmt::Debug,
+    {
+        let input = format!("[{}]", vec!["null"; fields.len()].join(","));
+        let parsed = mini_json::from_str::<T>(&input)
+            .unwrap_or_else(|err| panic!("{} {fields:?}: {err}", std::any::type_name::<T>()));
+        assert_eq!(parsed, T::default(), "{fields:?}");
     }
 
     #[test]

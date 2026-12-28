@@ -66,6 +66,15 @@ fn log_copy_omits_inline_credentials_and_matches_the_preview() {
         rt.frame(t + 1.0);
         click_key(&mut rt, "log-copy", t + 1.1);
         let copied = clip.text().unwrap();
+        assert_eq!(
+            rt.state.app.toast,
+            Some(ToastNotice::new(
+                ToastLevel::Success,
+                "已复制脱敏日志",
+                None,
+                None
+            ))
+        );
         let expected = if message.starts_with("12:27:47") {
             "12:27:47 host:443 连接失败 [已隐藏后续敏感内容]"
         } else if message.contains("demo") {
@@ -250,4 +259,79 @@ fn pause_keeps_new_logs_and_redacted_preview_hides_sensitive_suffix() {
     assert!(rt.find("log-156").is_none());
     click_key(&mut rt, "log-pause", 0.5);
     assert!(rt.find("log-156").is_some());
+}
+
+#[test]
+fn frozen_logs_page_after_both_filters_and_keep_expanded_row() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    rt.update(|s, _| {
+        s.logs.limit = 1;
+        s.logs.level = Some(LogLevel::Warning);
+        s.logs.search.replace_text("  api  ");
+        s.app.logs = [
+            (41, LogLevel::Info, "api"),
+            (42, LogLevel::Warning, "Api"),
+            (43, LogLevel::Error, "dns"),
+            (44, LogLevel::Error, "API"),
+        ]
+        .into_iter()
+        .map(|(id, level, module)| meowoo_model::LogEntry {
+            id,
+            level,
+            module: module.into(),
+            message: format!("entry {id}"),
+            ..Default::default()
+        })
+        .collect();
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "log-pause", 0.5);
+    rt.update(|s, _| s.app.logs.clear());
+    rt.frame(0.8);
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        ["已显示 1 / 2 条 · 缓存 4 条"]
+    );
+    assert!(rt.find("log-44").is_none());
+    click_key(&mut rt, "log-42", 0.9);
+    rt.frame(1.5);
+    click_key(&mut rt, "log-load-more", 1.6);
+    assert_eq!(texts_under_key(&rt, "log-preview"), ["复制预览 · entry 42"]);
+    assert!(rt.find("log-44").is_some());
+    assert!(rt.find("log-load-more").is_none());
+    assert_eq!(
+        texts_under_key(&rt, "log-count-summary"),
+        ["匹配 2 / 4 条 · 最新在上"]
+    );
+}
+
+#[test]
+fn severity_only_and_trimmed_search_share_counts_paging_and_order() {
+    let (mut rt, _rx) = make_runtime(Page::Logs);
+    rt.update(|s, _| {
+        s.app.logs.clear();
+        let batch = (1..=360).map(|id| meowoo_model::LogEntry {
+            id,
+            level: if id % 2 == 0 {
+                LogLevel::Warning
+            } else {
+                LogLevel::Debug
+            },
+            module: "Lookup".into(),
+            ..Default::default()
+        });
+        s.app.apply_event(BackendEvent::LogsBatch(batch.collect()));
+        s.logs.level = Some(LogLevel::Info);
+    });
+    for (i, query) in ["", "  ", "  LoOkUp  ", "　"].into_iter().enumerate() {
+        rt.update(|s, _| s.logs.search.replace_text(query));
+        rt.frame((i + 1) as f64 * 0.1);
+        assert_eq!(
+            texts_under_key(&rt, "log-count-summary"),
+            ["已显示 150 / 180 条 · 缓存 360 条"]
+        );
+        for (id, shown) in [(360, true), (359, false), (62, true), (60, false)] {
+            assert_eq!(rt.find(&format!("log-{id}")).is_some(), shown);
+        }
+    }
 }

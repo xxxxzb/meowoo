@@ -3,14 +3,15 @@
 #[cfg(test)]
 use std::cell::Cell;
 
-use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
-use meowoo_model::{
-    AppUpdateStatus, CoreStatus, HelperServiceState, OutboundMode, Page, STATS_RETENTION_DAYS,
-    StatsTab, TunStatus, UiCommand, WindowMaterial,
+use crate::layout::{
+    ElementExt, dot, full_row, inline_row, overlay_transition, page_stage, row_strip, split_row,
+    stack, styled_text,
 };
+use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
+use meowoo_model::{CoreStatus, Page, STATS_RETENTION_DAYS, StatsTab, UiCommand, WindowMaterial};
 use rune::{
-    Cursor, Cx, El, LoopSpec, MotionIntent, ScrollSpec, Spring, SystemMaterial, Transition, Tx,
-    col, el, icon, memo, row, text,
+    Cursor, Cx, El, LoopSpec, ScrollSpec, Spring, SystemMaterial, Transition, Tx, col, el, icon,
+    memo, row,
 };
 
 #[cfg(test)]
@@ -28,14 +29,12 @@ pub(crate) fn sidebar_build_count() -> usize {
     SIDEBAR_BUILDS.with(Cell::get)
 }
 
-use crate::icons;
-use crate::menubar;
-use crate::pages;
 use crate::state::UiState;
 use crate::theme::{Palette, SIDEBAR_WIDTH, TOOLBAR_HEIGHT, mono, motion, sans};
 use crate::widgets::{
-    brand_mark, seg_container, seg_item, switch_control, sysproxy_takeover_card, toast_card,
+    brand_mark, mode_switch, pending_update, switch_control, sysproxy_takeover_card, toast_card,
 };
+use crate::{icons, menubar, pages};
 
 pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let system_dark = cx.system_dark();
@@ -49,24 +48,30 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.app.settings.privacy_mode {
         return privacy_summary(s, &p);
     }
-    if s.menubar_only {
-        return el()
-            .key("menubar-scene-root")
-            .w_full()
+    let surface = |base: El| {
+        base.w_full()
             .h_full()
             .fill(p.win)
             .hover_motion_within(motion::HOVER_IN, motion::HOVER_OUT)
+    };
+    if s.menubar_only {
+        return surface(el().key("menubar-scene-root"))
             .center()
-            .child(menubar::flyout_card(s, &p));
+            .child(menubar::flyout_card(s, &p, cx.env().scale));
     }
 
-    let content_size = cx.layout_size("content-scroll").unwrap_or([1056.0, 768.0]);
-    let content_w = content_size[0];
-    let content_h = content_size[1];
+    let [content_w, content_h] = cx.layout_size("content-scroll").unwrap_or([1056.0, 768.0]);
 
+    let leaf_count = s.app.proxies.leaf_node_count();
+    let groups = if s.app.page == Page::Proxies && leaf_count > 0 {
+        s.app.ordered_groups()
+    } else {
+        Vec::new()
+    };
+    let group_count = groups.len();
     let page_body = match s.app.page {
         Page::Overview => pages::overview::view(s, &p),
-        Page::Proxies => pages::proxies::view(s, &p, content_w, content_h),
+        Page::Proxies => pages::proxies::view(s, &p, content_w, content_h, leaf_count, groups),
         Page::Connections => pages::connections::view(s, &p),
         Page::Stats => pages::stats::view(s, &p, content_w),
         Page::Rules => pages::rules::view(s, &p, content_w),
@@ -80,79 +85,45 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     let self_scrolling_list_page =
         matches!(s.app.page, Page::Connections | Page::Logs | Page::Rules)
             || (s.app.page == Page::Proxies && s.chain_editor.is_some());
-    let content_area = if self_scrolling_list_page {
-        col()
-            .key("content-scroll")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .child(
-                el().key(format!("page-{:?}", s.app.page))
-                    .w_full()
-                    .h_full()
-                    .min_h(0.0)
-                    .padding(24.0)
-                    .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
-                    .child(page_body),
-            )
+    let mut content_area = col().key("content-scroll").grow(1.0).w_full().min_h(0.0);
+    let mut page = page_stage(format!("page-{:?}", s.app.page)).padding(24.0);
+    if self_scrolling_list_page {
+        page = page.h_full().min_h(0.0);
     } else {
-        col()
-            .key("content-scroll")
-            .grow(1.0)
-            .w_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(
-                el().key(format!("page-{:?}", s.app.page))
-                    .w_full()
-                    .padding(24.0)
-                    .transition(Transition::blur_replace().springs(motion::PAGE_SPRINGS))
-                    .child(page_body),
-            )
-    };
-
+        content_area = content_area.scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    }
+    content_area = content_area.child(page.child(page_body));
     let modal_blur = s.app.page == Page::Stats && s.stats_config_modal_open;
-    let content_area = if is_translucent {
-        content_area.fill(p.win.alpha(p.canvas_alpha()))
-    } else {
-        content_area
-    };
-    let content_area = if modal_blur {
-        content_area.dim(if dark { 0.84 } else { 0.90 })
-    } else {
-        content_area
-    };
+    if is_translucent {
+        content_area = content_area.fill(p.win.alpha(p.canvas_alpha()));
+    }
+    if modal_blur {
+        content_area = content_area.dim(if dark { 0.84 } else { 0.90 });
+    }
 
     let mut main_col = col()
-        .grow(1.0)
+        .flexible()
         .h_full()
-        .min_w(0.0)
         .min_h(0.0)
-        .child(toolbar(s, &p, dark))
+        .child(toolbar(s, &p, leaf_count, group_count))
         .child(content_area);
     if !is_translucent {
         main_col = main_col.fill(p.win);
     }
 
     let stage = row()
-        .key("window-stage")
-        .w_full()
+        .full_width("window-stage")
         .h_full()
         .blur(if modal_blur { 4.0 } else { 0.0 })
         .blur_motion(motion::SURFACE)
-        .child(sidebar(s, &p))
+        .child(sidebar(s, &p, leaf_count, cx.env().scale))
         .child(main_col);
 
     // Full-window native material sits once behind the Metal layer (1 slot of MAX_NATIVE_MATERIALS),
     // letting sidebar, toolbar, canvas, and cards compose a seamless four-tier translucent hierarchy.
-    let mut root = row()
-        .key("window-root")
-        .w_full()
-        .h_full()
-        .fill(p.win)
-        .hover_motion_within(motion::HOVER_IN, motion::HOVER_OUT);
+    let mut root = surface(row().key("window-root"));
     root = match window_material {
         WindowMaterial::Solid => root,
         WindowMaterial::Glass => root.system_material(SystemMaterial::Glass),
@@ -162,39 +133,31 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     if s.app.page == Page::Connections
         && let Some(drawer) = pages::connections::detail_drawer(s, &p)
     {
+        let scrim = el()
+            .key("drawer-scrim")
+            .grow(1.0)
+            .h_full()
+            .fill(p.shadow_color(if p.dark { 0.45 } else { 0.18 }))
+            .on_press(|st: &mut UiState| st.connections.selected_id = None);
         root = root.child(
             el().absolute(SIDEBAR_WIDTH, TOOLBAR_HEIGHT)
                 .w_full()
                 .h_full()
                 .pr(SIDEBAR_WIDTH)
                 .pb(TOOLBAR_HEIGHT)
-                .child(
-                    row()
-                        .w_full()
-                        .h_full()
-                        .child(
-                            el().key("drawer-scrim")
-                                .grow(1.0)
-                                .h_full()
-                                .fill(p.shadow_color(if p.dark { 0.45 } else { 0.18 }))
-                                .on_press(|st: &mut UiState| {
-                                    st.connections.selected_id = None;
-                                }),
-                        )
-                        .child(drawer),
-                ),
+                .child(row().w_full().h_full().child(scrim).child(drawer)),
         );
     }
 
     // Stats usage estimation config modal (scrims avoid macOS traffic lights in top-left 84x46pt; Esc handled in on_key)
-    if s.app.page == Page::Stats && s.stats_config_modal_open {
+    if modal_blur {
         root = root
             .child(
                 el().key("stats-modal-scrim-top")
                     .pin(Some(84.0), Some(0.0), Some(0.0), None)
                     .h(46.0)
                     .fill(p.shadow_color(if p.dark { 0.48 } else { 0.20 }))
-                    .on_press(|st: &mut UiState| st.close_stats_usage_modal()),
+                    .on_press(UiState::close_stats_usage_modal),
             )
             .child(pages::stats::usage_config_modal(s, &p));
     }
@@ -211,101 +174,78 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
         );
     }
 
-    if s.app.page == Page::Settings
-        && let Some(dialog) = pages::settings::delete_confirmation(s, &p)
-    {
-        root = root.child(dialog);
+    if s.app.page == Page::Settings {
+        root = root.children(pages::settings::delete_confirmation(s, &p));
     }
     root.on_drop_files(crate::on_drop_files)
 }
 
 const NAV_ITEM_HEIGHT: f32 = 34.0;
 const NAV_ITEM_GAP: f32 = 2.0;
-const NAV_SECTION_HEIGHT: f32 = 34.0;
 const NAV_INDICATOR_WIDTH: f32 = 2.5;
 const NAV_INDICATOR_HEIGHT: f32 = 16.0;
 const NAV_INDICATOR_TOP_OFFSET: f32 = (NAV_ITEM_HEIGHT - NAV_INDICATOR_HEIGHT) * 0.5;
-
-fn nav_item_y(page: Page) -> f32 {
-    let slot = match page {
-        Page::Overview => 0,
-        Page::Proxies => 1,
-        Page::Connections => 2,
-        Page::Stats => 3,
-        // Slot 4 is the "工具" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
-        Page::Rules => 5,
-        Page::Dns => 6,
-        Page::Logs => 7,
-        // Slot 8 is the "偏好" section header (NAV_SECTION_HEIGHT == NAV_ITEM_HEIGHT).
-        Page::Settings => 9,
-    };
-    slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)
-}
 
 fn open_app_update_settings(st: &mut UiState, tx: &mut Tx) {
     st.go(Page::Settings);
     tx.scroll_center(pages::settings::APP_UPDATE_ROW_KEY);
 }
 
-fn sidebar_update_pill_key(status: &AppUpdateStatus) -> (u8, &str) {
-    match status {
-        AppUpdateStatus::ReadyToRestart { version, .. } => (1, version.as_str()),
-        AppUpdateStatus::ManualDownloadRequired { version, .. } => (2, version.as_str()),
-        _ => (0, ""),
-    }
-}
-
-fn sidebar(s: &UiState, p: &Palette) -> El {
+fn sidebar(s: &UiState, p: &Palette, leaf_count: usize, scale: f32) -> El {
+    let app = &s.app;
+    let update = pending_update(&app.app_update).map(|u| (u.version, u.manual_url.is_some()));
     let version = (
-        (p.dark, p.translucent, p.appearance_matched),
-        s.app.page,
-        (
-            s.app.proxies.leaf_node_count(),
-            s.app.connections.connections.len(),
-            s.app.rules.rules.len(),
-        ),
-        (
-            std::mem::discriminant(&s.app.core_status),
-            s.app.core_status_label(),
-        ),
-        (
-            s.app.uptime_secs,
-            s.app.current_down_bps,
-            s.app.current_up_bps,
-        ),
-        sidebar_update_pill_key(&s.app.app_update),
+        (p.appearance_key(), scale.to_bits()),
+        app.page,
+        leaf_count,
+        app.connections.connections.len(),
+        app.rules.rules.len(),
+        std::mem::discriminant(&app.core_status),
+        app.core_status_label(),
+        app.uptime_secs,
+        app.current_down_bps,
+        app.current_up_bps,
+        update,
     );
-    memo("sidebar-panel", version, || sidebar_inner(s, p))
+    memo("sidebar-panel", version, || {
+        sidebar_inner(s, p, leaf_count, update, scale)
+    })
 }
 
-fn sidebar_inner(s: &UiState, p: &Palette) -> El {
+fn sidebar_inner(
+    s: &UiState,
+    p: &Palette,
+    leaf_count: usize,
+    update: Option<(&str, bool)>,
+    scale: f32,
+) -> El {
     #[cfg(test)]
     SIDEBAR_BUILDS.with(|c| c.set(c.get() + 1));
-    let nav_btn = |page: Page, ic: &'static rune::Icon, badge: Option<String>| {
+    let nav_btn = |page: Page| {
+        let (ic, count) = match page {
+            Page::Overview => (&icons::OVERVIEW, 0),
+            Page::Proxies => (&icons::PROXIES, leaf_count),
+            Page::Connections => (&icons::CONNECTIONS, s.app.connections.connections.len()),
+            Page::Stats => (&icons::STATS, 0),
+            Page::Rules => (&icons::RULES, s.app.rules.rules.len()),
+            Page::Dns => (&icons::DNS, 0),
+            Page::Logs => (&icons::LOGS, 0),
+            Page::Settings => (&icons::SETTINGS, 0),
+        };
         let active = s.app.page == page;
-        let mut r = row()
+        let ink = if active { p.ink } else { p.ink2 };
+        let mut r = full_row(10.0)
             .key(format!("nav-{page:?}"))
-            .w_full()
             .h(NAV_ITEM_HEIGHT)
             .px(10.0)
-            .radius(6.0)
-            .continuous_corners()
-            .items_center()
-            .gap(10.0)
+            .rounded(6.0)
             .motion(motion::CONTROL)
-            .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-            .press_scale(0.98)
-            .cursor(Cursor::Pointer)
+            .pressable(0.98)
             .on_press(move |st: &mut UiState| st.go(page))
             .child(icon(ic, 16.0).color(if active { p.accent } else { p.ink2 }))
-            .child(
-                text(page.title())
-                    .font(sans(13.0, 500.0))
-                    .color(if active { p.ink } else { p.ink2 })
-                    .grow(1.0),
-            );
-        if let Some(b) = badge {
-            r = r.child(text(b).font(mono(11.0, 400.0)).color(p.ink3));
+            .child(p.title(page.title()).color(ink).grow(1.0));
+        if count > 0 {
+            r = r.child(p.mono_caption(format_count(count as u64)));
         }
         if !active {
             r = r.hover(p.nav_hover);
@@ -315,13 +255,26 @@ fn sidebar_inner(s: &UiState, p: &Palette) -> El {
 
     let nav_section = |label: &'static str| {
         el().w_full()
-            .h(NAV_SECTION_HEIGHT)
+            .h(NAV_ITEM_HEIGHT)
             .pt(14.0)
             .pb(6.0)
             .pl(10.0)
-            .child(text(label).font(sans(11.0, 400.0)).color(p.ink3))
+            .child(p.caption(label))
     };
 
+    let section = |page| match page {
+        Page::Rules => Some("工具"),
+        Page::Settings => Some("偏好"),
+        _ => None,
+    };
+    let mut slot = 0usize;
+    for page in Page::ALL {
+        slot += usize::from(section(page).is_some());
+        if page == s.app.page {
+            break;
+        }
+        slot += 1;
+    }
     // Single persistent selection pill + accent bar painted under nav items so switching pages
     // glides smoothly on `motion::INDICATOR` without unmounting/remounting (`pop-in`/`pop-out`
     // or `appear-then-jump`) or detaching the bar from the active highlight.
@@ -333,207 +286,56 @@ fn sidebar_inner(s: &UiState, p: &Palette) -> El {
         .absolute(0.0, NAV_INDICATOR_TOP_OFFSET)
         .a11y_hidden();
     let active_pill = el()
-        .key("nav-active-bg")
-        .w_full()
+        .full_width("nav-active-bg")
         .h(NAV_ITEM_HEIGHT)
-        .radius(6.0)
-        .continuous_corners()
+        .rounded(6.0)
         .fill(p.nav_active)
-        .absolute(0.0, nav_item_y(s.app.page))
+        .absolute(0.0, slot as f32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP))
         .motion(motion::INDICATOR)
         .a11y_hidden()
         .child(bar);
 
-    let leaf_count = s.app.proxies.leaf_node_count();
-    let conn_count = s.app.connections.connections.len();
-    let rule_count = s.app.rules.rules.len();
+    let mut nav_group = stack(NAV_ITEM_GAP).key("sidebar-nav").child(active_pill);
+    for page in Page::ALL {
+        if let Some(title) = section(page) {
+            nav_group = nav_group.child(nav_section(title));
+        }
+        nav_group = nav_group.child(nav_btn(page));
+    }
 
-    let nav_group = col()
-        .key("sidebar-nav")
-        .w_full()
-        .gap(NAV_ITEM_GAP)
-        .child(active_pill)
-        .child(nav_btn(Page::Overview, &icons::OVERVIEW, None))
-        .child(nav_btn(
-            Page::Proxies,
-            &icons::PROXIES,
-            (leaf_count > 0).then(|| format_count(leaf_count as u64)),
-        ))
-        .child(nav_btn(
-            Page::Connections,
-            &icons::CONNECTIONS,
-            (conn_count > 0).then(|| format_count(conn_count as u64)),
-        ))
-        .child(nav_btn(Page::Stats, &icons::STATS, None))
-        .child(nav_section("工具"))
-        .child(nav_btn(
-            Page::Rules,
-            &icons::RULES,
-            (rule_count > 0).then(|| format_count(rule_count as u64)),
-        ))
-        .child(nav_btn(Page::Dns, &icons::DNS, None))
-        .child(nav_btn(Page::Logs, &icons::LOGS, None))
-        .child(nav_section("偏好"))
-        .child(nav_btn(Page::Settings, &icons::SETTINGS, None));
-
-    let dot_color = match &s.app.core_status {
-        CoreStatus::Running { .. } => p.good,
+    let (dot_color, busy) = match &s.app.core_status {
+        CoreStatus::Running { .. } => (p.good, false),
         CoreStatus::Starting { .. }
         | CoreStatus::Backoff { .. }
         | CoreStatus::Upgrading { .. }
-        | CoreStatus::RollingBack { .. } => p.warn,
-        CoreStatus::GaveUp { .. } => p.bad,
-        CoreStatus::Stopped => p.ink3,
+        | CoreStatus::RollingBack { .. } => (p.warn, true),
+        CoreStatus::GaveUp { .. } => (p.bad, false),
+        CoreStatus::Stopped => (p.ink3, false),
     };
-
-    let core_busy = s.app.update_restore.is_active()
-        || matches!(
-            s.app.core_status,
-            CoreStatus::Starting { .. }
-                | CoreStatus::Backoff { .. }
-                | CoreStatus::Upgrading { .. }
-                | CoreStatus::RollingBack { .. }
-        );
-    let mut core_dot = el().size(6.0, 6.0).radius(3.0).fill(dot_color);
-    if core_busy {
-        core_dot = core_dot.looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0));
+    let mut core_dot = dot(6.0, dot_color);
+    if busy || s.app.update_restore.is_active() {
+        core_dot = core_dot.looping(BUSY_PULSE);
     }
 
     let (core_top, core_bot) = p.sidebar_card_surface_colors();
-    let core_card = col()
-        .w_full()
+    let core_card = stack(10.0)
         .padding(12.0)
-        .gap(10.0)
-        .radius(10.0)
-        .continuous_corners()
+        .rounded(10.0)
         .gradient(core_top, core_bot)
         .border_gradient(1.0, p.card_top_border(), p.line)
-        .box_shadow(rune::Shadow {
-            x: 0.0,
-            y: 1.0,
-            blur: 0.0,
-            spread: 0.0,
-            color: p.card_top_highlight(),
-            inset: true,
-        })
+        .box_shadow(crate::layout::card_highlight(p))
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
+            full_row(8.0)
                 .child(core_dot)
-                .child(
-                    text(s.app.core_status_label())
-                        .font(sans(12.0, 400.0))
-                        .color(p.ink2)
-                        .grow(1.0),
-                )
-                .child(
-                    text(format_uptime(s.app.uptime_secs))
-                        .font(mono(11.0, 400.0))
-                        .color(p.ink3),
-                ),
+                .child(p.detail(s.app.core_status_label()).grow(1.0))
+                .child(p.mono_caption(format_uptime(s.app.uptime_secs))),
         )
         .child(
-            row()
-                .w_full()
-                .pt(10.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], p.line)
-                .gap(8.0)
-                .instant_changes()
-                .motion_intent(MotionIntent::STEP)
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(text("下载").font(sans(11.0, 400.0)).color(p.ink3))
-                        .child(
-                            text(format_rate_inline(s.app.current_down_bps))
-                                .font(mono(12.0, 500.0))
-                                .color(p.ink),
-                        ),
-                )
-                .child(
-                    col()
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(text("上传").font(sans(11.0, 400.0)).color(p.ink3))
-                        .child(
-                            text(format_rate_inline(s.app.current_up_bps))
-                                .font(mono(12.0, 500.0))
-                                .color(p.ink),
-                        ),
-                ),
+            row_strip(8.0)
+                .section_break(10.0, p)
+                .live_value()
+                .children(rate_columns(s, p, true)),
         );
-
-    let update_pill = match &s.app.app_update {
-        AppUpdateStatus::ReadyToRestart { version, .. } => Some(
-            row()
-                .key("sb-app-update-pill")
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .mb(8.0)
-                .gap(8.0)
-                .radius(8.0)
-                .continuous_corners()
-                .items_center()
-                .fill(p.accent_soft)
-                .border(1.0, p.accent_line)
-                .hover(p.nav_active)
-                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-                .press_scale(0.97)
-                .transition(
-                    Transition::offset(0.0, 8.0)
-                        .combined(Transition::opacity())
-                        .springs(motion::OVERLAY_SPRINGS),
-                )
-                .cursor(Cursor::Pointer)
-                .on_press_tx(open_app_update_settings)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(p.accent_fill)
-                        .looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0)),
-                )
-                .child(
-                    text(format!("v{version} 更新就绪"))
-                        .font(sans(12.0, 500.0))
-                        .color(p.accent_text)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.accent_text)),
-        ),
-        AppUpdateStatus::ManualDownloadRequired { version, .. } => Some(
-            row()
-                .key("sb-app-update-pill")
-                .w_full()
-                .h(32.0)
-                .px(10.0)
-                .mb(8.0)
-                .gap(8.0)
-                .radius(8.0)
-                .items_center()
-                .fill(p.warn_soft)
-                .border(1.0, p.warn.alpha(0.45))
-                .hover(p.nav_active)
-                .cursor(Cursor::Pointer)
-                .on_press_tx(open_app_update_settings)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.warn))
-                .child(
-                    text(format!("发现新版本 v{version}"))
-                        .font(sans(12.0, 500.0))
-                        .color(p.warn_ink)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(p.warn_ink)),
-        ),
-        _ => None,
-    };
 
     let mut side = col()
         .key("sidebar-panel")
@@ -555,212 +357,156 @@ fn sidebar_inner(s: &UiState, p: &Palette) -> El {
     side = side
         .child(el().w_full().h(46.0).window_drag())
         .child(
-            row()
-                .w_full()
+            full_row(10.0)
                 .px(8.0)
                 .pt(6.0)
                 .pb(16.0)
-                .items_center()
-                .gap(10.0)
-                .child(brand_mark(p, 28.0))
-                .child(text("Meowoo").font(sans(15.0, 600.0)).color(p.ink)),
+                .child(brand_mark(28.0, scale))
+                .child(p.heading("Meowoo")),
         )
         .child(nav_group)
         .child(el().grow(1.0));
-    if let Some(pill_el) = update_pill {
-        side = side.child(pill_el);
-    }
-    side.child(core_card)
+    side.children(update.map(|(version, manual)| update_pill(version, manual, p)))
+        .child(core_card)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolbarTunDot {
-    None,
-    Busy,
-    Warn,
-}
-
-fn toolbar_tun_dot(tun_status: &TunStatus, helper_service: HelperServiceState) -> ToolbarTunDot {
-    if tun_status.is_busy() || helper_service.is_busy() {
-        ToolbarTunDot::Busy
-    } else if matches!(
-        tun_status,
-        TunStatus::BlockedByOther { .. } | TunStatus::HelperVersionMismatch { .. }
-    ) {
-        ToolbarTunDot::Warn
+fn update_pill(version: &str, manual: bool, p: &Palette) -> El {
+    let mut pill = full_row(8.0)
+        .key("sb-app-update-pill")
+        .h(32.0)
+        .px(10.0)
+        .mb(8.0)
+        .hover(p.nav_active)
+        .on_press_tx(open_app_update_settings);
+    let (title, ink, indicator) = if manual {
+        pill = pill
+            .framed(8.0, p.warn_soft, p.warn.alpha(0.45))
+            .cursor(Cursor::Pointer);
+        let title = format!("发现新版本 v{version}");
+        (title, p.warn_ink, dot(6.0, p.warn))
     } else {
-        ToolbarTunDot::None
-    }
+        pill = pill
+            .rounded_frame(8.0, p.accent_soft, p.accent_line)
+            .pressable(0.97)
+            .transition(crate::layout::slide_in(8.0));
+        let pulse = dot(6.0, p.accent_fill).looping(LoopSpec::opacity(1.6, 0.0, 0.35, 1.0));
+        (format!("v{version} 更新就绪"), p.accent_text, pulse)
+    };
+    pill.child(indicator)
+        .child(p.label(title).color(ink).truncate().flexible())
+        .child(icon(&icons::CHEVRON_RIGHT, 12.0).color(ink))
+}
+
+const BUSY_PULSE: LoopSpec = LoopSpec::opacity(1.1, 0.0, 0.30, 1.0);
+
+fn toolbar_item(key: impl Into<String>, item: El) -> El {
+    item.key(key).motion(Spring::NONE)
 }
 
 fn proxy_toggles(s: &UiState, p: &Palette) -> El {
-    let sys_on = s.app.system_proxy.is_ours();
-    let sys_other = s.app.system_proxy.other_app_endpoint().is_some();
-
-    let mut sysproxy_cluster = row()
-        .key("tb-sysproxy-cluster")
-        .items_center()
-        .gap(6.0)
-        .motion(Spring::NONE);
-    if sys_other {
-        sysproxy_cluster = sysproxy_cluster.child(
-            el().key("tb-sysproxy-conflict-dot")
-                .size(6.0, 6.0)
-                .radius(3.0)
-                .fill(p.warn)
-                .motion(Spring::NONE),
-        );
+    if let Some(message) = s.app.update_restore_message() {
+        return inline_row(8.0)
+            .key("tb-update-restore")
+            .child(dot(6.0, p.accent).looping(BUSY_PULSE))
+            .child(p.label(message));
     }
-    sysproxy_cluster = sysproxy_cluster
-        .child(
-            text("系统代理")
-                .key("tb-sysproxy-label")
-                .font(sans(12.0, 500.0))
-                .color(p.ink2)
-                .motion(Spring::NONE),
+    let cluster = |key: &str, label, on, status: Option<El>, action: fn(&mut UiState)| {
+        let switch = switch_control(key, on, false, p, action);
+        let item = |suffix: &str, el| toolbar_item([key, suffix].concat(), el);
+        item("-cluster", inline_row(6.0))
+            .children(status.map(|d| d.motion(Spring::NONE)))
+            .child(item("-label", p.label(label)))
+            .child(item("-slot", el()).child(switch))
+    };
+    let proxy = &s.app.system_proxy;
+    let conflict = proxy
+        .other_app_endpoint()
+        .map(|_| dot(6.0, p.warn).key("tb-sysproxy-conflict-dot"));
+    let status = if s.tun_busy() {
+        Some(
+            dot(6.0, p.accent)
+                .key("tb-tun-busy-dot")
+                .looping(BUSY_PULSE),
         )
-        .child(
-            el().key("tb-sysproxy-slot")
-                .motion(Spring::NONE)
-                .child(switch_control("tb-sysproxy", sys_on, false, p, |st| {
-                    st.dispatch(UiCommand::ToggleSystemProxy);
-                })),
-        );
+    } else if s.tun_warning() {
+        Some(dot(6.0, p.warn).key("tb-tun-warn-dot"))
+    } else {
+        None
+    };
+    let sys = cluster(
+        "tb-sysproxy",
+        "系统代理",
+        proxy.is_ours(),
+        conflict,
+        UiState::toggle_system_proxy,
+    );
+    let tun = cluster(
+        "tb-tun",
+        "TUN",
+        s.app.tun_status.is_active(),
+        status,
+        UiState::toggle_tun,
+    );
+    toolbar_item("tb-proxy-toggles", inline_row(12.0))
+        .child(sys)
+        .child(tun)
+}
 
-    let tun_on = s.app.tun_status.is_active();
-    let tun_dot = toolbar_tun_dot(&s.app.tun_status, s.app.helper_service);
-
-    let mut tun_cluster = row()
-        .key("tb-tun-cluster")
-        .items_center()
-        .gap(6.0)
-        .motion(Spring::NONE);
-    match tun_dot {
-        ToolbarTunDot::Warn => {
-            tun_cluster = tun_cluster.child(
-                el().key("tb-tun-warn-dot")
-                    .size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(p.warn)
-                    .motion(Spring::NONE),
-            );
-        }
-        ToolbarTunDot::Busy => {
-            tun_cluster = tun_cluster.child(
-                el().key("tb-tun-busy-dot")
-                    .size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(p.accent)
-                    .looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0))
-                    .motion(Spring::NONE),
-            );
-        }
-        ToolbarTunDot::None => {}
-    }
-    tun_cluster = tun_cluster
-        .child(
-            text("TUN")
-                .key("tb-tun-label")
-                .font(sans(12.0, 500.0))
-                .color(p.ink2)
-                .motion(Spring::NONE),
-        )
-        .child(
-            el().key("tb-tun-slot")
-                .motion(Spring::NONE)
-                .child(switch_control("tb-tun", tun_on, false, p, |st| {
-                    if !st.app.tun_status.is_busy() && !st.app.helper_service.is_busy() {
-                        st.dispatch(UiCommand::ToggleTun);
-                    }
-                })),
-        );
-
-    row()
-        .key("tb-proxy-toggles")
-        .items_center()
-        .gap(12.0)
-        .motion(Spring::NONE)
-        .child(sysproxy_cluster)
-        .child(tun_cluster)
+fn rate_columns(s: &UiState, p: &Palette, compact: bool) -> [El; 2] {
+    let (gap, caption, value_size) = if compact {
+        (2.0, sans(11.0, 400.0), 12.0)
+    } else {
+        (6.0, sans(12.0, 500.0), 21.0)
+    };
+    [
+        ("下载", s.app.current_down_bps),
+        ("上传", s.app.current_up_bps),
+    ]
+    .map(|(label, speed)| {
+        let rate = format_rate_inline(speed);
+        col()
+            .grow(1.0)
+            .gap(gap)
+            .child(styled_text(label, caption, p.ink3))
+            .child(styled_text(rate, mono(value_size, 500.0), p.ink))
+    })
 }
 
 fn privacy_summary(s: &UiState, p: &Palette) -> El {
-    let rate = |label: &str, speed| {
-        col()
-            .grow(1.0)
-            .gap(6.0)
-            .child(text(label).font(sans(12.0, 500.0)).color(p.ink3))
-            .child(
-                text(format_rate_inline(speed))
-                    .font(mono(21.0, 500.0))
-                    .color(p.ink),
-            )
+    let title = split_row(0.0)
+        .child(styled_text("Meowoo", sans(21.0, 600.0), p.ink))
+        .child(p.tonal("privacy-end", "退出隐私模式", |st| {
+            st.dispatch(UiCommand::SetPrivacyMode(false));
+        }));
+    let route = route_summary(s, || crate::state::has_leaf_nodes(&s.app));
+    let note = if s.privacy_unconfirmed {
+        "当前窗口已遮蔽。尚未确认隐私偏好已保存，截图前请检查菜单栏。".to_owned()
+    } else {
+        let count = s.app.connections.connections.len();
+        format!("{count} 条活跃连接 · 已隐藏地址、订阅、节点和消息详情")
     };
+    let summary = col()
+        .padding(24.0)
+        .gap(18.0)
+        .child(title)
+        .child(styled_text(route, sans(14.0, 500.0), p.ink2).wrap())
+        .child(row_strip(12.0).children(rate_columns(s, p, false)))
+        .child(p.note(note).wrap())
+        .in_page_card("privacy-summary", p)
+        .max_w(600.0);
     col()
-        .key("privacy-root")
-        .w_full()
+        .full_width("privacy-root")
         .h_full()
         .fill(p.win)
         .center()
         .padding(18.0)
-        .child(
-            crate::widgets::card(p)
-                .key("privacy-summary")
-                .w_full()
-                .padding(24.0)
-                .gap(18.0)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .child(text("Meowoo").font(sans(21.0, 600.0)).color(p.ink))
-                        .child(crate::widgets::button_tonal(
-                            "privacy-end",
-                            None,
-                            "退出隐私模式",
-                            p,
-                            |st| {
-                                st.dispatch(UiCommand::SetPrivacyMode(false));
-                            },
-                        )),
-                )
-                .child(
-                    text(format!("{} · {}模式", route_status(s), s.app.mode.label()))
-                        .font(sans(14.0, 500.0))
-                        .color(p.ink2)
-                        .wrap(),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .child(rate("下载", s.app.current_down_bps))
-                        .child(rate("上传", s.app.current_up_bps)),
-                )
-                .child(
-                    text(if s.privacy_unconfirmed {
-                        "当前窗口已遮蔽。尚未确认隐私偏好已保存，截图前请检查菜单栏。".to_owned()
-                    } else {
-                        format!(
-                            "{} 条活跃连接 · 已隐藏地址、订阅、节点和消息详情",
-                            s.app.connections.connections.len()
-                        )
-                    })
-                    .font(sans(12.0, 400.0))
-                    .color(p.ink3)
-                    .wrap(),
-                )
-                .into_el()
-                .max_w(600.0),
-        )
+        .child(summary)
 }
 
-pub(crate) fn route_status(s: &UiState) -> &'static str {
-    if !s.app.core_is_serving() {
-        return s.app.core_status.status_label();
-    }
-    if s.app.tun_status.is_active() {
+fn route_summary(s: &UiState, has_nodes: impl FnOnce() -> bool) -> String {
+    let status = if !s.app.core_is_serving() {
+        s.app.core_status.status_label()
+    } else if s.app.tun_status.is_active() {
         if s.app.system_proxy.is_ours() {
             "TUN 与系统代理已开启"
         } else {
@@ -770,45 +516,27 @@ pub(crate) fn route_status(s: &UiState) -> &'static str {
         "系统代理已开启"
     } else if s.app.system_proxy.other_app_endpoint().is_some() {
         "系统代理由其他应用管理"
-    } else if s.app.settings.subscriptions.is_empty() && s.app.proxies.leaf_node_count() == 0 {
+    } else if s.app.settings.subscriptions.is_empty() && !has_nodes() {
         "未添加订阅 · 仅本地端口"
     } else {
         "仅本地端口 · 未接管系统流量"
-    }
+    };
+    format!("{status} · {}模式", s.app.mode.label())
 }
 
-fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
+fn toolbar(s: &UiState, p: &Palette, leaf_count: usize, group_count: usize) -> El {
+    let dark = p.dark;
     let subtitle = match s.app.page {
-        Page::Overview => {
-            if s.app.update_restore == meowoo_model::UpdateRestore::WaitingForPort {
-                "端口释放后将自动恢复".into()
-            } else if s.app.update_restore.is_active() {
-                "正在确认代理状态".into()
-            } else if s.app.core_status.is_running() {
-                format!("{} · {}模式", route_status(s), s.app.mode.label())
-            } else {
-                s.app.core_status.status_label().into()
-            }
+        Page::Overview if s.app.update_restore == meowoo_model::UpdateRestore::WaitingForPort => {
+            "端口释放后将自动恢复".into()
         }
-        Page::Proxies => {
-            let leaf_count = s.app.proxies.leaf_node_count();
-            if leaf_count == 0 {
-                "尚未添加节点 · 流量全部直连".into()
-            } else {
-                format!(
-                    "{} 个策略组 · {} 个节点",
-                    s.app.proxies.visible_groups().len(),
-                    leaf_count
-                )
-            }
-        }
-        Page::Connections => {
-            if s.connections.paused {
-                "已暂停更新".into()
-            } else {
-                "实时更新".into()
-            }
-        }
+        Page::Overview if s.app.update_restore.is_active() => "正在确认代理状态".into(),
+        Page::Overview if s.app.core_status.is_running() => route_summary(s, || leaf_count > 0),
+        Page::Overview => s.app.core_status.status_label().into(),
+        Page::Proxies if leaf_count == 0 => "尚未添加节点 · 流量全部直连".into(),
+        Page::Proxies => format!("{group_count} 个策略组 · {leaf_count} 个节点"),
+        Page::Connections if s.connections.paused => "已暂停更新".into(),
+        Page::Connections => "实时更新".into(),
         Page::Stats => match s.app.stats.tab {
             StatsTab::Split => format!("分流统计 · 保留最近 {STATS_RETENTION_DAYS} 天"),
             StatsTab::Usage => "订阅用量 · 消耗与周期外推".into(),
@@ -824,136 +552,45 @@ fn toolbar(s: &UiState, p: &Palette, dark: bool) -> El {
         Page::Settings => String::new(),
     };
 
-    let mode_seg = seg_container(
-        "main:mode-seg",
-        p,
-        vec![
-            seg_item(
-                "tb-rule",
-                "规则",
-                s.app.mode == OutboundMode::Rule,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Rule);
-                },
-            ),
-            seg_item(
-                "tb-global",
-                "全局",
-                s.app.mode == OutboundMode::Global,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Global);
-                },
-            ),
-            seg_item(
-                "tb-direct",
-                "直连",
-                s.app.mode == OutboundMode::Direct,
-                p,
-                |st| {
-                    st.set_mode(OutboundMode::Direct);
-                },
-            ),
-        ],
-    )
-    .motion(Spring::NONE);
-
-    let proxy_toggles = if let Some(message) = s.app.update_restore_message() {
-        row()
-            .key("tb-update-restore")
-            .items_center()
-            .gap(8.0)
-            .child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(p.accent)
-                    .looping(LoopSpec::opacity(1.1, 0.0, 0.30, 1.0)),
-            )
-            .child(text(message).font(sans(12.0, 500.0)).color(p.ink2))
+    let (label, key, glyph) = if dark {
+        ("切换到浅色模式", "tb-icon-sun", &icons::SUN)
     } else {
-        proxy_toggles(s, p)
+        ("切换到深色模式", "tb-icon-moon", &icons::MOON)
     };
-
-    let appearance_cluster = row()
-        .key("tb-appearance")
-        .items_center()
-        .gap(4.0)
-        .motion(Spring::NONE)
-        .child(
-            el().key("tb-theme")
-                .role("button")
-                .label(if dark {
-                    "切换到浅色模式"
-                } else {
-                    "切换到深色模式"
-                })
-                .size(28.0, 28.0)
-                .radius(7.0)
-                .continuous_corners()
-                .hover(p.nav_active)
-                .hover_motion(motion::HOVER_IN, motion::HOVER_OUT)
-                .press_scale(0.92)
-                .cursor(Cursor::Pointer)
-                .center()
-                .on_press(move |st: &mut UiState| st.toggle_theme(dark))
-                .child(
-                    el().key(if dark { "tb-icon-sun" } else { "tb-icon-moon" })
-                        .center()
-                        .transition(
-                            Transition::scale(0.65)
-                                .combined(Transition::opacity())
-                                .springs(motion::OVERLAY_SPRINGS),
-                        )
-                        .child(
-                            icon(if dark { &icons::SUN } else { &icons::MOON }, 15.0).color(p.ink2),
-                        ),
-                ),
-        );
-
-    let mut header = row()
-        .key("tb-header")
-        .grow(1.0)
-        .min_w(0.0)
-        .items_center()
-        .gap(10.0)
-        .motion(Spring::NONE)
-        .child(
-            text(s.app.page.title())
-                .key("tb-title")
-                .font(sans(15.0, 600.0))
-                .color(p.ink)
-                .motion(Spring::NONE),
-        );
+    let theme_icon = el()
+        .key(key)
+        .center()
+        .transition(overlay_transition(Transition::scale(0.65)))
+        .child(icon(glyph, 15.0).color(p.ink2));
+    let theme = p
+        .icon_button("tb-theme", label, 28.0)
+        .hover(p.nav_active)
+        .continuous_corners()
+        .pressable(0.92)
+        .on_press(move |st: &mut UiState| st.toggle_theme(dark))
+        .child(theme_icon);
+    let mut header = toolbar_item("tb-header", inline_row(10.0).flexible())
+        .child(toolbar_item("tb-title", p.heading(s.app.page.title())));
     if !subtitle.is_empty() {
-        header = header.child(
-            text(subtitle)
-                .key("tb-subtitle")
-                .font(sans(12.0, 400.0))
-                .color(p.ink3)
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .motion(Spring::NONE),
-        );
+        header = header.child(toolbar_item(
+            "tb-subtitle",
+            p.note(subtitle).truncate_to_fit().shrink(),
+        ));
     }
-
-    let mut tb = row()
+    let divider = || el().size(1.0, 20.0).fill(p.line2);
+    let mut tb = full_row(10.0)
         .key("toolbar")
-        .w_full()
         .h(TOOLBAR_HEIGHT)
         .px(24.0)
-        .gap(10.0)
-        .items_center()
         .fill(p.win.alpha(p.toolbar_alpha()))
-        .border_sides([0.0, 0.0, 1.0, 0.0], p.line)
+        .bottom_divider(p)
         .window_drag()
         .child(header)
-        .child(mode_seg)
-        .child(el().size(1.0, 20.0).fill(p.line2))
-        .child(proxy_toggles)
-        .child(el().size(1.0, 20.0).fill(p.line2))
-        .child(appearance_cluster);
+        .child(mode_switch(s.app.mode, false, p).motion(Spring::NONE))
+        .child(divider())
+        .child(proxy_toggles(s, p))
+        .child(divider())
+        .child(toolbar_item("tb-appearance", inline_row(4.0)).child(theme));
     if !p.translucent {
         tb = tb.backdrop_blur(10.0);
     }

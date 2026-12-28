@@ -9,7 +9,8 @@ use std::time::Duration;
 use thiserror::Error;
 
 use crate::util::{
-    atomic_write_no_symlink, has_app_translocation_component, run_command_with_timeout, xml_escape,
+    atomic_write_no_symlink, has_app_translocation_component, launchd_plist,
+    run_command_with_timeout,
 };
 
 const PLIST_NAME: &str = "app.meowoo.plist";
@@ -37,11 +38,7 @@ pub fn set_launch_at_login(enabled: bool) -> Result<(), LoginItemError> {
         return Ok(());
     };
     let dir = PathBuf::from(home).join("Library/LaunchAgents");
-    let exe = if enabled {
-        Some(std::env::current_exe()?)
-    } else {
-        None
-    };
+    let exe = enabled.then(std::env::current_exe).transpose()?;
     set_launch_at_login_in_dir(&dir, exe.as_deref(), enabled)
 }
 
@@ -77,26 +74,8 @@ fn render_login_item_plist(exe: &Path) -> Result<String, LoginItemError> {
     let exe_str = exe.to_str().filter(|s| !s.is_empty()).ok_or_else(|| {
         LoginItemError::InvalidConfig("executable path is empty or non-UTF-8".into())
     })?;
-    let escaped_exe =
-        xml_escape(exe_str).map_err(|err| LoginItemError::InvalidConfig(err.to_string()))?;
-    Ok(format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>app.meowoo</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>{escaped_exe}</string>
-    <string>--background</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-"#
-    ))
+    launchd_plist("app.meowoo", &[exe_str, "--background"], "")
+        .map_err(|err| LoginItemError::InvalidConfig(err.to_string()))
 }
 
 fn validate_plist_xml(plist_xml: &str) -> Result<(), LoginItemError> {
@@ -109,19 +88,12 @@ fn validate_plist_xml(plist_xml: &str) -> Result<(), LoginItemError> {
         PLUTIL_LINT_TIMEOUT,
     )?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
-            format!("plutil -lint exited with {}", out.status)
-        };
-        Err(LoginItemError::InvalidConfig(detail))
+        return Ok(());
     }
+    let detail = crate::command_diagnostic(&out)
+        .map(|message| message.trim().to_owned())
+        .unwrap_or_else(|| format!("plutil -lint exited with {}", out.status));
+    Err(LoginItemError::InvalidConfig(detail))
 }
 
 #[cfg(test)]
@@ -129,6 +101,132 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn login_item_respects_home_and_the_dev_guard() {
+        const CASE: &str = "MEOWOO_LOGIN_ITEM_TEST_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let home = std::env::current_dir().unwrap().join("home");
+            if case == "no-home" {
+                assert!(std::env::var_os("HOME").is_none());
+                set_launch_at_login(true).unwrap();
+                return;
+            }
+            assert_eq!(std::env::var_os("HOME"), Some(home.into_os_string()));
+            match case.as_str() {
+                "enable" => set_launch_at_login(true).unwrap(),
+                "disable" => set_launch_at_login(false).unwrap(),
+                "dev" => {
+                    for enabled in [false, true] {
+                        assert!(matches!(
+                            set_launch_at_login(enabled),
+                            Err(LoginItemError::DisabledInDev)
+                        ));
+                    }
+                }
+                _ => panic!("unexpected test case: {case}"),
+            }
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        let exe = std::env::current_exe().unwrap();
+        let run = |case: &str| {
+            let mut cmd = Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "login_item::tests::login_item_respects_home_and_the_dev_guard",
+            ])
+            .current_dir(tmp.path())
+            .env(CASE, case)
+            .env("HOME", &home)
+            .env_remove("MEOWOO_DEV");
+            match case {
+                "dev" => {
+                    cmd.env("MEOWOO_DEV", "1");
+                }
+                "no-home" => {
+                    cmd.env_remove("HOME");
+                }
+                _ => {}
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{case}: {out:?}");
+        };
+
+        run("no-home");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+        run("enable");
+        let plist = home.join("Library/LaunchAgents/app.meowoo.plist");
+        let json = crate::util::command_stdout(
+            &mut crate::util::plist_json_command(&plist),
+            PLUTIL_LINT_TIMEOUT,
+        )
+        .unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(config["Label"], "app.meowoo");
+        assert_eq!(
+            config["ProgramArguments"],
+            serde_json::json!([exe, "--background"])
+        );
+        assert_eq!(config["RunAtLoad"], true);
+        let original = b"existing user configuration";
+        fs::write(&plist, original).unwrap();
+        run("dev");
+        assert_eq!(fs::read(&plist).unwrap(), original);
+        run("disable");
+        assert!(!plist.exists());
+    }
+
+    #[test]
+    fn invalid_executables_leave_the_existing_plist_untouched() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let plist = tmp.path().join(PLIST_NAME);
+        fs::write(&plist, b"previous configuration").unwrap();
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/Applications/\xff"));
+        for exe in [
+            None,
+            Some(Path::new("")),
+            Some(non_utf8),
+            Some(Path::new("/bad\x07")),
+        ] {
+            assert!(matches!(
+                set_launch_at_login_in_dir(tmp.path(), exe, true),
+                Err(LoginItemError::InvalidConfig(_))
+            ));
+            assert_eq!(fs::read(&plist).unwrap(), b"previous configuration");
+        }
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn disable_reports_removal_errors_without_deleting_directory_contents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(PLIST_NAME);
+        fs::create_dir(&dir).unwrap();
+        let marker = dir.join("marker");
+        fs::write(&marker, b"keep").unwrap();
+        assert!(matches!(
+            set_launch_at_login_in_dir(tmp.path(), None, false),
+            Err(LoginItemError::Io(err)) if err.kind() != ErrorKind::NotFound
+        ));
+        assert_eq!(fs::read(marker).unwrap(), b"keep");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn malformed_plist_returns_a_trimmed_lint_diagnostic() {
+        let err = validate_plist_xml("<plist><dict></plist>").unwrap_err();
+        let LoginItemError::InvalidConfig(detail) = err else {
+            panic!("unexpected validation error: {err}");
+        };
+        assert!(!detail.is_empty());
+        assert_eq!(detail.trim(), detail);
+    }
 
     #[test]
     fn render_plist_xml_escapes_special_chars_and_passes_plutil_lint() {

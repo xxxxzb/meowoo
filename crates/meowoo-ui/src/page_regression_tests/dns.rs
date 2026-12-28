@@ -102,18 +102,24 @@ fn dns_lookup_explains_empty_or_offline_submissions() {
         mods: Mods::default(),
     });
     rt.frame(0.15);
-    assert_eq!(
-        rt.state.app.toast.as_ref().unwrap().title,
-        "请输入要解析的域名"
-    );
+    let warning =
+        |title: &'static str| Some(ToastNotice::new(ToastLevel::Warning, title, None, None));
+    assert_eq!(rt.state.app.toast, warning("请输入要解析的域名"));
     rt.update(|s, _| {
         s.app.core_status = CoreStatus::Stopped;
         s.dns.query.replace_text("localhost");
     });
     rt.frame(0.2);
     click_key(&mut rt, "dns-query-btn", 0.25);
-    assert_eq!(rt.state.app.toast.as_ref().unwrap().title, "请先启动内核");
+    assert_eq!(rt.state.app.toast, warning("请先启动内核"));
     assert!(rx.try_recv().is_err());
+
+    let (mut rt, rx) = make_runtime(Page::Dns);
+    drop(rx);
+    rt.update(|s, _| s.dns.query.replace_text("localhost"));
+    rt.frame(0.3);
+    click_key(&mut rt, "dns-query-btn", 0.4);
+    assert_eq!(rt.state.app.toast, warning("未能提交 DNS 查询，请重试"));
 }
 
 #[test]
@@ -526,4 +532,174 @@ fn site_diagnosis_uses_bare_hostname_and_discards_late_results() {
     rt.frame(0.5);
     let shown = texts_under_key(&rt, "dns-site-card").join("");
     assert!(shown.contains("HTTP 405") && shown.contains("已收到网站响应"));
+}
+
+#[test]
+fn diagnosis_switch_prefers_last_selectable_hop_then_certain_rule_only() {
+    use meowoo_model::{RuleEntry, diagnosis::SiteDiagnosis};
+    for (dynamic, actual, hops, expected) in [
+        (false, false, vec![], "OpenAI"),
+        (true, false, vec![], "节点选择"),
+        (false, true, vec![], "节点选择"),
+        (
+            false,
+            false,
+            vec!["OpenAI", "节点选择", "DIRECT"],
+            "节点选择",
+        ),
+        (true, true, vec!["节点选择", "OpenAI", "DIRECT"], "OpenAI"),
+    ] {
+        let (mut rt, _) = make_runtime(Page::Dns);
+        rt.update(|s, _| {
+            s.app.mode = OutboundMode::Rule;
+            let rule = |index, kind: &str, payload: &str, proxy: &str| RuleEntry {
+                index,
+                rule_type: kind.into(),
+                payload: payload.into(),
+                proxy: proxy.into(),
+                ..Default::default()
+            };
+            s.app.rules.rules = vec![
+                rule(
+                    0,
+                    if dynamic { "RuleSet" } else { "Domain" },
+                    "other.test",
+                    "DIRECT",
+                ),
+                rule(1, "Domain", "example.test", "OpenAI"),
+                rule(2, "Match", "", "节点选择"),
+            ];
+            s.site_report = Some(SiteDiagnosis {
+                domain: "example.test".into(),
+                rule: actual.then(|| "Domain,example.test".into()),
+                chains: hops.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            });
+        });
+        rt.frame(0.3);
+        let text = texts_under_key(&rt, "dns-site-card").join(" ");
+        let message = match (actual, dynamic) {
+            (true, _) => "同期新连接",
+            (_, true) => "前面有动态条件，仅供参考",
+            _ => "未捕获实际连接",
+        };
+        assert!(text.contains(message), "{text}");
+        click_key(&mut rt, "dns-switch", 0.6);
+        assert_eq!(rt.state.app.page, Page::Proxies);
+        assert_eq!(
+            rt.state.proxy.selected_group.as_deref(),
+            Some(expected),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn cache_card_requires_capability_and_handles_an_empty_fake_ip_pool() {
+    let (mut rt, _) = make_runtime(Page::Dns);
+    rt.update(|s, _| {
+        s.app.capabilities.dns_cache_stats = false;
+        s.app.dns_stats = Some(meowoo_model::DnsCacheStats {
+            entries: 12_345,
+            hit_rate_pct: 92.36,
+            fakeip_used: 512,
+            fakeip_capacity: 1024,
+            fakeip_cidr: "198.19.0.0/22".into(),
+        });
+    });
+    rt.frame(0.1);
+    let hidden = texts_under_key(&rt, "dns-cache-card").join(" ");
+    assert!(hidden.contains("暂未提供") && !hidden.contains("12,345"));
+    rt.update(|s, _| s.app.capabilities.dns_cache_stats = true);
+    rt.frame(0.2);
+    let shown = texts_under_key(&rt, "dns-cache-card");
+    for value in [
+        "12,345",
+        "92.4%",
+        "512 / 1,024",
+        "Fake-IP 地址池 198.19.0.0/22",
+    ] {
+        assert!(shown.iter().any(|text| text == value), "{shown:?}");
+    }
+    rt.update(|s, _| {
+        let stats = s.app.dns_stats.as_mut().unwrap();
+        stats.fakeip_used = 0;
+        stats.fakeip_capacity = 0;
+    });
+    rt.frame(0.3);
+    let empty = texts_under_key(&rt, "dns-cache-card").join(" ");
+    assert!(empty.contains("0 / 0") && empty.contains("92.4%"));
+    assert!(!empty.contains("暂未提供"));
+}
+
+#[test]
+fn offline_diagnosis_does_not_replace_the_last_report_or_queue_a_request() {
+    let (mut rt, rx) = make_runtime(Page::Dns);
+    rt.update(|s, _| {
+        s.site_report = Some(meowoo_model::diagnosis::SiteDiagnosis {
+            domain: "previous.test".into(),
+            ..Default::default()
+        });
+        s.app.core_status = CoreStatus::Stopped;
+        s.dns.query.replace_text("new.test");
+    });
+    rt.frame(0.1);
+    click_key(&mut rt, "dns-diagnose", 0.2);
+    assert!(rx.try_recv().is_err() && rt.state.site_request.is_none());
+    assert_eq!(
+        rt.state.app.toast,
+        Some(ToastNotice::new(
+            ToastLevel::Warning,
+            "请先启动内核",
+            None,
+            None
+        ))
+    );
+    let report = texts_under_key(&rt, "dns-site-card").join(" ");
+    assert!(report.contains("previous.test") && !report.contains("new.test"));
+}
+
+#[test]
+fn diagnosis_distinguishes_dns_success_from_site_reachability_and_route_evidence() {
+    use meowoo_model::diagnosis::{SiteDiagnosis, SiteResult};
+    let (mut rt, _) = make_runtime(Page::Dns);
+    rt.update(|s, _| {
+        s.app.mode = OutboundMode::Rule;
+        s.app.rules.rules.clear();
+        s.site_report = Some(SiteDiagnosis {
+            domain: "example.test".into(),
+            result: SiteResult::Unreachable,
+            dns: Some(meowoo_model::DnsQueryAnswer {
+                name: "example.test".into(),
+                answer: Some("198.18.0.7".into()),
+                is_fake_ip: true,
+                elapsed_ms: 3.8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    });
+    rt.frame(0.1);
+    let failed = texts_under_key(&rt, "dns-site-card").join(" ");
+    assert!(failed.contains("DNS · 198.18.0.7 (Fake-IP) · 4 ms"));
+    assert!(failed.contains("未连通") && failed.contains("检查规则是否拦截"));
+    assert!(failed.contains("未捕获实际连接，无法确定策略"));
+    rt.update(|s, _| {
+        s.app.mode = OutboundMode::Direct;
+        let report = s.site_report.as_mut().unwrap();
+        report.result = SiteResult::Http(204);
+        let dns = report.dns.as_mut().unwrap();
+        dns.answer = Some("192.0.2.7".into());
+        dns.is_fake_ip = false;
+    });
+    rt.frame(0.2);
+    let success = texts_under_key(&rt, "dns-site-card").join(" ");
+    assert!(success.contains("HTTP 204") && success.contains("网站可达"));
+    assert!(success.contains("DNS · 192.0.2.7 · 4 ms") && !success.contains("Fake-IP"));
+    assert!(success.contains("当前直连模式 · 所选出口 DIRECT"));
+    rt.update(|s, _| s.site_report.as_mut().unwrap().result = SiteResult::Timeout);
+    rt.frame(0.3);
+    let timeout = texts_under_key(&rt, "dns-site-card").join(" ");
+    assert!(timeout.contains("请求超时") && timeout.contains("检查当前节点延迟"));
+    assert!(!timeout.contains("网站可达"));
 }

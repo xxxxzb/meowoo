@@ -85,3 +85,66 @@ fn scene_reference_checker_detects_unknown_scene() {
     assert_eq!(extracted, vec!["overview", "definitely-missing-scene"]);
     assert!(!known.contains("definitely-missing-scene"));
 }
+
+#[test]
+fn scene_switches_restore_surface_theme_and_clear_transient_inputs() {
+    let mut ui = UiState::new(AppState::default(), None);
+    for &(name, setup) in crate::SCENES {
+        ui.stats_config_modal_open = true;
+        ui.subscriptions.source_edit.replace_text("stale");
+        ui.connections.selected_id = Some("stale".into());
+        ui.toast_details_open = true;
+        let rev = ui.overview_data_rev();
+        setup(&mut ui);
+
+        let page = match name.split('-').next().unwrap() {
+            "menubar" | "toast" => Page::Overview,
+            "drawer" => Page::Connections,
+            slug => Page::ALL
+                .into_iter()
+                .find(|p| p.scene_name() == slug)
+                .unwrap(),
+        };
+        let light = name.ends_with("-light")
+            || matches!(
+                name,
+                "overview-update-waiting"
+                    | "overview-exit-failures"
+                    | "toast-detail-light-glass"
+                    | "proxies-empty-error"
+                    | "settings-core-checking"
+                    | "settings-core-upgrade-unknown-size"
+                    | "settings-core-authorizing"
+                    | "rules-toolbar-stress-busy"
+            );
+        assert_eq!(ui.app.page, page, "{name}");
+        assert_eq!(ui.menubar_only, name.starts_with("menubar"), "{name}");
+        assert_eq!(
+            ui.app.settings.theme,
+            if light {
+                ThemePreference::Light
+            } else {
+                ThemePreference::Dark
+            },
+            "{name}"
+        );
+        assert_eq!(
+            ui.app.capabilities.dns_cache_stats,
+            name == "dns-caps",
+            "{name}"
+        );
+        assert_eq!(
+            ui.stats_config_modal_open,
+            name == "stats-usage-modal",
+            "{name}"
+        );
+        assert_eq!(
+            ui.connections.selected_id.as_deref(),
+            name.starts_with("drawer").then_some("c2"),
+            "{name}"
+        );
+        assert_ne!(ui.subscriptions.source_edit.text, "stale", "{name}");
+        assert!(!ui.toast_details_open, "{name}");
+        assert_eq!(ui.overview_data_rev(), rev + 1, "{name}");
+    }
+}

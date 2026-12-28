@@ -1,17 +1,19 @@
 //! Backend runtime for background traffic-split sampling, 90-day atomic persistence,
 //! and deduplicated UI summary emission.
 
-use std::io::{BufReader, Read as _};
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::io::{self, BufReader, Read as _};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use jiff::{Timestamp, tz::TimeZone};
 use meowoo_core_client::CoreClient;
 use meowoo_core_manager::paths::atomic_write_private;
+use meowoo_model::traffic_ledger::UsageEdit;
 use meowoo_model::{
-    AppSettings, BillingOffset, OutboundMode, SampledTrafficDelta, StatsUsageConfig,
-    SubscriptionUsageConfig, TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary,
-    TrafficLedger, TrafficSampler, WeightedConnectionSampleOutcome,
+    AppSettings, OutboundMode, SampledTrafficDelta, StatsUsageConfig, SubscriptionUsageConfig,
+    TRAFFIC_LEDGER_SCHEMA_VERSION, TrafficAccountingSummary, TrafficLedger, TrafficSampler,
+    WeightedConnectionSampleOutcome,
 };
 use tracing::warn;
 
@@ -24,13 +26,22 @@ fn offset_at(zone: &TimeZone, unix: u64) -> i32 {
         .map_or(0, |ts| zone.to_offset(ts).seconds())
 }
 
+fn system_offset() -> impl Fn(u64) -> i32 {
+    let zone = TimeZone::system();
+    move |ts| offset_at(&zone, ts)
+}
+
+fn persist(path: &Path, value: &impl serde::Serialize) -> io::Result<()> {
+    atomic_write_private(path, &serde_json::to_vec(value)?)
+}
+
 /// Maximum per-request timeout for background `/connections` and `/statistics` accounting polls.
 pub(crate) const ACCOUNTING_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Shorter timeout used during core stop/teardown so shutdown never stalls if the core is already gone.
 pub(crate) const ACCOUNTING_TEARDOWN_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AccountingCheckpoint {
     sampler: TrafficSampler,
     unassigned_interval: bool,
@@ -51,15 +62,26 @@ pub(crate) struct UsageAlert {
 }
 
 #[derive(PartialEq, Eq)]
-struct SamplePlan {
-    subscription: Option<String>,
-    usage: StatsUsageConfig,
+struct SamplePlan<'a> {
+    subscription: Option<Cow<'a, str>>,
+    usage: Cow<'a, StatsUsageConfig>,
     mode: OutboundMode,
     include_domains: bool,
 }
 
+impl SamplePlan<'_> {
+    fn into_owned(self) -> SamplePlan<'static> {
+        SamplePlan {
+            subscription: self.subscription.map(|s| Cow::Owned(s.into_owned())),
+            usage: Cow::Owned(self.usage.into_owned()),
+            mode: self.mode,
+            include_domains: self.include_domains,
+        }
+    }
+}
+
 pub(crate) struct TrafficSample {
-    plan: SamplePlan,
+    plan: SamplePlan<'static>,
     version: u64,
     sampler: TrafficSampler,
     delta: SampledTrafficDelta,
@@ -67,24 +89,22 @@ pub(crate) struct TrafficSample {
 }
 
 /// Owns the persistent 90-day traffic ledger and live per-core `/connections` sampler.
+#[derive(Default)]
 pub(crate) struct TrafficAccountingRuntime {
     pub(crate) tray_usage: Option<TrayUsage>,
     pub(crate) pending_usage_alerts: Vec<UsageAlert>,
     ledger_path: PathBuf,
     ledger: TrafficLedger,
     sample_version: u64,
-    sampler: TrafficSampler,
-    unassigned_interval: bool,
-    needs_baseline: bool,
-    domain_baseline_ready: bool,
+    cursor: AccountingCheckpoint,
     dirty: bool,
     last_emitted: Option<TrafficAccountingSummary>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct PendingUsage {
+struct PendingUsage<C = StatsUsageConfig> {
     scope: String,
-    config: Option<meowoo_model::StatsUsageConfig>,
+    config: Option<C>,
     at: u64,
 }
 
@@ -92,12 +112,30 @@ struct PendingUsage {
 struct PreparedLedger<'a> {
     #[serde(flatten)]
     ledger: &'a TrafficLedger,
-    pending_usage: PendingUsage,
+    pending_usage: PendingUsage<&'a StatsUsageConfig>,
 }
 
 #[derive(serde::Deserialize)]
 struct Recovery {
     pending_usage: PendingUsage,
+}
+
+fn ledger_config(config: Option<&StatsUsageConfig>) -> SubscriptionUsageConfig {
+    config
+        .map(Cow::Borrowed)
+        .unwrap_or_default()
+        .to_ledger_config()
+}
+
+fn load_ledger(path: &Path) -> io::Result<(TrafficLedger, Option<PendingUsage>)> {
+    let raw = std::fs::read_to_string(path)?;
+    let ledger = serde_json::from_str(&raw)?;
+    let pending = raw
+        .contains("\"pending_usage\"")
+        .then(|| serde_json::from_str::<Recovery>(&raw).ok())
+        .flatten()
+        .map(|r| r.pending_usage);
+    Ok((ledger, pending))
 }
 
 impl TrafficAccountingRuntime {
@@ -113,81 +151,44 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         settings: &AppSettings,
     ) -> Self {
-        let mut recovered = false;
-        let mut ledger = match std::fs::read_to_string(&ledger_path) {
-            Ok(raw) => match serde_json::from_str::<TrafficLedger>(&raw) {
-                Ok(mut parsed) => {
-                    if raw.contains("\"pending_usage\"")
-                        && let Ok(Recovery {
-                            pending_usage: pending,
-                        }) = serde_json::from_str(&raw)
-                    {
-                        if settings.usage_estimate(&pending.scope) == pending.config.as_ref()
-                            && (pending.scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
-                                || settings.subscriptions.iter().any(|s| s.id == pending.scope))
-                        {
-                            parsed.configure_subscription(
-                                &pending.scope,
-                                pending.config.unwrap_or_default().to_ledger_config(),
-                                pending.at,
-                            );
-                        }
-                        recovered = true;
-                    }
-                    parsed
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to parse traffic_ledger.json; starting with empty ledger"
-                    );
-                    TrafficLedger::default()
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => TrafficLedger::default(),
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    "failed to read traffic_ledger.json; starting with empty ledger"
-                );
-                TrafficLedger::default()
+        let (mut ledger, pending) = load_ledger(&ledger_path).unwrap_or_else(|err| {
+            if err.kind() != io::ErrorKind::NotFound {
+                warn!(error = %err, "failed to load traffic_ledger.json; starting with empty ledger");
             }
-        };
+            Default::default()
+        });
+        let recovered = pending.is_some();
+        if let Some(PendingUsage { scope, config, at }) = pending
+            && settings.usage_estimate(&scope) == config.as_ref()
+            && (scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
+                || settings.subscription(&scope).is_some())
+        {
+            ledger.configure_subscription(&scope, ledger_config(config.as_ref()), at);
+        }
 
         let backup = ledger_path.with_extension(SNAPSHOT_EXTENSION);
-        let mut dirty =
-            ledger.schema_version < TRAFFIC_LEDGER_SCHEMA_VERSION && ledger.has_quarter_hours();
+        let precise = ledger.has_quarter_hours();
+        let mut dirty = ledger.schema_version < TRAFFIC_LEDGER_SCHEMA_VERSION && precise;
         let snapshot_file = meowoo::private_file::open_read_only(&backup).ok();
         if ledger.updated_at_unix != 0
-            && (dirty || !ledger.has_quarter_hours())
+            && (dirty || !precise)
             && let Some(file) = &snapshot_file
             && let Ok(snapshot) =
                 serde_json::from_reader(BufReader::new(file.take(16 * 1024 * 1024)))
         {
-            let zone = TimeZone::system();
-            dirty |= ledger.restore_quarter_hours_with_local_time(snapshot, now_unix, |ts| {
-                offset_at(&zone, ts)
-            });
+            dirty |=
+                ledger.restore_quarter_hours_with_local_time(snapshot, now_unix, system_offset());
         }
         if dirty {
             ledger.schema_version = TRAFFIC_LEDGER_SCHEMA_VERSION;
         }
-        dirty |= recovered;
         let mut rt = Self {
-            tray_usage: None,
-            pending_usage_alerts: Vec::new(),
             ledger_path,
             ledger,
-            sample_version: 0,
-            sampler: TrafficSampler::new(),
-            unassigned_interval: false,
-            needs_baseline: false,
-            // A helper can outlive the resident and still have pre-consent connections.
-            domain_baseline_ready: false,
-            dirty,
-            last_emitted: None,
+            dirty: dirty || recovered,
+            ..Default::default()
         };
-        let _ = rt.flush_if_dirty(now_unix);
+        rt.flush_if_dirty(now_unix);
         if !rt.dirty
             && snapshot_file.is_some()
             && (rt.ledger.updated_at_unix != 0 || !rt.ledger_path.exists())
@@ -202,46 +203,29 @@ impl TrafficAccountingRuntime {
             && let Some(snapshot) = self.ledger.quarter_hour_snapshot()
         {
             let path = self.ledger_path.with_extension(SNAPSHOT_EXTENSION);
-            if let Err(err) = serde_json::to_vec(&snapshot)
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| atomic_write_private(&path, &bytes))
-            {
+            if let Err(err) = persist(&path, &snapshot) {
                 warn!(error = %err, "failed to preserve quarter-hour precision for rollback");
             }
         }
     }
 
-    fn effective_reset_offset(
-        &self,
-        subscription_id: &str,
-        settings: &AppSettings,
-    ) -> BillingOffset {
-        self.ledger
-            .effective_reset_offset(subscription_id, settings)
-    }
-
     pub(crate) fn reset_core_cursor(&mut self) {
         self.invalidate_samples();
-        self.sampler.reset_for_core_restart();
-        self.unassigned_interval = false;
-        self.needs_baseline = false;
-        self.domain_baseline_ready = true;
+        self.cursor = AccountingCheckpoint {
+            domain_baseline_ready: true,
+            ..Default::default()
+        };
     }
 
     pub(crate) fn checkpoint_for_update(
         &mut self,
         now_unix: u64,
-    ) -> std::io::Result<AccountingCheckpoint> {
-        let _ = self.flush_if_dirty(now_unix);
+    ) -> io::Result<AccountingCheckpoint> {
+        self.flush_if_dirty(now_unix);
         if self.dirty {
-            return Err(std::io::Error::other("无法写入流量统计"));
+            return Err(io::Error::other("无法写入流量统计"));
         }
-        Ok(AccountingCheckpoint {
-            sampler: self.sampler.clone(),
-            unassigned_interval: self.unassigned_interval,
-            needs_baseline: self.needs_baseline,
-            domain_baseline_ready: self.domain_baseline_ready,
-        })
+        Ok(self.cursor.clone())
     }
 
     pub(crate) async fn resume_live_core(
@@ -252,23 +236,18 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
         checkpoint: Option<AccountingCheckpoint>,
     ) {
-        if let Some(saved) = checkpoint {
-            self.sampler = saved.sampler;
-            self.unassigned_interval = saved.unassigned_interval;
-            self.needs_baseline = saved.needs_baseline;
-            self.domain_baseline_ready = saved.domain_baseline_ready;
-        } else {
-            self.needs_baseline = true;
+        match checkpoint {
+            Some(saved) => self.cursor = saved,
+            None => self.cursor.needs_baseline = true,
         }
-        let _ = self
-            .sample_interval(
-                client,
-                mode,
-                settings,
-                now_unix,
-                ACCOUNTING_TEARDOWN_TIMEOUT,
-            )
-            .await;
+        self.sample_interval(
+            client,
+            mode,
+            settings,
+            now_unix,
+            ACCOUNTING_TEARDOWN_TIMEOUT,
+        )
+        .await;
     }
 
     pub(crate) async fn finish_subscription_interval(
@@ -278,33 +257,17 @@ impl TrafficAccountingRuntime {
         previous: &AppSettings,
         now_unix: u64,
     ) {
-        if self
+        self.cursor.unassigned_interval = self
             .sample_interval(client, mode, previous, now_unix, ACCOUNTING_RPC_TIMEOUT)
             .await
-            .is_none()
-        {
-            self.unassigned_interval = true;
-        }
+            .is_none();
     }
 
     /// Samples `/connections` (and falls back to `/statistics` only when short-lived connections
     /// closed between polls in `Rule` mode) and accumulates both raw split bytes and
     /// multiplier-weighted proxy bytes into the current UTC interval.
     ///
-    /// Returns `true` when the ledger changed (non-zero delta or expired-bucket pruning).
-    pub(crate) async fn sample_from_client(
-        &mut self,
-        client: &CoreClient,
-        mode: OutboundMode,
-        settings: &AppSettings,
-        now_unix: u64,
-        timeout: Duration,
-    ) -> bool {
-        self.sample_interval(client, mode, settings, now_unix, timeout)
-            .await
-            .unwrap_or(false)
-    }
-
+    /// Returns None for a failed or superseded sample. A zero delta is still a successful reading.
     pub(crate) async fn sample_interval(
         &mut self,
         client: &CoreClient,
@@ -327,18 +290,14 @@ impl TrafficAccountingRuntime {
         self.sample_version
     }
 
-    fn sample_plan(&self, mode: OutboundMode, settings: &AppSettings) -> SamplePlan {
-        let scope = (!self.unassigned_interval).then(|| settings.active_rule_scope_key());
-        let mut usage = settings.usage_estimate_for(scope);
-        if let Some(id) = scope {
-            usage.reset_day = self.ledger.effective_reset_day(id, settings);
-            usage.reset_offset = self.effective_reset_offset(id, settings);
-        }
+    fn sample_plan<'a>(&self, mode: OutboundMode, settings: &'a AppSettings) -> SamplePlan<'a> {
+        let scope = (!self.cursor.unassigned_interval).then(|| settings.active_rule_scope_key());
         SamplePlan {
-            subscription: scope.map(str::to_owned),
-            usage,
+            subscription: scope.map(Cow::Borrowed),
+            usage: self.ledger.effective_usage(scope, settings),
             mode,
-            include_domains: self.ledger.domain_history_enabled() && self.domain_baseline_ready,
+            include_domains: self.ledger.domain_history_enabled()
+                && self.cursor.domain_baseline_ready,
         }
     }
 
@@ -353,8 +312,8 @@ impl TrafficAccountingRuntime {
         self.invalidate_samples();
         let version = self.sample_version;
         let client = client.clone().with_timeout(timeout);
-        let mut sampler = self.sampler.clone();
-        let plan = self.sample_plan(mode, settings);
+        let mut sampler = self.cursor.sampler.clone();
+        let plan = self.sample_plan(mode, settings).into_owned();
         async move {
             let snap = client.connections().await.ok()?;
             let delta = match sampler.sample_with_history(
@@ -389,24 +348,21 @@ impl TrafficAccountingRuntime {
         {
             return None;
         }
-        self.sampler = sample.sampler;
-        self.domain_baseline_ready = true;
-        self.unassigned_interval = false;
-        if std::mem::take(&mut self.needs_baseline) {
+        self.cursor.sampler = sample.sampler;
+        self.cursor.domain_baseline_ready = true;
+        self.cursor.unassigned_interval = false;
+        if std::mem::take(&mut self.cursor.needs_baseline) {
             return Some(false);
         }
-        let zone = TimeZone::system();
         let changed = self.ledger.record_sample_with_local_time(
             sample.now_unix,
             sample.delta,
             sample.plan.subscription.as_deref(),
             sample.plan.usage.reset_day,
             sample.plan.usage.reset_offset,
-            |ts| offset_at(&zone, ts),
+            system_offset(),
         );
-        if changed {
-            self.dirty = true;
-        }
+        self.dirty |= changed;
         Some(changed)
     }
 
@@ -420,45 +376,35 @@ impl TrafficAccountingRuntime {
         now_unix: u64,
     ) {
         if let Some(c) = client {
-            let _ = self
-                .sample_from_client(c, mode, settings, now_unix, ACCOUNTING_TEARDOWN_TIMEOUT)
+            self.sample_interval(c, mode, settings, now_unix, ACCOUNTING_TEARDOWN_TIMEOUT)
                 .await;
         }
-        let _ = self.flush_if_dirty(now_unix);
+        self.flush_if_dirty(now_unix);
         self.reset_core_cursor();
     }
 
     /// Check expiry even when there has been no traffic since the last flush.
     pub(crate) fn flush_if_dirty(&mut self, now_unix: u64) -> bool {
-        let zone = TimeZone::system();
-        if self
-            .ledger
-            .prune_with_local_time(now_unix, |ts| offset_at(&zone, ts))
-            > 0
-        {
-            self.last_emitted = None;
-            self.dirty = true;
-        }
+        self.prune(now_unix);
         if !self.dirty {
             return false;
         }
-        let bytes = match serde_json::to_vec(&self.ledger) {
-            Ok(b) => b,
-            Err(err) => {
-                warn!(error = %err, "failed to serialize traffic ledger");
-                return false;
-            }
-        };
-        match atomic_write_private(&self.ledger_path, &bytes) {
-            Ok(()) => {
-                self.dirty = false;
-                true
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to persist traffic_ledger.json");
-                false
-            }
+        self.dirty = persist(&self.ledger_path, &self.ledger)
+            .inspect_err(|err| warn!(error = %err, "failed to persist traffic_ledger.json"))
+            .is_err();
+        !self.dirty
+    }
+
+    fn prune(&mut self, now: u64) {
+        if self.ledger.prune_with_local_time(now, system_offset()) > 0 {
+            self.last_emitted = None;
+            self.dirty = true;
         }
+    }
+
+    fn save_changes(&mut self, now: u64) -> bool {
+        self.dirty = true;
+        self.flush_if_dirty(now)
     }
 
     pub(crate) async fn set_domain_history(
@@ -470,10 +416,9 @@ impl TrafficAccountingRuntime {
         now: u64,
     ) -> bool {
         if enabled && !self.ledger.domain_history_enabled() {
-            self.domain_baseline_ready = false;
+            self.cursor.domain_baseline_ready = false;
             if let Some(client) = client {
-                let _ = self
-                    .sample_interval(client, mode, settings, now, ACCOUNTING_RPC_TIMEOUT)
+                self.sample_interval(client, mode, settings, now, ACCOUNTING_RPC_TIMEOUT)
                     .await;
             }
         }
@@ -487,12 +432,11 @@ impl TrafficAccountingRuntime {
         self.invalidate_samples();
         self.ledger.set_domain_history(enabled);
         self.last_emitted = None;
-        self.dirty = true;
-        if self.flush_if_dirty(now) {
-            return true;
+        let saved = self.save_changes(now);
+        if !saved {
+            self.ledger.set_domain_history(false);
         }
-        self.ledger.set_domain_history(false);
-        false
+        saved
     }
 
     pub(crate) fn commit_usage_preferences(
@@ -501,17 +445,12 @@ impl TrafficAccountingRuntime {
         current: &AppSettings,
         next: &AppSettings,
         now: u64,
-        save: impl FnOnce() -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
+        save: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         let config = next.usage_estimate(scope);
-        let target = next.usage_estimate_for(Some(scope)).to_ledger_config();
+        let target = ledger_config(next.usage_estimate(AppSettings::rule_scope_key(Some(scope))));
         if config == current.usage_estimate(scope) {
-            let mut ledger = self.ledger.clone();
-            ledger.configure_subscription(scope, target, now);
-            atomic_write_private(&self.ledger_path, &serde_json::to_vec(&ledger)?)?;
-            self.ledger = ledger;
-            self.dirty = false;
-            return Ok(());
+            return self.persist_record(scope, now, UsageEdit::Configure(target));
         }
 
         // The settings rename commits the prepared change. Recovery replays it only on a match.
@@ -519,30 +458,17 @@ impl TrafficAccountingRuntime {
             ledger: &self.ledger,
             pending_usage: PendingUsage {
                 scope: scope.to_owned(),
-                config: config.cloned(),
+                config,
                 at: now,
             },
         };
-        atomic_write_private(&self.ledger_path, &serde_json::to_vec(&prepared)?)?;
+        persist(&self.ledger_path, &prepared)?;
         let result = save();
         if result.is_ok() {
             self.ledger.configure_subscription(scope, target, now);
         }
-        self.dirty = true;
-        self.flush_if_dirty(now);
+        self.save_changes(now);
         result
-    }
-
-    pub(crate) fn configure_subscription(
-        &mut self,
-        subscription_id: &str,
-        config: SubscriptionUsageConfig,
-        now_unix: u64,
-    ) {
-        self.ledger
-            .configure_subscription(subscription_id, config, now_unix);
-        self.dirty = true;
-        let _ = self.flush_if_dirty(now_unix);
     }
 
     pub(crate) fn calibrate_subscription(
@@ -551,83 +477,55 @@ impl TrafficAccountingRuntime {
         used_bytes: u64,
         now_unix: u64,
     ) -> bool {
-        let previous = self.ledger.subscription_usage.get(subscription_id).cloned();
+        self.prune(now_unix);
+        self.dirty = true;
+        self.persist_record(subscription_id, now_unix, UsageEdit::Calibrate(used_bytes))
+            .inspect_err(|err| warn!(error = %err, "failed to persist manual calibration"))
+            .is_ok()
+    }
+
+    fn persist_record(&mut self, id: &str, now: u64, edit: UsageEdit) -> io::Result<()> {
         self.ledger
-            .calibrate_subscription(subscription_id, used_bytes, now_unix);
-        self.dirty = true;
-        if self.flush_if_dirty(now_unix) {
-            return true;
+            .try_save_usage(id, now, edit, |ledger| persist(&self.ledger_path, ledger))?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    pub(crate) fn anchor_synced_usage(&mut self, id: &str, settings: &AppSettings) {
+        if let Some(sub) = settings.subscription(id)
+            && let Some((used, at)) = sub.used_bytes.zip(sub.userinfo_synced_at_unix)
+        {
+            let day = self.ledger.effective_reset_day(id, settings);
+            self.ledger.anchor_provider_subscription(id, used, day, at);
+            self.save_changes(at);
         }
-        if let Some(previous) = previous {
-            self.ledger
-                .subscription_usage
-                .insert(subscription_id.to_owned(), previous);
+    }
+
+    pub(crate) fn apply_local_usage(&mut self, id: &str, settings: &AppSettings, now: u64) {
+        let Some(sub) = settings.subscription(id) else {
+            return;
+        };
+        let usage = self.ledger.effective_usage(Some(id), settings);
+        let (day, zone) = (usage.reset_day, usage.reset_offset);
+        let current = |at| zone.same_cycle(now, at, day);
+        let anchored = self.ledger.subscription_usage.get(id).is_some_and(|r| {
+            let at = r.calibration.calibrated_at_unix;
+            at != 0 && current(at)
+        });
+        let mut config = usage.to_ledger_config();
+        config.enabled |= anchored;
+        self.ledger.configure_subscription(id, config, now);
+        let at = sub.userinfo_synced_at_unix.unwrap_or(now);
+        if !anchored
+            && current(at)
+            && let Some(used) = sub.used_bytes
+        {
+            self.prune(now);
+            self.ledger.anchor_provider_subscription(id, used, day, at);
+            self.save_changes(at);
         } else {
-            self.ledger.subscription_usage.remove(subscription_id);
+            self.save_changes(now);
         }
-        false
-    }
-
-    pub(crate) fn anchor_synced_usage(&mut self, subscription_id: &str, settings: &AppSettings) {
-        let Some((used, received)) = settings
-            .subscriptions
-            .iter()
-            .find(|sub| sub.id == subscription_id)
-            .and_then(|sub| sub.used_bytes.zip(sub.userinfo_synced_at_unix))
-        else {
-            return;
-        };
-        let reset_day = self.ledger.effective_reset_day(subscription_id, settings);
-        self.anchor_provider_subscription(subscription_id, used, reset_day, received);
-    }
-
-    pub(crate) fn apply_local_usage(
-        &mut self,
-        subscription_id: &str,
-        settings: &AppSettings,
-        now_unix: u64,
-    ) {
-        let Some(sub) = settings
-            .subscriptions
-            .iter()
-            .find(|s| s.id == subscription_id)
-        else {
-            return;
-        };
-        let reset_day = self.ledger.effective_reset_day(subscription_id, settings);
-        let mut ledger_cfg = settings
-            .usage_estimate_for(Some(subscription_id))
-            .to_ledger_config();
-        let zone = self.effective_reset_offset(subscription_id, settings);
-        ledger_cfg.reset_offset = zone;
-        let has_anchor = self.has_current_cycle_anchor(subscription_id, reset_day, zone, now_unix);
-        ledger_cfg.enabled |= has_anchor;
-        ledger_cfg.reset_day = Some(reset_day);
-        self.configure_subscription(subscription_id, ledger_cfg, now_unix);
-
-        if !has_anchor && let Some(used) = sub.used_bytes {
-            let anchor_ts = sub.userinfo_synced_at_unix.unwrap_or(now_unix);
-            if zone.cycle_key(anchor_ts, reset_day) == zone.cycle_key(now_unix, reset_day) {
-                self.anchor_provider_subscription(subscription_id, used, reset_day, anchor_ts);
-            }
-        }
-    }
-
-    fn anchor_provider_subscription(
-        &mut self,
-        subscription_id: &str,
-        used_bytes: u64,
-        reset_day: u8,
-        synced_at_unix: u64,
-    ) {
-        self.ledger.anchor_provider_subscription(
-            subscription_id,
-            used_bytes,
-            reset_day,
-            synced_at_unix,
-        );
-        self.dirty = true;
-        let _ = self.flush_if_dirty(synced_at_unix);
     }
 
     pub(crate) fn seed_subscription_anchors_from_settings(
@@ -643,34 +541,15 @@ impl TrafficAccountingRuntime {
                 .reconcile_provider_anchor(sub, reset_day, now_unix);
         }
         if seeded {
-            self.dirty = true;
-            let _ = self.flush_if_dirty(now_unix);
+            self.save_changes(now_unix);
         }
-    }
-
-    fn has_current_cycle_anchor(
-        &self,
-        subscription_id: &str,
-        reset_day: u8,
-        zone: BillingOffset,
-        now_unix: u64,
-    ) -> bool {
-        let Some(rec) = self.ledger.subscription_usage.get(subscription_id) else {
-            return false;
-        };
-        if rec.calibration.calibrated_at_unix == 0 {
-            return false;
-        }
-        zone.cycle_key(rec.calibration.calibrated_at_unix, reset_day)
-            == zone.cycle_key(now_unix, reset_day)
     }
 
     pub(crate) fn remove_subscription(&mut self, subscription_id: &str, now_unix: u64) {
         self.pending_usage_alerts
             .retain(|a| a.scope != subscription_id);
         if self.ledger.remove_subscription(subscription_id) {
-            self.dirty = true;
-            let _ = self.flush_if_dirty(now_unix);
+            self.save_changes(now_unix);
         }
     }
 
@@ -679,8 +558,7 @@ impl TrafficAccountingRuntime {
             .ledger
             .reset_subscription_calibration(subscription_id, now_unix)
         {
-            self.dirty = true;
-            let _ = self.flush_if_dirty(now_unix);
+            self.save_changes(now_unix);
         }
     }
 
@@ -696,10 +574,9 @@ impl TrafficAccountingRuntime {
         if !main_visible && !force {
             return None;
         }
-        let zone = TimeZone::system();
         let next = self
             .ledger
-            .summarize_with_local_time(now_unix, settings, |ts| offset_at(&zone, ts));
+            .summarize_with_local_time(now_unix, settings, system_offset());
         self.changed_summary(next, force)
     }
 
@@ -716,16 +593,22 @@ impl TrafficAccountingRuntime {
 
     fn changed_summary(
         &self,
-        next: TrafficAccountingSummary,
+        mut next: TrafficAccountingSummary,
         force: bool,
     ) -> Option<TrafficAccountingSummary> {
         if !force
-            && self
-                .last_emitted
-                .as_ref()
-                .is_some_and(|prev| summaries_semantically_equal(prev, &next))
+            && let Some(prev) = &self.last_emitted
+            && prev.local_day_epoch() == next.local_day_epoch()
+            && prev.subscription_usages.values().all(|sub| {
+                let zone = sub.config.reset_offset;
+                zone.day_epoch(prev.as_of_unix) == zone.day_epoch(next.as_of_unix)
+            })
         {
-            return None;
+            let now = std::mem::replace(&mut next.as_of_unix, prev.as_of_unix);
+            if prev == &next {
+                return None;
+            }
+            next.as_of_unix = now;
         }
         Some(next)
     }
@@ -735,37 +618,73 @@ impl TrafficAccountingRuntime {
     }
 }
 
-fn summaries_semantically_equal(
-    a: &TrafficAccountingSummary,
-    b: &TrafficAccountingSummary,
-) -> bool {
-    a.local_offset_seconds == b.local_offset_seconds
-        && a.local_day_epoch() == b.local_day_epoch()
-        && a.unclassified_by_day == b.unclassified_by_day
-        && a.domain_history_enabled == b.domain_history_enabled
-        && a.sampled_rankings == b.sampled_rankings
-        && a.today == b.today
-        && a.last_7d == b.last_7d
-        && a.last_30d == b.last_30d
-        && a.last_90d == b.last_90d
-        && a.hourly_bucket_count == b.hourly_bucket_count
-        && a.daily_history == b.daily_history
-        && a.subscription_daily_history == b.subscription_daily_history
-        && a.active_subscription_usage == b.active_subscription_usage
-        && a.subscription_usages == b.subscription_usages
-        && a.subscription_usages.values().all(|sub| {
-            let zone = sub.config.reset_offset;
-            zone.day_epoch(a.as_of_unix) == zone.day_epoch(b.as_of_unix)
-        })
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-    use meowoo_model::{SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
+    use meowoo_model::{BillingOffset, SECS_PER_HOUR, TRAFFIC_RETENTION_HOURS, TrafficSplitBytes};
 
     use super::*;
+
+    #[test]
+    fn old_checkpoint_map_restores_sorted_cursors_and_roundtrips_without_recounting() {
+        use meowoo_model::{ConnectionEntry, ConnectionsSnapshot};
+        let data = r#"{
+            "sampler":{
+                "prev_totals":[12,20],
+                "prev_conns":{
+                    "z":{"upload":10,"download":9,"category":"proxy"},
+                    "a":{"upload":2,"download":11,"category":"direct"}
+                },
+                "core_attributed_direct":[2,11],"core_attributed_reject":[0,0],
+                "core_attributed_dns":[0,0],"skew_debt":[0,0]
+            },
+            "unassigned_interval":false, "needs_baseline":false
+        }"#;
+        let old: AccountingCheckpoint = serde_json::from_str(data).unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        let original: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(
+            saved["sampler"]["prev_conns"],
+            original["sampler"]["prev_conns"]
+        );
+        let mut restored: AccountingCheckpoint = serde_json::from_value(saved).unwrap();
+        let snap = ConnectionsSnapshot {
+            upload_total: 13,
+            download_total: 23,
+            connections: vec![
+                ConnectionEntry {
+                    id: "z".into(),
+                    chains: vec!["JP".into()],
+                    upload: 11,
+                    download: 9,
+                    ..Default::default()
+                },
+                ConnectionEntry {
+                    id: "a".into(),
+                    chains: vec!["DIRECT".into()],
+                    upload: 2,
+                    download: 14,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let WeightedConnectionSampleOutcome::Complete(delta) = restored
+            .sampler
+            .sample_connections_weighted(&snap, OutboundMode::Rule, None)
+        else {
+            panic!("unexpected fallback")
+        };
+        assert_eq!(
+            delta.split,
+            TrafficSplitBytes {
+                proxy_up: 1,
+                direct_down: 3,
+                ..Default::default()
+            }
+        );
+    }
 
     fn provider_settings(at: u64, used: u64) -> AppSettings {
         AppSettings {
@@ -802,7 +721,7 @@ mod tests {
                 ledger: &ledger,
                 pending_usage: PendingUsage {
                     scope: "sub".into(),
-                    config: new.usage_estimate("sub").cloned(),
+                    config: new.usage_estimate("sub"),
                     at: now + 1,
                 },
             };
@@ -824,6 +743,50 @@ mod tests {
                         .contains("pending_usage")
                 );
             }
+        }
+    }
+
+    #[test]
+    fn prepared_usage_matches_the_entire_settings_snapshot_before_replay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let now = 1_796_390_400;
+        let current = provider_settings(now, 10);
+        let mut next = current.clone();
+        let config = next.usage_estimate_mut(Some("sub"));
+        config.quota_bytes = Some(999);
+        config.reset_day = 29;
+        config.reset_offset = 345.into();
+        config
+            .node_multiplier_overrides
+            .insert("exit".into(), meowoo_model::NodeMultiplier::ZERO);
+        let mut changed = next.clone();
+        changed
+            .usage_estimate_mut(Some("sub"))
+            .node_multiplier_overrides
+            .clear();
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), now);
+        let staged = tmp.path().join("prepared.json");
+        rt.commit_usage_preferences("sub", &current, &next, now, || {
+            std::fs::copy(&path, &staged).map(|_| ())
+        })
+        .unwrap();
+        for (settings, committed) in [(&changed, false), (&next, true)] {
+            std::fs::copy(&staged, &path).unwrap();
+            let recovered =
+                TrafficAccountingRuntime::load_for_settings(path.clone(), now, settings);
+            if committed {
+                assert_eq!(recovered.ledger, rt.ledger);
+                assert_eq!(
+                    recovered.ledger.subscription_usage["sub"]
+                        .config
+                        .reset_offset,
+                    345.into()
+                );
+            } else {
+                assert!(recovered.ledger.subscription_usage.is_empty());
+            }
+            assert!(load_ledger(&path).unwrap().1.is_none());
         }
     }
 
@@ -901,6 +864,234 @@ mod tests {
     }
 
     #[test]
+    fn failed_scope_writes_revert_the_stamp_and_only_retry_the_original_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_796_390_400;
+        let blocked = tmp.path().join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        let mut rt = TrafficAccountingRuntime::load(blocked, now);
+        rt.ledger.calibrate_subscription("sub", 80, now);
+        for id in ["sub", "other"] {
+            rt.dirty = rt.ledger.record_delta(
+                now + 1,
+                TrafficSplitBytes {
+                    proxy_up: 7,
+                    ..Default::default()
+                },
+                Some(id),
+            );
+        }
+        rt.ledger.schema_version = 2;
+        let before = rt.ledger.clone();
+        let settings = provider_settings(now, 12);
+        for id in ["sub", "absent"] {
+            assert!(!rt.calibrate_subscription(id, 900, now + 2));
+            assert_eq!(rt.ledger, before);
+            assert!(
+                rt.commit_usage_preferences(id, &settings, &settings, now + 3, || panic!(
+                    "unchanged settings should not be written"
+                ))
+                .is_err()
+            );
+            assert_eq!(rt.ledger, before);
+            assert!(rt.checkpoint_for_update(now + 4).is_err());
+        }
+        rt.ledger_path = tmp.path().join("ledger.json");
+        assert!(rt.flush_if_dirty(now + 5));
+        let restored = TrafficAccountingRuntime::load(rt.ledger_path, now + 6);
+        let summary = restored.ledger.summarize(now + 6, &[], None);
+        assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 87);
+        assert_eq!(summary.subscription_usages["other"].estimated_used_bytes, 7);
+        assert!(!summary.subscription_usages.contains_key("absent"));
+    }
+
+    #[test]
+    fn pending_removal_cannot_recreate_a_deleted_plan_or_drop_bootstrap_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let now = 1_796_390_400;
+        let path = tmp.path().join("ledger.json");
+        for scope in ["deleted", meowoo_model::BOOTSTRAP_RULE_SCOPE] {
+            let prepared = PreparedLedger {
+                ledger: &TrafficLedger::default(),
+                pending_usage: PendingUsage {
+                    scope: scope.into(),
+                    config: None,
+                    at: now,
+                },
+            };
+            persist(&path, &prepared).unwrap();
+            let rt = TrafficAccountingRuntime::load(path.clone(), now);
+            assert_eq!(
+                rt.ledger.subscription_usage.contains_key(scope),
+                scope == meowoo_model::BOOTSTRAP_RULE_SCOPE
+            );
+            assert!(
+                !std::fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("pending_usage")
+            );
+        }
+    }
+
+    #[test]
+    fn missing_usage_plans_share_defaults_until_a_saved_clock_requires_a_copy() {
+        let mut rt = TrafficAccountingRuntime::default();
+        let settings = AppSettings {
+            active_subscription_id: Some("local".into()),
+            ..Default::default()
+        };
+        let plan = rt.sample_plan(OutboundMode::Rule, &settings);
+        assert!(matches!(plan.usage, Cow::Borrowed(_)));
+        let mut owned = plan.into_owned();
+        owned.usage.to_mut().alert_thresholds_pct.clear();
+        assert_eq!(
+            rt.sample_plan(OutboundMode::Rule, &settings).usage.as_ref(),
+            &StatsUsageConfig::default()
+        );
+        rt.ledger.configure_subscription(
+            "local",
+            SubscriptionUsageConfig {
+                reset_day: Some(15),
+                reset_offset: 345.into(),
+                ..Default::default()
+            },
+            1,
+        );
+        let saved = rt.sample_plan(OutboundMode::Rule, &settings);
+        assert!(matches!(saved.usage, Cow::Owned(_)));
+        assert_eq!(saved.usage.reset_day, 15);
+        assert_eq!(saved.usage.reset_offset, 345.into());
+        assert!(settings.usage_estimate("local").is_none());
+    }
+
+    #[test]
+    fn sampling_borrows_the_current_plan_and_rejects_a_changed_multiplier() {
+        let mut rt = TrafficAccountingRuntime::default();
+        let mut settings = AppSettings {
+            active_subscription_id: Some("sub".into()),
+            ..Default::default()
+        };
+        let mode = OutboundMode::Rule;
+        let id = Some("sub");
+        let config = settings.usage_estimate_mut(id);
+        config.reset_day = 31;
+        config
+            .node_multiplier_overrides
+            .insert("exit".into(), meowoo_model::NodeMultiplier::ONE);
+        let plan = rt.sample_plan(mode, &settings);
+        assert!(matches!(plan.usage, Cow::Borrowed(_)));
+        assert!(matches!(plan.subscription, Some(Cow::Borrowed("sub"))));
+        let pending = TrafficSample {
+            plan: plan.into_owned(),
+            version: rt.sample_version(),
+            sampler: TrafficSampler::default(),
+            delta: SampledTrafficDelta::default(),
+            now_unix: 1_796_390_400,
+        };
+        settings
+            .usage_estimate_mut(id)
+            .node_multiplier_overrides
+            .clear();
+        assert_eq!(rt.commit_sample(pending, mode, &settings), None);
+        assert!(!rt.cursor.domain_baseline_ready);
+        settings.usage_estimate_mut(id).reset_day = 0;
+        assert_eq!(rt.sample_plan(mode, &settings).usage.reset_day, 1);
+        assert_eq!(settings.usage_estimate("sub").unwrap().reset_day, 0);
+    }
+
+    #[test]
+    fn sample_plan_matches_saved_billing_clocks_without_assigning_missing_intervals() {
+        let mut rt = TrafficAccountingRuntime::default();
+        let mode = OutboundMode::Rule;
+        let now = 1_709_251_200;
+        let mut settings = provider_settings(now, 20);
+        settings.active_subscription_id = Some("sub".into());
+        for (id, day, minutes) in [
+            ("sub", 29, 345),
+            (meowoo_model::BOOTSTRAP_RULE_SCOPE, 26, -210),
+        ] {
+            rt.ledger.configure_subscription(
+                id,
+                SubscriptionUsageConfig {
+                    reset_day: Some(day),
+                    reset_offset: minutes.into(),
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        for configured in [None, Some(0), Some(1), Some(31), Some(255)] {
+            if let Some(day) = configured {
+                let cfg = settings.usage_estimate_mut(Some("sub"));
+                cfg.reset_day = day;
+                cfg.reset_offset = 480.into();
+            }
+            let plan = rt.sample_plan(mode, &settings);
+            let summary = rt.ledger.summarize_plans_with_settings(now, &settings);
+            let saved = &summary.subscription_usages["sub"].config;
+            assert_eq!(saved.reset_day, Some(plan.usage.reset_day));
+            assert_eq!(saved.reset_offset, plan.usage.reset_offset);
+            assert_eq!(plan.usage.reset_day, configured.unwrap_or(29).clamp(1, 31));
+            assert_eq!(
+                plan.usage.reset_offset,
+                if configured.is_some() {
+                    480.into()
+                } else {
+                    345.into()
+                }
+            );
+        }
+        settings.active_subscription_id = None;
+        let bootstrap = rt.sample_plan(mode, &settings);
+        assert_eq!(bootstrap.usage.reset_day, 26);
+        assert_eq!(bootstrap.usage.reset_offset, (-210).into());
+        rt.cursor.unassigned_interval = true;
+        let gap = rt.sample_plan(mode, &settings);
+        assert_eq!(gap.subscription, None);
+        assert_eq!(gap.usage.as_ref(), &StatsUsageConfig::default());
+    }
+
+    #[test]
+    fn rejected_samples_do_not_clear_cursor_guards_or_publish_stale_traffic() {
+        let now = 1_796_390_400;
+        let mut rt = TrafficAccountingRuntime::default();
+        let mut settings = provider_settings(now, 1);
+        settings.active_subscription_id = Some("sub".into());
+        let mode = OutboundMode::Rule;
+        rt.cursor.needs_baseline = true;
+        rt.cursor.unassigned_interval = true;
+        rt.ledger.set_domain_history(true);
+        let sample = |rt: &TrafficAccountingRuntime| {
+            let mut delta = SampledTrafficDelta::default();
+            delta.split.proxy_up = 9;
+            delta.proxy_weighted_bytes = 9;
+            TrafficSample {
+                plan: rt.sample_plan(mode, &settings).into_owned(),
+                version: rt.sample_version(),
+                sampler: rt.cursor.sampler.clone(),
+                delta,
+                now_unix: now,
+            }
+        };
+        let stale = sample(&rt);
+        rt.invalidate_samples();
+        assert_eq!(rt.commit_sample(stale, mode, &settings), None);
+        assert_eq!(
+            rt.commit_sample(sample(&rt), OutboundMode::Direct, &settings),
+            None
+        );
+        let saved = rt.checkpoint_for_update(now).unwrap();
+        assert!(saved.needs_baseline && saved.unassigned_interval && !saved.domain_baseline_ready);
+        assert_eq!(rt.commit_sample(sample(&rt), mode, &settings), Some(false));
+        let next = sample(&rt);
+        assert!(next.plan.include_domains);
+        assert_eq!(next.plan.subscription.as_deref(), Some("sub"));
+        assert_eq!(rt.commit_sample(next, mode, &settings), Some(true));
+        assert_eq!(rt.ledger.summarize(now, &[], None).today.proxy_up, 9);
+        assert!(saved.needs_baseline && saved.unassigned_interval && !saved.domain_baseline_ready);
+    }
+
+    #[test]
     fn hidden_budget_matches_full_plan_data_without_building_window_rankings() {
         let tmp = tempfile::tempdir().unwrap();
         let now = 1_796_390_400;
@@ -956,12 +1147,14 @@ mod tests {
                 download_total: n,
                 ..Default::default()
             };
-            let WeightedConnectionSampleOutcome::Complete(sample) = rt.sampler.sample_with_history(
-                &snap,
-                OutboundMode::Rule,
-                None,
-                rt.ledger.domain_history_enabled(),
-            ) else {
+            let WeightedConnectionSampleOutcome::Complete(sample) =
+                rt.cursor.sampler.sample_with_history(
+                    &snap,
+                    OutboundMode::Rule,
+                    None,
+                    rt.ledger.domain_history_enabled(),
+                )
+            else {
                 panic!("unexpected fallback")
             };
             rt.dirty = rt
@@ -1053,6 +1246,7 @@ mod tests {
                 ..Default::default()
             };
             let WeightedConnectionSampleOutcome::Complete(delta) = rt
+                .cursor
                 .sampler
                 .sample_connections_weighted(&snapshot, OutboundMode::Rule, None)
             else {
@@ -1070,6 +1264,7 @@ mod tests {
             ..Default::default()
         };
         let WeightedConnectionSampleOutcome::NeedsStatisticsFallback(pending) = rt
+            .cursor
             .sampler
             .sample_connections_weighted(&closed, OutboundMode::Rule, None)
         else {
@@ -1084,6 +1279,7 @@ mod tests {
             },
         );
         let delta = rt
+            .cursor
             .sampler
             .resolve_with_statistics_weighted(pending, Some(&stats));
         assert_eq!(delta.unclassified_bytes, 10);
@@ -1193,23 +1389,22 @@ mod tests {
         cfg.reset_offset = BillingOffset::from(480);
         cfg.reset_day = 15;
         let summary = |time, offset| ledger.summarize_with_local_time(time, &settings, |_| offset);
-        assert!(summaries_semantically_equal(
-            &summary(midnight - 30, 0),
-            &summary(midnight - 1, 0)
-        ));
-        assert!(!summaries_semantically_equal(
-            &summary(midnight - 1, 0),
-            &summary(midnight, 0)
-        ));
+        let mut rt = TrafficAccountingRuntime::default();
+        rt.mark_emitted(summary(midnight - 30, 0));
+        assert!(
+            rt.changed_summary(summary(midnight - 1, 0), false)
+                .is_none()
+        );
+        rt.mark_emitted(summary(midnight - 1, 0));
+        assert!(rt.changed_summary(summary(midnight, 0), false).is_some());
         let utc = midnight + 8 * 3600;
-        assert!(!summaries_semantically_equal(
-            &summary(utc - 1, 0),
-            &summary(utc, 0)
-        ));
-        assert!(!summaries_semantically_equal(
-            &summary(utc, 0),
-            &summary(utc, 3600)
-        ));
+        rt.mark_emitted(summary(utc - 1, 0));
+        assert!(rt.changed_summary(summary(utc, 0), false).is_some());
+        rt.mark_emitted(summary(utc, 0));
+        assert!(rt.changed_summary(summary(utc, 3600), false).is_some());
+        let mut changed = summary(utc + 1, 0);
+        changed.today.proxy_down = 1;
+        assert_eq!(rt.changed_summary(changed.clone(), false), Some(changed));
     }
 
     #[test]
@@ -1284,6 +1479,62 @@ mod tests {
             returned.subscription_usages["manual"].estimated_used_bytes,
             115
         );
+    }
+
+    #[test]
+    fn mixed_v2_series_roundtrip_preserves_every_quarter_and_saturates_legacy_totals() {
+        use serde_json::json;
+        for anchor_slot in 0..4 {
+            let at = 3600 + anchor_slot * 900 + 77;
+            let mut v2 = json!({
+                "schema_version": 2, "updated_at_unix": 7201,
+                "hourly_buckets": {"1": {"direct_up": 13, "proxy_down": u64::MAX - 5}},
+                "intervals": {},
+                "subscription_usage": {"a": {
+                    "hourly": {"1": {"upload": 0, "download": 9, "weighted": u64::MAX - 3}},
+                    "intervals": {}, "anchor_slot_delta": 3,
+                    "calibration": {"calibrated_at_unix": at, "source": "manual"}
+                }}
+            });
+            let mut later = 0;
+            for (slot, bytes) in [1, 2, 4, 8, 16].into_iter().enumerate() {
+                let key = (slot + 4).to_string();
+                v2["intervals"][&key] = json!({
+                    "split":{"proxy_down":bytes,"direct_up":bytes}, "unclassified_bytes":bytes
+                });
+                v2["subscription_usage"]["a"]["intervals"][&key] =
+                    json!({"upload":0,"download":bytes,"weighted":bytes});
+                if slot > anchor_slot && slot < 4 {
+                    later += bytes;
+                }
+            }
+            let ledger: TrafficLedger = serde_json::from_str(&v2.to_string()).unwrap();
+            let saved = serde_json::to_value(&ledger).unwrap();
+            assert!(saved.get("intervals").is_none());
+            let hours = &saved["hourly_buckets"];
+            assert_eq!(hours["1"]["direct_up"], 28);
+            assert_eq!(hours["1"]["proxy_down"], u64::MAX);
+            assert_eq!(hours["2"]["direct_up"], 16);
+            assert_eq!(saved["original_hours"]["1"]["direct_up"], 13);
+            assert_eq!(saved["quarter_hours"]["7"]["unclassified_bytes"], 8);
+            let plan = &saved["subscription_usage"]["a"];
+            assert!(plan.get("intervals").is_none());
+            assert_eq!(plan["hourly"]["1"]["download"], 24);
+            assert_eq!(plan["hourly"]["1"]["weighted"], u64::MAX);
+            assert_eq!(plan["hourly"]["2"]["weighted"], 16);
+            assert_eq!(plan["anchor_slot_delta"], 3 + later);
+            assert_eq!(plan.get("original_anchor_slot_delta").is_some(), later != 0);
+            let restored: TrafficLedger = serde_json::from_str(&saved.to_string()).unwrap();
+            assert_eq!(restored, ledger);
+            let summary = restored.summarize(7201, &[], Some("a"));
+            assert_eq!(summary.hourly_bucket_count, 2);
+            assert_eq!(summary.today.direct_up, 44);
+            assert_eq!(summary.unclassified_by_day, [(0, 31)]);
+            assert_eq!(
+                summary.subscription_usages["a"].estimated_used_bytes,
+                3 + later + 16
+            );
+        }
     }
 
     #[test]

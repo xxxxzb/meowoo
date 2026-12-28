@@ -32,6 +32,61 @@ fn session() -> (UnixStream, IpcUiSession) {
     (server.join().unwrap(), client)
 }
 
+#[test]
+fn reader_callback_panic_still_closes_writer_before_disconnect() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (mut peer, mut client) = session();
+    let sender = client.command_tx.clone();
+    let first = AtomicBool::new(true);
+    client.on_waker_ready.take().unwrap()(Box::new(move || {
+        assert!(!first.swap(false, Ordering::SeqCst), "test waker panic");
+    }));
+    write_frame(&mut peer, &IpcMessage::event(import_result(1))).unwrap();
+    assert_eq!(
+        client.event_rx.recv_timeout(TIMEOUT).unwrap(),
+        import_result(1)
+    );
+    assert_eq!(
+        client.control_rx.recv_timeout(TIMEOUT).unwrap(),
+        WindowControlMessage::Disconnected
+    );
+    assert!(!client.handle.is_connected());
+    assert!(matches!(
+        sender.try_send(UiCommand::Quit),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
+    peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+    assert_eq!(read_frame(&mut peer).unwrap(), None);
+    client.disconnect_and_join();
+}
+
+#[test]
+fn quit_hook_flushes_commands_in_order_before_disconnect() {
+    let (mut stream, mut client) = session();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let sender = client.command_tx.clone();
+    sender.send(UiCommand::ToggleSystemProxy).unwrap();
+    sender.send(UiCommand::Quit).unwrap();
+    client.on_quit_flush.take().unwrap()();
+    for cmd in [UiCommand::ToggleSystemProxy, UiCommand::Quit] {
+        assert_eq!(
+            read_frame(&mut stream).unwrap(),
+            Some(IpcMessage::command(cmd))
+        );
+    }
+    assert_eq!(read_frame(&mut stream).unwrap(), None);
+    assert_eq!(
+        client.control_rx.recv_timeout(TIMEOUT).unwrap(),
+        WindowControlMessage::Disconnected
+    );
+    assert!(matches!(
+        sender.try_send(UiCommand::Quit),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
+    client.disconnect_and_join();
+}
+
 fn import_result(request_id: u64) -> BackendEvent {
     BackendEvent::SubscriptionImportResult {
         request_id,
@@ -113,6 +168,32 @@ fn backlog_recovers_in_order_while_the_next_frame_is_incomplete() {
         import_result(3)
     );
     client.disconnect_and_join();
+}
+
+#[test]
+fn shutdown_and_disconnected_share_one_wake_after_writer_closes() {
+    let (mut stream, mut client) = session();
+    let (tx, rx) = mpsc::channel();
+    let handle = client.handle.clone();
+    client.on_waker_ready.take().unwrap()(Box::new(move || {
+        tx.send(handle.is_connected()).unwrap();
+    }));
+    write_frame(&mut stream, &IpcMessage::Shutdown { reason: None }).unwrap();
+    assert!(!rx.recv_timeout(TIMEOUT).unwrap());
+    assert_eq!(
+        client.control_rx.try_recv().unwrap(),
+        WindowControlMessage::Shutdown { reason: None }
+    );
+    assert_eq!(
+        client.control_rx.try_recv().unwrap(),
+        WindowControlMessage::Disconnected
+    );
+    assert!(matches!(
+        client.command_tx.try_send(UiCommand::Quit),
+        Err(mpsc::TrySendError::Disconnected(_))
+    ));
+    client.disconnect_and_join();
+    assert_eq!(rx.try_iter().count(), 0);
 }
 
 #[test]

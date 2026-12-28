@@ -1,6 +1,7 @@
 //! Unified dual-mode design tokens (Obsidian Slate Dark & Cool Porcelain Light with Iris Indigo
 //! accent) backed by mathematical WCAG 2.1 contrast and typographic hierarchy gates.
 
+use rune::color::srgb_decode as srgb_to_linear;
 use rune::{Color, Family, Shadow, TextStyle};
 
 pub const SIDEBAR_WIDTH: f32 = 224.0;
@@ -46,87 +47,108 @@ pub mod motion {
         SpringPair::new(Spring::new(0.32, 0.0), Spring::new(0.16, 0.0));
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct Palette {
-    pub dark: bool,
+macro_rules! palette {
+    (|$dark:ident, $color:ident, $opacity:ident|
+        $($(#[$meta:meta])* $token:ident: $value:expr,)+
+        @card_shadow: $shadow:expr
+    ) => {
+        #[derive(Clone, Copy, Debug)]
+        pub struct Palette {
+            pub dark: bool,
+            $($(#[$meta])* pub $token: Color,)+
+            pub card_shadow: Option<Shadow>,
+            /// Whether the window uses native behind-window translucency.
+            pub translucent: bool,
+            /// Whether the palette matches the system appearance.
+            pub appearance_matched: bool,
+        }
 
-    pub win: Color,
-    pub side_top: Color,
-    pub side_bot: Color,
-    pub card_top: Color,
-    pub card_bot: Color,
-    pub card_hover: Color,
-    pub pop: Color,
-    pub pop_tile: Color,
-    pub pop_tile_hover: Color,
-    pub field_bg: Color,
-    pub seg_bg: Color,
-    pub seg_on: Color,
-    pub switch_off: Color,
-    pub knob: Color,
-    pub knob_on: Color,
-    pub hl: Color,
-    pub line: Color,
-    pub line2: Color,
-    pub line3: Color,
-    /// Calibrated hairline tokens for sRGB-blended dashed outlines, prominent fields, and step rings.
-    pub dashed_line: Color,
-    pub field_line: Color,
-    pub step_line: Color,
-    pub nav_hover: Color,
-    pub nav_active: Color,
-    pub row_hover: Color,
-    pub chip_bg: Color,
-    pub tag_bg: Color,
-    pub bar_track: Color,
-
-    pub ink: Color,
-    pub ink2: Color,
-    pub ink3: Color,
-
-    pub accent: Color,
-    pub accent_fill: Color,
-    pub accent_2: Color,
-    pub accent_text: Color,
-    pub accent_ink: Color,
-    pub accent_soft: Color,
-    pub accent_line: Color,
-
-    pub up: Color,
-    pub up_ink: Color,
-    pub good: Color,
-    pub good_ink: Color,
-    pub good_soft: Color,
-    pub warn: Color,
-    pub warn_ink: Color,
-    pub warn_soft: Color,
-    pub bad: Color,
-    pub bad_ink: Color,
-    pub bad_soft: Color,
-    pub bad_row: Color,
-    pub info: Color,
-    pub info_ink: Color,
-    pub info_soft: Color,
-
-    shadow_base: (u8, u8, u8),
-
-    pub card_shadow: Option<Shadow>,
-    /// True when native macOS behind-window translucency (`WindowMaterial::Glass`) is active.
-    pub translucent: bool,
-    /// True when the active palette matches macOS system appearance (controls veil density).
-    pub appearance_matched: bool,
+        impl Palette {
+            fn build($dark: bool) -> Self {
+                let $color = |night, day| rgb(if $dark { night } else { day });
+                let $opacity = |night, day| if $dark { night } else { day };
+                $(let $token: Color = $value;)+
+                Self {
+                    dark: $dark,
+                    $($token,)+
+                    card_shadow: $shadow,
+                    translucent: false,
+                    appearance_matched: true,
+                }
+            }
+        }
+    };
 }
 
-fn srgb_u8_to_linear(v: u8) -> f32 {
-    srgb_to_linear(f32::from(v) / 255.0)
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 {
-        c / 12.92
+palette! {
+    |dark, color, opacity|
+    ink: color(0xf1f3fa, 0x131622),
+    ink2: color(0xbabfd4, 0x434a61),
+    win: color(0x11141c, 0xf5f7fb),
+    side_top: color(0x0c0e15, 0xeef0f6),
+    side_bot: side_top,
+    card_top: color(0x181c27, 0xffffff),
+    card_bot: color(0x151822, 0xfcfdfe),
+    card_hover: color(0x202535, 0xf2f5fa),
+    pop: color(0x1c202d, 0xf8f9fc),
+    pop_tile: color(0x232838, 0xffffff),
+    pop_tile_hover: color(0x2b3145, 0xf4f6fb),
+    field_bg: color(0x0d1017, 0xffffff),
+    seg_bg: ink.alpha(0.05),
+    seg_on: color(0x252b3c, 0xffffff),
+    switch_off: color(0x30384c, 0xc8d0de),
+    knob: color(0xc8cfe2, 0xffffff),
+    knob_on: Color::WHITE,
+    hl: if dark {
+        ink.alpha(0.045)
     } else {
-        ((c + 0.055) / 1.055).powf(2.4)
-    }
+        Color::WHITE.alpha(0.94)
+    },
+    line: ink.alpha(0.075),
+    line2: ink.alpha(opacity(0.13, 0.125)),
+    line3: ink.alpha(opacity(0.21, 0.20)),
+    /// Calibrated hairlines for dashed outlines, prominent fields, and step rings.
+    dashed_line: color(0x6b7391, 0x8c95ab).alpha(opacity(0.42, 0.55)),
+    field_line: color(0x565e7a, 0xb3bccf).alpha(opacity(0.62, 0.85)),
+    step_line: color(0x6b7391, 0x848da3).alpha(opacity(0.50, 0.55)),
+    nav_hover: ink.alpha(opacity(0.045, 0.04)),
+    nav_active: ink.alpha(opacity(0.08, 0.065)),
+    row_hover: ink.alpha(opacity(0.035, 0.03)),
+    chip_bg: nav_active,
+    tag_bg: ink.alpha(opacity(0.055, 0.045)),
+    bar_track: ink.alpha(opacity(0.085, 0.07)),
+    ink3: color(0x9198b2, 0x596178),
+    accent: color(0x8d92ff, 0x4c4fd4),
+    accent_fill: color(0x5b5fe0, 0x4c4fd4),
+    accent_2: color(0x4e52cf, 0x3f42bf),
+    accent_text: color(0xadb1ff, 0x3b3eb8),
+    accent_ink: Color::WHITE,
+    accent_soft: accent.alpha(opacity(0.12, 0.085)),
+    accent_line: accent.alpha(opacity(0.38, 0.34)),
+    up: color(0x4ec4b5, 0x168577),
+    up_ink: ink2,
+    good: color(0x3fca94, 0x16875d),
+    good_ink: color(0x72e0b6, 0x0f6142),
+    good_soft: good.alpha(opacity(0.13, 0.11)),
+    warn: color(0xeab454, 0xb87212),
+    warn_ink: color(0xf5cd82, 0x7c4a08),
+    warn_soft: warn.alpha(opacity(0.13, 0.14)),
+    bad: color(0xef7282, 0xcc3349),
+    bad_ink: color(0xf79fa9, 0x9c1b30),
+    bad_soft: bad.alpha(opacity(0.11, 0.10)),
+    bad_row: bad.alpha(opacity(0.06, 0.05)),
+    info: color(0x64a7fa, 0x2563d8),
+    info_ink: color(0x96c5fc, 0x1b4bb0),
+    info_soft: info.alpha(opacity(0.13, 0.10)),
+
+    @card_shadow: (!dark).then(|| Shadow {
+        x: 0.0,
+        y: 2.0,
+        blur: 8.0,
+        spread: -3.0,
+        color: ink.alpha(0.08),
+        inset: false,
+    })
 }
 
 #[cfg(test)]
@@ -152,209 +174,43 @@ fn contrast_ratio(fg: Color, bg: Color) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn rgb(r: u8, g: u8, b: u8) -> Color {
+fn rgb(hex: u32) -> Color {
+    let [_, r, g, b] = hex.to_be_bytes();
+    let linear = |v| srgb_to_linear(f32::from(v) / 255.0);
     Color {
-        r: srgb_u8_to_linear(r),
-        g: srgb_u8_to_linear(g),
-        b: srgb_u8_to_linear(b),
+        r: linear(r),
+        g: linear(g),
+        b: linear(b),
         a: 1.0,
     }
 }
 
-fn rgb_tuple((r, g, b): (u8, u8, u8)) -> Color {
-    rgb(r, g, b)
-}
-
-fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
-    Color {
-        r: srgb_u8_to_linear(r),
-        g: srgb_u8_to_linear(g),
-        b: srgb_u8_to_linear(b),
-        a,
-    }
-}
-
-fn overlay((r, g, b): (u8, u8, u8), css_alpha: f32) -> Color {
-    rgba(r, g, b, css_alpha.clamp(0.0, 1.0))
-}
-
 impl Palette {
-    /// Resolves the unified dual-mode palette for dark or light appearance.
-    #[must_use]
-    pub fn for_mode(dark: bool) -> Self {
-        if dark { Self::dark() } else { Self::light() }
-    }
-
-    /// Obsidian Slate dark mode paired with calm Iris Indigo (`#5b5fe0` / `#8d92ff`)
-    /// and sea-salt teal (`#4ec4b5`) secondary encoding.
     #[must_use]
     pub fn dark() -> Self {
-        let ink_base = (0xf1, 0xf3, 0xfa);
-        let crust = (0x08, 0x0a, 0x10);
-        let accent_hi = (0x8d, 0x92, 0xff);
-        let accent_fill = (0x5b, 0x5f, 0xe0);
-        let good = (0x3f, 0xca, 0x94);
-        let warn = (0xea, 0xb4, 0x54);
-        let bad = (0xef, 0x72, 0x82);
-        let info = (0x64, 0xa7, 0xfa);
-
-        Self {
-            dark: true,
-            win: rgb(0x11, 0x14, 0x1c),
-            side_top: rgb(0x0c, 0x0e, 0x15),
-            side_bot: rgb(0x0c, 0x0e, 0x15),
-            card_top: rgb(0x18, 0x1c, 0x27),
-            card_bot: rgb(0x15, 0x18, 0x22),
-            card_hover: rgb(0x20, 0x25, 0x35),
-            pop: rgb(0x1c, 0x20, 0x2d),
-            pop_tile: rgb(0x23, 0x28, 0x38),
-            pop_tile_hover: rgb(0x2b, 0x31, 0x45),
-            field_bg: rgb(0x0d, 0x10, 0x17),
-            seg_bg: overlay(ink_base, 0.05),
-            seg_on: rgb(0x25, 0x2b, 0x3c),
-            switch_off: rgb(0x30, 0x38, 0x4c),
-            knob: rgb(0xc8, 0xcf, 0xe2),
-            knob_on: rgb(0xff, 0xff, 0xff),
-            hl: overlay(ink_base, 0.045),
-            line: overlay(ink_base, 0.075),
-            line2: overlay(ink_base, 0.13),
-            line3: overlay(ink_base, 0.21),
-            dashed_line: overlay((0x6b, 0x73, 0x91), 0.42),
-            field_line: overlay((0x56, 0x5e, 0x7a), 0.62),
-            step_line: overlay((0x6b, 0x73, 0x91), 0.50),
-            nav_hover: overlay(ink_base, 0.045),
-            nav_active: overlay(ink_base, 0.08),
-            row_hover: overlay(ink_base, 0.035),
-            chip_bg: overlay(ink_base, 0.08),
-            tag_bg: overlay(ink_base, 0.055),
-            bar_track: overlay(ink_base, 0.085),
-
-            ink: rgb_tuple(ink_base),
-            ink2: rgb(0xba, 0xbf, 0xd4),
-            ink3: rgb(0x91, 0x98, 0xb2),
-
-            accent: rgb_tuple(accent_hi),
-            accent_fill: rgb_tuple(accent_fill),
-            accent_2: rgb(0x4e, 0x52, 0xcf),
-            accent_text: rgb(0xad, 0xb1, 0xff),
-            accent_ink: rgb(0xff, 0xff, 0xff),
-            accent_soft: overlay(accent_hi, 0.12),
-            accent_line: overlay(accent_hi, 0.38),
-
-            up: rgb(0x4e, 0xc4, 0xb5),
-            up_ink: rgb(0xba, 0xbf, 0xd4),
-            good: rgb_tuple(good),
-            good_ink: rgb(0x72, 0xe0, 0xb6),
-            good_soft: overlay(good, 0.13),
-            warn: rgb_tuple(warn),
-            warn_ink: rgb(0xf5, 0xcd, 0x82),
-            warn_soft: overlay(warn, 0.13),
-            bad: rgb_tuple(bad),
-            bad_ink: rgb(0xf7, 0x9f, 0xa9),
-            bad_soft: overlay(bad, 0.11),
-            bad_row: overlay(bad, 0.06),
-            info: rgb_tuple(info),
-            info_ink: rgb(0x96, 0xc5, 0xfc),
-            info_soft: overlay(info, 0.13),
-
-            shadow_base: crust,
-            card_shadow: None,
-            translucent: false,
-            appearance_matched: true,
-        }
+        Self::for_mode(true)
     }
 
-    /// Cool Architectural Porcelain light mode paired with restrained Iris Indigo (`#4c4fd4`)
-    /// and deep sea-salt teal (`#168577`) secondary encoding.
     #[must_use]
     pub fn light() -> Self {
-        let ink_base = (0x13, 0x16, 0x22);
-        let accent = (0x4c, 0x4f, 0xd4);
-        let good = (0x16, 0x87, 0x5d);
-        let warn = (0xb8, 0x72, 0x12);
-        let bad = (0xcc, 0x33, 0x49);
-        let info = (0x25, 0x63, 0xd8);
+        Self::for_mode(false)
+    }
 
-        Self {
-            dark: false,
-            win: rgb(0xf5, 0xf7, 0xfb),
-            side_top: rgb(0xee, 0xf0, 0xf6),
-            side_bot: rgb(0xee, 0xf0, 0xf6),
-            card_top: rgb(0xff, 0xff, 0xff),
-            card_bot: rgb(0xfc, 0xfd, 0xfe),
-            card_hover: rgb(0xf2, 0xf5, 0xfa),
-            pop: rgb(0xf8, 0xf9, 0xfc),
-            pop_tile: rgb(0xff, 0xff, 0xff),
-            pop_tile_hover: rgb(0xf4, 0xf6, 0xfb),
-            field_bg: rgb(0xff, 0xff, 0xff),
-            seg_bg: overlay(ink_base, 0.05),
-            seg_on: rgb(0xff, 0xff, 0xff),
-            switch_off: rgb(0xc8, 0xd0, 0xde),
-            knob: rgb(0xff, 0xff, 0xff),
-            knob_on: rgb(0xff, 0xff, 0xff),
-            hl: rgba(255, 255, 255, 0.94),
-            line: overlay(ink_base, 0.075),
-            line2: overlay(ink_base, 0.125),
-            line3: overlay(ink_base, 0.20),
-            dashed_line: overlay((0x8c, 0x95, 0xab), 0.55),
-            field_line: overlay((0xb3, 0xbc, 0xcf), 0.85),
-            step_line: overlay((0x84, 0x8d, 0xa3), 0.55),
-            nav_hover: overlay(ink_base, 0.04),
-            nav_active: overlay(ink_base, 0.065),
-            row_hover: overlay(ink_base, 0.03),
-            chip_bg: overlay(ink_base, 0.065),
-            tag_bg: overlay(ink_base, 0.045),
-            bar_track: overlay(ink_base, 0.07),
-
-            ink: rgb_tuple(ink_base),
-            ink2: rgb(0x43, 0x4a, 0x61),
-            ink3: rgb(0x59, 0x61, 0x78),
-
-            accent: rgb_tuple(accent),
-            accent_fill: rgb_tuple(accent),
-            accent_2: rgb(0x3f, 0x42, 0xbf),
-            accent_text: rgb(0x3b, 0x3e, 0xb8),
-            accent_ink: rgb(0xff, 0xff, 0xff),
-            accent_soft: overlay(accent, 0.085),
-            accent_line: overlay(accent, 0.34),
-
-            up: rgb(0x16, 0x85, 0x77),
-            up_ink: rgb(0x43, 0x4a, 0x61),
-            good: rgb_tuple(good),
-            good_ink: rgb(0x0f, 0x61, 0x42),
-            good_soft: overlay(good, 0.11),
-            warn: rgb_tuple(warn),
-            warn_ink: rgb(0x7c, 0x4a, 0x08),
-            warn_soft: overlay(warn, 0.14),
-            bad: rgb_tuple(bad),
-            bad_ink: rgb(0x9c, 0x1b, 0x30),
-            bad_soft: overlay(bad, 0.10),
-            bad_row: overlay(bad, 0.05),
-            info: rgb_tuple(info),
-            info_ink: rgb(0x1b, 0x4b, 0xb0),
-            info_soft: overlay(info, 0.10),
-
-            shadow_base: ink_base,
-            card_shadow: Some(Shadow {
-                x: 0.0,
-                y: 2.0,
-                blur: 8.0,
-                spread: -3.0,
-                color: overlay(ink_base, 0.08),
-                inset: false,
-            }),
-            translucent: false,
-            appearance_matched: true,
-        }
+    #[must_use]
+    pub fn for_mode(dark: bool) -> Self {
+        use std::sync::LazyLock;
+        static DARK: LazyLock<Palette> = LazyLock::new(|| Palette::build(true));
+        static LIGHT: LazyLock<Palette> = LazyLock::new(|| Palette::build(false));
+        if dark { *DARK } else { *LIGHT }
     }
 
     /// Selects a restrained semantic rule-hit bar color based on policy name.
     #[must_use]
     pub fn rule_hit_bar_color(&self, policy: &str, muted: bool, _row_idx: usize) -> Color {
-        let upper = policy.to_ascii_uppercase();
-        if muted || upper == "DIRECT" {
+        let contains = |query: &str| crate::search_for(query)(policy);
+        if muted || policy.eq_ignore_ascii_case("DIRECT") {
             self.up
-        } else if upper.contains("REJECT") || upper.contains("BLOCK") {
+        } else if contains("REJECT") || contains("BLOCK") {
             self.bad
         } else {
             self.accent_fill
@@ -364,54 +220,37 @@ impl Palette {
     /// Neutral shadow tint matching the active mode's darkest ink/crust base.
     #[must_use]
     pub fn shadow_color(&self, alpha: f32) -> Color {
-        rgba(
-            self.shadow_base.0,
-            self.shadow_base.1,
-            self.shadow_base.2,
-            alpha,
-        )
+        if self.dark { rgb(0x080a10) } else { self.ink }.alpha(alpha)
     }
 
-    fn app_badge_pair(&self, app_name: &str) -> ((u8, u8, u8), (u8, u8, u8)) {
-        if self.dark {
-            match app_name.to_ascii_lowercase().as_str() {
-                "chrome" => ((0x1b, 0x2b, 0x44), (0x8a, 0xb8, 0xff)),
-                "safari" => ((0x18, 0x30, 0x3b), (0x7a, 0xd4, 0xe6)),
-                "spotify" => ((0x19, 0x31, 0x27), (0x70, 0xdb, 0xab)),
-                "telegram" => ((0x18, 0x2f, 0x42), (0x7e, 0xc8, 0xf8)),
-                "code" => ((0x19, 0x2e, 0x36), (0x6f, 0xd6, 0xc7)),
-                "slack" => ((0x29, 0x21, 0x3d), (0xc4, 0xa8, 0xff)),
-                "discord" => ((0x22, 0x25, 0x44), (0xa3, 0xaf, 0xff)),
-                "music" => ((0x3a, 0x1e, 0x28), (0xf5, 0x99, 0xa8)),
-                "steam" => ((0x22, 0x28, 0x38), (0xb6, 0xc2, 0xdb)),
-                _ => ((0x22, 0x27, 0x36), (0xa8, 0xb3, 0xcc)),
-            }
-        } else {
-            match app_name.to_ascii_lowercase().as_str() {
-                "chrome" => ((0xe6, 0xef, 0xfd), (0x1f, 0x4f, 0xa8)),
-                "safari" => ((0xe2, 0xf3, 0xf7), (0x12, 0x60, 0x73)),
-                "spotify" => ((0xe3, 0xf5, 0xec), (0x12, 0x66, 0x44)),
-                "telegram" => ((0xe3, 0xf1, 0xfc), (0x13, 0x5c, 0x96)),
-                "code" => ((0xe2, 0xf4, 0xf2), (0x11, 0x66, 0x5c)),
-                "slack" => ((0xef, 0xe9, 0xfc), (0x55, 0x31, 0xa8)),
-                "discord" => ((0xea, 0xee, 0xfe), (0x35, 0x45, 0xb5)),
-                "music" => ((0xfc, 0xe8, 0xec), (0xa6, 0x1e, 0x37)),
-                "steam" => ((0xeb, 0xef, 0xf6), (0x3c, 0x48, 0x5e)),
-                _ => ((0xee, 0xf1, 0xf7), (0x47, 0x52, 0x69)),
-            }
+    pub(crate) fn app_badge_pair(&self, app_name: &str) -> (Color, Color) {
+        const COLORS: &[(&str, [(u32, u32); 2])] = &[
+            ("chrome", [(0x1b2b44, 0x8ab8ff), (0xe6effd, 0x1f4fa8)]),
+            ("safari", [(0x18303b, 0x7ad4e6), (0xe2f3f7, 0x126073)]),
+            ("spotify", [(0x193127, 0x70dbab), (0xe3f5ec, 0x126644)]),
+            ("telegram", [(0x182f42, 0x7ec8f8), (0xe3f1fc, 0x135c96)]),
+            ("code", [(0x192e36, 0x6fd6c7), (0xe2f4f2, 0x11665c)]),
+            ("slack", [(0x29213d, 0xc4a8ff), (0xefe9fc, 0x5531a8)]),
+            ("discord", [(0x222544, 0xa3afff), (0xeaeefe, 0x3545b5)]),
+            ("music", [(0x3a1e28, 0xf599a8), (0xfce8ec, 0xa61e37)]),
+            ("steam", [(0x222838, 0xb6c2db), (0xebeff6, 0x3c485e)]),
+        ];
+        let pair = COLORS
+            .iter()
+            .find(|(name, _)| app_name.eq_ignore_ascii_case(name))
+            .map_or([(0x222736, 0xa8b3cc), (0xeef1f7, 0x475269)], |(_, pair)| {
+                *pair
+            });
+        let (bg, ink) = pair[usize::from(!self.dark)];
+        (rgb(bg), rgb(ink))
+    }
+
+    pub(crate) fn latency(&self, ms: u16) -> (Color, Color, Color, usize) {
+        match ms {
+            0..100 => (self.good_ink, self.good, self.good_soft, 4),
+            100..180 => (self.warn_ink, self.warn, self.warn_soft, 3),
+            _ => (self.bad_ink, self.bad, self.bad_soft, 2),
         }
-    }
-
-    /// Soft tinted app badge background (flipped contrast so list icons never overpower domains).
-    #[must_use]
-    pub fn app_badge_color(&self, app_name: &str) -> Color {
-        rgb_tuple(self.app_badge_pair(app_name).0)
-    }
-
-    /// Matching high-contrast same-hue foreground for [`Self::app_badge_color`].
-    #[must_use]
-    pub fn app_badge_ink(&self, app_name: &str) -> Color {
-        rgb_tuple(self.app_badge_pair(app_name).1)
     }
 
     /// Theme accent caret color used by all text inputs.
@@ -442,15 +281,18 @@ impl Palette {
         self
     }
 
+    fn glass_alpha(&self, matched: (f32, f32), opposite: (f32, f32)) -> f32 {
+        let (dark, light) = if self.appearance_matched {
+            matched
+        } else {
+            opposite
+        };
+        if self.dark { dark } else { light }
+    }
+
     #[must_use]
     pub fn sidebar_veil_alpha(&self) -> f32 {
-        if self.appearance_matched {
-            if self.dark { 0.42 } else { 0.46 }
-        } else if self.dark {
-            0.78
-        } else {
-            0.82
-        }
+        self.glass_alpha((0.42, 0.46), (0.78, 0.82))
     }
 
     #[must_use]
@@ -458,24 +300,12 @@ impl Palette {
         if !self.translucent {
             return if self.dark { 0.86 } else { 0.90 };
         }
-        if self.appearance_matched {
-            if self.dark { 0.46 } else { 0.54 }
-        } else if self.dark {
-            0.84
-        } else {
-            0.88
-        }
+        self.glass_alpha((0.46, 0.54), (0.84, 0.88))
     }
 
     #[must_use]
     pub fn canvas_alpha(&self) -> f32 {
-        if self.appearance_matched {
-            if self.dark { 0.56 } else { 0.64 }
-        } else if self.dark {
-            0.88
-        } else {
-            0.90
-        }
+        self.glass_alpha((0.56, 0.64), (0.88, 0.90))
     }
 
     #[must_use]
@@ -483,22 +313,11 @@ impl Palette {
         if !self.translucent {
             return (self.card_top, self.card_bot);
         }
-        let (top_a, bot_a) = if self.appearance_matched {
-            if self.dark {
-                (0.50, 0.38)
-            } else {
-                (0.66, 0.54)
-            }
-        } else if self.dark {
-            (0.90, 0.86)
-        } else {
-            (0.92, 0.88)
-        };
-        (self.card_top.alpha(top_a), self.card_bot.alpha(bot_a))
+        let top = self.glass_alpha((0.50, 0.66), (0.90, 0.92));
+        let bottom = self.glass_alpha((0.38, 0.54), (0.86, 0.88));
+        (self.card_top.alpha(top), self.card_bot.alpha(bottom))
     }
 
-    /// Luminous lifted-glass tile surface for the sidebar core status card so it blends
-    /// smoothly with the translucent sidebar instead of reading as an opaque dark patch.
     #[must_use]
     pub fn sidebar_card_surface_colors(&self) -> (Color, Color) {
         if !self.translucent {
@@ -508,12 +327,9 @@ impl Palette {
             return (self.card_top.alpha(0.86), self.card_bot.alpha(0.82));
         }
         if self.dark {
-            (
-                overlay((0xf1, 0xf3, 0xfa), 0.055),
-                overlay((0xf1, 0xf3, 0xfa), 0.025),
-            )
+            (self.ink.alpha(0.055), self.ink.alpha(0.025))
         } else {
-            (rgba(255, 255, 255, 0.56), rgba(255, 255, 255, 0.36))
+            (Color::WHITE.alpha(0.56), Color::WHITE.alpha(0.36))
         }
     }
 
@@ -532,9 +348,9 @@ impl Palette {
             return self.hl;
         }
         if self.dark {
-            overlay((0xf1, 0xf3, 0xfa), 0.085)
+            self.ink.alpha(0.085)
         } else {
-            rgba(255, 255, 255, 0.72)
+            Color::WHITE.alpha(0.72)
         }
     }
 
@@ -543,11 +359,7 @@ impl Palette {
         if !self.translucent {
             return self.field_bg;
         }
-        let a = if self.appearance_matched {
-            if self.dark { 0.54 } else { 0.68 }
-        } else {
-            0.90
-        };
+        let a = self.glass_alpha((0.54, 0.68), (0.90, 0.90));
         self.field_bg.alpha(a)
     }
 }
@@ -849,8 +661,8 @@ mod tests {
         for app in APP_BADGE_SAMPLES {
             assert_contrast(
                 &format!("{theme_name} app_badge_ink({app}) on app_badge_color({app})"),
-                p.app_badge_ink(app),
-                p.app_badge_color(app),
+                p.app_badge_pair(app).1,
+                p.app_badge_pair(app).0,
                 4.5,
             );
         }
@@ -933,6 +745,47 @@ mod tests {
                 (0.18..=0.30).contains(&spring.duration),
                 "{name} duration {} should stay crisp (0.18..=0.30s)",
                 spring.duration
+            );
+        }
+    }
+
+    #[test]
+    fn glass_layers_keep_their_mode_and_appearance_specific_opacities() {
+        for (dark, matched, expected) in [
+            (true, true, [0.42, 0.46, 0.56]),
+            (true, false, [0.78, 0.84, 0.88]),
+            (false, true, [0.46, 0.54, 0.64]),
+            (false, false, [0.82, 0.88, 0.90]),
+        ] {
+            let p = Palette::for_mode(dark).with_translucent(true, matched);
+            assert_eq!(
+                [p.sidebar_veil_alpha(), p.toolbar_alpha(), p.canvas_alpha()],
+                expected
+            );
+            assert!(!Palette::for_mode(dark).translucent);
+        }
+    }
+
+    #[test]
+    fn latency_thresholds_and_case_insensitive_theme_lookups_match_for_both_modes() {
+        for p in [Palette::dark(), Palette::light()] {
+            for (ms, ink, dot, soft, bars) in [
+                (99, p.good_ink, p.good, p.good_soft, 4),
+                (100, p.warn_ink, p.warn, p.warn_soft, 3),
+                (179, p.warn_ink, p.warn, p.warn_soft, 3),
+                (180, p.bad_ink, p.bad, p.bad_soft, 2),
+            ] {
+                assert_eq!(p.latency(ms), (ink, dot, soft, bars));
+            }
+            assert_eq!(p.rule_hit_bar_color("广告-ReJeCt", false, 0), p.bad);
+            assert_eq!(p.rule_hit_bar_color("广告-block", true, 0), p.up);
+            assert_eq!(
+                to_srgb_u8(p.app_badge_pair("ChRoMe").0),
+                if p.dark {
+                    (27, 43, 68)
+                } else {
+                    (230, 239, 253)
+                }
             );
         }
     }
