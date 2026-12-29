@@ -84,7 +84,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 
 ## Gotchas
 
-- Registration can trigger one macOS notification and an immediate launch. A second background instance exits without opening a window. Dev, headless and custom data directory runs leave login items alone. Never reset the system background task database during verification.
+- Registration can trigger one macOS notification and an immediate launch. A second `--background` launch exits quietly unless it includes an explicit page. Verify that `--background --page rules` forwards the page to the existing instance. Dev, headless and custom data directory runs leave login items alone. Never reset the system background task database during verification.
 - Verify the notification control first. If the macOS log reports `Exceeded max notifications`, use that run only for agent identity and launch checks.
 
 - Text previews accept up to 2 MiB. Use a UTF-8 file up to 16 MiB for larger input. The core checks a temporary private candidate. Only confirmation writes the saved profile and, when applicable, the Keychain entry or private source path. A window disconnect discards staged content.

@@ -3,8 +3,8 @@
 //! - The primary resident instance holds an exclusive advisory `flock` on `<data_dir>/meowoo.lock`
 //!   for its entire lifetime. Keeping the lock file on disk (never unlinking it on drop) prevents
 //!   the classic POSIX inode-replacement race.
-//! - A secondary background launch exits quietly. A foreground launch probes `ui.sock`
-//!   and delivers [`meowoo_ipc::IpcMessage::OpenMainWindow`].
+//! - A secondary background launch without a page exits quietly. Other secondary launches
+//!   probe `ui.sock` and deliver [`meowoo_ipc::IpcMessage::OpenMainWindow`].
 //! - If a crashed primary left behind a stale `ui.sock`, the new primary verifies the socket is
 //!   unreachable, removes the stale socket file safely (refusing symlinks/non-sockets), and takes
 //!   ownership.
@@ -150,7 +150,7 @@ fn acquire(
         Err(TryLockError::Error(err)) => Err(SingleInstanceError::Io(err)),
     };
     let mut primary = try_lock()?;
-    if background && !primary {
+    if background && page.is_none() && !primary {
         return Ok(None);
     }
     let start = Instant::now();

@@ -637,6 +637,16 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
         &[Some(Page::Connections)],
         "primary instance must receive forwarded OpenMainWindow from secondary launch"
     );
+    server.cancel_pending_open();
+    assert!(
+        acquire_for_launch(&data_dir, Some(Page::Rules), true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        opens.lock().unwrap().as_slice(),
+        &[Some(Page::Connections), Some(Page::Rules)]
+    );
 
     server.shutdown().await;
     drop(guard);
