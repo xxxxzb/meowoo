@@ -48,11 +48,10 @@ use meowoo_platform::helper::{
     HelperServiceInstaller, MacHelperInstaller, current_effective_uid,
 };
 use meowoo_platform::{
-    CredentialStore, EnableSystemProxyOutcome, PlatformKeychain, PolicySystemProxy,
+    CredentialStore, EnableSystemProxyOutcome, LoginItemError, PlatformKeychain, PolicySystemProxy,
     ProcessMemorySample, SystemProxyBackend, SystemProxyError, SystemProxyPolicy,
-    SystemProxyService, current_process_memory_bytes, lookup_exit_ip, open_directory,
+    SystemProxyService, current_process_memory_bytes, login_item, lookup_exit_ip, open_directory,
     open_external_url, reveal_in_file_manager, sample_process_memory as sample_os_process_memory,
-    set_launch_at_login,
 };
 use tokio::sync::{Notify, mpsc as async_mpsc};
 use tokio_util::sync::CancellationToken;
@@ -710,6 +709,7 @@ impl<S: BackendServices> Runtime<S> {
         &mut self,
         batch: impl Iterator<Item = UiCommand>,
         recovery: &Recovery,
+        login: &mut LoginTasks,
         port_retry: &mut tokio::time::Interval,
         memory_ticker: &mut tokio::time::Interval,
         snapshot_ticker: &mut tokio::time::Interval,
@@ -756,7 +756,18 @@ impl<S: BackendServices> Runtime<S> {
                     }
                     continue;
                 }
-                SetUiVisibility { .. } => {}
+                SetLaunchAtLogin(enabled) => {
+                    login.set(enabled);
+                    continue;
+                }
+                SetUiVisibility { main_visible, .. } => {
+                    if main_visible && !self.streams.is_main_visible() && login.tasks.is_empty() {
+                        let saved = self.settings.launch_at_login;
+                        login
+                            .tasks
+                            .spawn_blocking(move || login_item::launch_at_login(saved));
+                    }
+                }
                 _ => {
                     sample |= self.streams.is_main_visible();
                     if !matches!(cmd, RefreshExit | DiagnoseSite { .. }) {
@@ -798,6 +809,7 @@ impl<S: BackendServices> Runtime<S> {
         let mut port_retry = delayed_interval(Duration::from_secs(1));
         let mut accounting_poll_ticker = delayed_interval(intervals.accounting_poll);
         let mut accounting_flush_ticker = delayed_interval(intervals.accounting_flush);
+        let mut login = LoginTasks::start(self.settings.launch_at_login);
 
         let exit = loop {
             if self.shutdown.is_cancelled() {
@@ -828,10 +840,13 @@ impl<S: BackendServices> Runtime<S> {
                     let batch = command_batch(first_cmd, &mut commands, visible).await;
 
                     if let Some(exit) = self.dispatch_batch(
-                        batch, &recovery, &mut port_retry, &mut memory_ticker, &mut snapshot_ticker,
+                        batch, &recovery, &mut login, &mut port_retry, &mut memory_ticker, &mut snapshot_ticker,
                     ).await {
                         break exit;
                     }
+                }
+                Some(result) = login.tasks.join_next(), if !login.tasks.is_empty() => {
+                    self.finish_login_item(&mut login, result);
                 }
                 reply = self.queries.next() => self.complete_query(reply),
                 Some(result) = self.subscriptions.tasks.join_next_with_id(),
@@ -955,6 +970,9 @@ impl<S: BackendServices> Runtime<S> {
         };
 
         self.shutdown.cancel();
+        while let Some(result) = login.tasks.join_next().await {
+            self.finish_login_item(&mut login, result);
+        }
         self.queries.shutdown().await;
         self.streams.cancel_bootstrap();
         self.subscriptions.tasks.abort_all();
@@ -1351,7 +1369,6 @@ impl<S: BackendServices> Runtime<S> {
             SetDnsMode(v) => self.edit_network(false, |s| s.dns_mode = v).await,
             SetDnsUpstream(v) => self.edit_network(false, |s| s.dns_upstream = v).await,
             SetLogLevel(level) => self.set_log_level(level).await,
-            SetLaunchAtLogin(enabled) => self.set_login_item(enabled),
             SetAutoCheckAppUpdate(enabled) => self.set_auto_check_app_update(enabled),
             CheckAppUpdate => {
                 self.step_app_update(AppEvent(AppUpdateEvent::CheckRequested { manual: true }))
@@ -1451,7 +1468,7 @@ impl<S: BackendServices> Runtime<S> {
                 })
                 .await;
             }
-            WindowPage(_) | Quit => {}
+            WindowPage(_) | SetLaunchAtLogin(_) | Quit => {}
         }
     }
 }

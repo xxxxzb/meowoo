@@ -187,6 +187,9 @@ run_regression_ratchet() {
 # Note: `cargo fmt --check` (without `--all`) formats only workspace members and avoids external path deps like `rune`.
 set +e
 run_step "Shell script syntax check" bash "${ROOT_DIR}/scripts/check-shell-syntax.sh" \
+  && run_step "Login agent plist" plutil -lint crates/meowoo-platform/macos/app.meowoo.login.plist \
+  && run_step "Login agent Swift" xcrun swiftc -target arm64-apple-macos13.0 -parse-as-library -typecheck crates/meowoo-platform/macos/MeowooLogin.swift \
+  && run_step "Login launcher Swift" xcrun swiftc -target arm64-apple-macos13.0 -parse-as-library -typecheck crates/meowoo-platform/macos/MeowooLauncher.swift \
   && run_step "CI and release safeguards" ./scripts/test-pipeline.sh \
   && run_step "Regression ratchet" run_regression_ratchet \
   && run_step "cargo fmt --check" cargo fmt --check \

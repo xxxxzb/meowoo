@@ -1,6 +1,46 @@
 use super::*;
 
 #[tokio::test]
+async fn login_item_sync_publishes_real_status_and_restores_switch_on_failure() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    let mut jobs = LoginTasks::default();
+    rt.finish_login_item(&mut jobs, Ok(Ok(true)));
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if s.launch_at_login));
+    let saved: AppSettings =
+        serde_json::from_slice(&std::fs::read(&rt.dirs.settings_json).unwrap()).unwrap();
+    assert!(saved.launch_at_login);
+    rt.finish_login_item(&mut jobs, Ok(Ok(true)));
+    assert!(events.try_recv().is_err());
+    jobs.set(false);
+    let failed = jobs.tasks.join_next().await.unwrap();
+    assert!(matches!(failed, Ok(Err(LoginItemError::DisabledInDev))));
+    rt.finish_login_item(&mut jobs, failed);
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Toast(t)) if t.title == "无法修改登录项"));
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if s.launch_at_login));
+    rt.finish_login_item(&mut jobs, Ok(Ok(false)));
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if !s.launch_at_login));
+}
+
+#[tokio::test]
+async fn login_item_toggle_waits_for_migration_and_coalesces_repeated_clicks() {
+    let (_tmp, mut rt, events) = validated_runtime();
+    let mut jobs = LoginTasks::default();
+    jobs.tasks.spawn(async { Ok(true) });
+    for enabled in [false, true, false] {
+        jobs.set(enabled);
+        assert_eq!(jobs.tasks.len(), 1);
+    }
+    let sync = jobs.tasks.join_next().await.unwrap();
+    rt.finish_login_item(&mut jobs, sync);
+    assert!(events.try_recv().is_err());
+    assert_eq!(jobs.tasks.len(), 1);
+    let _ = jobs.tasks.join_next().await;
+    rt.finish_login_item(&mut jobs, Ok(Ok(false)));
+    assert!(matches!(events.try_recv(), Ok(BackendEvent::Settings(s)) if !s.launch_at_login));
+    assert!(jobs.tasks.is_empty());
+}
+
+#[tokio::test]
 async fn failed_settings_save_restores_authoritative_snapshot_and_reports_error() {
     let temp = tempfile::tempdir().unwrap();
     let dirs = AppDirs::from_root(temp.path().into());

@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use meowoo::ipc::{
     IpcClientError, IpcServerConfig, IpcServerError, OpenMainWindowDecision, SingleInstanceError,
-    SingleInstanceOutcome, WindowControlMessage, acquire_single_instance,
+    SingleInstanceOutcome, WindowControlMessage, acquire_for_launch, acquire_single_instance,
     acquire_single_instance_with_socket, connect_ui_session, connect_ui_session_with_timeout,
     send_open_main_window, spawn_ipc_server, spawn_ipc_server_with_open_generation,
     spawn_std_event_pump,
@@ -599,6 +599,7 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     assert_eq!(lock_meta.permissions().mode() & 0o777, 0o600);
     let pid_text = fs::read_to_string(guard.lock_path()).expect("read lock pid");
     assert_eq!(pid_text.trim(), std::process::id().to_string());
+    assert!(acquire_for_launch(&data_dir, None, true).unwrap().is_none());
 
     // If primary holds flock BEFORE binding ui.sock, a secondary launch fails with AlreadyRunningUnreachable
     // when timeout expires (never starting a duplicate primary!).
@@ -623,6 +624,8 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
     )
     .expect("start primary ipc server");
 
+    assert!(acquire_for_launch(&data_dir, None, true).unwrap().is_none());
+    assert!(opens.lock().unwrap().is_empty());
     let secondary = acquire_single_instance(&data_dir, Some(Page::Connections))
         .expect("secondary launch must succeed by notifying primary");
     assert!(
@@ -633,6 +636,16 @@ async fn single_instance_flock_notifies_primary_recovers_stale_socket_and_reject
         opens.lock().unwrap().as_slice(),
         &[Some(Page::Connections)],
         "primary instance must receive forwarded OpenMainWindow from secondary launch"
+    );
+    server.cancel_pending_open();
+    assert!(
+        acquire_for_launch(&data_dir, Some(Page::Rules), true)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        opens.lock().unwrap().as_slice(),
+        &[Some(Page::Connections), Some(Page::Rules)]
     );
 
     server.shutdown().await;

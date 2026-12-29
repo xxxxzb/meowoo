@@ -49,5 +49,5 @@ pub use server::{
 };
 pub use single_instance::{
     LOCK_FILENAME, SingleInstanceError, SingleInstanceGuard, SingleInstanceOutcome,
-    acquire_single_instance, acquire_single_instance_with_socket,
+    acquire_for_launch, acquire_single_instance, acquire_single_instance_with_socket,
 };

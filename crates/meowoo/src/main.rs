@@ -22,8 +22,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use meowoo::ipc::{
-    GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerHandle, SingleInstanceOutcome,
-    acquire_single_instance, spawn_ipc_server_with_open_generation,
+    GenerationalOpenMainWindowHandler, IpcServerConfig, IpcServerHandle, acquire_for_launch,
+    spawn_ipc_server_with_open_generation,
 };
 use meowoo_core_manager::SYSTEM_HOSTS_PATH;
 use meowoo_core_manager::paths::AppDirs;
@@ -591,11 +591,14 @@ fn run() -> Result<(), String> {
     let no_tray = env_truthy(std::env::var_os("MEOWOO_NO_TRAY").as_deref());
 
     let (dirs, isolated) = resolve_app_dirs(std::env::var_os("MEOWOO_DATA_DIR").as_deref());
-    let _single_instance_guard = match acquire_single_instance(&dirs.root, cli.page) {
-        Ok(SingleInstanceOutcome::Acquired(guard)) => guard,
-        Ok(SingleInstanceOutcome::NotifiedExisting) => {
+    let _single_instance_guard = match acquire_for_launch(&dirs.root, cli.page, cli.background) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
             init_tracing(None);
-            info!("another Meowoo instance is already running; forwarded OpenMainWindow");
+            info!(
+                background = cli.background,
+                "another Meowoo instance is already running"
+            );
             return Ok(());
         }
         Err(err) => {

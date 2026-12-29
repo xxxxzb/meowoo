@@ -22,8 +22,15 @@ def verify(archive: Path, version: str, public_key: bytes) -> None:
         if (plist["CFBundleIdentifier"], plist["CFBundleExecutable"],
                 plist["CFBundleShortVersionString"]) != ("app.meowoo", "meowoo", version):
             raise ValueError("unexpected bundle identity or version")
-        for name in ("MacOS/meowoo", "MacOS/meowoo-window", "Resources/core/meow",
-                     "Resources/helper/meowoo-helper"):
+        agent = plistlib.loads(read("Library/LaunchAgents/app.meowoo.login.plist", 65536))
+        if (agent.get("Label") != "app.meowoo.login"
+                or agent.get("BundleProgram") != "Contents/MacOS/meowoo-launcher"
+                or agent.get("ProgramArguments") != ["meowoo-launcher"]
+                or agent.get("ThrottleInterval") != 2
+                or agent.get("RunAtLoad") is not True):
+            raise ValueError("unexpected login agent configuration")
+        for name in ("MacOS/meowoo", "MacOS/meowoo-window", "MacOS/meowoo-login",
+                     "MacOS/meowoo-launcher", "Resources/core/meow", "Resources/helper/meowoo-helper"):
             data = read(name, 128 << 20)
             if not data.startswith(bytes.fromhex("cffaedfe0c000001")):
                 raise ValueError(f"expected an arm64 Mach-O executable in {name}")
