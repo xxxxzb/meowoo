@@ -106,8 +106,20 @@ macro_rules! platform_errors {
 
 platform_errors! {
     KeychainError => "无法读写 macOS 系统钥匙串，请检查系统权限后重试。",
-    LoginItemError => "无法修改 macOS 开机自启动设置，请在系统设置中检查登录项权限。",
     SystemProxyError => "无法读写 macOS 系统代理设置，请检查当前网络服务或系统权限后重试。",
+}
+
+impl From<&LoginItemError> for FormattedError {
+    fn from(err: &LoginItemError) -> Self {
+        let summary = match err {
+            LoginItemError::RequiresApproval => {
+                "请在「系统设置 → 通用 → 登录项与扩展」中允许 Meowoo 在后台运行。"
+            }
+            LoginItemError::DisabledInDev => "请在已安装的 Meowoo 应用中设置登录时打开。",
+            _ => "无法修改 macOS 开机自启动设置，请在系统设置中检查登录项权限。",
+        };
+        Self::with_detail(summary, err.to_string())
+    }
 }
 
 #[must_use]

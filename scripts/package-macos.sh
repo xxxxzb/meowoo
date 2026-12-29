@@ -256,6 +256,15 @@ cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 chmod 0755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 cp "$WINDOW_BIN_PATH" "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
 chmod 0755 "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
+LOGIN_SRC="$ROOT_DIR/crates/meowoo-platform/macos"
+LOGIN_DIR="$STAGE_APP/Contents/Library/LaunchAgents"
+mkdir -p "$LOGIN_DIR"
+cp "$LOGIN_SRC/$BUNDLE_ID.login.plist" "$LOGIN_DIR/"
+plutil -lint "$LOGIN_DIR/$BUNDLE_ID.login.plist" >/dev/null
+xcrun swiftc -target arm64-apple-macos13.0 -Osize -parse-as-library -module-name MeowooLogin \
+  "$LOGIN_SRC/MeowooLogin.swift" -o "$STAGE_APP/Contents/MacOS/meowoo-login"
+xcrun swiftc -target arm64-apple-macos13.0 -Osize -parse-as-library -module-name MeowooLauncher \
+  "$LOGIN_SRC/MeowooLauncher.swift" -o "$STAGE_APP/Contents/MacOS/meowoo-launcher"
 cp "$ICNS_PATH" "$STAGE_APP/Contents/Resources/AppIcon.icns"
 cp "$ROOT_DIR/LICENSE" "$STAGE_APP/Contents/Resources/LICENSE"
 printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
@@ -315,6 +324,8 @@ EOF
 
 echo "==> Code signing (${SIGN_ID})..."
 codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/MacOS/$WINDOW_BIN_NAME"
+codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/MacOS/meowoo-login"
+codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID.login" "$STAGE_APP/Contents/MacOS/meowoo-launcher"
 codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/helper/meowoo-helper"
 if [[ "$BUNDLE_CORE" -eq 1 ]]; then
   codesign --force --sign "$SIGN_ID" "$STAGE_APP/Contents/Resources/core/meow"

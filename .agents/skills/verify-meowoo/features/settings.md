@@ -4,6 +4,8 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## Sub-features
 
+- `settings-login` controls the bundled `app.meowoo.login` agent. Its short-lived launcher opens Meowoo with `--background`. Startup migrates a matching, approved legacy LaunchAgent when the saved switch is on. Opening the window only reads the current status.
+
 - On a normal quit or app update handoff, Meowoo saves a private snapshot of enabled screenshot privacy, manual exit checks and non-UTC plan offsets from the settings on disk. Subscription IDs link the snapshot to the same settings. If an older version rewrites the file, the next start restores missing preferences before calculating usage. Explicit switches, UTC, removed subscriptions and cleared plans take precedence.
 - `settings-theme`: appearance (`theme-跟随系统`, `theme-深色`, `theme-浅色`) and window material (`mat-solid`, `mat-glass`).
 - `settings-subscriptions`: subscription CRUD (`sub-add-btn`, `sub-add-form`, `sub-add-error`, `sub-row-*`, `sub-use-*`, `sub-ref-*`, `sub-edit-*`, `sub-edit-form`, `sub-edit-name-in`, `sub-edit-url-in`, `sub-edit-save`, `sub-edit-cancel`, `sub-edit-error`, `sub-more-*`, `sub-del-*`, `sub-delete-dialog`) with usage bars (`sub-usage-*`, `sub-est-*`); `sub-ref-*` appears for remote and linked local-file profiles and is omitted for unlinked snapshots.
@@ -17,6 +19,8 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## How to get to it (user POV)
 
+- Under `设置 → 通用`, switch `登录时打开` on or off. If macOS requests approval, allow Meowoo in `系统设置 → 通用 → 登录项与扩展` and reopen the Meowoo window.
+
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
 - Turn off `自动检测出口` to check manually. Enable `截图隐私模式` to hide addresses, node and subscription names and notification details.
 - Choose `添加订阅`. Paste an HTTP(S) URL, one or more node links, Clash YAML or a file path and click `预览`. Choosing a file or dropping one into the window requests a preview immediately. Dropping a file on empty Proxies keeps that page open.
@@ -29,6 +33,11 @@ Settings let a user configure appearance and window material, manage subscriptio
 - `重启应用` keeps the running proxy. `升级内核` leaves the app open and warns about the brief interruption when the core switches. The restart button waits for a core update or rollback to finish.
 
 ## Driving it with verify-meowoo
+
+- **Login item**
+  - Scroll to `set-general-card` in `--scene settings`, tap `set-login-item` and check the switch. Run `cargo test -p meowoo-platform --lib login_item` and `cargo test -p meowoo --bin meowoo login_item` for migration and persistence.
+  - Check the controller and launcher separately. A newly enabled agent must send a fresh launch receipt. When a launcher update leaves macOS checking an old ad-hoc signature, expect at most one kickstart and one re-registration. Withhold all receipts to check legacy file retention. Revoke approval during each wait and confirm that no later automatic retry unregisters the denied item.
+  - For system verification use an isolated signed fixture with its own bundle ID and labels. Register its old plist, replace the main executable, add an unrelated disposable LaunchAgent and check macOS background task logs for another notification. Migrate, confirm the old file disappears, then repeat the upgrade and scan with the same launcher and agent plist. Expect a stable agent UUID, no repeat notification, and a silent launch when the job is started. Unregister the fixture and unload the disposable jobs.
 
 Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists (`V=.agents/skills/verify-meowoo/scripts/verify-meowoo.sh`).
 
@@ -74,6 +83,9 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
 - Delete one of several identically named subscriptions. Check that the replacement name and number match the confirmation dialog after restart, even if only one subscription remains.
 
 ## Gotchas
+
+- Registration can trigger one macOS notification and an immediate launch. A second background instance exits without opening a window. Dev, headless and custom data directory runs leave login items alone. Never reset the system background task database during verification.
+- Verify the notification control first. If the macOS log reports `Exceeded max notifications`, use that run only for agent identity and launch checks.
 
 - Text previews accept up to 2 MiB. Use a UTF-8 file up to 16 MiB for larger input. The core checks a temporary private candidate. Only confirmation writes the saved profile and, when applicable, the Keychain entry or private source path. A window disconnect discards staged content.
 - Theme crossfade takes ~0.4s; leave at least `0.6s` after tapping `theme-浅色` / `theme-深色` before `mark:end`.

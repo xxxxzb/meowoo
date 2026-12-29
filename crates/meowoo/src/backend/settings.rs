@@ -6,6 +6,32 @@ use meowoo_model::{
 };
 use std::{borrow::Cow, collections::BTreeMap, io};
 
+#[derive(Default)]
+pub(super) struct LoginTasks {
+    pub(super) tasks: tokio::task::JoinSet<Result<bool, LoginItemError>>,
+    changing: bool,
+    pending: Option<bool>,
+}
+
+impl LoginTasks {
+    pub(super) fn start(saved: bool) -> Self {
+        let mut jobs = Self::default();
+        jobs.tasks
+            .spawn_blocking(move || login_item::sync_launch_at_login(saved));
+        jobs
+    }
+
+    pub(super) fn set(&mut self, enabled: bool) {
+        if self.tasks.is_empty() {
+            self.changing = true;
+            self.tasks
+                .spawn_blocking(move || login_item::set_launch_at_login(enabled).map(|()| enabled));
+        } else {
+            self.pending = Some(enabled);
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum RuleEdit<'a> {
     Toggle { index: usize, disabled: bool },
@@ -688,15 +714,30 @@ impl<S: BackendServices> Runtime<S> {
         }
     }
 
-    pub(super) fn set_login_item(&mut self, enabled: bool) {
-        match set_launch_at_login(enabled) {
-            Ok(()) => {
-                self.set_field(|s| &mut s.launch_at_login, enabled);
+    pub(super) fn finish_login_item(
+        &mut self,
+        login: &mut LoginTasks,
+        result: Result<Result<bool, LoginItemError>, tokio::task::JoinError>,
+    ) {
+        let changing = std::mem::take(&mut login.changing);
+        let result = result.unwrap_or_else(|err| Err(LoginItemError::Io(io::Error::other(err))));
+        let mut publish = changing;
+        match result {
+            Ok(enabled) if enabled != self.settings.launch_at_login => {
+                self.settings.launch_at_login = enabled;
+                save_or_notify(&self.dirs, &self.settings, &self.emit);
+                publish = true;
             }
-            Err(e) => {
-                self.publish_settings();
-                self.emit.formatted(ToastLevel::Info, "无法修改登录项", &e);
-            }
+            Err(err) if changing => self
+                .emit
+                .formatted(ToastLevel::Info, "无法修改登录项", &err),
+            Err(LoginItemError::DisabledInDev) | Ok(_) => {}
+            Err(err) => warn!(error = %err, "failed to synchronize macOS login item"),
+        }
+        if let Some(enabled) = login.pending.take() {
+            login.set(enabled);
+        } else if publish {
+            self.publish_settings();
         }
     }
 

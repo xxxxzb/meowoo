@@ -38,6 +38,8 @@ Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. Version 0.10.5 inc
 3. Pick a node in **Proxies** (代理). Turn on **System Proxy** for apps that follow macOS proxy settings. Enabling **TUN** for the first time prompts you to install the privileged helper.
 4. Check the route, exit address and live traffic in **Overview** (概览). The core keeps running when you close the window. Use the paw icon in the menu bar to switch routes.
 
+Enable **Settings → General → Open at Login** (设置 → 通用 → 登录时打开) to start Meowoo quietly in the menu bar. An in-place upgrade migrates an enabled, approved legacy login item to the bundled agent. macOS may show a notification during migration. Meowoo removes the old configuration only after the new agent is enabled.
+
 <details>
 <summary>Verify your download and open the app for the first time</summary>
 

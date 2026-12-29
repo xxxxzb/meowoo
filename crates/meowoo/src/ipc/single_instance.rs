@@ -3,8 +3,8 @@
 //! - The primary resident instance holds an exclusive advisory `flock` on `<data_dir>/meowoo.lock`
 //!   for its entire lifetime. Keeping the lock file on disk (never unlinking it on drop) prevents
 //!   the classic POSIX inode-replacement race.
-//! - A secondary launch observes `TryLockError::WouldBlock`, probes `ui.sock`, delivers
-//!   [`meowoo_ipc::IpcMessage::OpenMainWindow`], and exits immediately.
+//! - A secondary background launch exits quietly. A foreground launch probes `ui.sock`
+//!   and delivers [`meowoo_ipc::IpcMessage::OpenMainWindow`].
 //! - If a crashed primary left behind a stale `ui.sock`, the new primary verifies the socket is
 //!   unreachable, removes the stale socket file safely (refusing symlinks/non-sockets), and takes
 //!   ownership.
@@ -90,6 +90,25 @@ pub fn acquire_single_instance(
     acquire_single_instance_with_socket(data_dir, &socket_path, page, DEFAULT_PROBE_TIMEOUT)
 }
 
+/// Returns no guard when an existing instance handles this launch.
+///
+/// # Errors
+/// Returns [`SingleInstanceError`] for unsafe paths, I/O failures or a failed foreground handoff.
+pub fn acquire_for_launch(
+    data_dir: &Path,
+    page: Option<Page>,
+    background: bool,
+) -> Result<Option<SingleInstanceGuard>, SingleInstanceError> {
+    let socket_path = resolve_ui_socket_path(data_dir);
+    acquire(
+        data_dir,
+        &socket_path,
+        page,
+        DEFAULT_PROBE_TIMEOUT,
+        background,
+    )
+}
+
 /// Acquires the single-instance lock for `data_dir` against an explicit `socket_path` and
 /// liveness-probe timeout.
 ///
@@ -102,6 +121,21 @@ pub fn acquire_single_instance_with_socket(
     page: Option<Page>,
     probe_timeout: Duration,
 ) -> Result<SingleInstanceOutcome, SingleInstanceError> {
+    Ok(
+        match acquire(data_dir, socket_path, page, probe_timeout, false)? {
+            Some(guard) => SingleInstanceOutcome::Acquired(guard),
+            None => SingleInstanceOutcome::NotifiedExisting,
+        },
+    )
+}
+
+fn acquire(
+    data_dir: &Path,
+    socket_path: &Path,
+    page: Option<Page>,
+    probe_timeout: Duration,
+    background: bool,
+) -> Result<Option<SingleInstanceGuard>, SingleInstanceError> {
     meowoo_core_manager::paths::ensure_owned_dir(data_dir)?;
     let lock_path = data_dir.join(LOCK_FILENAME);
     let mut file = match crate::private_file::open_lock(&lock_path) {
@@ -116,6 +150,9 @@ pub fn acquire_single_instance_with_socket(
         Err(TryLockError::Error(err)) => Err(SingleInstanceError::Io(err)),
     };
     let mut primary = try_lock()?;
+    if background && !primary {
+        return Ok(None);
+    }
     let start = Instant::now();
     let remaining = || probe_timeout.saturating_sub(start.elapsed());
     loop {
@@ -134,7 +171,7 @@ pub fn acquire_single_instance_with_socket(
         let err = match send_open_main_window(socket_path, page, wait) {
             Ok(()) => {
                 info!(socket = %socket_path.display(), "forwarded OpenMainWindow to existing instance");
-                return Ok(SingleInstanceOutcome::NotifiedExisting);
+                return Ok(None);
             }
             Err(
                 err @ (IpcClientError::HandshakeRejected { .. }
@@ -173,7 +210,7 @@ pub fn acquire_single_instance_with_socket(
     let _ = file.set_len(0);
     let _ = writeln!(file, "{}", std::process::id());
     let _ = file.flush();
-    Ok(SingleInstanceOutcome::Acquired(SingleInstanceGuard {
+    Ok(Some(SingleInstanceGuard {
         _lock_file: file,
         lock_path,
     }))
