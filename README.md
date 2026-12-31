@@ -31,7 +31,7 @@
 
 ## 下载与安装
 
-支持 **macOS 13 及以上版本的 Apple Silicon Mac**。Meowoo v0.10.6 已内置 [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0。
+支持 **macOS 13 及以上版本的 Apple Silicon Mac**。Meowoo v0.10.7 已内置 [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0。
 
 1. 从 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest) 下载文件名以 `macos-arm64.dmg` 或 `macos-arm64.zip` 结尾的安装包。打开磁盘映像或解压 ZIP，将 **Meowoo.app** 拖入「应用程序」。
 2. 打开 **设置 → 订阅 → 添加订阅**，粘贴订阅链接或选择本地 Clash / mihomo YAML，预览后选择 **导入并启用**。
@@ -46,7 +46,7 @@
 在下载目录运行以下命令，将结果与同一发布页 `SHA256SUMS.txt` 中对应文件的哈希值逐字核对。下载 ZIP 时请将文件名换成对应的 `.zip`。
 
 ```bash
-shasum -a 256 Meowoo-0.10.6-macos-arm64.dmg
+shasum -a 256 Meowoo-0.10.7-macos-arm64.dmg
 ```
 
 当前应用使用 ad-hoc 签名，尚未经过 Apple 公证。若 macOS 阻止首次打开，请先确认来源和校验值，再到「系统设置 → 隐私与安全性」查看「仍要打开」选项。
