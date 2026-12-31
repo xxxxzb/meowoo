@@ -200,8 +200,13 @@ impl BillingCycle {
         self.contains_day(zone.calendar_day(ts))
     }
 
-    pub(crate) fn stale(self, zone: BillingOffset, synced: Option<u64>) -> bool {
-        synced.is_some_and(|ts| !self.contains_unix(zone, ts))
+    pub(crate) fn provider_usage(
+        self,
+        zone: BillingOffset,
+        sub: &crate::SubscriptionMeta,
+    ) -> Option<u64> {
+        let (used, at) = sub.synced_usage()?;
+        self.contains_unix(zone, at).then_some(used)
     }
 
     const fn contains_day(self, day: i64) -> bool {

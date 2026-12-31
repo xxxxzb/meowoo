@@ -89,7 +89,7 @@ Traffic totals follow local calendar days. Historical rankings cover sampled con
 
 - **If you’ve synced usage during this billing cycle**, Meowoo adds subsequent local proxy traffic to the last known total. After a reset, it estimates usage from local traffic and node multipliers for the new cycle until the next sync.
 - **If your provider supplies no usage data**, set your allowance and monthly reset day. Meowoo can account for different node multipliers.
-- **If you share a plan across devices**, calibrate the estimate with the total from your provider’s dashboard. Later traffic from other devices won’t appear automatically. Your provider determines the final bill.
+- **If you share a plan across devices**, calibrate the estimate with the total from your provider’s dashboard. Calibration lasts until the next billing reset. If sync fails after the reset, the estimate starts at zero and counts only this Mac’s proxy traffic in the new cycle. Later traffic from other devices won’t appear automatically. Your provider determines the final bill.
 
 In the example below, the Mac has used 164 GB of a 200 GB allowance by day 18. The remaining 36 GB gives you **3 GB per day** for the next 12 days. At the current average of 9.11 GB per day, you’d run out in about **4 days** and exceed the monthly allowance by 73.33 GB.
 

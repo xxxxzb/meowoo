@@ -1282,10 +1282,11 @@ pub(crate) fn resolve_usage_view_with_totals(
         .filter(|e| !e.trim().is_empty())
         .cloned();
     let synced = sub.and_then(|s| s.userinfo_synced_at_unix);
-    let stale = period
-        .calendar
-        .is_some_and(|(cycle, _)| cycle.stale(period.offset, synced));
-    let provider_used = sub.and_then(|s| s.used_bytes).filter(|_| !stale);
+    let provider_used = sub.and_then(|s| match period.calendar {
+        Some((cycle, _)) => cycle.provider_usage(period.offset, s),
+        None => s.used_bytes,
+    });
+    let stale = provider_used.is_none() && sub.is_some_and(|s| s.used_bytes.is_some());
     let provider_quota = sub.and_then(|s| s.total_bytes).filter(|&q| q > 0);
     let trusted = provider_used.is_some() && provider_quota.is_some() && sync_error.is_none();
     let quota_bytes = if trusted {

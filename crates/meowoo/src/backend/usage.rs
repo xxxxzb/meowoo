@@ -158,16 +158,12 @@ impl<S: BackendServices> Runtime<S> {
                     self,
                     "未找到订阅链接",
                     FormattedError::summary_only(
-                        "系统钥匙串中未找到该订阅链接，已保留上次已知基准并继续累加本地代理流量。",
+                        "系统钥匙串中未找到该订阅链接，可手动校准本周期已用流量。",
                     ),
                 );
             }
             Err(e) => {
-                let mut error = FormattedError::from(&e);
-                error
-                    .summary
-                    .push_str(" 已保留上次基准并按本地代理流量继续估算。");
-                return failed(self, "无法读取订阅链接", error);
+                return failed(self, "无法读取订阅链接", FormattedError::from(&e));
             }
         };
         let fetcher = match SubscriptionFetcher::new() {

@@ -327,6 +327,12 @@ pub struct SubscriptionMeta {
 }
 
 impl SubscriptionMeta {
+    #[must_use]
+    pub fn synced_usage(&self) -> Option<(u64, u64)> {
+        self.used_bytes
+            .zip(self.userinfo_synced_at_unix.filter(|&at| at > 0))
+    }
+
     pub fn validate_edit_name(&self, name: &str, source_changed: bool) -> Result<(), &'static str> {
         validate_name(name, source_changed && name == self.name)
     }
