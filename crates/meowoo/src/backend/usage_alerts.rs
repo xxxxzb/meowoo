@@ -253,6 +253,7 @@ mod tests {
             .insert("node".into(), Default::default());
         settings.subscriptions[0].total_bytes = Some(1000);
         let now = unix_now();
+        settings.subscriptions[0].userinfo_synced_at_unix = Some(now);
         let ledger = TrafficLedger::default();
         for (used, expected) in [(829, None), (830, Some(83)), (830, None)] {
             settings.subscriptions[0].used_bytes = Some(used);
@@ -431,6 +432,7 @@ mod tests {
         cfg.alert_thresholds_pct = vec![95];
         let mut ledger = TrafficLedger::default();
         let dec14 = 1_796_131_200 + 13 * 86_400;
+        settings.subscriptions[1].userinfo_synced_at_unix = Some(dec14);
         let dec15 = dec14 + 86_400;
         let delta = TrafficSplitBytes {
             proxy_down: 950,

@@ -805,9 +805,7 @@ impl<S: BackendServices> Runtime<S> {
                     } => "订阅服务器连接超时".into(),
                     _ => "订阅链接无法访问".into(),
                 };
-                formatted
-                    .summary
-                    .push_str(" 已保留上次基准继续累加本地代理流量，可手动调整基准。");
+                formatted.summary.push_str(" 可手动校准本周期已用流量。");
                 self.usage_sync_failed(id, &reason, now, formatted);
                 return;
             }
@@ -819,7 +817,7 @@ impl<S: BackendServices> Runtime<S> {
         let name = &sub.name;
         let (Some(used), Some(total)) = (info.used_bytes, total) else {
             let message = format!(
-                "「{name}」响应缺少 subscription-userinfo 流量头，已保留上次已知基准继续累加本地代理流量，也可手动修改基准。"
+                "「{name}」响应缺少 subscription-userinfo 流量头，可手动校准本周期已用流量。"
             );
             if self.degrade_subscription_usage_to_local(
                 id,

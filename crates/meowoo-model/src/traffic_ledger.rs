@@ -669,6 +669,17 @@ impl TrafficLedger {
 
     pub fn sync_subscription_clocks(&mut self, settings: &AppSettings, now_unix: u64) -> bool {
         let mut changed = false;
+        // Older versions dated cached usage at startup or retry. Remove it before restoring manual entries.
+        for sub in &settings.subscriptions {
+            if sub.synced_usage().is_none()
+                && let Some(record) = self.subscription_usage.get_mut(&sub.id)
+                && record.calibration.source == LedgerCalibrationSource::ProviderHeader
+                && sub.used_bytes == Some(record.calibration.baseline_used_bytes)
+            {
+                record.clear_anchor();
+                changed = true;
+            }
+        }
         for (id, cfg) in settings.usage_estimates() {
             let record = self.subscription_usage.entry(id.to_owned()).or_default();
             changed |= record.restore_settings_anchor(cfg, now_unix);
@@ -896,23 +907,21 @@ impl TrafficLedger {
         reset_day: u8,
         now_unix: u64,
     ) -> bool {
-        let Some(used) = sub.used_bytes else {
+        let Some((used, synced)) = sub.synced_usage() else {
             return false;
         };
-        let received = sub.userinfo_synced_at_unix.filter(|ts| *ts > 0);
         if let Some(record) = self.subscription_usage.get(&sub.id) {
             let cal = &record.calibration;
             let at = cal.calibrated_at_unix;
-            let synced = received.unwrap_or(0);
-            if at > 0
-                && (cal.source != LedgerCalibrationSource::ProviderHeader
-                    || synced < at
-                    || (synced == at && used == cal.baseline_used_bytes))
+            if synced < at
+                || (synced == at
+                    && (cal.source != LedgerCalibrationSource::ProviderHeader
+                        || used == cal.baseline_used_bytes))
             {
                 return false;
             }
         }
-        self.anchor_provider_subscription(&sub.id, used, reset_day, received.unwrap_or(now_unix));
+        self.anchor_provider_subscription(&sub.id, used, reset_day, synced);
         self.updated_at_unix = now_unix;
         true
     }
@@ -1137,11 +1146,9 @@ impl SubscriptionUsageRecord {
             cal.baseline_used_bytes
                 .saturating_add(cal.delta_since_calibration_bytes)
         } else {
-            meta.filter(|s| {
-                cal.calibrated_at_unix == 0 && !cycle.stale(zone, s.userinfo_synced_at_unix)
-            })
-            .and_then(|s| s.used_bytes)
-            .unwrap_or(usage.cycle_weighted_proxy_bytes)
+            meta.filter(|_| cal.calibrated_at_unix == 0)
+                .and_then(|s| cycle.provider_usage(zone, s))
+                .unwrap_or(usage.cycle_weighted_proxy_bytes)
         };
         usage.estimated_used_bytes = used;
         if let Some(quota) = usage.effective_quota_bytes {
@@ -1816,6 +1823,45 @@ mod tests {
         assert_eq!(d.proxy_weighted_bytes, 0);
         assert!(d.split.is_zero());
         assert_eq!(sampler.core_attributed_dns, (0, 0));
+    }
+
+    #[test]
+    fn undated_provider_usage_cannot_be_renewed_by_restart() {
+        let now = 1_798_732_800;
+        for timestamp in [None, Some(0)] {
+            let sub = SubscriptionMeta {
+                id: "plan".into(),
+                used_bytes: Some(31),
+                total_bytes: Some(150),
+                userinfo_synced_at_unix: timestamp,
+                ..Default::default()
+            };
+            let mut ledger = TrafficLedger::default();
+            let mut settings = AppSettings {
+                subscriptions: vec![sub.clone()],
+                ..Default::default()
+            };
+            assert!(!ledger.reconcile_provider_anchor(&sub, 1, now));
+            ledger.anchor_provider_subscription(&sub.id, 31, 1, now);
+            assert!(ledger.sync_subscription_clocks(&settings, now + 1));
+            assert!(!ledger.reconcile_provider_anchor(&sub, 1, now + 2));
+            let summary = ledger.summarize(now + 2, std::slice::from_ref(&sub), None);
+            assert_eq!(summary.subscription_usages["plan"].estimated_used_bytes, 0);
+            ledger.anchor_provider_subscription(&sub.id, 31, 1, now + 3);
+            settings.usage_estimate_mut(Some("plan")).calibration = Some(crate::UsageCalibration {
+                calibrated_used_bytes: 31,
+                anchored_at_unix: now + 4,
+                ..Default::default()
+            });
+            assert!(ledger.sync_subscription_clocks(&settings, now + 5));
+            assert!(!ledger.sync_subscription_clocks(&settings, now + 6));
+            let summary = ledger.summarize_with_settings(now + 6, &settings);
+            assert_eq!(
+                summary.subscription_usages["plan"].calibration.source,
+                LedgerCalibrationSource::Manual
+            );
+            assert_eq!(summary.subscription_usages["plan"].estimated_used_bytes, 31);
+        }
     }
 
     #[test]

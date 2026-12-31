@@ -493,7 +493,7 @@ impl TrafficAccountingRuntime {
 
     pub(crate) fn anchor_synced_usage(&mut self, id: &str, settings: &AppSettings) {
         if let Some(sub) = settings.subscription(id)
-            && let Some((used, at)) = sub.used_bytes.zip(sub.userinfo_synced_at_unix)
+            && let Some((used, at)) = sub.synced_usage()
         {
             let day = self.ledger.effective_reset_day(id, settings);
             self.ledger.anchor_provider_subscription(id, used, day, at);
@@ -515,10 +515,9 @@ impl TrafficAccountingRuntime {
         let mut config = usage.to_ledger_config();
         config.enabled |= anchored;
         self.ledger.configure_subscription(id, config, now);
-        let at = sub.userinfo_synced_at_unix.unwrap_or(now);
         if !anchored
+            && let Some((used, at)) = sub.synced_usage()
             && current(at)
-            && let Some(used) = sub.used_bytes
         {
             self.prune(now);
             self.ledger.anchor_provider_subscription(id, used, day, at);
@@ -791,6 +790,67 @@ mod tests {
     }
 
     #[test]
+    fn failed_sync_after_manual_reset_counts_only_new_cycle_traffic() {
+        const GIB: u64 = 1 << 30;
+        let reset = 1_798_732_800;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ledger.json");
+        let mut settings = provider_settings(reset - 120, 31 * GIB + 789 * (1 << 20));
+        let sub = &mut settings.subscriptions[0];
+        sub.userinfo_synced_at_unix = None;
+        sub.usage_sync_error = Some("offline".into());
+        let cfg = settings.usage_estimate_mut(Some("sub"));
+        cfg.quota_bytes = Some(150 * GIB);
+        cfg.reset_offset = 480.into();
+        let cfg = settings.usage_estimate_for(Some("sub"));
+        let check = |rt: &TrafficAccountingRuntime, now, expected, baseline| {
+            let summary = rt.ledger.summarize_with_settings(now, &settings);
+            let view = meowoo_model::resolve_usage_view(
+                settings.subscriptions.first(),
+                &cfg,
+                None,
+                Some(&summary),
+                None,
+            );
+            assert_eq!(
+                view.cycle_key,
+                if now < reset {
+                    "2026-12-01"
+                } else {
+                    "2027-01-01"
+                }
+            );
+            assert_eq!(view.used_bytes, expected);
+            assert_eq!(view.anchor_baseline_bytes, baseline);
+            assert_eq!(
+                summary.subscription_usages["sub"].estimated_used_bytes,
+                expected
+            );
+            assert_eq!(view.remaining_bytes, Some(150 * GIB - expected));
+        };
+        let mut rt = TrafficAccountingRuntime::load(path.clone(), reset - 60);
+        assert!(rt.calibrate_subscription("sub", 31 * GIB, reset - 60));
+        rt.apply_local_usage("sub", &settings, reset - 1);
+        check(&rt, reset - 1, 31 * GIB, Some(31 * GIB));
+        check(&rt, reset, 0, None);
+        rt.ledger.record_delta_weighted(
+            reset + 1,
+            TrafficSplitBytes {
+                proxy_down: 2 * GIB,
+                ..Default::default()
+            },
+            GIB,
+            Some("sub"),
+            1,
+        );
+        rt.apply_local_usage("sub", &settings, reset + 2);
+        check(&rt, reset + 2, GIB, None);
+        let mut restored = TrafficAccountingRuntime::load_for_settings(path, reset + 3, &settings);
+        restored.seed_subscription_anchors_from_settings(&settings, reset + 3);
+        check(&restored, reset + 3, GIB, None);
+    }
+
+    #[test]
     fn provider_snapshot_recovers_after_ledger_write_failure_before_fallback() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ledger.json");
@@ -815,6 +875,20 @@ mod tests {
         rt.seed_subscription_anchors_from_settings(&settings, now + 5);
         let summary = rt.ledger.summarize_with_settings(now + 5, &settings);
         assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 800);
+        let mut newer = provider_settings(now + 6, 900);
+        rt.seed_subscription_anchors_from_settings(&newer, now + 7);
+        rt.ledger.record_delta(
+            now + 8,
+            TrafficSplitBytes {
+                proxy_down: 10,
+                ..Default::default()
+            },
+            Some("sub"),
+        );
+        newer.subscriptions[0].usage_sync_error = Some("offline".into());
+        rt.apply_local_usage("sub", &newer, now + 9);
+        let summary = rt.ledger.summarize_with_settings(now + 9, &newer);
+        assert_eq!(summary.subscription_usages["sub"].estimated_used_bytes, 910);
     }
 
     #[test]
