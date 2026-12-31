@@ -31,7 +31,7 @@ Even after a subscription link expires, Meowoo can track proxy traffic on your M
 
 ## Download and install
 
-Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. Version 0.10.6 includes [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0.
+Meowoo runs on **Apple Silicon Macs with macOS 13 or later**. Version 0.10.7 includes [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0.
 
 1. Download the file ending in `macos-arm64.dmg` or `macos-arm64.zip` from [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest). Open the disk image or unzip the archive, then drag **Meowoo.app** into Applications.
 2. Open **Settings → Subscriptions → Add subscription** (设置 → 订阅 → 添加订阅). Paste a subscription URL or choose a local Clash / mihomo YAML file. Check the preview and select **Import and activate** (导入并启用).
@@ -46,7 +46,7 @@ Enable **Settings → General → Open at Login** (设置 → 通用 → 登录�
 Run this command in your download directory and compare the result with the matching entry in `SHA256SUMS.txt` on the same release page. For a ZIP download, substitute the `.zip` filename.
 
 ```bash
-shasum -a 256 Meowoo-0.10.6-macos-arm64.dmg
+shasum -a 256 Meowoo-0.10.7-macos-arm64.dmg
 ```
 
 The app is ad-hoc signed and has yet to be notarized by Apple. If macOS blocks the first launch, verify the source and checksum before looking for **Open Anyway** in System Settings → Privacy & Security.
