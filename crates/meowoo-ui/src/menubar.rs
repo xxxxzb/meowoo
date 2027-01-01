@@ -108,8 +108,11 @@ fn header(s: &UiState, p: &Palette, taking_over: bool, conflict: bool, scale: f3
     let status = full_row(6.0)
         .min_w(0.0)
         .child(dot(6.0, status_color))
-        .child(p.small(status_text).truncate_to_fit());
-    let brand = p.strong("Meowoo");
+        .child(p.small(status_text).key("mb-status").truncate_to_fit());
+    let brand = inline_row(8.0).child(p.strong("Meowoo")).children(
+        app.listening_port()
+            .map(|port| p.detail(format!("监听端口 {port}")).key("mb-port")),
+    );
     full_row(10.0)
         .child(brand_mark(26.0, scale))
         .child(flex_col(2.0).child(brand).child(status))
@@ -174,10 +177,7 @@ fn exit_panel(app: &AppState, p: &Palette, taking_over: bool, other_ep: Option<&
         let (message, color) = if let Some(ep) = other_ep {
             notice = notice.key("mb-sysproxy-other-notice");
             (
-                format!(
-                    "当前由其他应用控制（{ep}），Meowoo 当前监听端口 {}。点击下方「系统代理」可切换接管。",
-                    app.active_mixed_port()
-                ),
+                format!("当前由其他应用控制（{ep}）。点击下方「系统代理」可切换接管。"),
                 p.warn_ink,
             )
         } else if let Some(tun) = tun_hero_notice(app, p) {

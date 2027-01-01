@@ -417,34 +417,32 @@ async fn run_backend_with_deps_and_hosts<
     }
 
     let saved = settings.mixed_port;
-    let (checkpoint, resumed, inherited_helper_mode, active_port) = if after_app_update {
+    let (checkpoint, resumed, inherited) = if after_app_update {
         let checkpoint = UpdateSession::take(&dirs);
         let resumed = find_update_core(&dirs, &mut helper, &emit).await;
-        let port = resumed.as_ref().map(|session| session.port).or_else(|| {
-            checkpoint
-                .as_ref()
-                .filter(|s| s.process_exists())
-                .map(|s| s.port)
-        });
-        (checkpoint, resumed, None, port.unwrap_or(saved))
+        (checkpoint, resumed, None)
     } else {
-        let inherited = helper.inherited_config(saved, &emit).await;
-        let mode = inherited
-            .as_ref()
-            .map(|cfg| OutboundMode::parse_lenient(&cfg.mode));
-        let port = if inherited.is_some_and(|cfg| cfg.mixed_port == saved.get()) {
-            saved
-        } else {
-            reap_stale_pid(&dirs).await;
-            pick_startup_port_with_grace(
-                saved,
-                Duration::from_secs(3),
-                Duration::from_millis(150),
-                &emit,
-            )
-            .await
-        };
-        (None, None, mode, port)
+        (None, None, helper.inherited_config(saved, &emit).await)
+    };
+    let pending = checkpoint.as_ref().filter(|s| s.process_exists());
+    let active_port = resumed
+        .as_ref()
+        .map(|session| session.port)
+        .or_else(|| pending.map(|session| session.port))
+        .unwrap_or(saved);
+    let inherited_helper_mode = inherited
+        .as_ref()
+        .map(|cfg| OutboundMode::parse_lenient(&cfg.mode));
+    let under_helper = helper.should_supervise_under_helper();
+    let waiting_for_port = if after_app_update {
+        resumed.is_none()
+            && (pending.is_some() || !startup_port_available(active_port, under_helper).await)
+    } else if inherited.is_some_and(|cfg| cfg.mixed_port == saved.get()) {
+        false
+    } else {
+        reap_stale_pid(&dirs).await;
+        !wait_for_port(saved, Duration::from_secs(3), Duration::from_millis(150)).await
+            && !startup_port_available(saved, under_helper).await
     };
     emit.send(BackendEvent::ActivePort(active_port));
 
@@ -483,13 +481,6 @@ async fn run_backend_with_deps_and_hosts<
         &system_hosts.routing_domains,
     );
 
-    let awaiting_core = checkpoint
-        .as_ref()
-        .is_some_and(UpdateSession::process_exists);
-    let waiting_for_port = after_app_update
-        && resumed.is_none()
-        && (awaiting_core
-            || !update_port_available(active_port, helper.should_supervise_under_helper()).await);
     let initial_sysproxy_state = if !waiting_for_port
         && let Ok(state) = inspect_sysproxy(&sysproxy, active_port.get()).await
     {
@@ -546,12 +537,17 @@ async fn run_backend_with_deps_and_hosts<
     };
 
     let recovery = if waiting_for_port {
-        rt.emit.send(BackendEvent::UpdateRestore(if awaiting_core {
+        let state = if pending.is_some() {
             UpdateRestore::Reconnecting
         } else {
             UpdateRestore::WaitingForPort
-        }));
-        Recovery::Waiting(checkpoint)
+        };
+        rt.emit.send(BackendEvent::UpdateRestore(state));
+        Recovery::Waiting(if after_app_update {
+            Startup::Update(checkpoint)
+        } else {
+            Startup::Cold
+        })
     } else {
         rt.start_or_attach(resumed, checkpoint).await;
         if after_app_update {
@@ -570,9 +566,14 @@ enum ActorExit {
     HandedOff,
 }
 
+enum Startup {
+    Cold,
+    Update(Option<UpdateSession>),
+}
+
 enum Recovery {
     Idle,
-    Waiting(Option<UpdateSession>),
+    Waiting(Startup),
     Restoring,
 }
 
@@ -675,33 +676,32 @@ impl<S: BackendServices> Runtime<S> {
     }
 
     async fn retry_attachment(&mut self, recovery: &mut Recovery) {
-        let Recovery::Waiting(checkpoint) = recovery else {
-            return;
-        };
-        let session = find_update_core(&self.dirs, &mut self.helper, &self.emit).await;
-        if session.is_none() {
-            if checkpoint
-                .as_ref()
-                .is_some_and(UpdateSession::process_exists)
-            {
-                return;
-            }
-            if !update_port_available(
-                self.active_port,
-                self.helper.should_supervise_under_helper(),
-            )
-            .await
-            {
-                if checkpoint.take().is_some() {
-                    self.emit
-                        .send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort));
+        let (session, checkpoint) = match recovery {
+            Recovery::Waiting(Startup::Cold) => (None, None),
+            Recovery::Waiting(Startup::Update(checkpoint)) => {
+                let session = find_update_core(&self.dirs, &mut self.helper, &self.emit).await;
+                if session.is_none()
+                    && checkpoint
+                        .as_ref()
+                        .is_some_and(UpdateSession::process_exists)
+                {
+                    return;
                 }
-                return;
+                (session, checkpoint.take())
             }
+            _ => return,
+        };
+        let under_helper = self.helper.should_supervise_under_helper();
+        if session.is_none() && !startup_port_available(self.active_port, under_helper).await {
+            if checkpoint.is_some() {
+                self.emit
+                    .send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort));
+            }
+            return;
         }
         self.emit
             .send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
-        self.start_or_attach(session, checkpoint.take()).await;
+        self.start_or_attach(session, checkpoint).await;
         *recovery = Recovery::Restoring;
     }
 
@@ -724,22 +724,23 @@ impl<S: BackendServices> Runtime<S> {
                     continue;
                 }
                 SetMixedPort(port) if matches!(recovery, Recovery::Waiting(_)) => {
-                    if matches!(recovery, Recovery::Waiting(Some(session)) if session.process_exists())
+                    if matches!(recovery, Recovery::Waiting(Startup::Update(Some(session))) if session.process_exists())
                     {
                         self.emit.info("正在连接原内核，请稍后再修改端口");
                     } else if !is_loopback_port_free(port.get()) {
                         self.emit.warn(format!("端口 {port} 仍被占用"));
                     } else if self.set_field(|s| &mut s.mixed_port, port) {
                         self.active_port = port;
-                        self.emit.send(BackendEvent::ActivePort(port));
                         port_retry.reset_immediately();
                     }
+                    self.emit.send(BackendEvent::ActivePort(self.active_port));
                     continue;
                 }
                 ToggleTun
                 | ToggleSystemProxy
                 | InstallHelper
                 | UninstallHelper
+                | CheckCoreUpdate
                 | StartCoreUpgrade { .. }
                 | RestartToApplyAppUpdate
                     if !matches!(recovery, Recovery::Idle) =>
@@ -980,7 +981,8 @@ impl<S: BackendServices> Runtime<S> {
         self.core_updates.downloads.abort_all();
         let should_stop = matches!(exit, ActorExit::Quit)
             && match recovery {
-                Recovery::Waiting(checkpoint) => {
+                Recovery::Waiting(Startup::Cold) => false,
+                Recovery::Waiting(Startup::Update(checkpoint)) => {
                     self.confirm_update_owner_for_quit(checkpoint.as_ref())
                         .await
                 }
@@ -1619,30 +1621,19 @@ async fn wait_for_port(preferred: Port, grace: Duration, poll_interval: Duration
     true
 }
 
-async fn pick_startup_port_with_grace(
-    preferred: Port,
-    grace: Duration,
-    poll_interval: Duration,
-    emit: &Arc<Emitter>,
-) -> Port {
-    if wait_for_port(preferred, grace, poll_interval).await {
-        return preferred;
+async fn startup_port_available(port: Port, under_helper: bool) -> bool {
+    use std::io::ErrorKind::{AddrInUse, ConnectionRefused, PermissionDenied};
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port.get()));
+    let Err(err) = std::net::TcpListener::bind(address) else {
+        return true;
+    };
+    if !under_helper || !matches!(err.kind(), AddrInUse | PermissionDenied) {
+        return false;
     }
-    for candidate in [17890, 17893, 17894, 17895, 17896] {
-        if is_loopback_port_free(candidate)
-            && let Ok(port) = Port::try_new(candidate)
-        {
-            emit.toast(
-                ToastLevel::Info,
-                format!("端口 {} 已被占用", preferred.get()),
-                Some(format!(
-                    "已被其他程序占用，Meowoo 本次改用临时端口 {candidate}。"
-                )),
-            );
-            return port;
-        }
-    }
-    preferred
+    // A user-mode bind can fail while the privileged listener is already gone.
+    let probe = tokio::net::TcpStream::connect(address);
+    let result = tokio::time::timeout(Duration::from_millis(200), probe).await;
+    matches!(result, Ok(Err(err)) if err.kind() == ConnectionRefused)
 }
 
 fn is_loopback_port_free(port: u16) -> bool {

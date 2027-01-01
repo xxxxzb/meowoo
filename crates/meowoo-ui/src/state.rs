@@ -387,7 +387,11 @@ impl UiState {
             &app.settings.system_proxy_bypass,
         ));
         let wave = wave_targets(&app);
-        Self::init(app, bridge, proxy, port_edit, sysproxy_bypass_edit, wave)
+        let mut state = Self::init(app, bridge, proxy, port_edit, sysproxy_bypass_edit, wave);
+        if state.app.toast.is_none() {
+            state.app.toast = state.port_conflict_notice();
+        }
+        state
     }
 
     pub(crate) fn with_window_host(
@@ -720,6 +724,18 @@ impl UiState {
         self.receive_toast(ToastNotice::new(level, title, summary, detail));
     }
 
+    pub(crate) fn port_conflict_notice(&self) -> Option<ToastNotice> {
+        (self.app.update_restore == meowoo_model::UpdateRestore::WaitingForPort).then(|| {
+            let port = self.app.active_mixed_port();
+            ToastNotice::new(
+                ToastLevel::Warning,
+                format!("代理端口 {port} 已被占用"),
+                Some("释放端口后会自动重试，也可以在设置中修改代理端口。".into()),
+                None,
+            )
+        })
+    }
+
     fn receive_toast(&mut self, notice: ToastNotice) {
         self.app.toast = Some(notice);
         self.toast_details_open = false;
@@ -875,7 +891,24 @@ impl UiState {
                 self.subscriptions.proxy_pending = false;
                 self.app.apply_event(event);
             }
-            ActivePort(_) => return self.project(event, Port),
+            UpdateRestore(_) | ActivePort(_) => {
+                let impact = if matches!(event, ActivePort(_)) {
+                    Port
+                } else {
+                    WindowOnly
+                };
+                let previous = self.port_conflict_notice();
+                self.app.apply_event(event);
+                let current = self.port_conflict_notice();
+                if previous != current {
+                    if let Some(notice) = current {
+                        self.receive_toast(notice);
+                    } else if self.app.toast == previous {
+                        self.dismiss_toast();
+                    }
+                }
+                return impact;
+            }
             ProxyDialers(_) => return self.project(event, Route),
             TrafficAccounting(_)
             | ProcessMemory(_)
@@ -896,7 +929,6 @@ impl UiState {
             | CoreUpdateChecking(_)
             | CoreUpgradeProgress { .. }
             | AppUpdateStatus(_)
-            | UpdateRestore(_)
             | ConfigPath(_)
             | SystemHostsRuleCount(_) => self.app.apply_event(event),
         }

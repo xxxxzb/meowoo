@@ -13,7 +13,7 @@ use meowoo_model::{
     WindowMaterial, default_system_proxy_bypass, parse_system_proxy_bypass_input,
     summarize_system_proxy_bypass,
 };
-use rune::{Color, El, col, el, row};
+use rune::{Color, El, Tx, col, el, row};
 
 use super::subscription_import;
 use crate::icons;
@@ -757,7 +757,7 @@ fn port_row(s: &UiState, p: &Palette) -> El {
             .key("set-port-in")
             .on_edit(|st: &mut UiState| &mut st.port_edit)
             .on_input_change(|st: &mut UiState, _| st.port_error = None)
-            .on_submit(|st: &mut UiState, _| apply_port(st)),
+            .on_submit(apply_port),
         96.0,
         10.0,
         has_err.then_some(3.0),
@@ -799,10 +799,11 @@ fn validate_port_input(raw: &str) -> Result<Port, &'static str> {
         .ok_or("端口号超出范围，请输入 1024–65535 之间的非特权端口")
 }
 
-fn apply_port(st: &mut UiState) {
+fn apply_port(st: &mut UiState, tx: &mut Tx) {
     match validate_port_input(&st.port_edit.text) {
         Ok(port) => {
             st.port_error = None;
+            tx.blur();
             st.dispatch(UiCommand::SetMixedPort(port));
         }
         Err(msg) => {

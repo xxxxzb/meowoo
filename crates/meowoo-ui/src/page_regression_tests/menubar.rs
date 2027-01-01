@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn sidebar_tracks_the_listening_port_and_links_conflicts_to_settings() {
+    use meowoo_model::UpdateRestore;
+    let (mut rt, commands, events) = make_sized_event_runtime(Page::Rules, (960.0, 640.0));
+    rt.update(|s, _| s.app.apply_event(BackendEvent::ActivePort(Port::DEV_MIXED)));
+    rt.frame(0.1);
+    assert_eq!(texts_under_key(&rt, "sb-port"), ["监听端口 17890"]);
+    events
+        .send(BackendEvent::UpdateRestore(UpdateRestore::WaitingForPort))
+        .unwrap();
+    rt.update(|s, _| assert!(s.drain_backend_events()));
+    let toast = rt.state.app.toast.as_ref().unwrap();
+    assert_eq!(toast.level, ToastLevel::Warning);
+    assert!(toast.title.contains("17890"));
+    rt.frame(0.2);
+    assert!(rt.find("sb-port").is_none());
+    assert!(
+        texts_under_key(&rt, "tb-update-restore")
+            .iter()
+            .any(|t| t.contains("端口 17890 已被占用"))
+    );
+    click_key(&mut rt, "tb-port-settings", 0.3);
+    rt.frame(1.0);
+    assert_eq!(rt.state.app.page, Page::Settings);
+    let (_, y) = rt.find("set-port-in").unwrap();
+    assert!((TOOLBAR_HEIGHT..640.0).contains(&y), "port field at {y}");
+    click_key(&mut rt, "set-port-in", 1.01);
+    replace_focused_input_via_keyboard(&mut rt, "18080", 1.02);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.06);
+    assert!(
+        commands
+            .try_iter()
+            .any(|cmd| matches!(cmd, UiCommand::SetMixedPort(p) if p.get() == 18080))
+    );
+    events
+        .send(BackendEvent::ActivePort(Port::DEV_MIXED))
+        .unwrap();
+    rt.update(|s, _| assert!(s.drain_backend_events()));
+    rt.frame(1.08);
+    assert_eq!(rt.state.port_edit.text, "17890");
+    events
+        .send(BackendEvent::ActivePort(Port::DEFAULT_MIXED))
+        .unwrap();
+    events
+        .send(BackendEvent::UpdateRestore(UpdateRestore::Idle))
+        .unwrap();
+    rt.update(|s, _| assert!(s.drain_backend_events()));
+    assert!(rt.state.app.toast.is_none());
+    rt.frame(1.1);
+    assert_eq!(texts_under_key(&rt, "sb-port"), ["监听端口 7890"]);
+    assert!(rt.find("tb-update-restore").is_none());
+    rt.update(|s, _| {
+        s.app
+            .apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped))
+    });
+    rt.frame(1.2);
+    assert!(rt.find("sb-port").is_none());
+}
+
+#[test]
 fn main_toolbar_omits_in_window_menubar_preview_toggle() {
     let (rt, _cmd_rx) = make_runtime(Page::Overview);
 
@@ -374,14 +437,16 @@ fn open_preview_keeps_restore_conflict_and_tun_priorities_when_state_changes() {
         app.helper_service = HelperServiceState::Installing;
         app.update_restore = UpdateRestore::WaitingForPort;
         let (mut rt, commands) = make_menubar_preview_runtime(app, (340.0, 920.0), dark);
-        let header = |rt: &Runtime<UiState>| texts_under_key(rt, "menubar-flyout")[1].clone();
-        assert_eq!(header(&rt), "等待端口 17890 释放");
+        let header = |rt: &Runtime<UiState>| texts_under_key(rt, "mb-status")[0].clone();
+        assert!(rt.find("mb-port").is_none());
+        assert_eq!(header(&rt), "端口 17890 已被占用 · 释放后自动重试");
         assert!(texts_under_key(&rt, "mb-sysproxy-other-notice")[0].contains("自动代理配置 (PAC)"));
         assert!(rt.find("mb-tun-notice").is_none());
 
         rt.update(|s, _| s.app.update_restore = UpdateRestore::Idle);
         rt.frame(0.1);
         assert_eq!(header(&rt), "系统代理由其他应用控制");
+        assert_eq!(texts_under_key(&rt, "mb-port"), ["监听端口 17890"]);
         rt.update(|s, _| s.app.system_proxy = SystemProxyState::Off);
         rt.frame(0.2);
         assert_eq!(header(&rt), "正在安装 TUN 特权助手…");

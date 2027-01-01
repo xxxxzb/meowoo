@@ -579,9 +579,9 @@ impl TrayStatusLine {
         let title = match &app.core_status {
             Running { .. } => {
                 let port = app
-                    .active_port
-                    .map_or_else(|| "端口待确认".into(), |p| format!(":{p}"));
-                format!("内核运行中 · {mode_label}模式 · {takeover_label} · {port}")
+                    .listening_port()
+                    .map_or_else(|| "端口待确认".into(), |p| format!("监听端口 {p}"));
+                format!("{port} · 内核运行中 · {mode_label}模式 · {takeover_label}")
             }
             Starting { .. } => "内核启动中…".into(),
             Stopped => format!("内核已停止 · {mode_label}模式"),
@@ -590,8 +590,8 @@ impl TrayStatusLine {
             Upgrading { stage, .. } if stage.is_pre_swap() && !app.core_is_serving() => {
                 format!("原内核已退出 · {}", stage.label())
             }
-            Upgrading { stage, .. } => match app.active_port {
-                Some(port) => format!("{} · 端口 {port}", stage.label()),
+            Upgrading { stage, .. } => match app.listening_port() {
+                Some(port) => format!("监听端口 {port} · {}", stage.label()),
                 None => stage.label().into(),
             },
             RollingBack { .. } => "正在回滚代理内核…".into(),
@@ -1608,7 +1608,10 @@ mod tests {
         let mut app = AppState::default();
         app.update_restore = UpdateRestore::WaitingForPort;
         let waiting = TrayMenuSnapshot::from_app(&app);
-        assert_eq!(waiting.status_line.title, "等待端口 7890 释放");
+        assert_eq!(
+            waiting.status_line.title,
+            "端口 7890 已被占用 · 释放后自动重试"
+        );
         assert!(!waiting.checks.proxy_enabled && !waiting.tun.enabled);
         assert!(
             waiting.checks.proxy_title().contains("恢复中") && waiting.tun.title.contains("恢复中")

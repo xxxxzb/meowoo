@@ -838,7 +838,7 @@ impl AppState {
     pub fn core_status_label(&self) -> &'static str {
         match self.update_restore {
             UpdateRestore::Reconnecting => "正在重连内核",
-            UpdateRestore::WaitingForPort => "等待端口释放",
+            UpdateRestore::WaitingForPort => "端口被占用",
             UpdateRestore::Restoring if !self.core_status.is_running() => "正在恢复代理",
             _ => self.core_status.status_label(),
         }
@@ -850,7 +850,7 @@ impl AppState {
         match self.update_restore {
             UpdateRestore::Idle => None,
             UpdateRestore::Reconnecting => Some(format!("正在重连内核 · 端口 {port}")),
-            UpdateRestore::WaitingForPort => Some(format!("等待端口 {port} 释放")),
+            UpdateRestore::WaitingForPort => Some(format!("端口 {port} 已被占用 · 释放后自动重试")),
             UpdateRestore::Restoring => Some(match self.core_status {
                 CoreStatus::Backoff { wait_secs, .. } => {
                     format!("{wait_secs} 秒后重试 · 端口 {port}")
@@ -864,6 +864,12 @@ impl AppState {
     #[must_use]
     pub fn active_mixed_port(&self) -> Port {
         self.active_port.unwrap_or(self.settings.mixed_port)
+    }
+
+    #[must_use]
+    pub fn listening_port(&self) -> Option<Port> {
+        self.active_port
+            .filter(|_| self.core_is_serving() && !self.update_restore.is_active())
     }
 
     /// Partitions a live total throughput sample (`down + up` B/s) into `(proxy_bps, direct_bps)`
@@ -1486,6 +1492,7 @@ impl AppState {
                 started_at_unix: 1_764_640_000,
                 under_helper: false,
             },
+            active_port: Some(Port::DEFAULT_MIXED),
             system_proxy: SystemProxyState::Ours { port: 7890 },
             uptime_secs: 3 * 3600 + 12 * 60 + 49,
             session_down_bytes: 3_446_711_255,
@@ -2224,16 +2231,15 @@ mod tests {
         let mut state = AppState::default();
         assert_eq!(state.active_mixed_port(), Port::DEFAULT_MIXED);
 
-        let fallback = Port::try_new(17890).expect("valid port");
-        state.apply_event(BackendEvent::ActivePort(fallback));
-        assert_eq!(state.active_mixed_port(), fallback);
+        let runtime_port = Port::try_new(17890).expect("valid port");
+        state.apply_event(BackendEvent::ActivePort(runtime_port));
+        assert_eq!(state.active_mixed_port(), runtime_port);
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
-            "temporary fallback active port must not mutate saved settings.mixed_port"
+            "active port must not mutate saved settings.mixed_port"
         );
 
-        // Live core config snapshot reporting the fallback mixed port must ALSO preserve saved settings.mixed_port.
         state.apply_event(BackendEvent::Config(CoreConfigSnapshot {
             mixed_port: 17890,
             allow_lan: false,
@@ -2241,11 +2247,11 @@ mod tests {
             log_level: "info".into(),
             ..CoreConfigSnapshot::default()
         }));
-        assert_eq!(state.active_mixed_port(), fallback);
+        assert_eq!(state.active_mixed_port(), runtime_port);
         assert_eq!(
             state.settings.mixed_port,
             Port::DEFAULT_MIXED,
-            "BackendEvent::Config must not overwrite saved settings.mixed_port with runtime fallback port"
+            "BackendEvent::Config must not overwrite saved settings.mixed_port with runtime port"
         );
 
         let prompt = SystemProxyTakeoverPrompt {

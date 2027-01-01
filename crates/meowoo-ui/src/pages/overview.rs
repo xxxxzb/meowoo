@@ -70,14 +70,13 @@ fn route_bar(s: &UiState, p: &Palette) -> El {
                 UiState::toggle_system_proxy,
             ));
         }
-        if let Some(port) = s.app.active_port {
+        if let Some(port) = s.app.listening_port() {
             bar.push_child(
                 p.nav_button("ov-copy-proxy", "复制本地代理地址", 28.0)
                     .px(10.0)
                     .child(p.label(format!("复制代理地址 · {}", port.get())))
                     .on_press_tx(|st: &mut UiState, tx| {
-                        let Some(port) = st.app.active_port.filter(|_| st.app.core_is_serving())
-                        else {
+                        let Some(port) = st.app.listening_port() else {
                             return;
                         };
                         st.copy_text(tx, format!("http://127.0.0.1:{port}"), "已复制本地代理地址");

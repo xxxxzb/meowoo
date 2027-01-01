@@ -307,9 +307,8 @@ cmd_live_backend() {
     echo "=== cargo test -p meowoo --bin meowoo backend::tests::live_backend_ -- --nocapture ==="
     cargo test -p meowoo --bin meowoo backend::tests::live_backend_ -- --nocapture
     echo ""
-    echo "=== cargo test -p meowoo --bin meowoo port_strategy/foreign_port_holder -- --nocapture ==="
-    cargo test -p meowoo --bin meowoo startup_port_strategy_bakeoff_foreign_vs_own_stale_core -- --nocapture
-    cargo test -p meowoo --bin meowoo foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_temp_port -- --nocapture
+    echo "=== cargo test -p meowoo --bin meowoo backend::tests::startup_ports -- --nocapture ==="
+    cargo test -p meowoo --bin meowoo backend::tests::startup_ports -- --nocapture
     echo ""
     echo "=== cargo test -p meowoo --test ipc_runtime -- --nocapture ==="
     cargo test -p meowoo --test ipc_runtime -- --nocapture

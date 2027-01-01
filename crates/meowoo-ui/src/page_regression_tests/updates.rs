@@ -782,7 +782,7 @@ fn app_update_shows_recovery_until_both_switches_have_a_confirmed_state() {
     assert!(
         texts_under_key(&rt, "tb-update-restore")
             .iter()
-            .any(|text| text.contains("等待端口 7890 释放"))
+            .any(|text| text.contains("端口 7890 已被占用"))
     );
     rt.update(|s, _| {
         s.app.apply_event(BackendEvent::Tun(TunStatus::Running));

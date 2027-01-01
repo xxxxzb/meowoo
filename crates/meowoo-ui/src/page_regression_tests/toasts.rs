@@ -4,10 +4,9 @@ use super::*;
 fn toast_long_title_wraps_inside_card_at_960x640() {
     let mut app = AppState::demo_fixture(ThemePreference::Light, false);
     app.page = Page::Overview;
-    // The pre-fix port-fallback toast: one long title, no summary.
     app.toast = Some(ToastNotice::new(
         ToastLevel::Info,
-        "本地监听端口 7890 已被其他程序占用，Meowoo 本次临时使用端口 17890",
+        "本地代理端口 7890 已被其他程序占用，Meowoo 将在端口释放后自动重试",
         None,
         None,
     ));

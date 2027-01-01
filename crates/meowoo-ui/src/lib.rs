@@ -143,21 +143,16 @@ static SCENES: &[SceneSpec] = {
             ("overview-chain", [Dark, Light], chain(s)),
             ("overview-exit-flow", [Dark], exit_stability(s, false)),
             ("overview-exit-failures", [Light], exit_stability(s, true)),
-            (
-                "toast-port-fallback-light",
-                [Light],
-                info(
-                    s,
-                    "端口 7890 已被占用",
-                    Some("已被其他程序占用，Meowoo 本次改用临时端口 17890。")
-                )
-            ),
+            ("toast-port-conflict-light", [Light], {
+                restore(s, WaitingForPort);
+                s.app.toast = s.port_conflict_notice();
+            }),
             (
                 "toast-long-title-light",
                 [Light],
                 info(
                     s,
-                    "本地监听端口 7890 已被其他程序占用，Meowoo 本次临时使用端口 17890",
+                    "本地代理端口 7890 已被其他程序占用，Meowoo 将在端口释放后自动重试",
                     None
                 )
             ),

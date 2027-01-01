@@ -385,14 +385,18 @@ fn copy_uses_only_the_serving_port_and_never_the_saved_default() {
         mixed_port: 27891,
         ..Default::default()
     }));
-    let port = quick(&app).copy_port.unwrap();
+    let menu = TrayMenuSnapshot::from_app(&app);
+    assert!(menu.status_line.title.starts_with("监听端口 27891"));
+    let port = menu.quick.copy_port.unwrap();
     assert_eq!(TrayCopy::Address.text(port), "http://127.0.0.1:27891");
     assert_eq!(
         TrayCopy::Terminal.text(port),
         "export http_proxy=http://127.0.0.1:27891 https_proxy=http://127.0.0.1:27891 all_proxy=socks5h://127.0.0.1:27891"
     );
     app.update_restore = UpdateRestore::WaitingForPort;
-    assert!(quick(&app).copy_port.is_none());
+    let blocked = TrayMenuSnapshot::from_app(&app);
+    assert!(blocked.status_line.title.starts_with("端口 27891 已被占用"));
+    assert!(blocked.quick.copy_port.is_none());
     app.update_restore = UpdateRestore::Idle;
     app.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
     assert!(quick(&app).copy_port.is_none());

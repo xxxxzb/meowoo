@@ -102,21 +102,6 @@ pub(super) async fn find_update_core<H: HelperServiceInstaller + 'static>(
     None
 }
 
-pub(super) async fn update_port_available(port: Port, under_helper: bool) -> bool {
-    use std::io::ErrorKind::{AddrInUse, ConnectionRefused, PermissionDenied};
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port.get()));
-    let Err(err) = std::net::TcpListener::bind(address) else {
-        return true;
-    };
-    if !under_helper || !matches!(err.kind(), AddrInUse | PermissionDenied) {
-        return false;
-    }
-    // A user-mode bind can fail while the privileged listener is already gone.
-    let probe = tokio::net::TcpStream::connect(address);
-    let result = tokio::time::timeout(Duration::from_millis(200), probe).await;
-    matches!(result, Ok(Err(err)) if err.kind() == ConnectionRefused)
-}
-
 pub(super) struct StagedAppRelease {
     version: String,
     unpacked_app: PathBuf,
