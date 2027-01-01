@@ -31,12 +31,14 @@
 
 ## 下载与安装
 
-支持 **macOS 13 及以上版本的 Apple Silicon Mac**。Meowoo v0.10.7 已内置 [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0。
+支持 **macOS 13 及以上版本的 Apple Silicon Mac**。Meowoo v0.11.0 已内置 [meow-rs](https://github.com/meow-rs/meow-rs) v0.30.0。
 
 1. 从 [GitHub Releases](https://github.com/xxxxzb/meowoo/releases/latest) 下载文件名以 `macos-arm64.dmg` 或 `macos-arm64.zip` 结尾的安装包。打开磁盘映像或解压 ZIP，将 **Meowoo.app** 拖入「应用程序」。
 2. 打开 **设置 → 订阅 → 添加订阅**，粘贴订阅链接或选择本地 Clash / mihomo YAML，预览后选择 **导入并启用**。
 3. 在 **代理** 页选择节点。需要让遵循 macOS 代理设置的应用使用它时，打开 **系统代理**。使用 **TUN** 时，首次开启会提示安装特权助手。
 4. 在 **概览** 查看接管状态、出口和实时流量。关闭窗口后，内核继续运行，可从菜单栏的猫爪图标切换线路。
+
+主窗口左上角和猫爪菜单首行显示实际监听端口。启动时若端口被占用，Meowoo 会等待原端口释放并自动重试。要使用其他端口，请点击窗口顶部的 **修改端口**。
 
 在 **设置 → 通用 → 登录时打开** 中开启自启动后，Meowoo 会在登录时静默运行。原地升级时，Meowoo 会将已开启且获系统允许的旧版登录项迁移到应用包内。首次迁移可能收到一次「后台项目已添加」提示。新登录项启用后才会移除旧配置。
 
@@ -46,7 +48,7 @@
 在下载目录运行以下命令，将结果与同一发布页 `SHA256SUMS.txt` 中对应文件的哈希值逐字核对。下载 ZIP 时请将文件名换成对应的 `.zip`。
 
 ```bash
-shasum -a 256 Meowoo-0.10.7-macos-arm64.dmg
+shasum -a 256 Meowoo-0.11.0-macos-arm64.dmg
 ```
 
 当前应用使用 ad-hoc 签名，尚未经过 Apple 公证。若 macOS 阻止首次打开，请先确认来源和校验值，再到「系统设置 → 隐私与安全性」查看「仍要打开」选项。
