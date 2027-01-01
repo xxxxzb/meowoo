@@ -59,7 +59,7 @@ The app is ad-hoc signed and has yet to be notarized by Apple. If macOS blocks t
 
 Paste a subscription URL, node link or YAML into the empty **Proxies** page or **Settings → Subscriptions → Add subscription**. You can also choose or drop a file. Check the source and node count in the preview. **Import only** (仅导入) keeps the current route. **Import and activate** (导入并启用) switches profiles. Both leave the System Proxy and TUN switches unchanged.
 
-- **Choose a node** by region, multiplier, favorites or recent use. The menu bar lets you switch profiles, select a favorite node or copy the proxy address and shell commands.
+- **Choose a node** by region, multiplier, favorites or recent use. The menu bar lets you switch profiles, select a favorite node or copy shell commands for the proxy.
 - **Change the source** under **Settings → Subscriptions → Edit**. Leave the source blank to rename the profile. Changing the source clears the previous manual usage calibration. Check the new plan’s allowance and reset day.
 - **Delete a subscription** from **More**. Review the affected preferences and fallback profile first. Deleting a subscription removes its URL from Keychain and leaves your original local file intact.
 
@@ -75,11 +75,11 @@ If rules disappear after an import or refresh, check for conflicting fields in `
 
 ## Checking your route and troubleshooting a site
 
-**Overview** shows whether Meowoo is listening locally, managing the system proxy or using TUN. To hide upload and download speeds next to the paw, turn off **Show speed in menu bar** (菜单栏显示网速) in **Settings → General**. Live traffic remains visible in the app. The exit check reaches Cloudflare through the local proxy and reports the address for that request. Turn off automatic checks in **Settings → General** for manual checks only.
+**Overview** shows whether Meowoo is listening locally, managing the system proxy or using TUN. To hide upload and download speeds next to the paw, turn off **Show speed in menu bar** (菜单栏显示网速) in **Settings → General**. Live traffic remains visible in the app. To use the proxy in one app, open the paw menu and choose **Port → Copy proxy address** (端口 → 复制代理地址). Paste the address into that app’s proxy settings. The exit check reaches Cloudflare through the local proxy and reports the address for that request. Turn off automatic checks in **Settings → General** for manual checks only.
 
-Open **Overview → Website diagnostics** and type a domain. Meowoo queries DNS and sends an HTTPS HEAD request through the local proxy. The result distinguishes connections observed during the check from rule estimates. From a connection, jump to its matching rule or logs, look up its domain or draft a new rule.
+Open **DNS → Website diagnostics** (网站诊断) and type a domain. Meowoo queries DNS and sends an HTTPS HEAD request through the local proxy. The result distinguishes connections observed during the check from rule estimates. From a connection, jump to its matching rule or logs, look up its domain or draft a new rule.
 
-Use **截图隐私** on Overview before sharing a screenshot. The window shows a read-only summary until you leave privacy mode. In **Logs**, pause the stream and filter by level or search by time, module or message. Expand an entry to preview the redacted text before copying it.
+Before sharing a screenshot, enable **Screenshot privacy mode** (截图隐私模式) in **Settings → General** (设置 → 通用). The window shows a read-only summary until you leave privacy mode. In **Logs**, pause the stream and filter by level or search by time, module or message. Expand an entry to preview the redacted text before copying it.
 
 ## Traffic tracking and usage forecasts
 

@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 use meowoo_model::format::{format_bytes, redact_urls_in_text};
 use meowoo_model::{AppState, OutboundMode, Port, ProxyNode, ResolvedUsageView, UsageAlertLevel};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCopy {
@@ -51,6 +52,7 @@ pub struct TrayQuickActions {
     pub subscriptions: TrayChoiceMenu,
     pub exit_line: String,
     pub usage_line: String,
+    pub usage_alert: bool,
     pub budget: Option<String>,
     pub favorites: TrayChoiceMenu,
     pub recent: TrayChoiceMenu,
@@ -92,19 +94,30 @@ impl TrayQuickActions {
         let leaf = chain.last().map(String::as_str);
         let node = leaf.and_then(|name| app.proxies.proxies.get(name));
         let exit_line = match (app.mode, leaf) {
-            _ if !ready => "出口 · 内核未就绪".into(),
-            (OutboundMode::Direct, _) | (_, Some("DIRECT")) => "出口 · 直连".into(),
-            (_, Some("REJECT" | "REJECT-DROP")) => "出口 · 拒绝连接".into(),
+            _ if !ready => "节点　内核未就绪".into(),
+            (OutboundMode::Direct, _) | (_, Some("DIRECT")) => "节点　直连".into(),
+            (_, Some("REJECT" | "REJECT-DROP")) => "节点　拒绝连接".into(),
             (_, Some(name)) if !node.is_some_and(ProxyNode::is_group) => {
                 node_line(app, &groups, name, node, None)
             }
-            _ => "出口 · 暂无节点".into(),
+            _ => "节点　未选择".into(),
         };
         Self {
             subscriptions: subscriptions(app),
             exit_line,
             usage_line: usage_line(&usage),
+            usage_alert: !matches!(usage.alert_level, UsageAlertLevel::None),
             budget: match usage.remaining_bytes {
+                Some(1..)
+                    if matches!(
+                        usage.budget_outlook(),
+                        Some(meowoo_model::stats::UsageOutlook::EnoughUntilReset)
+                    ) =>
+                {
+                    usage
+                        .daily_budget_label()
+                        .map(|amount| format!("每日可用 {amount}"))
+                }
                 Some(1..) => usage.budget_label(),
                 _ => None,
             },
@@ -122,6 +135,14 @@ pub(crate) fn menu_name(raw: &str) -> String {
 }
 
 pub(crate) fn menu_label(raw: &str, delay: Option<u16>) -> String {
+    bounded_label::<30>(raw, delay)
+}
+
+fn summary_name(raw: &str) -> String {
+    bounded_label::<18>(raw, None)
+}
+
+fn bounded_label<const LIMIT: usize>(raw: &str, delay: Option<u16>) -> String {
     // C1 controls begin with 0xc2. URLs and menu mnemonics also need the full text path.
     const SPECIAL: [bool; 256] = {
         let mut flags = [false; 256];
@@ -136,29 +157,33 @@ pub(crate) fn menu_label(raw: &str, delay: Option<u16>) -> String {
     let ms = delay.map(|v| v.format_into(&mut digits));
     let name = raw.trim();
     let suffix = ms.map_or(0, |n| n.len() + "  ( ms)".len());
-    let mut label = String::with_capacity(name.len().min(120) + suffix);
-    if name.len() <= 120
-        && (name.len() <= 30 || name.chars().count() <= 30)
+    let mut label = String::with_capacity(name.len().min(4 * LIMIT) + suffix);
+    if name.len() <= 4 * LIMIT
+        && (name.len() <= LIMIT || name.chars().count() <= LIMIT)
         && !name.bytes().any(|b| SPECIAL[b as usize])
     {
         label.push_str(name);
     } else {
         let redacted = raw.contains("://").then(|| redact_urls_in_text(raw));
         let name = redacted.as_deref().map_or(name, str::trim);
-        let mut chars = name.chars().filter(|c| !c.is_control());
-        let mut append = |ch| {
-            label.push(ch);
-            if ch == '&' {
-                label.push('&');
+        let mut parts = name
+            .graphemes(true)
+            .filter(|g| !g.starts_with(char::is_control));
+        let mut append = |part: &str| {
+            for ch in part.chars() {
+                label.push(ch);
+                if ch == '&' {
+                    label.push('&');
+                }
             }
         };
-        if chars.clone().nth(30).is_some() {
-            let tail: [_; 7] = std::array::from_fn(|_| chars.next_back());
-            chars.take(22).for_each(&mut append);
-            append('…');
+        if parts.clone().nth(LIMIT).is_some() {
+            let tail: [_; 7] = std::array::from_fn(|_| parts.next_back());
+            parts.take(LIMIT - 8).for_each(&mut append);
+            append("…");
             tail.into_iter().rev().flatten().for_each(append);
         } else {
-            chars.for_each(append);
+            parts.for_each(append);
         }
         label.shrink_to(label.len() + suffix);
     }
@@ -175,14 +200,17 @@ fn subscriptions(app: &AppState) -> TrayChoiceMenu {
     let mut title = None;
     let mut choices = Vec::with_capacity(settings.subscriptions.len());
     for (index, sub) in settings.subscriptions.iter().enumerate() {
-        let label = if settings.privacy_mode || sub.name.trim().is_empty() {
-            format!("订阅 {}", index + 1)
-        } else {
-            menu_name(&settings.subscription_label(sub))
-        };
+        let numbered = settings.privacy_mode || sub.name.trim().is_empty();
+        let name = (!numbered).then(|| settings.subscription_label(sub));
+        let label = name
+            .as_deref()
+            .map_or_else(|| format!("订阅 {}", index + 1), menu_name);
         let selected = settings.active_subscription_id.as_ref() == Some(&sub.id);
         if selected {
-            title = Some(format!("切换订阅 · {label}"));
+            let summary = name
+                .as_deref()
+                .map_or_else(|| format!("第 {} 项", index + 1), summary_name);
+            title = Some(format!("订阅　{summary}"));
         }
         choices.push(TrayChoice {
             label,
@@ -191,7 +219,7 @@ fn subscriptions(app: &AppState) -> TrayChoiceMenu {
         });
     }
     TrayChoiceMenu {
-        title: title.unwrap_or_else(|| "暂无订阅".into()),
+        title: title.unwrap_or_else(|| "订阅　未选择".into()),
         choices,
     }
 }
@@ -228,11 +256,10 @@ fn shortcuts(
             },
         });
     }
-    let title = match choices.first() {
-        Some(first) => format!("{title} · {}", first.label),
-        None => format!("{title}（暂无可切换节点）"),
-    };
-    TrayChoiceMenu { title, choices }
+    TrayChoiceMenu {
+        title: title.into(),
+        choices,
+    }
 }
 
 fn includes(group: &ProxyNode, name: &str) -> bool {
@@ -247,9 +274,10 @@ fn node_line(
     shortcut: Option<usize>,
 ) -> String {
     use meowoo_model::api::DelayStatus::*;
-    let prefix = if shortcut.is_some() { "" } else { "出口 · " };
+    let prefix = if shortcut.is_some() { "" } else { "节点　" };
     let display = match shortcut {
-        _ if !app.settings.privacy_mode => menu_name(name),
+        None if !app.settings.privacy_mode => summary_name(name),
+        Some(_) if !app.settings.privacy_mode => menu_name(name),
         Some(i) => format!("节点 {i}"),
         None => "已隐藏".into(),
     };
@@ -263,6 +291,7 @@ fn node_line(
         Timeout => "测速超时",
         Failed => "测速失败",
         Testing => "测速中…",
+        Untested if shortcut.is_none() => return format!("{prefix}{display}"),
         Untested => "未测速",
     };
     format!("{prefix}{display} · {delay}")

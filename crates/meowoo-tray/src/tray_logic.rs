@@ -566,7 +566,7 @@ impl TrayAppUpdateItem {
     }
 }
 
-/// Read-only status summary line displayed at the top of the native macOS tray menu.
+/// Port and connection state at the top of the native menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayStatusLine {
     pub title: String,
@@ -575,34 +575,35 @@ pub struct TrayStatusLine {
 impl TrayStatusLine {
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
-        if let Some(title) = app.update_restore_message() {
+        if let Some(mut title) = app.update_restore_message() {
+            if app.update_restore == meowoo_model::UpdateRestore::WaitingForPort {
+                title.insert_str(0, "⚠️ ");
+            }
             return Self { title };
         }
         use CoreStatus::*;
-        let mode_label = app.mode.label();
-        let takeover_label = match (&app.system_proxy, app.tun_status.is_active()) {
-            (SystemProxyState::Ours { .. }, true) => "系统代理 + TUN",
-            (SystemProxyState::Ours { .. }, false) => "系统代理",
-            (_, true) => "TUN 模式",
-            (SystemProxyState::OtherApp { .. }, false) => "系统代理被占用",
-            (SystemProxyState::Off, false) => "未接管流量",
-        };
         let title = match &app.core_status {
             Running { .. } => {
                 let port = app
                     .listening_port()
-                    .map_or_else(|| "端口待确认".into(), |p| format!("监听端口 {p}"));
-                format!("{port} · 内核运行中 · {mode_label}模式 · {takeover_label}")
+                    .map_or_else(|| "端口待确认".into(), |p| format!("端口　{p}"));
+                match app.system_proxy {
+                    SystemProxyState::OtherApp { .. } => format!("{port} · 系统代理被占用"),
+                    SystemProxyState::Off if !app.tun_status.is_active() => {
+                        format!("{port} · 未接管流量")
+                    }
+                    _ => port,
+                }
             }
             Starting { .. } => "内核启动中…".into(),
-            Stopped => format!("内核已停止 · {mode_label}模式"),
+            Stopped => "内核已停止".into(),
             Backoff { .. } => "内核异常，等待重试…".into(),
             GaveUp { .. } => "内核启动失败".into(),
             Upgrading { stage, .. } if stage.is_pre_swap() && !app.core_is_serving() => {
                 format!("原内核已退出 · {}", stage.label())
             }
             Upgrading { stage, .. } => match app.listening_port() {
-                Some(port) => format!("监听端口 {port} · {}", stage.label()),
+                Some(port) => format!("端口　{port} · {}", stage.label()),
                 None => stage.label().into(),
             },
             RollingBack { .. } => "正在回滚代理内核…".into(),
@@ -1658,7 +1659,7 @@ mod tests {
         let waiting = TrayMenuSnapshot::from_app(&app);
         assert_eq!(
             waiting.status_line.title,
-            "端口 7890 已被占用 · 释放后自动重试"
+            "⚠️ 端口 7890 已被占用 · 释放后自动重试"
         );
         assert!(!waiting.checks.proxy_enabled && !waiting.tun.enabled);
         assert!(
@@ -1698,7 +1699,7 @@ mod tests {
         };
         let active = TrayMenuSnapshot::from_app(&app);
         assert!(active.checks.proxy_enabled && active.tun.enabled && active.update.enabled);
-        assert!(active.status_line.title.contains("系统代理 + TUN"));
+        assert!(active.checks.system_proxy && active.tun.checked);
     }
 
     #[test]
@@ -1808,15 +1809,18 @@ mod tests {
         app.system_proxy = SystemProxyState::Ours { port: 7890 };
         app.tun_status = TunStatus::Off;
 
+        app.active_port = Some(meowoo_model::Port::DEFAULT_MIXED);
         let line = TrayStatusLine::from_app(&app);
-        assert!(line.title.contains("内核运行中"));
-        assert!(line.title.contains("规则模式"));
-        assert!(line.title.contains("系统代理"));
+        assert_eq!(line.title, "端口　7890");
 
         app.tun_status = TunStatus::Running;
-        let both = TrayStatusLine::from_app(&app);
-        assert!(both.title.contains("系统代理 + TUN"));
-        assert_ne!(line, both);
+        assert_eq!(TrayStatusLine::from_app(&app), line);
+        app.tun_status = TunStatus::Off;
+        app.system_proxy = SystemProxyState::Off;
+        assert_eq!(
+            TrayStatusLine::from_app(&app).title,
+            "端口　7890 · 未接管流量"
+        );
 
         let snap_rule = TrayProxyGroupsSnapshot::from_app(&app);
         assert!(!snap_rule.groups.is_empty());

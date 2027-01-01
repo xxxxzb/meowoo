@@ -60,41 +60,6 @@ use crate::widgets::{progress_bar_fluid_colored, tag};
 const RATE_PROXY_COL_MIN_W: f32 = 160.0;
 const RATE_COLS_GAP: f32 = 24.0;
 
-fn route_bar(s: &UiState, p: &Palette) -> El {
-    let mut bar = full_row(8.0).key("ov-route-bar").flex_wrap();
-    if s.app.core_is_serving() {
-        if !s.app.is_taking_over_traffic() {
-            bar.push_child(p.tonal(
-                "ov-enable-sysproxy",
-                "开启系统代理",
-                UiState::toggle_system_proxy,
-            ));
-        }
-        if let Some(port) = s.app.listening_port() {
-            bar.push_child(
-                p.nav_button("ov-copy-proxy", "复制本地代理地址", 28.0)
-                    .px(10.0)
-                    .child(p.label(format!("复制代理地址 · {}", port.get())))
-                    .on_press_tx(|st: &mut UiState, tx| {
-                        let Some(port) = st.app.listening_port() else {
-                            return;
-                        };
-                        st.copy_text(tx, format!("http://127.0.0.1:{port}"), "已复制本地代理地址");
-                    }),
-            );
-        } else {
-            bar.push_child(p.note("正在确认本地端口…"));
-        }
-    }
-    bar.children([
-        el().grow(1.0),
-        p.tonal("ov-diagnose", "网站诊断", |st| st.go(Page::Dns)),
-        p.ghost("ov-privacy", "截图隐私", false, |st| {
-            st.send_action(UiCommand::SetPrivacyMode(true))
-        }),
-    ])
-}
-
 pub fn view(s: &UiState, p: &Palette) -> El {
     if s.shows_overview_welcome() {
         let intro =
@@ -113,7 +78,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
                 ]),
             ])
             .in_page_card("ov-welcome", p);
-        return stack(16.0).child(welcome).child(route_bar(s, p));
+        return welcome;
     }
 
     let app = &s.app;
@@ -285,7 +250,7 @@ pub fn view(s: &UiState, p: &Palette) -> El {
             .child(rule_hits_card(s, p))
     });
 
-    stack(16.0).children([route_bar(s, p), traffic_card, mid_row, bottom_row])
+    stack(16.0).children([traffic_card, mid_row, bottom_row])
 }
 
 fn today_traffic_cell(today: &SplitPeriodData, p: &Palette) -> El {

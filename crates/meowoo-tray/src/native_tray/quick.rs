@@ -7,15 +7,6 @@ pub(super) struct Choices {
     pub(super) items: Vec<CheckMenuItem>,
 }
 
-pub(super) fn reset_children<T>(menu: &Submenu, handles: &mut Vec<T>, count: usize) {
-    for i in (0..handles.len()).rev() {
-        menu.remove_at(i);
-    }
-    handles.clear();
-    handles.shrink_to(count);
-    handles.reserve(count);
-}
-
 impl Choices {
     pub(super) fn new(submenu: Submenu, items: impl Iterator<Item = CheckMenuItem>) -> Self {
         let mut choices = Self {
@@ -27,7 +18,10 @@ impl Choices {
     }
 
     fn replace(&mut self, items: impl Iterator<Item = CheckMenuItem>) {
-        reset_children(&self.submenu, &mut self.items, items.size_hint().0);
+        for item in self.items.drain(..) {
+            let _ = self.submenu.remove(&item);
+        }
+        self.items.reserve(items.size_hint().0);
         self.items
             .extend(items.take_while(|item| self.submenu.append(item).is_ok()));
     }

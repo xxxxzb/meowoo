@@ -36,10 +36,11 @@ fn privacy_view_never_mounts_underlying_page_drawer_or_notice() {
 
 #[test]
 fn privacy_stays_masked_across_old_settings_and_failed_save_until_explicit_exit() {
-    let (mut rt, rx, tx) = make_event_runtime(Page::Overview);
+    let (mut rt, rx, tx) = make_event_runtime(Page::Settings);
     let old = rt.state.app.settings.clone();
+    rt.wheel(640.0, 400.0, -2400.0);
     rt.frame(0.1);
-    click_key(&mut rt, "ov-privacy", 0.2);
+    click_key(&mut rt, "set-privacy", 0.2);
     assert_eq!(rx.try_recv().unwrap(), UiCommand::SetPrivacyMode(true));
     tx.send(BackendEvent::Settings(Box::new(old))).unwrap();
     tx.send(BackendEvent::PrivacyMode {
