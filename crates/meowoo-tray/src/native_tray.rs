@@ -36,13 +36,13 @@ mod imp {
     use objc2::rc::autoreleasepool;
     use objc2_app_kit::NSScreen;
     use tray_icon::menu::{
-        CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
     };
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
 
-    use super::quick::{Choices, reset_children};
+    use super::quick::Choices;
     use super::{NativeTrayEvent, Port};
     use crate::{
         AppKitScreenFrame, DisplayBounds, ProxyMenuSyncAction, RawTrayRect, STATUS_ICON_SCALE,
@@ -50,9 +50,7 @@ mod imp {
         TraySelection, display_bounds_from_appkit_screens, rasterize_status_bar_icon,
     };
 
-    const BUDGET_INDEX: usize = 4;
     const TRAY_ID: &str = "app.meowoo.status-item";
-    const MENU_STATUS_ID: &str = "meowoo.tray.status";
     const MENU_CHECK_EXIT_ID: &str = "meowoo.tray.check-exit";
     const MENU_COPY_ADDRESS_ID: &str = "meowoo.tray.copy-address";
     const MENU_COPY_TERMINAL_ID: &str = "meowoo.tray.copy-terminal";
@@ -63,6 +61,7 @@ mod imp {
     const MENU_DIRECT_ID: &str = "meowoo.tray.mode.direct";
     const MENU_PROXY_PREFIX: &str = "meowoo.tray.proxy.";
     const MENU_APP_UPDATE_ID: &str = "meowoo.tray.app_update";
+    const MENU_STATUS_ID: &str = "meowoo.tray.open-status";
     const MENU_OPEN_ID: &str = "meowoo.tray.open";
     const MENU_QUIT_ID: &str = "meowoo.tray.quit";
 
@@ -73,18 +72,36 @@ mod imp {
     static HANDLERS_INSTALLED: OnceLock<()> = OnceLock::new();
 
     impl TrayMenuSnapshot {
-        fn labels(&self) -> [(&'static str, &str, bool); 7] {
+        fn labels(&self) -> [(&'static str, &str, bool); 5] {
             let q = &self.quick;
             let copy = q.copy_port.is_some();
             [
-                (MENU_STATUS_ID, &self.status_line.title, false),
-                ("meowoo.tray.exit", &q.exit_line, false),
                 ("meowoo.tray.usage", &q.usage_line, false),
                 (MENU_CHECK_EXIT_ID, &q.check_title, q.check_enabled),
-                (MENU_COPY_ADDRESS_ID, "复制当前代理地址", copy),
+                (MENU_COPY_ADDRESS_ID, "复制代理地址", copy),
                 (MENU_COPY_TERMINAL_ID, "复制终端代理命令", copy),
                 (MENU_APP_UPDATE_ID, &self.update.title, self.update.enabled),
             ]
+        }
+
+        fn mode_title(&self) -> &'static str {
+            match self.mode {
+                Rule => "模式　规则",
+                Global => "模式　全局",
+                Direct => "模式　直连",
+            }
+        }
+
+        fn subscription_symbol(&self) -> &'static str {
+            if self.quick.usage_alert {
+                "exclamationmark.triangle"
+            } else {
+                "square.stack.3d.up"
+            }
+        }
+
+        fn shortcut_visibility(&self) -> [bool; 2] {
+            [&self.quick.favorites, &self.quick.recent].map(|m| !m.choices.is_empty())
         }
 
         // None means permanently enabled. Only dynamic items need enabled-state repairs.
@@ -100,9 +117,9 @@ mod imp {
                     proxy.system_proxy,
                 ),
                 (MENU_TUN_ID, &tun.title, Some(tun.enabled), tun.checked),
-                mode(MENU_RULE_ID, "规则模式 (Rule)", Rule),
-                mode(MENU_GLOBAL_ID, "全局模式 (Global)", Global),
-                mode(MENU_DIRECT_ID, "直连模式 (Direct)", Direct),
+                mode(MENU_RULE_ID, "规则", Rule),
+                mode(MENU_GLOBAL_ID, "全局", Global),
+                mode(MENU_DIRECT_ID, "直连", Direct),
             ]
         }
     }
@@ -110,7 +127,10 @@ mod imp {
     struct NativeTray {
         tray: TrayIcon,
         menu: Menu,
-        labels: [MenuItem; 7],
+        port: Submenu,
+        status: MenuItem,
+        mode: Submenu,
+        labels: [MenuItem; 5],
         toggles: [CheckMenuItem; 5],
         quick: [Choices; 3],
         budget: MenuItem,
@@ -193,7 +213,7 @@ mod imp {
             MENU_COPY_ADDRESS_ID => Copy(TrayCopy::Address),
             MENU_COPY_TERMINAL_ID => Copy(TrayCopy::Terminal),
             MENU_APP_UPDATE_ID => AppUpdateAction,
-            MENU_OPEN_ID => OpenMain,
+            MENU_STATUS_ID | MENU_OPEN_ID => OpenMain,
             MENU_QUIT_ID => Quit,
             MENU_RULE_ID => SetMode(Rule),
             MENU_GLOBAL_ID => SetMode(Global),
@@ -221,18 +241,15 @@ mod imp {
         app.active_port = Some(Port::DEV_MIXED);
         app.exit_pending = true;
         let snapshot = TrayMenuSnapshot::from_app(&app);
-        let [status, exit, usage, check, address, terminal, update] = snapshot.labels();
-        assert_eq!(
-            status,
-            (MENU_STATUS_ID, snapshot.status_line.title.as_str(), false)
-        );
-        assert_eq!((exit.1, exit.2), (snapshot.quick.exit_line.as_str(), false));
+        let [usage, check, address, terminal, update] = snapshot.labels();
+        assert_eq!(snapshot.status_line.title, "端口　17890");
+        assert_eq!(snapshot.mode_title(), "模式　规则");
         assert_eq!(
             (usage.1, usage.2),
             (snapshot.quick.usage_line.as_str(), false)
         );
         assert_eq!(check, (MENU_CHECK_EXIT_ID, "正在检测出口…", false));
-        assert_eq!(address, (MENU_COPY_ADDRESS_ID, "复制当前代理地址", true));
+        assert_eq!(address, (MENU_COPY_ADDRESS_ID, "复制代理地址", true));
         assert_eq!(terminal, (MENU_COPY_TERMINAL_ID, "复制终端代理命令", true));
         assert_eq!(
             update,
@@ -264,7 +281,11 @@ mod imp {
         app.update_restore = UpdateRestore::WaitingForPort;
         app.exit_pending = false;
         let restoring = TrayMenuSnapshot::from_app(&app);
-        assert!(restoring.labels()[3..6].iter().all(|row| !row.2));
+        assert!(restoring.labels()[1..4].iter().all(|row| !row.2));
+        assert!(matches!(
+            menu_event(&MenuId::new(MENU_STATUS_ID)),
+            Some(NativeTrayEvent::OpenMain)
+        ));
         assert!(
             restoring.toggles()[..2]
                 .iter()
@@ -276,6 +297,33 @@ mod imp {
 
     #[cfg(test)]
     #[test]
+    fn node_menu_omits_unavailable_shortcuts_and_tracks_route_changes() {
+        use meowoo_model::{AppState, ThemePreference};
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let visible = |app: &AppState| TrayMenuSnapshot::from_app(app).shortcut_visibility();
+        let key = app.settings.active_rule_scope_key().to_owned();
+        let scope = app
+            .settings
+            .subscription_states
+            .entry(key.clone())
+            .or_default();
+        scope.node_favorites = Some(vec!["missing".into()]);
+        scope.node_recents = Some(vec!["香港 01".into()]);
+        assert_eq!(visible(&app), [false, true]);
+        app.settings
+            .subscription_states
+            .entry(key)
+            .or_default()
+            .node_favorites = Some(vec!["东京 01".into()]);
+        assert_eq!(visible(&app), [true, true]);
+        app.mode = Direct;
+        assert_eq!(visible(&app), [false, false]);
+        app.mode = Rule;
+        assert_eq!(visible(&app), [true, true]);
+    }
+
+    #[cfg(test)]
+    #[test]
     fn every_mode_and_quick_menu_keeps_its_action_position_during_restore() {
         use meowoo_model::{AppState, ThemePreference, UpdateRestore};
         let mut app = AppState::demo_fixture(ThemePreference::Light, false);
@@ -283,14 +331,11 @@ mod imp {
         for current in [Rule, Global, Direct] {
             app.mode = current;
             let snapshot = TrayMenuSnapshot::from_app(&app);
+            assert_eq!(snapshot.mode_title(), format!("模式　{}", current.label()));
             let rows = snapshot.toggles();
             for (row, (value, expected)) in zip(
                 &rows[2..],
-                [
-                    (Rule, "规则模式 (Rule)"),
-                    (Global, "全局模式 (Global)"),
-                    (Direct, "直连模式 (Direct)"),
-                ],
+                [(Rule, "规则"), (Global, "全局"), (Direct, "直连")],
             ) {
                 let &(id, title, enabled, checked) = row;
                 assert_eq!(
@@ -349,7 +394,7 @@ mod imp {
             "meowoo.tray.mode.unknown",
             "meowoo.tray.quit.extra",
             "meowoo.tray.proxy.0.0",
-            MENU_STATUS_ID,
+            "meowoo.tray.status",
         ] {
             assert!(menu_event(&MenuId::new(id)).is_none());
         }
@@ -422,6 +467,23 @@ mod imp {
         }
     }
 
+    fn set_symbol(menu: &Submenu, symbol: &str) {
+        use objc2_app_kit::NSImage;
+        use objc2_foundation::NSString;
+        use tray_icon::menu::NativeIcon;
+        let key = format!("{TRAY_ID}.{symbol}");
+        let name = NSString::from_str(&key);
+        if NSImage::imageNamed(&name).is_none()
+            && let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            )
+        {
+            image.setName(Some(&name));
+        }
+        menu.set_native_icon(Some(NativeIcon::from_name(key)));
+    }
+
     fn build_template_icon(presentation: &StatusBarPresentation) -> Option<Icon> {
         let bmp = rasterize_status_bar_icon(presentation);
         Icon::from_rgba_with_scale(bmp.rgba, bmp.width, bmp.height, STATUS_ICON_SCALE).ok()
@@ -431,15 +493,25 @@ mod imp {
         submenu: &Submenu,
         handles: &mut Vec<Choices>,
         snapshot: &TrayProxyGroupsSnapshot,
+        quick: &[Choices; 3],
+        check: &MenuItem,
     ) {
-        if handles.is_empty() {
-            submenu.remove_at(0); // Empty-state placeholder.
+        for index in (0..submenu.items().len()).rev() {
+            submenu.remove_at(index);
         }
-        reset_children(submenu, handles, snapshot.groups.len());
+        handles.clear();
+        handles.reserve(snapshot.groups.len());
+        let _ = submenu.append(check);
+        let [_, favorites, recent] = quick;
+        for shortcut in [favorites, recent] {
+            if !shortcut.items.is_empty() {
+                let _ = submenu.append(&shortcut.submenu);
+            }
+        }
         if snapshot.groups.is_empty() {
-            let _ = submenu.append(&MenuItem::new("暂无可用策略组", false, None));
             return;
         }
+        let _ = submenu.append(&PredefinedMenuItem::separator());
         let generation = PROXY_MENU_GEN.fetch_add(1, Ordering::Relaxed);
         let mut indices = 0usize..;
         for group in &snapshot.groups {
@@ -480,42 +552,60 @@ mod imp {
             let labels = snapshot
                 .labels()
                 .map(|(id, title, enabled)| MenuItem::with_id(id, title, enabled, None));
-            let [status, exit, usage, check, address, terminal, update] = &labels;
+            let [usage, check, address, terminal, update] = &labels;
             let toggles = snapshot.toggles().map(|(id, title, enabled, checked)| {
                 CheckMenuItem::with_id(id, title, enabled.unwrap_or(true), checked, None)
             });
             let [proxy, tun, rule, global, direct] = &toggles;
             let quick = snapshot.quick.menus().map(TrayChoiceMenu::build);
-            let [subscriptions, favorites, recent] = &quick;
-            let mode_submenu =
-                Submenu::with_items("出站模式", true, &[rule, global, direct]).ok()?;
-            let proxies_submenu = Submenu::new("策略组", true);
-            let mut proxy_group_handles = Vec::new();
-            rebuild_proxies_submenu(&proxies_submenu, &mut proxy_group_handles, &snapshot.groups);
-            let header: [&dyn IsMenuItem; BUDGET_INDEX] =
-                [status, &subscriptions.submenu, exit, usage];
-            let menu = Menu::with_items(&header).ok()?;
+            let [plans, ..] = &quick;
+            let subscriptions = &plans.submenu;
+            subscriptions.insert(usage, 0).ok()?;
+            subscriptions
+                .insert(&PredefinedMenuItem::separator(), 1)
+                .ok()?;
             let title = snapshot.quick.budget.as_deref();
             let budget = MenuItem::new(title.unwrap_or_default(), false, None);
             if title.is_some() {
-                menu.append(&budget).ok()?;
+                subscriptions.insert(&budget, 1).ok()?;
             }
-            menu.append_items(&[
-                &PredefinedMenuItem::separator(),
-                &favorites.submenu,
-                &recent.submenu,
+            let title = &snapshot.status_line.title;
+            let port = Submenu::with_items(title, true, &[address, terminal]).ok()?;
+            let status = MenuItem::with_id(MENU_STATUS_ID, title, true, None);
+            let mode =
+                Submenu::with_items(snapshot.mode_title(), true, &[rule, global, direct]).ok()?;
+            let proxies_submenu = Submenu::new(&snapshot.quick.exit_line, true);
+            let mut proxy_group_handles = Vec::new();
+            rebuild_proxies_submenu(
+                &proxies_submenu,
+                &mut proxy_group_handles,
+                &snapshot.groups,
+                &quick,
                 check,
-                address,
-                terminal,
+            );
+            set_symbol(&port, "arrow.left.arrow.right.circle");
+            set_symbol(&proxies_submenu, "globe");
+            set_symbol(subscriptions, snapshot.subscription_symbol());
+            let [_, favorites, recent] = &quick;
+            set_symbol(&favorites.submenu, "star");
+            set_symbol(&recent.submenu, "clock");
+            set_symbol(&mode, "arrow.triangle.branch");
+            let menu = Menu::with_items(&[
+                if snapshot.quick.copy_port.is_some() {
+                    &port
+                } else {
+                    &status
+                },
+                &proxies_submenu,
+                subscriptions,
+                &mode,
                 &PredefinedMenuItem::separator(),
                 proxy,
                 tun,
                 &PredefinedMenuItem::separator(),
-                &mode_submenu,
-                &proxies_submenu,
-                &PredefinedMenuItem::separator(),
-                update,
                 &MenuItem::with_id(MENU_OPEN_ID, "打开 Meowoo", true, None),
+                update,
+                &PredefinedMenuItem::separator(),
                 &MenuItem::with_id(MENU_QUIT_ID, "退出 Meowoo", true, None),
             ])
             .ok()?;
@@ -532,6 +622,9 @@ mod imp {
             Some(Self {
                 tray,
                 menu,
+                status,
+                port,
+                mode,
                 labels,
                 toggles,
                 quick,
@@ -575,6 +668,26 @@ mod imp {
         fn sync_menu(&mut self, mut next: TrayMenuSnapshot, force: bool) {
             use ProxyMenuSyncAction::*;
             let prev = &self.last;
+            let listening = next.quick.copy_port.is_some();
+            let changed = listening != prev.quick.copy_port.is_some();
+            if changed || prev.status_line != next.status_line {
+                let first: &dyn tray_icon::menu::IsMenuItem = if listening {
+                    self.port.set_text(&next.status_line.title);
+                    &self.port
+                } else {
+                    self.status.set_text(&next.status_line.title);
+                    &self.status
+                };
+                if changed && self.menu.insert(first, 0).is_ok() {
+                    self.menu.remove_at(1);
+                }
+            }
+            if prev.mode != next.mode {
+                self.mode.set_text(next.mode_title());
+            }
+            if prev.quick.exit_line != next.quick.exit_line {
+                self.proxies_submenu.set_text(&next.quick.exit_line);
+            }
             let labels = zip(prev.labels(), next.labels());
             for (item, ((_, old, was_enabled), (_, title, enabled))) in zip(&self.labels, labels) {
                 if old != title {
@@ -602,22 +715,29 @@ mod imp {
             for (items, (old, new)) in zip(&mut self.quick, menus) {
                 items.sync(old, new, force);
             }
+            let [plans, ..] = &self.quick;
+            let subscriptions = &plans.submenu;
+            if prev.quick.usage_alert != next.quick.usage_alert {
+                set_symbol(subscriptions, next.subscription_symbol());
+            }
             if prev.quick.budget != next.quick.budget {
                 if let Some(title) = &next.quick.budget {
                     self.budget.set_text(title);
-                    if prev.quick.budget.is_none()
-                        && self.menu.insert(&self.budget, BUDGET_INDEX).is_err()
+                    if prev.quick.budget.is_none() && subscriptions.insert(&self.budget, 1).is_err()
                     {
                         next.quick.budget = None;
                     }
                 } else {
                     // muda reports NotAChild when the budget is already absent.
-                    let _ = self.menu.remove(&self.budget);
+                    let _ = subscriptions.remove(&self.budget);
                 }
             }
+            let [_, check, ..] = &self.labels;
             let (old, new) = (&prev.groups, &next.groups);
             let handles = &mut self.proxy_group_handles;
-            let action = if handles.len() == old.groups.len() {
+            let action = if handles.len() == old.groups.len()
+                && prev.shortcut_visibility() == next.shortcut_visibility()
+            {
                 old.diff_action(new, force)
             } else {
                 Rebuild
@@ -632,7 +752,9 @@ mod imp {
                         });
                     }
                 }
-                Rebuild => rebuild_proxies_submenu(&self.proxies_submenu, handles, new),
+                Rebuild => {
+                    rebuild_proxies_submenu(&self.proxies_submenu, handles, new, &self.quick, check)
+                }
             }
             self.last = next;
         }

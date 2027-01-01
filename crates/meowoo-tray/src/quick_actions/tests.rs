@@ -43,6 +43,12 @@ fn subscription_check_and_budget_track_the_live_subscription_not_the_stats_tab()
         TraySelection::SwitchSubscription("backup-local".into())
     );
     assert!(first.usage_line.contains("预计够用"));
+    assert!(
+        first
+            .budget
+            .as_deref()
+            .is_some_and(|b| b.starts_with("每日可用"))
+    );
 
     app.apply_event(BackendEvent::Subscriptions(
         app.settings.subscriptions.clone(),
@@ -67,7 +73,7 @@ fn subscription_check_and_budget_track_the_live_subscription_not_the_stats_tab()
 
     app.apply_event(BackendEvent::Subscriptions(Vec::new(), None));
     let empty = quick(&app);
-    assert_eq!(empty.subscriptions.title, "暂无订阅");
+    assert_eq!(empty.subscriptions.title, "订阅　未选择");
     assert!(empty.subscriptions.choices.is_empty());
     assert!(empty.budget.is_none());
     assert!(empty.usage_line.contains("未设置"));
@@ -87,6 +93,7 @@ fn threshold_is_visible_alongside_the_forecast_even_after_notification() {
     cycle.elapsed_days = cycle.cycle_days - 1;
     let menu = quick(&app);
     assert!(menu.usage_line.contains("预计够用"), "{}", menu.usage_line);
+    assert!(menu.usage_alert);
     assert!(menu.usage_line.contains("用量已达 85%"));
     assert!(!menu.usage_line.contains("75%"));
     assert!(menu.budget.is_some());
@@ -97,11 +104,13 @@ fn threshold_is_visible_alongside_the_forecast_even_after_notification() {
     assert!(waiting.usage_line.contains("用量已达 85%"));
     assert!(waiting.budget.is_none());
     app.settings.subscriptions[0].used_bytes = Some(149 << 30);
+    assert!(!quick(&app).usage_alert);
     assert!(!quick(&app).usage_line.contains("已达"));
     app.settings.subscriptions[0].used_bytes = Some(172 << 30);
     app.settings
         .usage_estimate_mut(Some("nebula"))
         .alerts_enabled = false;
+    assert!(!quick(&app).usage_alert);
     assert!(!quick(&app).usage_line.contains("已达"));
 }
 
@@ -192,10 +201,12 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     let recent = ["东京 01", "香港 01"].map(String::from);
     set_shortcuts(&mut app, &favorites, &recent);
     let menu = TrayQuickActions::from_app(&app);
-    assert_eq!(menu.exit_line, "出口 · 东京 03 · 38 ms");
+    assert_eq!(menu.exit_line, "节点　东京 03 · 38 ms");
     assert_eq!(menu.favorites.choices.len(), 2);
-    assert!(menu.favorites.title.contains("香港 01 · 62 ms"));
-    assert!(menu.recent.title.contains("东京 01 · 44 ms"));
+    assert_eq!(menu.favorites.title, "常用节点");
+    assert_eq!(menu.favorites.choices[0].label, "香港 01 · 62 ms");
+    assert_eq!(menu.recent.title, "最近使用");
+    assert_eq!(menu.recent.choices[0].label, "东京 01 · 44 ms");
     assert_eq!(
         menu.favorites.choices[0].target,
         TraySelection::SelectProxy {
@@ -213,7 +224,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
     app.proxies.proxies.remove("GLOBAL");
     let waiting = TrayQuickActions::from_app(&app);
     assert!(waiting.favorites.choices.is_empty());
-    assert_eq!(waiting.exit_line, "出口 · 暂无节点");
+    assert_eq!(waiting.exit_line, "节点　未选择");
     app.proxies.proxies.insert(
         "GLOBAL".into(),
         ProxyNode {
@@ -249,7 +260,7 @@ fn shortcuts_follow_the_active_chain_preserve_order_and_skip_stale_targets() {
 
     app.mode = OutboundMode::Direct;
     let direct = TrayQuickActions::from_app(&app);
-    assert_eq!(direct.exit_line, "出口 · 直连");
+    assert_eq!(direct.exit_line, "节点　直连");
     assert!(direct.recent.choices.is_empty() && direct.favorites.choices.is_empty());
 }
 
@@ -270,7 +281,7 @@ fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
     set_shortcuts(&mut app, &names, &names);
     app.rules.rules.last_mut().unwrap().proxy = "出口B".into();
     let menu = TrayQuickActions::from_app(&app);
-    assert_eq!(menu.exit_line, "出口 · 香港 01 · 62 ms");
+    assert_eq!(menu.exit_line, "节点　香港 01 · 62 ms");
     for choices in [menu.favorites.choices, menu.recent.choices] {
         assert_eq!(choices.len(), 1);
         assert_eq!(
@@ -284,10 +295,10 @@ fn primary_rule_limits_shortcuts_to_the_current_selectable_path() {
     }
     app.proxies.proxies.get_mut("出口B").unwrap().proxy_type = "LoadBalance".into();
     for (target, expected) in [
-        ("出口B", "出口 · 香港 01 · 62 ms"),
-        ("香港 01", "出口 · 香港 01 · 62 ms"),
-        ("DIRECT", "出口 · 直连"),
-        ("REJECT", "出口 · 拒绝连接"),
+        ("出口B", "节点　香港 01 · 62 ms"),
+        ("香港 01", "节点　香港 01 · 62 ms"),
+        ("DIRECT", "节点　直连"),
+        ("REJECT", "节点　拒绝连接"),
     ] {
         app.rules.rules.last_mut().unwrap().proxy = target.into();
         let menu = TrayQuickActions::from_app(&app);
@@ -302,7 +313,7 @@ fn exit_latency_distinguishes_no_measurement_running_test_and_failed_test() {
     let node = app.proxies.proxies.get_mut("东京 03").unwrap();
     node.delay = None;
     node.history.clear();
-    assert!(quick(&app).exit_line.contains("未测速"));
+    assert_eq!(quick(&app).exit_line, "节点　东京 03");
     let testing = |testing| BackendEvent::GroupDelayTesting {
         group: "自动选择".into(),
         testing,
@@ -333,13 +344,13 @@ fn private_labels_keep_action_targets_but_hide_every_visible_identifier() {
     let private = TrayMenuSnapshot::from_app(&app);
     app.settings.privacy_mode = false;
     let quick = &private.quick;
-    assert_eq!(quick.subscriptions.title, "切换订阅 · 订阅 1");
+    assert_eq!(quick.subscriptions.title, "订阅　第 1 项");
     assert_eq!(quick.subscriptions.choices[1].label, "订阅 2");
     assert_eq!(
         quick.subscriptions.choices[1].target,
         TraySelection::SwitchSubscription("backup-local".into())
     );
-    assert_eq!(quick.exit_line, "出口 · 已隐藏 · 38 ms");
+    assert_eq!(quick.exit_line, "节点　已隐藏 · 38 ms");
     assert!(quick.check_title.contains("已隐藏"));
     assert!(!quick.check_title.contains("203.0.113.24"));
     for menu in [&quick.favorites, &quick.recent] {
@@ -386,7 +397,7 @@ fn copy_uses_only_the_serving_port_and_never_the_saved_default() {
         ..Default::default()
     }));
     let menu = TrayMenuSnapshot::from_app(&app);
-    assert!(menu.status_line.title.starts_with("监听端口 27891"));
+    assert!(menu.status_line.title.starts_with("端口　27891"));
     let port = menu.quick.copy_port.unwrap();
     assert_eq!(TrayCopy::Address.text(port), "http://127.0.0.1:27891");
     assert_eq!(
@@ -395,7 +406,12 @@ fn copy_uses_only_the_serving_port_and_never_the_saved_default() {
     );
     app.update_restore = UpdateRestore::WaitingForPort;
     let blocked = TrayMenuSnapshot::from_app(&app);
-    assert!(blocked.status_line.title.starts_with("端口 27891 已被占用"));
+    assert!(
+        blocked
+            .status_line
+            .title
+            .starts_with("⚠️ 端口 27891 已被占用")
+    );
     assert!(blocked.quick.copy_port.is_none());
     app.update_restore = UpdateRestore::Idle;
     app.apply_event(BackendEvent::CoreStatus(CoreStatus::Stopped));
@@ -586,4 +602,29 @@ fn menu_labels_filter_controls_escape_mnemonics_and_hide_urls_before_truncation(
         menu_name(&format!("{prefix}中间{suffix}")),
         format!("{prefix}…{suffix}")
     );
+}
+
+#[test]
+fn long_summary_preserves_identifying_suffix_and_full_submenu_label() {
+    let mut app = running();
+    let name = "🇯🇵 东京专线 · 日本东部高速网络 · 线路 007";
+    app.settings.subscriptions[0].name = name.into();
+    let menu = quick(&app);
+    assert_eq!(menu.subscriptions.choices[0].label, name);
+    let short = menu.subscriptions.title.strip_prefix("订阅　").unwrap();
+    assert_eq!(short.graphemes(true).count(), 18);
+    assert!(short.starts_with("🇯🇵 东京") && short.ends_with("线路 007") && short.contains('…'));
+    assert_eq!(summary_name("a&b"), "a&&b");
+    assert_eq!(summary_name("A\u{0d4e}&B"), "A\u{0d4e}&&B");
+}
+
+#[test]
+fn summaries_keep_whole_flags_and_joined_emoji_at_both_ends() {
+    for emoji in ["🇯🇵", "👩🏽‍💻", "e\u{301}"] {
+        let name = format!("Premium ·{emoji} 东京专线高速网络 {emoji}线路 007");
+        assert_eq!(
+            summary_name(&name),
+            format!("Premium ·{emoji}…{emoji}线路 007")
+        );
+    }
 }

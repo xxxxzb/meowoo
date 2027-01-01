@@ -4,12 +4,12 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 
 ## Sub-features
 
-- On an empty installation, check that `ov-welcome` and `ov-add-sub` replace inactive charts. With a subscription, check local-only, system proxy, TUN and externally managed states separately. `ov-copy-proxy` must use the active port.
+- On an empty installation, check that `ov-welcome` and `ov-add-sub` replace inactive charts. With a subscription, check that `ov-traffic-card` starts at the top of Overview in local-only, system proxy, TUN and externally managed states. Neither view should show a shortcut row.
 - With a running core, leave the empty Overview open for three seconds. Check that the live log has no repeated unchanged-frame warning. The first available node should restore `ov-traffic-chart` and wave animation. Run `cargo test -p meowoo-ui --lib overview_exit_card_shows_placeholder` for this transition.
 - Use `ov-refresh-exit` to check Cloudflare through the local proxy. Change nodes twice and verify that old probes cannot populate the current IP. Check the failure and retry states and the direct-mode region. The selected policy and the observed endpoint can differ.
-- Confirm the copy action waits for the serving port. Refresh a subscription with identical node names and verify it cancels old site and exit results. Failed preference writes must keep the privacy summary in place until explicit exit.
-- Open `ov-privacy`. Only the read-only `privacy-summary` and its exit control should remain. Test with a drawer and a queued toast. Leave via `privacy-end`. Check `set-auto-exit` and `set-privacy` in General.
-- `ov-diagnose` opens DNS. Destination and rule tables describe active connections only.
+- Open the menu bar paw, open the first submenu (`端口`) and verify that `复制代理地址` copies the address for that port. Refresh a subscription with identical node names and verify it cancels old site and exit results. Failed preference writes must keep the privacy summary in place until explicit exit.
+- In Settings → General, enable `截图隐私模式` with `set-privacy`. Only the read-only `privacy-summary` and its exit control should remain. Test with a drawer and a queued toast. Leave via `privacy-end`. Check `set-auto-exit` in General.
+- Open DNS from the sidebar and check `网站诊断`. Destination and rule tables describe active connections only.
 
 - `nav-sidebar` / `nav-shortcuts`: clicks `nav-Overview`..`nav-Settings` or presses `Cmd+1`..`Cmd+8`, `Cmd+,` (Settings), `Cmd+O` (Overview), gliding `nav-active-bg` + `nav-active-indicator` smoothly with zero idle redraws at rest.
 - `sb-port` shows the confirmed listening port under Meowoo on every page. During a startup conflict the toolbar shows the occupied port and `修改端口` until the port becomes available or you choose a different port.

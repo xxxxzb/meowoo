@@ -1,5 +1,15 @@
 use super::*;
 
+fn assert_overview_starts_with(rt: &Runtime<UiState>, card: &str) {
+    let page = rt.presented("page-Overview").unwrap().0;
+    let first = rt.presented(card).unwrap().0;
+    assert_eq!(first[1] - page[1], 24.0);
+    let texts = texts_under_key(rt, "page-Overview").join("");
+    for label in ["复制代理地址", "网站诊断", "截图隐私"] {
+        assert!(!texts.contains(label), "{label}");
+    }
+}
+
 fn assert_dual_memory_geometry(rt: &Runtime<UiState>, label: &str) {
     let ([cx, cy, cw, ch], _) = rt
         .presented("ov-mem-cell")
@@ -216,7 +226,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
     rt.frame(0.0);
 
     // 1. Fresh non-demo state before core startup: no fabricated 99.8%, no fake 0.30.0 version, no fake "最近 1 小时".
-    assert!(rt.find("ov-welcome").is_some());
+    assert_overview_starts_with(&rt, "ov-welcome");
     assert!(rt.find("ov-add-sub").is_some());
     assert!(rt.find("ov-traffic-chart").is_none());
     let all_initial_texts: Vec<String> = rt
@@ -285,7 +295,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
         assert!(!s.should_animate_traffic_wave());
     });
     rt.frame(0.025);
-    assert!(rt.find("ov-welcome").is_some());
+    assert_overview_starts_with(&rt, "ov-welcome");
     assert!(rt.find("ov-traffic-chart").is_none());
     ev_tx
         .send(BackendEvent::Proxies(snap.clone()))
@@ -295,6 +305,7 @@ fn overview_exit_card_shows_placeholder_without_samples_and_real_stability_after
         assert!(s.should_animate_traffic_wave());
     });
     rt.frame(0.05);
+    assert_overview_starts_with(&rt, "ov-traffic-card");
     assert!(rt.find("ov-traffic-chart").is_some());
 
     assert_eq!(
@@ -602,14 +613,15 @@ fn overview_exit_stability_ignores_queued_samples_before_subscription_confirmati
 }
 
 #[test]
-fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error() {
+fn sidebar_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error() {
     let (mut rt, _rx, tx) = make_event_runtime(Page::Overview);
     rt.update(|s, _| {
         s.app.active_port = None;
         s.subscriptions.import_error = Some("请修正订阅地址".into());
     });
     rt.frame(0.1);
-    assert!(rt.find("ov-copy-proxy").is_none());
+    assert_overview_starts_with(&rt, "ov-traffic-card");
+    assert!(rt.find("sb-port").is_none());
     tx.send(BackendEvent::Proxies(rt.state.app.proxies.clone()))
         .unwrap();
     tx.send(BackendEvent::ActivePort(Port::try_new(15432).unwrap()))
@@ -618,11 +630,8 @@ fn overview_waits_for_confirmed_port_and_proxy_poll_does_not_clear_import_error(
         assert!(s.drain_backend_events());
     });
     rt.frame(0.3);
-    assert!(
-        texts_under_key(&rt, "ov-copy-proxy")
-            .join("")
-            .contains("15432")
-    );
+    assert_overview_starts_with(&rt, "ov-traffic-card");
+    assert_eq!(texts_under_key(&rt, "sb-port"), ["监听端口 15432"]);
     assert!(rt.state.subscriptions.import_error.is_some());
 }
 
