@@ -1,11 +1,11 @@
 # Menubar native menu & headless preview
 
-In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monochrome `M` + two-line live upload/download rates when taking over traffic; dimmed `M` when off) paired with a pure native `NSMenu` (left- and right-click) via `crates/meowoo-tray`. `crates/meowoo-ui/src/menubar.rs` is headless-only (`--scene menubar*` visual preview cards) and is never spawned as a live Rune popover.
+In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (paw icon with optional upload and download rates) paired with a pure native `NSMenu` (left- and right-click) via `crates/meowoo-tray`. `crates/meowoo-ui/src/menubar.rs` is headless-only (`--scene menubar*` visual preview cards) and is never spawned as a live Rune popover.
 
 ## Sub-features
 
 - `menubar-rate-refresh`: keeps speed-only updates independent of the full app state and retains pending menu changes when updates coalesce (`cargo test -p meowoo --bin meowoo rate_refresh_skips_menu_work_and_preserves_queued_checks`).
-- `menubar-status-item`: monochrome `M` + stacked `↑`/`↓` rates during traffic takeover (kept alive over `/traffic`-only stream while main window is closed); dimmed `M` without rates when off (hibernated).
+- `menubar-status-item` shows a bright paw when the system proxy or TUN is active and a dim paw otherwise. By default, active sessions show upload and download rates next to the paw. Hiding rates keeps the active paw bright and frees the space used by the numbers.
 - `menubar-native-menu`: unified left/right-click native `NSMenu` with the confirmed listening port first in the status line, checkable `系统代理` / `TUN 模式`, `出站模式` submenu, dynamic `策略组` node submenu, app update action, `打开 Meowoo`, and `退出 Meowoo`.
 - `menubar-subscription` shows the active subscription, resolved exit node and latency, remaining quota, risk, source and daily budget when available. `切换订阅` sends the subscription ID and waits for the backend to confirm the checkmark. Selecting a different plan on the Stats page leaves the menu unchanged.
   - With usage alerts enabled, the menu shows the highest threshold currently reached alongside the forecast, even with the window closed or system notifications off. Check that `用量已达 90%` remains visible with `预计够用` or `暂无预测` and clears when usage drops below all thresholds.
@@ -27,6 +27,8 @@ In production, the resident `meowoo` daemon hosts a macOS `NSStatusItem` (monoch
 - Choose `打开 Meowoo` to open/focus the main window; press `Cmd+W` to close the window while keeping the proxy running; press `Cmd+Q` or choose `退出 Meowoo` to quit completely.
 
 ## Driving it with verify-meowoo
+
+- In an isolated instance with `MEOWOO_NO_SYSPROXY=1` and the native menu bar enabled, turn on the simulated system proxy. Turn off `设置 → 通用 → 菜单栏显示网速`. Verify the item shrinks to the paw, stays compact across traffic updates and a restart, and expands again when enabled. Confirm the main window still reports traffic and the menu actions remain available.
 
 - Change the first enabled unconditional rule from `MATCH,出口B` to `MATCH,DIRECT`. Check that the menu updates immediately and removes shortcuts for the previous route. Repeat with `REJECT` and a fixed node. Only visible selectable groups on the active path can receive shortcut actions.
 

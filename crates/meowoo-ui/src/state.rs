@@ -314,6 +314,7 @@ fn apply_optimistic_command(app: &mut AppState, cmd: UiCommand) {
         SetDnsMode(m) => settings.dns_mode = m,
         SetDnsUpstream(u) => settings.dns_upstream = u,
         SetLogLevel(l) => settings.log_level = l,
+        SetShowMenuBarRates(v) => settings.show_menu_bar_rates = v,
         SetLaunchAtLogin(v) => settings.launch_at_login = v,
         SetAutoCheckAppUpdate(v) => settings.auto_check_app_update = v,
         SetUpdateChannel(ch) => app.select_update_channel(ch),

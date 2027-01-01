@@ -97,6 +97,19 @@ fn fresh_settings_match_the_empty_legacy_document_and_omit_empty_scope_maps() {
 }
 
 #[test]
+fn menu_bar_rates_default_on_and_stay_off_after_reload() {
+    assert!(AppSettings::default().show_menu_bar_rates);
+    let mut settings: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(settings.show_menu_bar_rates);
+
+    settings.show_menu_bar_rates = false;
+    let saved = serde_json::to_value(settings).unwrap();
+    assert_eq!(saved["show_menu_bar_rates"], false);
+    let reloaded: AppSettings = serde_json::from_value(saved).unwrap();
+    assert!(!reloaded.show_menu_bar_rates);
+}
+
+#[test]
 fn settings_keep_the_six_legacy_maps_sparse_in_both_directions() {
     let legacy = serde_json::json!({
         "rule_overlays": {"__default__": {"added_rules": ["MATCH,DIRECT"]}, "a": {}},
@@ -201,6 +214,7 @@ fn all_ui_command_variants_roundtrip_through_ipc_framing() {
         UiCommand::SetDnsMode(DnsMode::RedirHost),
         UiCommand::SetDnsUpstream("https://223.5.5.5/dns-query".into()),
         UiCommand::SetLogLevel(LogLevel::Warning),
+        UiCommand::SetShowMenuBarRates(false),
         UiCommand::SetLaunchAtLogin(true),
         UiCommand::SetAutoCheckAppUpdate(false),
         UiCommand::SetUpdateChannel(UpdateChannel::Alpha),
@@ -291,6 +305,7 @@ fn all_backend_event_variants_and_nested_enums_roundtrip_through_ipc_framing() {
         dns_mode: DnsMode::RedirHost,
         dns_upstream: "https://dns.alidns.com/dns-query".into(),
         log_level: LogLevel::Debug,
+        show_menu_bar_rates: false,
         launch_at_login: true,
         auto_check_app_update: false,
         update_channel: UpdateChannel::Alpha,

@@ -25,7 +25,7 @@ pub const BLUR_SUPPRESS_WINDOW: Duration = Duration::from_millis(250);
 pub const STATUS_ICON_SCALE: f64 = 2.0;
 
 const ICON_HEIGHT_PX: u32 = 44;
-const INACTIVE_WIDTH_PX: u32 = 44;
+const ICON_ONLY_WIDTH_PX: u32 = 44;
 const ACTIVE_RATE_WIDTH_PX: u32 = 62;
 const ACTIVE_LEFT_BLOCK_PX: u32 = 34;
 const ACTIVE_RIGHT_PAD_PX: u32 = 2;
@@ -270,6 +270,7 @@ impl PopoverToggleGate {
 pub enum StatusBarPresentation {
     /// Neither system proxy nor TUN is active: dimmed paw icon with no rate readout.
     Inactive,
+    IconOnly,
     /// Taking over traffic: full-contrast paw icon + two stacked right-aligned rate lines.
     Active {
         up: String,
@@ -299,11 +300,21 @@ impl StatusBarPresentation {
 
     #[must_use]
     pub fn from_app(app: &AppState) -> Self {
-        Self::from_rates(
-            app.is_taking_over_traffic(),
-            app.current_up_bps,
-            app.current_down_bps,
-        )
+        let active = app.is_taking_over_traffic();
+        if app.settings.show_menu_bar_rates {
+            Self::from_rates(active, app.current_up_bps, app.current_down_bps)
+        } else {
+            Self::icon_only(active)
+        }
+    }
+
+    #[must_use]
+    pub fn icon_only(active: bool) -> Self {
+        if active {
+            Self::IconOnly
+        } else {
+            Self::Inactive
+        }
     }
 }
 
@@ -788,7 +799,12 @@ pub struct StatusBarBitmap {
 #[must_use]
 pub fn rasterize_status_bar_icon(presentation: &StatusBarPresentation) -> StatusBarBitmap {
     let StatusBarPresentation::Active { up, down, idle } = presentation else {
-        return StatusBarBitmap::with_paw(INACTIVE_WIDTH_PX, 4, INACTIVE_ALPHA_SCALE);
+        let opacity = if matches!(presentation, StatusBarPresentation::Inactive) {
+            INACTIVE_ALPHA_SCALE
+        } else {
+            1.0
+        };
+        return StatusBarBitmap::with_paw(ICON_ONLY_WIDTH_PX, 4, opacity);
     };
     let lines = [
         (up, measure_line(up), 4.0),
@@ -1452,6 +1468,38 @@ mod tests {
     }
 
     #[test]
+    fn hiding_menu_bar_rates_keeps_the_active_paw_and_menu() {
+        let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
+        let menu = TrayMenuSnapshot::from_app(&app);
+        let visible = StatusBarPresentation::from_app(&app);
+        assert!(matches!(visible, StatusBarPresentation::Active { .. }));
+        app.settings.show_menu_bar_rates = false;
+        assert_eq!(TrayMenuSnapshot::from_app(&app), menu);
+        assert_eq!(
+            StatusBarPresentation::from_app(&app),
+            StatusBarPresentation::IconOnly
+        );
+        let icon = rasterize_status_bar_icon(&StatusBarPresentation::IconOnly);
+        assert_eq!(icon, StatusBarBitmap::with_paw(ICON_ONLY_WIDTH_PX, 4, 1.0));
+        assert!(icon.width < rasterize_status_bar_icon(&visible).width);
+        app.system_proxy = SystemProxyState::Off;
+        app.tun_status = TunStatus::Running;
+        assert_eq!(
+            StatusBarPresentation::from_app(&app),
+            StatusBarPresentation::IconOnly
+        );
+        app.tun_status = TunStatus::Off;
+        assert_eq!(
+            StatusBarPresentation::from_app(&app),
+            StatusBarPresentation::Inactive
+        );
+        assert_ne!(
+            icon,
+            rasterize_status_bar_icon(&StatusBarPresentation::Inactive)
+        );
+    }
+
+    #[test]
     fn status_bar_presentation_and_retina_template_bitmap_match_active_and_inactive_specs() {
         let mut app = AppState::demo_fixture(ThemePreference::Dark, false);
         app.system_proxy = SystemProxyState::Ours { port: 7890 };
@@ -1474,7 +1522,7 @@ mod tests {
         let active_bmp = rasterize_status_bar_icon(&active_pres);
         assert_eq!(active_bmp.height, ICON_HEIGHT_PX);
         assert!(
-            active_bmp.width > INACTIVE_WIDTH_PX,
+            active_bmp.width > ICON_ONLY_WIDTH_PX,
             "active icon must be wider than M-only inactive icon"
         );
         assert_eq!(
@@ -1488,7 +1536,7 @@ mod tests {
         assert_eq!(inactive_pres, StatusBarPresentation::Inactive);
 
         let inactive_bmp = rasterize_status_bar_icon(&inactive_pres);
-        assert_eq!(inactive_bmp.width, INACTIVE_WIDTH_PX);
+        assert_eq!(inactive_bmp.width, ICON_ONLY_WIDTH_PX);
         assert_eq!(inactive_bmp.height, ICON_HEIGHT_PX);
         assert_eq!(
             inactive_bmp.rgba.len(),
@@ -1906,7 +1954,9 @@ mod tests {
                 assert_ne!(down, "0K↓");
                 assert!(!idle, "burst must immediately clear idle");
             }
-            StatusBarPresentation::Inactive => panic!("expected Active"),
+            StatusBarPresentation::Inactive | StatusBarPresentation::IconOnly => {
+                panic!("expected Active")
+            }
         }
 
         // 3. 1-second gap during active transfer (320 KiB/s -> 0 -> 280 KiB/s) does NOT flash to 0K.
@@ -1916,7 +1966,9 @@ mod tests {
                 assert_ne!(down, "0K↓", "1-second gap must not flash to 0K");
                 assert!(!idle);
             }
-            StatusBarPresentation::Inactive => panic!("expected Active"),
+            StatusBarPresentation::Inactive | StatusBarPresentation::IconOnly => {
+                panic!("expected Active")
+            }
         }
         let resumed = smoother.on_traffic_tick(true, 0, 280 * KIB);
         match resumed {
@@ -1924,7 +1976,9 @@ mod tests {
                 assert_ne!(down, "0K↓");
                 assert!(!idle);
             }
-            StatusBarPresentation::Inactive => panic!("expected Active"),
+            StatusBarPresentation::Inactive | StatusBarPresentation::IconOnly => {
+                panic!("expected Active")
+            }
         }
 
         // 4. Sustained drop from 10 MiB/s to 0 snaps cleanly to 0K within ZERO_SNAP_TICKS (3),
@@ -2029,6 +2083,7 @@ mod tests {
         };
         let cases = [
             StatusBarPresentation::Inactive,
+            StatusBarPresentation::IconOnly,
             StatusBarPresentation::Active {
                 up: "1.2M↑".into(),
                 down: "18.4M↓".into(),
@@ -2044,8 +2099,13 @@ mod tests {
         for pres in &cases {
             let cached = rasterize_status_bar_icon(pres);
             let fresh = match pres {
+                StatusBarPresentation::IconOnly => {
+                    let mut canvas = StatusBarBitmap::new(ICON_ONLY_WIDTH_PX, ICON_HEIGHT_PX);
+                    draw_brand_paw(&mut canvas, 4, 1.0);
+                    canvas
+                }
                 StatusBarPresentation::Inactive => {
-                    let mut canvas = StatusBarBitmap::new(INACTIVE_WIDTH_PX, ICON_HEIGHT_PX);
+                    let mut canvas = StatusBarBitmap::new(ICON_ONLY_WIDTH_PX, ICON_HEIGHT_PX);
                     draw_brand_paw(&mut canvas, 4, INACTIVE_ALPHA_SCALE);
                     canvas
                 }

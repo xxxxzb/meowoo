@@ -615,6 +615,26 @@ fn settings_port_edit_focused_guard_and_update_edge_states_and_compat_colors() {
 }
 
 #[test]
+fn menu_bar_rates_toggle_both_ways_at_960x640() {
+    let (mut rt, rx, _) = make_sized_event_runtime(Page::Settings, (960.0, 640.0));
+    rt.wheel(640.0, 400.0, -2400.0);
+    rt.frame(0.1);
+    let ([x, y, w, h], _) = rt.presented("set-menu-bar-rates").unwrap();
+    assert!(x >= SIDEBAR_WIDTH && x + w <= 960.0);
+    assert!(y >= TOOLBAR_HEIGHT && y + h <= 640.0);
+
+    for (time, expected) in [(0.2, false), (0.3, true)] {
+        click_key(&mut rt, "set-menu-bar-rates", time);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            UiCommand::SetShowMenuBarRates(expected)
+        );
+        assert_eq!(rt.state.app.settings.show_menu_bar_rates, expected);
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[test]
 fn general_settings_keep_inverse_exit_check_and_explicit_privacy_actions() {
     let (mut rt, rx) = make_runtime(Page::Settings);
     rt.wheel(640.0, 400.0, -2400.0);

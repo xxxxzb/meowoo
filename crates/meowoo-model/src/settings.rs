@@ -770,6 +770,7 @@ stored_settings! {
         dns_mode: DnsMode = DnsMode::FakeIp,
         dns_upstream: String = DEFAULT_DNS_UPSTREAM.into(),
         log_level: LogLevel = LogLevel::Info,
+        show_menu_bar_rates: bool = true,
         launch_at_login: bool = false,
         auto_check_app_update: bool = default_auto_check_app_update(),
         update_channel: UpdateChannel = UpdateChannel::Stable,
