@@ -171,14 +171,11 @@ impl<S: BackendServices> Runtime<S> {
                 pre_disable_tun(&client, tun_off_yaml, 150).await;
             }
 
-            // Confirm the helper actually stopped its core before the process exits: an ignored
-            // stop error leaves the old core holding the saved mixed port, and the relaunched
-            // instance then falls back to a temporary port (losing TUN/system-proxy continuity).
             let hc = hc.with_timeout(Duration::from_secs(8));
-            let stopped = async || hc.stop_core().await.is_ok_and(|s| !s.core_running);
-            if !stopped().await {
+            let stop_and_confirm = async || hc.stop_core().await.is_ok_and(|s| !s.core_running);
+            if !stop_and_confirm().await {
                 warn!("helper stop_core unconfirmed during teardown; retrying once");
-                if !stopped().await && !self.wait_for_helper_port(6, 150).await {
+                if !stop_and_confirm().await && !self.wait_for_helper_port(6, 150).await {
                     warn!(
                         port = self.active_port.get(),
                         "helper core may still hold the saved port after teardown"

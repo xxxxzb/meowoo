@@ -12,6 +12,7 @@ Navigation and theme let a user switch across all eight pages from the sidebar o
 - `ov-diagnose` opens DNS. Destination and rule tables describe active connections only.
 
 - `nav-sidebar` / `nav-shortcuts`: clicks `nav-Overview`..`nav-Settings` or presses `Cmd+1`..`Cmd+8`, `Cmd+,` (Settings), `Cmd+O` (Overview), gliding `nav-active-bg` + `nav-active-indicator` smoothly with zero idle redraws at rest.
+- `sb-port` shows the confirmed listening port under Meowoo on every page. During a startup conflict the toolbar shows the occupied port and `修改端口` until the port becomes available or you choose a different port.
 - `toolbar-controls`: outbound mode segmented toggle (`tb-rule` / `tb-global` / `tb-direct`), `tb-sysproxy` + `tb-sysproxy-conflict-dot`, `tb-tun` + status dots (`tb-tun-warn-dot` / `tb-tun-busy-dot`), and theme button (`tb-theme`) stay aligned without overflow at `960x640` and `1280x820`.
 - `toast-one-shot-and-wrap`: backend toasts deliver once (not replayed on every window reopen) and wrap long titles inside `toast-card` (`toast-title`).
 - `input-caret-and-selection`: focused carets and `Cmd+A` selections remain high-contrast across dark and light inputs.
@@ -36,7 +37,7 @@ Preconditions: `doctor` reports `READY` and `/tmp/meowoo-verify-$RUN_ID` exists 
   - Drive `--scene overview-exit-flow`, `--scene overview-exit-failures`, and `--scene overview-light` at `--size 960x640 --crop ov-exit-card --chrome`; inspect `ov-exit-stability` for green `通畅`, amber `失败 3 次`, and `稳定性 · 测速` (`100%`).
   - Tap `ov-usage-go-stats` (`t=0.1`, `mark:end` at `t=0.4`) on `--scene overview-usage-estimate`; assert `page-Stats` and `stats-usage-view` present, and verify `backup-local` / `nebula` figures match across Overview, Menubar, Settings, and Stats.
 - **Toast wrap & expandable detail scenes:**
-  - Drive `--scene toast-long-title-light` and `--scene toast-port-fallback-light` at `--size 960x640 --chrome` and inspect PNG wrapping.
+  - Drive `--scene toast-long-title-light` and `--scene toast-port-conflict-light` at `--size 960x640 --chrome` and inspect PNG wrapping.
   - Drive `--scene toast-detail`, `--scene toast-detail-light`, `--scene toast-detail-glass`, and `--scene toast-detail-light-glass` at `--size 960x640` with a script tapping `toast-more` then `toast-collapse` and `--strip 370,360,440,280 --frames 126 --every 6`; inspect every `.strip.png` and mid-transition `.png` to confirm zero white-flash blowout and zero button overflow outside `toast-card`.
 - **Navigation, shortcuts & theme toggle:**
   - On `--scene logs`, tap `lv-wrn`, pause the stream and search for `12:27:47`. Tap `log-search-clear`, then type again without clicking the field. Check the level and pause state stay selected. Repeat for `cx-search-clear` with a connection filter and `dns-search-clear` after paging through matches.

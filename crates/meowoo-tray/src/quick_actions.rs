@@ -62,7 +62,7 @@ pub struct TrayQuickActions {
 impl TrayQuickActions {
     #[must_use]
     pub fn copy_port(app: &AppState) -> Option<Port> {
-        app.active_port.filter(|_| Self::ready(app))
+        app.listening_port()
     }
 
     #[must_use]

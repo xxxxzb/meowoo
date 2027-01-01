@@ -1,293 +1,220 @@
 use super::*;
 
-/// Strategy bake-off for "a stale core of ours still holds the saved port on cold start".
-/// Compares three candidates against a REAL `meow` holding the port, and records measured
-/// outcomes so the shipped choice is evidence-based rather than guessed.
-#[cfg(unix)]
 #[tokio::test]
-async fn startup_port_strategy_bakeoff_foreign_vs_own_stale_core() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let stale_dirs = AppDirs::from_root(tmp.path().join("stale"));
-    stale_dirs.ensure_layout().expect("stale layout");
-    let Ok(meow) = CoreStore::new(stale_dirs.clone(), None).resolve_binary() else {
-        eprintln!("skipping port strategy bakeoff: no meow binary installed");
-        return;
-    };
-
-    let saved_port = pick_free_port();
-    let yaml = meowoo_core_manager::build_runtime_config(
-        &AppSettings {
-            mixed_port: saved_port,
-            ..AppSettings::default()
-        },
-        OutboundMode::Rule,
-        false,
-        None,
-    )
-    .expect("stale config");
-    atomic_write_private(&stale_dirs.config_yaml, yaml.as_bytes()).expect("write config");
-    ensure_secret_file(&stale_dirs).expect("stale secret");
-    let mut stale = ManagedCore::spawn(&meow, &stale_dirs).expect("spawn stale core");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while is_loopback_port_free(saved_port.get()) && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(
-        !is_loopback_port_free(saved_port.get()),
-        "stale core must hold the saved port for the bakeoff"
-    );
-
-    let mut report = String::new();
-
-    // Strategy A: current 3s grace, then temporary port. The stale core never exits on its
-    // own, so a longer wait cannot help; measure that it falls back and keeps expectations.
-    let (emit_a, ev_a) = test_emitter();
-    let t0 = tokio::time::Instant::now();
-    let picked_a = pick_startup_port_with_grace(
-        saved_port,
-        Duration::from_secs(3),
-        Duration::from_millis(150),
-        &emit_a,
-    )
-    .await;
-    let elapsed_a = t0.elapsed();
-    let toasts_a = drain_events(&ev_a)
-        .iter()
-        .filter(|e| matches!(e, BackendEvent::Toast(_)))
-        .count();
-    report.push_str(&format!(
-        "A grace_3s_then_temp: picked={} saved={} elapsed_ms={} toasts={}\n",
-        picked_a.get(),
-        saved_port.get(),
-        elapsed_a.as_millis(),
-        toasts_a
-    ));
-
-    // Strategy B: extended grace (8s). Same stale holder, so it must still fall back but
-    // pays a longer startup delay. This is the cost side of "just wait longer".
-    let (emit_b, _ev_b) = test_emitter();
-    let t0 = tokio::time::Instant::now();
-    let picked_b = pick_startup_port_with_grace(
-        saved_port,
-        Duration::from_secs(8),
-        Duration::from_millis(150),
-        &emit_b,
-    )
-    .await;
-    let elapsed_b = t0.elapsed();
-    report.push_str(&format!(
-        "B grace_8s_then_temp: picked={} saved={} elapsed_ms={}\n",
-        picked_b.get(),
-        saved_port.get(),
-        elapsed_b.as_millis()
-    ));
-
-    // Strategy C: identify and reap OUR OWN stale core (recorded pid + our home_dir in its
-    // command line), then take the saved port back. This is what `reap_stale_pid` does.
-    let t0 = tokio::time::Instant::now();
-    reap_stale_pid(&stale_dirs).await;
-    let mut reclaimed = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-    while tokio::time::Instant::now() < deadline {
-        if is_loopback_port_free(saved_port.get()) {
-            reclaimed = true;
-            break;
+async fn startup_grace_accepts_a_short_lived_listener() {
+    let port = pick_free_port();
+    let holder = std::net::TcpListener::bind(("127.0.0.1", port.get())).unwrap();
+    let (available, ()) = tokio::join!(
+        wait_for_port(port, Duration::from_secs(2), Duration::from_millis(25)),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(holder);
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let elapsed_c = t0.elapsed();
-    report.push_str(&format!(
-        "C reap_own_stale_then_saved: reclaimed={reclaimed} elapsed_ms={}\n",
-        elapsed_c.as_millis()
-    ));
-
-    // A genuinely foreign holder (not our pid file, not our home_dir) must NOT be reaped.
-    let foreign = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind foreign");
-    let foreign_port = Port::try_new(foreign.local_addr().unwrap().port()).unwrap();
-    let foreign_dirs = AppDirs::from_root(tmp.path().join("foreign"));
-    foreign_dirs.ensure_layout().expect("foreign layout");
-    // Point our pid file at the foreign holder's pid is impossible here; instead assert the
-    // documented guard: with no pid file at all, reaping is a no-op and the port stays held.
-    reap_stale_pid(&foreign_dirs).await;
-    assert!(
-        !is_loopback_port_free(foreign_port.get()),
-        "a foreign holder must never be killed by our stale-pid reaper"
     );
-    report.push_str("foreign_holder_preserved=true\n");
-    drop(foreign);
-
-    eprintln!("PORT STRATEGY BAKEOFF\n{report}");
-    std::fs::write(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/port-strategy-bakeoff.txt"),
-        &report,
-    )
-    .expect("write bakeoff report");
-
-    // Measured recommendation: reaping our own stale core recovers the saved port, while
-    // merely waiting longer only delays the same temporary-port fallback.
-    assert!(
-        reclaimed,
-        "reaping our own stale core must reclaim the saved port"
-    );
-    assert_ne!(
-        picked_a, saved_port,
-        "3s grace must fall back while port is held"
-    );
-    assert_ne!(
-        picked_b, saved_port,
-        "8s grace must also fall back while port is held"
-    );
-    assert!(
-        elapsed_b > elapsed_a,
-        "extended grace must cost more startup time for the same outcome"
-    );
-
-    stale.stop_gracefully().await;
+    assert!(available);
 }
 
-/// Operator decision (2026-12-10): when a genuinely foreign process holds the saved port,
-/// keep the current behaviour — notify, use a temporary port for THIS session, follow the
-/// system proxy onto that temporary port so connectivity survives, and never rewrite the
-/// saved port in settings.json so the next launch retries the user's chosen port.
+#[cfg(unix)]
 #[tokio::test]
-async fn foreign_port_holder_keeps_saved_port_on_disk_and_follows_sysproxy_to_temp_port() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let dirs = AppDirs::from_root(tmp.path().to_path_buf());
-    dirs.ensure_layout().expect("layout");
+async fn cold_start_waits_for_release_and_restores_the_saved_port() {
+    check_cold_start_conflict(ConflictResolution::Release).await;
+}
 
-    // A foreign holder: an ordinary listener that is NOT our core and NOT in our pid file.
-    let foreign = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind foreign holder");
-    let saved_port = Port::try_new(foreign.local_addr().unwrap().port()).unwrap();
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_accepts_only_an_explicit_free_port() {
+    check_cold_start_conflict(ConflictResolution::Change).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_quit_preserves_foreign_proxy_on_the_saved_port() {
+    check_cold_start_conflict(ConflictResolution::Quit).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_stops_inherited_helper_on_another_port_during_conflict() {
+    check_cold_start_conflict(ConflictResolution::QuitWithHelper).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_recognizes_saved_port_after_helper_probe_timeout() {
+    check_cold_start_conflict(ConflictResolution::LateHelper).await;
+}
+
+#[cfg(unix)]
+enum ConflictResolution {
+    Release,
+    Change,
+    Quit,
+    QuitWithHelper,
+    LateHelper,
+}
+
+#[cfg(unix)]
+async fn check_cold_start_conflict(resolution: ConflictResolution) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = AppDirs::from_root(tmp.path().join("app"));
+    dirs.ensure_layout().unwrap();
+    let saved = pick_free_port();
+    let helper = RestartMockHelper::start(tmp.path()).await;
+    let holder = if matches!(resolution, ConflictResolution::LateHelper) {
+        helper
+            .seed_running_core(saved, OutboundMode::Rule, true)
+            .await;
+        helper.state.lock().await.timeout_next_probe = true;
+        None
+    } else {
+        Some(std::net::TcpListener::bind(("127.0.0.1", saved.get())).unwrap())
+    };
+    if matches!(resolution, ConflictResolution::QuitWithHelper) {
+        helper
+            .seed_running_core(pick_free_port(), OutboundMode::Global, true)
+            .await;
+    }
+    let proxy = Arc::new(SystemProxyService::new(
+        meowoo_platform::InMemorySystemProxy::new(),
+    ));
+    if matches!(
+        resolution,
+        ConflictResolution::Quit | ConflictResolution::QuitWithHelper
+    ) {
+        proxy.force_takeover(saved.get()).unwrap();
+    }
+    let before = proxy.inspect(saved.get()).unwrap();
     let settings = AppSettings {
-        mixed_port: saved_port,
+        mixed_port: saved,
         last_session_sysproxy_enabled: Some(true),
-        ..AppSettings::default()
+        last_session_tun_enabled: Some(true),
+        ..Default::default()
     };
     save_settings(&dirs, &settings).unwrap();
-
-    let (emit, ev_rx) = test_emitter();
-    let active_port = pick_startup_port_with_grace(
-        saved_port,
-        Duration::from_millis(150),
-        Duration::from_millis(30),
-        &emit,
-    )
-    .await;
-    assert_ne!(
-        active_port, saved_port,
-        "a foreign holder must push this session onto a temporary port"
-    );
-
-    // The saved port on disk is untouched, so the next launch retries the user's choice.
-    let reloaded: AppSettings = serde_json::from_str(
-        &std::fs::read_to_string(&dirs.settings_json).expect("read settings.json"),
-    )
-    .expect("parse settings.json");
-    assert_eq!(
-        reloaded.mixed_port, saved_port,
-        "temporary fallback must never rewrite the saved port"
-    );
-
-    // The system proxy follows the ACTIVE (temporary) port, not the saved one, so traffic
-    // keeps flowing instead of pointing at a port nobody listens on.
-    let svc = Arc::new(SystemProxyService::new(MockSystemProxy::new(
-        OsProxySnapshot::default(),
-        vec![],
-    )));
-    let mut coord = SysproxyCoordinator::new(Arc::clone(&svc), SystemProxyState::Off);
-    coord.request_toggle(active_port.get());
-    drive_coord_until_idle(&mut coord, &emit).await;
-    assert_eq!(
-        inspect_sysproxy(&svc, active_port.get()).await.unwrap(),
-        SystemProxyState::Ours {
-            port: active_port.get()
+    let (cmd, rx) = async_mpsc::channel(32);
+    let (tx, events) = mpsc::sync_channel(256);
+    let actor = tokio::spawn(run_backend_with_deps(
+        BackendDeps {
+            dirs: dirs.clone(),
+            settings,
+            allow_auto_app_update: false,
+            sysproxy: Arc::clone(&proxy),
+            helper: helper.bridge(),
+            keychain: Arc::new(meowoo_platform::InMemoryCredentialStore::default()),
+            intervals: BackendIntervals::PRODUCTION,
+            on_before_app_update_handoff: None,
+            shutdown: CancellationToken::new(),
         },
-        "system proxy must point at the temporary port actually in use"
-    );
+        rx,
+        tx,
+        Arc::new(Mutex::new(None)),
+    ));
 
-    let events = drain_events(&ev_rx);
+    let mut state = meowoo_model::AppState::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+    loop {
+        for event in drain_events(&events) {
+            state.apply_event(event);
+            assert!(state.active_port.is_none_or(|p| p == saved));
+            assert!(!state.core_status.is_running() && !state.system_proxy.is_ours());
+        }
+        if state.update_restore == UpdateRestore::WaitingForPort {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "no conflict notice");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(state.active_port, Some(saved));
+    assert!(state.listening_port().is_none());
     assert!(
-        events.iter().any(|ev| matches!(
-            ev,
-            BackendEvent::Toast(t)
-                if t.level == ToastLevel::Info
-                    && t.title.contains(&saved_port.get().to_string())
-        )),
-        "the user must be told the saved port was occupied"
+        state
+            .update_restore_message()
+            .unwrap()
+            .contains(&format!("端口 {saved} 已被占用"))
     );
-    drop(foreign);
-}
 
-#[tokio::test]
-async fn startup_port_grace_waits_for_releasing_port_and_falls_back_after_deadline() {
-    // 1. Preferred port is temporarily held (e.g. exiting core after app update) and released
-    // within the grace window -> must return preferred without falling back or toasting.
-    let (emit, ev_rx) = test_emitter();
-    let holder = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind temp port");
-    let releasing_port = Port::try_new(holder.local_addr().unwrap().port()).unwrap();
-    let releaser = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        drop(holder);
-    });
+    if matches!(resolution, ConflictResolution::Change) {
+        let other = pick_free_port();
+        helper
+            .seed_running_core(other, OutboundMode::Global, false)
+            .await;
+        cmd.try_send(UiCommand::CheckCoreUpdate).unwrap();
+        cmd.try_send(UiCommand::SetMixedPort(other)).unwrap();
+        tokio::time::sleep(Duration::from_millis(1250)).await;
+        let replies = drain_events(&events);
+        assert!(replies.contains(&BackendEvent::ActivePort(saved)));
+        for event in replies {
+            assert_ne!(event, BackendEvent::CoreUpdateChecking(true));
+            state.apply_event(event);
+            assert_eq!(state.active_port, Some(saved));
+            assert_eq!(state.update_restore, UpdateRestore::WaitingForPort);
+        }
+    }
+    assert!(helper.applied_calls.lock().unwrap().is_empty());
+    assert_eq!(proxy.inspect(saved.get()).unwrap(), before);
+    let saved_port = || crate::load_settings_with_env(&dirs, false, None).mixed_port;
+    assert_eq!(saved_port(), saved);
 
-    let picked = pick_startup_port_with_grace(
-        releasing_port,
-        Duration::from_secs(2),
-        Duration::from_millis(50),
-        &emit,
-    )
-    .await;
-    releaser.await.expect("releaser task");
+    let expected = match resolution {
+        ConflictResolution::Release => {
+            drop(holder);
+            saved
+        }
+        ConflictResolution::Change => {
+            let new_port = pick_free_port();
+            cmd.try_send(UiCommand::SetMixedPort(new_port)).unwrap();
+            new_port
+        }
+        ConflictResolution::LateHelper => saved,
+        ConflictResolution::Quit | ConflictResolution::QuitWithHelper => {
+            cmd.try_send(UiCommand::Quit).unwrap();
+            actor.await.unwrap();
+            assert_eq!(proxy.inspect(saved.get()).unwrap(), before);
+            if matches!(resolution, ConflictResolution::Quit) {
+                assert_eq!(helper.stop_calls.load(Ordering::Acquire), 0);
+            }
+            let status = helper.state.lock().await;
+            assert!(!status.core_running && !status.tun_enabled && status.port_holder.is_none());
+            drop(status);
+            helper.shutdown().await;
+            return;
+        }
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while state.update_restore.is_active() {
+        assert!(tokio::time::Instant::now() < deadline, "did not recover");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        for event in drain_events(&events) {
+            state.apply_event(event);
+            assert!(state.active_port == Some(saved) || state.active_port == Some(expected));
+            if state.update_restore == UpdateRestore::WaitingForPort {
+                assert_eq!(state.active_port, Some(saved));
+            }
+        }
+    }
+    assert_eq!(state.listening_port(), Some(expected));
+    assert!(state.core_status.is_running() && state.tun_status.is_active());
+    let port = expected.get();
+    assert_eq!(state.system_proxy, SystemProxyState::Ours { port });
+    assert!(!is_loopback_port_free(port));
+    let calls = helper.applied_calls.lock().unwrap().clone();
     assert_eq!(
-        picked, releasing_port,
-        "must wait for releasing preferred port instead of falling back"
+        calls.is_empty(),
+        matches!(resolution, ConflictResolution::LateHelper)
     );
-    let events = drain_events(&ev_rx);
-    assert!(
-        !events.iter().any(|ev| matches!(ev, BackendEvent::Toast(_))),
-        "must not emit fallback toast when preferred port becomes free during grace window"
-    );
-
-    // 2. Preferred port remains occupied past the grace window -> must fall back to a free
-    // candidate port and emit the info toast.
-    let (emit2, ev_rx2) = test_emitter();
-    let permanent_holder =
-        std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind occupied port");
-    let occupied_port = Port::try_new(permanent_holder.local_addr().unwrap().port()).unwrap();
-
-    let fallback = pick_startup_port_with_grace(
-        occupied_port,
-        Duration::from_millis(120),
-        Duration::from_millis(30),
-        &emit2,
-    )
-    .await;
-    drop(permanent_holder);
-
-    assert_ne!(
-        fallback, occupied_port,
-        "must fall back when preferred port stays occupied past grace window"
-    );
-    assert!(
-        [17890, 17893, 17894, 17895, 17896].contains(&fallback.get()),
-        "fallback port {fallback} must come from candidate list"
-    );
-    let events2 = drain_events(&ev_rx2);
-    assert!(
-        events2.iter().any(|ev| matches!(
-            ev,
-            BackendEvent::Toast(t)
-                if t.level == ToastLevel::Info
-                    && t.title.contains(&occupied_port.get().to_string())
-        )),
-        "must emit info toast explaining fallback port"
-    );
+    assert!(calls.iter().all(|(p, _, _)| *p == port));
+    assert_eq!(saved_port(), expected);
+    if matches!(resolution, ConflictResolution::Change) {
+        assert!(!is_loopback_port_free(saved.get()));
+    }
+    cmd.try_send(UiCommand::Quit).unwrap();
+    actor.await.unwrap();
+    helper.shutdown().await;
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn cold_start_reaps_own_stale_meow_pid_before_port_pick_without_fallback_or_warning() {
+async fn cold_start_reaps_own_stale_meow_pid_before_waiting_for_port() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = tempfile::tempdir().expect("tempdir");

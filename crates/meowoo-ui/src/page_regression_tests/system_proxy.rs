@@ -31,7 +31,6 @@ fn settings_page_displays_other_app_conflict_and_drives_takeover_confirmation() 
     rt.wheel(640.0, 400.0, -240.0);
     rt.frame(0.005);
 
-    // Invalid port input under a fallback active_port (17890 != saved 7890) must revert to 17890.
     click_key(&mut rt, "set-port-in", 0.01);
     rt.update(|s, _| {
         s.port_edit.replace_text("80");

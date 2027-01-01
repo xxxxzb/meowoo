@@ -8,7 +8,9 @@ use crate::layout::{
     stack, styled_text,
 };
 use meowoo_model::format::{format_count, format_rate_inline, format_uptime};
-use meowoo_model::{CoreStatus, Page, STATS_RETENTION_DAYS, StatsTab, UiCommand, WindowMaterial};
+use meowoo_model::{
+    CoreStatus, Page, STATS_RETENTION_DAYS, StatsTab, UiCommand, UpdateRestore, WindowMaterial,
+};
 use rune::{
     Cursor, Cx, El, LoopSpec, ScrollSpec, Spring, SystemMaterial, Transition, Tx, col, el, icon,
     memo, row,
@@ -201,7 +203,7 @@ fn sidebar(s: &UiState, p: &Palette, leaf_count: usize, scale: f32) -> El {
         app.connections.connections.len(),
         app.rules.rules.len(),
         std::mem::discriminant(&app.core_status),
-        app.core_status_label(),
+        (app.core_status_label(), app.listening_port()),
         app.uptime_secs,
         app.current_down_bps,
         app.current_up_bps,
@@ -304,6 +306,7 @@ fn sidebar_inner(
     }
 
     let (dot_color, busy) = match &s.app.core_status {
+        _ if s.app.update_restore == UpdateRestore::WaitingForPort => (p.warn, true),
         CoreStatus::Running { .. } => (p.good, false),
         CoreStatus::Starting { .. }
         | CoreStatus::Backoff { .. }
@@ -359,10 +362,17 @@ fn sidebar_inner(
         .child(
             full_row(10.0)
                 .px(8.0)
+                .min_h(57.0)
                 .pt(6.0)
                 .pb(16.0)
                 .child(brand_mark(28.0, scale))
-                .child(p.heading("Meowoo")),
+                .child(
+                    col().gap(1.0).child(p.heading("Meowoo")).children(
+                        s.app
+                            .listening_port()
+                            .map(|port| p.detail(format!("监听端口 {port}")).key("sb-port")),
+                    ),
+                ),
         )
         .child(nav_group)
         .child(el().grow(1.0));
@@ -405,6 +415,20 @@ fn toolbar_item(key: impl Into<String>, item: El) -> El {
 
 fn proxy_toggles(s: &UiState, p: &Palette) -> El {
     if let Some(message) = s.app.update_restore_message() {
+        if s.app.update_restore == UpdateRestore::WaitingForPort {
+            return inline_row(6.0)
+                .key("tb-update-restore")
+                .child(p.warning_badge(message))
+                .child(
+                    p.nav_button("tb-port-settings", "修改代理端口", 28.0)
+                        .px(6.0)
+                        .child(p.label("修改端口").color(p.accent_text))
+                        .on_press_tx(|st: &mut UiState, tx| {
+                            st.go(Page::Settings);
+                            tx.scroll_center("set-port-row");
+                        }),
+                );
+        }
         return inline_row(8.0)
             .key("tb-update-restore")
             .child(dot(6.0, p.accent).looping(BUSY_PULSE))
@@ -478,7 +502,10 @@ fn privacy_summary(s: &UiState, p: &Palette) -> El {
         .child(p.tonal("privacy-end", "退出隐私模式", |st| {
             st.dispatch(UiCommand::SetPrivacyMode(false));
         }));
-    let route = route_summary(s, || crate::state::has_leaf_nodes(&s.app));
+    let route = s
+        .app
+        .update_restore_message()
+        .unwrap_or_else(|| route_summary(s, || crate::state::has_leaf_nodes(&s.app)));
     let note = if s.privacy_unconfirmed {
         "当前窗口已遮蔽。尚未确认隐私偏好已保存，截图前请检查菜单栏。".to_owned()
     } else {
@@ -527,8 +554,8 @@ fn route_summary(s: &UiState, has_nodes: impl FnOnce() -> bool) -> String {
 fn toolbar(s: &UiState, p: &Palette, leaf_count: usize, group_count: usize) -> El {
     let dark = p.dark;
     let subtitle = match s.app.page {
-        Page::Overview if s.app.update_restore == meowoo_model::UpdateRestore::WaitingForPort => {
-            "端口释放后将自动恢复".into()
+        Page::Overview if s.app.update_restore == UpdateRestore::WaitingForPort => {
+            "代理未启动".into()
         }
         Page::Overview if s.app.update_restore.is_active() => "正在确认代理状态".into(),
         Page::Overview if s.app.core_status.is_running() => route_summary(s, || leaf_count > 0),
