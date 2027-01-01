@@ -221,6 +221,7 @@ pub enum UiCommand {
     SetDnsMode(DnsMode),
     SetDnsUpstream(String),
     SetLogLevel(LogLevel),
+    SetShowMenuBarRates(bool),
     SetLaunchAtLogin(bool),
     SetAutoCheckAppUpdate(bool),
     SetUpdateChannel(UpdateChannel),

@@ -473,6 +473,7 @@ impl Drop for SocketCleanupGuard {
 
 pub struct TrafficChange {
     pub was_taking_over: bool,
+    pub show_menu_bar_rates: bool,
     pub taking_over: bool,
     pub up: u64,
     pub down: u64,
@@ -552,6 +553,7 @@ impl IpcServerHandle {
         }
         Some(TrafficChange {
             was_taking_over,
+            show_menu_bar_rates: hub.state.settings.show_menu_bar_rates,
             taking_over: now_taking_over,
             up: hub.state.current_up_bps,
             down: hub.state.current_down_bps,

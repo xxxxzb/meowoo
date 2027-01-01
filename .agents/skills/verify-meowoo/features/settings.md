@@ -4,6 +4,8 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## Sub-features
 
+- `set-menu-bar-rates` controls both live rates on the native menu bar. New and existing configurations default to on.
+
 - `settings-login` controls the bundled `app.meowoo.login` agent. Its short-lived launcher opens Meowoo with `--background`. Startup migrates a matching, approved legacy LaunchAgent when the saved switch is on. Opening the window only reads the current status.
 
 - On a normal quit or app update handoff, Meowoo saves a private snapshot of enabled screenshot privacy, manual exit checks and non-UTC plan offsets from the settings on disk. Subscription IDs link the snapshot to the same settings. If an older version rewrites the file, the next start restores missing preferences before calculating usage. Explicit switches, UTC, removed subscriptions and cleared plans take precedence.
@@ -19,6 +21,8 @@ Settings let a user configure appearance and window material, manage subscriptio
 
 ## How to get to it (user POV)
 
+- Open `设置 → 通用` and toggle `菜单栏显示网速`. The preference applies immediately and survives a restart.
+
 - Under `设置 → 通用`, switch `登录时打开` on or off. If macOS requests approval, allow Meowoo in `系统设置 → 通用 → 登录项与扩展` and reopen the Meowoo window.
 
 - Click `设置` (`nav-Settings`), press `Cmd+,` / `Cmd+8`, or click `sb-app-update-pill` when visible.
@@ -33,6 +37,8 @@ Settings let a user configure appearance and window material, manage subscriptio
 - `重启应用` keeps the running proxy. `升级内核` leaves the app open and warns about the brief interruption when the core switches. The restart button waits for a core update or rollback to finish.
 
 ## Driving it with verify-meowoo
+
+- In `--scene settings` and `--scene settings-light` at `960x640`, scroll to the bottom, tap `set-menu-bar-rates` twice, and verify that only this switch changes. Check the native result using the [menu bar procedure](menubar.md).
 
 - **Login item**
   - Scroll to `set-general-card` in `--scene settings`, tap `set-login-item` and check the switch. Run `cargo test -p meowoo-platform --lib login_item` and `cargo test -p meowoo --bin meowoo login_item` for migration and persistence.

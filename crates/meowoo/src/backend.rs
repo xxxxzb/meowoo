@@ -1403,6 +1403,9 @@ impl<S: BackendServices> Runtime<S> {
             SetDnsMode(v) => self.edit_network(false, |s| s.dns_mode = v).await,
             SetDnsUpstream(v) => self.edit_network(false, |s| s.dns_upstream = v).await,
             SetLogLevel(level) => self.set_log_level(level).await,
+            SetShowMenuBarRates(enabled) => {
+                self.set_field(|s| &mut s.show_menu_bar_rates, enabled);
+            }
             SetAutoCheckAppUpdate(enabled) => self.set_auto_check_app_update(enabled),
             CheckAppUpdate => {
                 self.step_app_update(AppEvent(AppUpdateEvent::CheckRequested { manual: true }))

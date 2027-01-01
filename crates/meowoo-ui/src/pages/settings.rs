@@ -1212,6 +1212,16 @@ fn general_section(s: &UiState, p: &Palette) -> El {
             privacy,
             false,
         ),
+        p.setting(
+            "菜单栏显示网速",
+            "在菜单栏图标旁显示实时上传和下载速度。",
+            p.preference(
+                "set-menu-bar-rates",
+                settings.show_menu_bar_rates,
+                UiCommand::SetShowMenuBarRates,
+            ),
+            false,
+        ),
         p.setting("登录时打开", "开机后在菜单栏静默运行", login, true),
     ]);
     p.section("通用", "set-general-card", body, None)

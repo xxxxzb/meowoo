@@ -281,8 +281,22 @@ async fn traffic_publication_reports_the_committed_background_rates() {
             down_total: 2002,
         })
     };
+    let mut settings = server.state_snapshot().settings;
+    assert!(settings.show_menu_bar_rates);
+    settings.show_menu_bar_rates = false;
+    let hidden = server
+        .publish_with_traffic(BackendEvent::Settings(Box::new(settings.clone())))
+        .unwrap();
+    assert!(hidden.taking_over && !hidden.show_menu_bar_rates);
     let change = server.publish_with_traffic(tick()).unwrap();
+    assert!(!change.show_menu_bar_rates);
     assert!(change.was_taking_over && change.taking_over);
+    settings.show_menu_bar_rates = true;
+    let shown = server
+        .publish_with_traffic(BackendEvent::Settings(Box::new(settings)))
+        .unwrap();
+    assert!(shown.taking_over && shown.show_menu_bar_rates);
+    assert_eq!((shown.up, shown.down), (111, 222));
     assert_eq!((change.up, change.down), (111, 222));
     let session = connect_ui_session(&path).unwrap();
     session.disconnect_and_join();

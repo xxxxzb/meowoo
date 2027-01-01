@@ -467,13 +467,21 @@ impl TraySyncCoalescer {
             }
             let (active, up, down) = (change.taking_over, change.up, change.down);
             let next = if tick {
+                if !change.show_menu_bar_rates {
+                    continue;
+                }
                 let next = smoother.on_traffic_tick(active, up, down);
                 if !active || last.as_ref() == Some(&next) {
                     continue;
                 }
                 next
             } else if affects_menu || active != change.was_taking_over {
-                smoother.sync_non_traffic(active, up, down)
+                if change.show_menu_bar_rates {
+                    smoother.sync_non_traffic(active, up, down)
+                } else {
+                    smoother.reset();
+                    StatusBarPresentation::icon_only(active)
+                }
             } else {
                 continue;
             };
@@ -539,8 +547,9 @@ impl TraySyncCoalescer {
             };
             let menu = refresh.menu.then(|| server.tray_menu_snapshot()).flatten();
             let presentation = refresh.presentation.unwrap_or_else(|| {
-                let (active, upload, download) = server.tray_traffic_snapshot();
-                StatusBarPresentation::from_rates(active, upload, download)
+                server
+                    .read_state(StatusBarPresentation::from_app)
+                    .unwrap_or(StatusBarPresentation::Inactive)
             });
             meowoo_tray::sync_snapshot(menu, &presentation, refresh.force_checks);
         });
