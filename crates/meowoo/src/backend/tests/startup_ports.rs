@@ -33,10 +33,24 @@ async fn cold_start_quit_preserves_foreign_proxy_on_the_saved_port() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn cold_start_stops_inherited_helper_on_another_port_during_conflict() {
+    check_cold_start_conflict(ConflictResolution::QuitWithHelper).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cold_start_recognizes_saved_port_after_helper_probe_timeout() {
+    check_cold_start_conflict(ConflictResolution::LateHelper).await;
+}
+
+#[cfg(unix)]
 enum ConflictResolution {
     Release,
     Change,
     Quit,
+    QuitWithHelper,
+    LateHelper,
 }
 
 #[cfg(unix)]
@@ -45,12 +59,28 @@ async fn check_cold_start_conflict(resolution: ConflictResolution) {
     let dirs = AppDirs::from_root(tmp.path().join("app"));
     dirs.ensure_layout().unwrap();
     let saved = pick_free_port();
-    let holder = std::net::TcpListener::bind(("127.0.0.1", saved.get())).unwrap();
     let helper = RestartMockHelper::start(tmp.path()).await;
+    let holder = if matches!(resolution, ConflictResolution::LateHelper) {
+        helper
+            .seed_running_core(saved, OutboundMode::Rule, true)
+            .await;
+        helper.state.lock().await.timeout_next_probe = true;
+        None
+    } else {
+        Some(std::net::TcpListener::bind(("127.0.0.1", saved.get())).unwrap())
+    };
+    if matches!(resolution, ConflictResolution::QuitWithHelper) {
+        helper
+            .seed_running_core(pick_free_port(), OutboundMode::Global, true)
+            .await;
+    }
     let proxy = Arc::new(SystemProxyService::new(
         meowoo_platform::InMemorySystemProxy::new(),
     ));
-    if matches!(resolution, ConflictResolution::Quit) {
+    if matches!(
+        resolution,
+        ConflictResolution::Quit | ConflictResolution::QuitWithHelper
+    ) {
         proxy.force_takeover(saved.get()).unwrap();
     }
     let before = proxy.inspect(saved.get()).unwrap();
@@ -135,11 +165,17 @@ async fn check_cold_start_conflict(resolution: ConflictResolution) {
             cmd.try_send(UiCommand::SetMixedPort(new_port)).unwrap();
             new_port
         }
-        ConflictResolution::Quit => {
+        ConflictResolution::LateHelper => saved,
+        ConflictResolution::Quit | ConflictResolution::QuitWithHelper => {
             cmd.try_send(UiCommand::Quit).unwrap();
             actor.await.unwrap();
             assert_eq!(proxy.inspect(saved.get()).unwrap(), before);
-            assert_eq!(helper.stop_calls.load(Ordering::Acquire), 0);
+            if matches!(resolution, ConflictResolution::Quit) {
+                assert_eq!(helper.stop_calls.load(Ordering::Acquire), 0);
+            }
+            let status = helper.state.lock().await;
+            assert!(!status.core_running && !status.tun_enabled && status.port_holder.is_none());
+            drop(status);
             helper.shutdown().await;
             return;
         }
@@ -151,6 +187,9 @@ async fn check_cold_start_conflict(resolution: ConflictResolution) {
         for event in drain_events(&events) {
             state.apply_event(event);
             assert!(state.active_port == Some(saved) || state.active_port == Some(expected));
+            if state.update_restore == UpdateRestore::WaitingForPort {
+                assert_eq!(state.active_port, Some(saved));
+            }
         }
     }
     assert_eq!(state.listening_port(), Some(expected));
@@ -159,7 +198,11 @@ async fn check_cold_start_conflict(resolution: ConflictResolution) {
     assert_eq!(state.system_proxy, SystemProxyState::Ours { port });
     assert!(!is_loopback_port_free(port));
     let calls = helper.applied_calls.lock().unwrap().clone();
-    assert!(!calls.is_empty() && calls.iter().all(|(p, _, _)| *p == port));
+    assert_eq!(
+        calls.is_empty(),
+        matches!(resolution, ConflictResolution::LateHelper)
+    );
+    assert!(calls.iter().all(|(p, _, _)| *p == port));
     assert_eq!(saved_port(), expected);
     if matches!(resolution, ConflictResolution::Change) {
         assert!(!is_loopback_port_free(saved.get()));

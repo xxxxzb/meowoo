@@ -76,6 +76,24 @@ async fn adopt_update_core(dirs: &AppDirs) -> Option<(ManagedCore, CoreClient)> 
         .ok()?
 }
 
+pub(super) async fn resume_helper_core<H: HelperServiceInstaller + 'static>(
+    helper: &mut HelperBridge<H>,
+    emit: &Emitter,
+    status: &meowoo_helper_proto::HelperStatus,
+    required_port: Option<Port>,
+) -> Option<ResumedCore> {
+    let client = make_helper_core_client(status).ok()?;
+    let session =
+        read_live_core(client, status.core_version.as_deref(), status.tun_enabled).await?;
+    if required_port.is_some_and(|port| port != session.port) {
+        return None;
+    }
+    helper.service_state = HelperServiceState::Installed;
+    helper.adopt_core(status);
+    helper.publish(emit);
+    Some(session)
+}
+
 pub(super) async fn find_update_core<H: HelperServiceInstaller + 'static>(
     dirs: &AppDirs,
     helper: &mut HelperBridge<H>,
@@ -84,12 +102,7 @@ pub(super) async fn find_update_core<H: HelperServiceInstaller + 'static>(
     if let Some(st) = helper.running_status().await
         && st.core_pid.is_some()
     {
-        let client = make_helper_core_client(&st).ok()?;
-        let session = read_live_core(client, st.core_version.as_deref(), st.tun_enabled).await?;
-        helper.service_state = HelperServiceState::Installed;
-        helper.adopt_core(&st);
-        helper.publish(emit);
-        return Some(session);
+        return resume_helper_core(helper, emit, &st, None).await;
     }
     #[cfg(target_os = "macos")]
     if let Some((core, client)) = adopt_update_core(dirs).await {

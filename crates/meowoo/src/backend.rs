@@ -437,13 +437,24 @@ async fn run_backend_with_deps_and_hosts<
     let waiting_for_port = if after_app_update {
         resumed.is_none()
             && (pending.is_some() || !startup_port_available(active_port, under_helper).await)
-    } else if inherited.is_some_and(|cfg| cfg.mixed_port == saved.get()) {
+    } else if inherited
+        .as_ref()
+        .is_some_and(|cfg| cfg.mixed_port == saved.get())
+    {
         false
     } else {
         reap_stale_pid(&dirs).await;
         !wait_for_port(saved, Duration::from_secs(3), Duration::from_millis(150)).await
             && !startup_port_available(saved, under_helper).await
     };
+    if waiting_for_port
+        && inherited.is_some()
+        && let Some(status) = helper.running_status().await
+        && status.core_pid == helper.core_pid
+        && let Some(client) = helper.client()
+    {
+        helper.stop_core(client, &emit).await;
+    }
     emit.send(BackendEvent::ActivePort(active_port));
 
     let initial_mode = resumed
@@ -677,7 +688,22 @@ impl<S: BackendServices> Runtime<S> {
 
     async fn retry_attachment(&mut self, recovery: &mut Recovery) {
         let (session, checkpoint) = match recovery {
-            Recovery::Waiting(Startup::Cold) => (None, None),
+            Recovery::Waiting(Startup::Cold) => {
+                let session = if let Some(status) = self.helper.running_status().await
+                    && status.core_pid.is_some()
+                {
+                    resume_helper_core(
+                        &mut self.helper,
+                        &self.emit,
+                        &status,
+                        Some(self.active_port),
+                    )
+                    .await
+                } else {
+                    None
+                };
+                (session, None)
+            }
             Recovery::Waiting(Startup::Update(checkpoint)) => {
                 let session = find_update_core(&self.dirs, &mut self.helper, &self.emit).await;
                 if session.is_none()
@@ -699,18 +725,21 @@ impl<S: BackendServices> Runtime<S> {
             }
             return;
         }
+        self.begin_restore(recovery);
+        self.start_or_attach(session, checkpoint).await;
+    }
+
+    fn begin_restore(&self, recovery: &mut Recovery) {
+        *recovery = Recovery::Restoring;
         self.emit
             .send(BackendEvent::UpdateRestore(UpdateRestore::Restoring));
-        self.start_or_attach(session, checkpoint).await;
-        *recovery = Recovery::Restoring;
     }
 
     async fn dispatch_batch(
         &mut self,
         batch: impl Iterator<Item = UiCommand>,
-        recovery: &Recovery,
+        recovery: &mut Recovery,
         login: &mut LoginTasks,
-        port_retry: &mut tokio::time::Interval,
         memory_ticker: &mut tokio::time::Interval,
         snapshot_ticker: &mut tokio::time::Interval,
     ) -> Option<ActorExit> {
@@ -730,8 +759,11 @@ impl<S: BackendServices> Runtime<S> {
                     } else if !is_loopback_port_free(port.get()) {
                         self.emit.warn(format!("端口 {port} 仍被占用"));
                     } else if self.set_field(|s| &mut s.mixed_port, port) {
+                        self.begin_restore(recovery);
                         self.active_port = port;
-                        port_retry.reset_immediately();
+                        self.emit.send(BackendEvent::ActivePort(port));
+                        self.start_or_attach(None, None).await;
+                        continue;
                     }
                     self.emit.send(BackendEvent::ActivePort(self.active_port));
                     continue;
@@ -841,7 +873,7 @@ impl<S: BackendServices> Runtime<S> {
                     let batch = command_batch(first_cmd, &mut commands, visible).await;
 
                     if let Some(exit) = self.dispatch_batch(
-                        batch, &recovery, &mut login, &mut port_retry, &mut memory_ticker, &mut snapshot_ticker,
+                        batch, &mut recovery, &mut login, &mut memory_ticker, &mut snapshot_ticker,
                     ).await {
                         break exit;
                     }
